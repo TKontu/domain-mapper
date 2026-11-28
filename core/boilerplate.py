@@ -3,8 +3,9 @@
 After an entity's crawl, chunk rows whose normalised text (casefolded, whitespace collapsed)
 repeats on at least ``min_share`` of the entity's pages are deleted, keeping one copy (the lowest
 chunk id), so repeated menus and banners stop competing for retrieval slots. Pages counted are
-the entity's latest snapshot per URL that has chunks. A chunk referenced by ``evidence.chunk_id``
-or ``assessment_retrieval.chunk_id`` is never deleted. Fewer than ``min_pages`` pages strip nothing.
+the entity's latest snapshot per URL that has chunks or an HTML media type (so a page emptied by
+an earlier pass still counts). A chunk referenced by ``evidence.chunk_id`` or
+``assessment_retrieval.chunk_id`` is never deleted. Fewer than ``min_pages`` pages strip nothing.
 
 Memory bound: one entity's page ids plus, per distinct chunk text, a 32-byte digest, the first
 chunk id and the set of page ids it occurs on; chunk texts are streamed in two passes and never
@@ -31,6 +32,7 @@ DEFAULT_MIN_SHARE: Final = 0.5
 DEFAULT_MIN_PAGES: Final = 3
 DELETE_BATCH_SIZE: Final = 500
 STREAM_BATCH_SIZE: Final = 1000
+_CHUNKABLE_TYPES: Final = ("text/html", "application/xhtml+xml")  # adapters/html_parser.py
 
 
 def _digest(text: str) -> bytes:
@@ -38,11 +40,17 @@ def _digest(text: str) -> bytes:
 
 
 def _page_ids(session: Session, entity_id: int) -> list[int]:
-    """Latest snapshot id per URL for ``entity_id``, among snapshots that have chunks."""
+    """Latest snapshot id per URL for ``entity_id``, among chunkable snapshots.
+
+    A snapshot counts when it has chunks or an HTML media type (the types ``HtmlParser`` chunks),
+    so a page whose chunks were all stripped by an earlier pass still counts.
+    """
     has_chunks = sa.exists().where(ChunkRow.snapshot_id == SnapshotRow.id)
+    media = sa.func.lower(sa.func.trim(SnapshotRow.content_type))
+    is_html = sa.or_(*(media.like(f"{t}%") for t in _CHUNKABLE_TYPES))
     stmt = (
         sa.select(sa.func.max(SnapshotRow.id))
-        .where(SnapshotRow.entity_id == entity_id, has_chunks)
+        .where(SnapshotRow.entity_id == entity_id, sa.or_(has_chunks, is_html))
         .group_by(SnapshotRow.url)
     )
     return [int(i) for i in session.scalars(stmt)]

@@ -117,3 +117,42 @@ def test_only_latest_snapshot_per_url_counts(engine: Engine) -> None:
     for _ in range(3):
         add_page(engine, 1, "https://e1.test/same", ["x", FOOTER])
     assert strip_entity_boilerplate(engine, 1) == 0
+
+
+def add_bare_page(engine: Engine, entity_id: int, url: str, content_type: str) -> None:
+    """Store one snapshot of ``url`` with no chunks."""
+    with Session(engine) as session, session.begin():
+        session.add(
+            SnapshotRow(
+                entity_id=entity_id,
+                url=url,
+                final_url=url,
+                content_type=content_type,
+                sha256="0" * 64,
+                fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+                source_kind="web",
+            )
+        )
+
+
+def test_fully_stripped_page_still_counts_on_later_pass(engine: Engine) -> None:
+    # Four pages; page 3 is only the footer, so the first pass empties it.
+    pages(engine, 1, 3)
+    add_page(engine, 1, "https://e1.test/p3", [FOOTER])
+    # Footer on 4 of 5 pages meets min_share 0.8; "banner" (1 of 5) stays.
+    add_page(engine, 1, "https://e1.test/p4", ["banner"])
+    assert strip_entity_boilerplate(engine, 1, min_share=0.8) == 3
+    assert [t for _, t in texts(engine)].count(FOOTER) == 1
+    # Page 3 now has no chunks; it must still count, so the total stays 5.
+    add_page(engine, 1, "https://e1.test/p5", ["body 5", "banner"])
+    add_page(engine, 1, "https://e1.test/p6", ["body 6", "banner"])
+    # banner on p4, p5, p6 = 3 of 7 pages (< 0.5); with p3 dropped it would be 3 of 6 (>= 0.5).
+    assert strip_entity_boilerplate(engine, 1) == 0
+
+
+def test_non_html_snapshots_without_chunks_not_counted(engine: Engine) -> None:
+    pages(engine, 1, 3)
+    for i in range(4):
+        add_bare_page(engine, 1, f"https://e1.test/doc{i}.bin", "application/octet-stream")
+    # Denominator stays 3 pages, so the footer (3 of 3) is still stripped.
+    assert strip_entity_boilerplate(engine, 1) == 2
