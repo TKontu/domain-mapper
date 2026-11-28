@@ -137,6 +137,7 @@ from core.attribute_store import (
     current_attribute_values_many,
     record_attribute_value,
 )
+from core.boilerplate import strip_entity_boilerplate
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.chunk_store import ChunkRow
 from core.config import Settings, load_settings
@@ -591,6 +592,9 @@ def _crawl_entity(
             if key not in seen:
                 seen.add(key)
                 frontier.append(link)
+    removed = strip_entity_boilerplate(crawler.engine, entity.id)
+    if removed:
+        typer.echo(f"boilerplate entity={entity.id} removed={removed}")
 
 
 def _homepage(entity: EntityRef, scheme: str = "https") -> str:

@@ -225,6 +225,14 @@ class EntityCrawlCliTest(unittest.TestCase):
         self.assertTrue(lines[1].startswith(f"ok {b_url} snapshot="), lines[1])
         self.assertNotIn("t.example.com", result.stdout)
 
+    def test_entity_crawl_runs_the_boilerplate_strip_per_entity(self) -> None:
+        a_id, b_id = self.seed([(SCOPE_ID, "a.example.com"), (SCOPE_ID, "b.example.com")])
+        with mock.patch.object(cli, "strip_entity_boilerplate", return_value=2) as strip:
+            result = self.crawl()
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual([c.args[1] for c in strip.call_args_list], [a_id, b_id])
+        self.assertIn(f"boilerplate entity={a_id} removed=2", result.stdout)
+
     def test_limit_fetches_at_most_n(self) -> None:
         a_id, b_id = self.seed([(SCOPE_ID, "a.example.com"), (SCOPE_ID, "b.example.com")])
         a_url = "https://a.example.com/"
@@ -266,7 +274,11 @@ class EntityCrawlCliTest(unittest.TestCase):
                 (b_id, expected[5]),
             ],
         )
-        self.assertEqual(len(result.stdout.splitlines()), len(expected), result.stdout)
+        ok_lines = [line for line in result.stdout.splitlines() if line.startswith("ok ")]
+        self.assertEqual(len(ok_lines), len(expected), result.stdout)
+        # Identical fixture pages: each entity's 3 pages share one chunk, two copies go (EQ-02).
+        self.assertIn(f"boilerplate entity={a_id} removed=2", result.stdout)
+        self.assertIn(f"boilerplate entity={b_id} removed=2", result.stdout)
 
     def test_policy_is_truncated_at_max_pages(self) -> None:
         scope = self.scope_with_crawl("crawl:\n  max_pages: 2\n  priority_paths: [/a, /b]\n")
