@@ -77,8 +77,11 @@ def test_happy_path_writes_snapshot_and_heading_chunks() -> None:
     paths = [tuple(r.heading_path) for r in rows]
     assert ("Guide",) in paths or ("Guide", "Setup") in paths
     assert all(p and p[0] == "Guide" for p in paths)
+    # EQ-02: both sections are short, so they merge into one chunk under the
+    # shared heading prefix and the intervening heading line is part of the text.
     setup = [r for r in rows if "Install" in r.text]
-    assert setup and tuple(setup[0].heading_path) == ("Guide", "Setup")
+    assert setup and tuple(setup[0].heading_path) == ("Guide",)
+    assert "Setup" in setup[0].text and "Intro" in setup[0].text
 
 
 def test_render_js_is_passed_to_fetcher() -> None:

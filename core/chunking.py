@@ -10,11 +10,18 @@ caller is the Phase 1 Parse & chunk row.
 
 Semantics:
 
-* A chunk never spans an ATX heading boundary (``#``..``######``) or a page
-  boundary. Each page's Markdown is chunked on its own, so the heading path
-  restarts at every page.
+* A chunk never spans a page boundary. Each page's Markdown is chunked on its
+  own, so the heading path restarts at every page.
+* A chunk spans an ATX heading boundary (``#``..``######``) only when short
+  sections are merged (EQ-02): a section with fewer than ``min_tokens`` words
+  merges with the following section on the same page (the last section of a
+  page merges with the preceding one instead) while the combined span stays at
+  or under ``max_tokens`` words. The merged chunk is one contiguous source
+  span, so the intervening heading lines are part of its text; its
+  ``heading_path`` is the longest common prefix of the merged sections' paths.
 * ``heading_path`` names the headings enclosing the chunk, outermost first.
-  The heading line itself is not part of the chunk text; the path carries it.
+  The chunk's own leading heading line is not part of its text; the path
+  carries it.
 * ``char_start``/``char_end`` index the Markdown the chunk was cut from:
   ``doc.markdown`` when ``doc.pages`` is empty, otherwise that page's
   ``markdown``. ``source[char_start:char_end] == text`` always holds.
@@ -23,15 +30,14 @@ Semantics:
 * Sections longer than ``max_tokens`` are split at paragraph (blank-line)
   boundaries where possible, falling back to word boundaries for an oversized
   paragraph. Consecutive chunks of one section overlap by ``overlap_tokens``
-  words. ``min_tokens`` is only a target for where splitting stops: small
-  adjacent sections are never merged, which keeps every ``heading_path``
-  exact.
+  words. ``min_tokens`` is also the preferred stopping point for splitting.
 * Headings inside fenced code blocks (``` or ~~~) are not headings.
   Whitespace-only spans produce no chunk; an empty document yields none.
 * Invalid parameters raise :class:`ValueError` eagerly, before iteration.
 
 Scale: a generator that holds one already-bounded document (the Parser's caps
-apply) and emits chunks lazily; no further bound is imposed here.
+apply) and emits chunks lazily, holding at most one unemitted span and one
+lookahead section; no further bound is imposed here.
 """
 
 from __future__ import annotations
@@ -70,8 +76,9 @@ def chunk_document(
 ) -> Iterator[Chunk]:
     """Yield heading-aware :class:`Chunk` records for ``doc``.
 
-    ``max_tokens`` is a hard ceiling per chunk, ``min_tokens`` the preferred
-    stopping point when a paragraph boundary allows it, and ``overlap_tokens``
+    ``max_tokens`` is a hard ceiling per chunk, ``min_tokens`` the length
+    below which a section merges with a neighbour and the preferred stopping
+    point when a paragraph boundary allows it, and ``overlap_tokens``
     the word overlap between consecutive chunks of one long section. See the
     module docstring for the full semantics.
     """
@@ -107,24 +114,96 @@ def _iter_chunks(
 
     seq = 0
     for page, source in sources:
-        for heading_path, body_start, body_end in _sections(source):
+        for heading_path, chunk_start, chunk_end in _page_spans(
+            source,
+            max_tokens=max_tokens,
+            min_tokens=min_tokens,
+            overlap_tokens=overlap_tokens,
+        ):
+            yield Chunk(
+                seq=seq,
+                text=source[chunk_start:chunk_end],
+                page=page,
+                heading_path=heading_path,
+                char_start=chunk_start,
+                char_end=chunk_end,
+            )
+            seq += 1
+
+
+@dataclass(frozen=True)
+class _Span:
+    path: tuple[str, ...]
+    start: int
+    end: int
+    words: int
+
+
+def _page_spans(
+    source: str,
+    *,
+    max_tokens: int,
+    min_tokens: int,
+    overlap_tokens: int,
+) -> Iterator[tuple[tuple[str, ...], int, int]]:
+    """Yield ``(heading_path, char_start, char_end)`` for one page, merging short sections.
+
+    Holds at most one unemitted span (``held``) plus a one-section lookahead.
+    """
+    held: _Span | None = None
+    sections = _word_sections(source)
+    current = next(sections, None)
+    while current is not None:
+        following = next(sections, None)
+        if held is not None:
+            merged_words = _count_words(source, held.start, current.end)
+            fits = merged_words <= max_tokens
+            if fits and (
+                held.words < min_tokens or (current.words < min_tokens and following is None)
+            ):
+                held = _Span(
+                    _common_prefix(held.path, current.path), held.start, current.end, merged_words
+                )
+                current = following
+                continue
+            yield held.path, held.start, held.end
+            held = None
+        if current.words > max_tokens:
             for chunk_start, chunk_end in _split_section(
                 source,
-                body_start,
-                body_end,
+                current.start,
+                current.end,
                 max_tokens=max_tokens,
                 min_tokens=min_tokens,
                 overlap_tokens=overlap_tokens,
             ):
-                yield Chunk(
-                    seq=seq,
-                    text=source[chunk_start:chunk_end],
-                    page=page,
-                    heading_path=heading_path,
-                    char_start=chunk_start,
-                    char_end=chunk_end,
-                )
-                seq += 1
+                yield current.path, chunk_start, chunk_end
+        else:
+            held = current
+        current = following
+    if held is not None:
+        yield held.path, held.start, held.end
+
+
+def _word_sections(source: str) -> Iterator[_Span]:
+    """Yield each non-empty section trimmed to its first and last word."""
+    for heading_path, body_start, body_end in _sections(source):
+        words = [match.span() for match in _WORD.finditer(source, body_start, body_end)]
+        if words:
+            yield _Span(heading_path, words[0][0], words[-1][1], len(words))
+
+
+def _count_words(source: str, start: int, end: int) -> int:
+    return sum(1 for _ in _WORD.finditer(source, start, end))
+
+
+def _common_prefix(left: tuple[str, ...], right: tuple[str, ...]) -> tuple[str, ...]:
+    size = 0
+    for a, b in zip(left, right, strict=False):
+        if a != b:
+            break
+        size += 1
+    return left[:size]
 
 
 def _sections(source: str) -> Iterator[tuple[tuple[str, ...], int, int]]:

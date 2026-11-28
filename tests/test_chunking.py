@@ -47,7 +47,7 @@ def test_nested_heading_paths_and_no_merging() -> None:
     document = make_document(
         "# A\n\nintro under a\n\n## B\n\ntext under b\n\n### C\n\ntext under c\n"
     )
-    chunks = list(chunk_document(document))
+    chunks = list(chunk_document(document, min_tokens=1))
 
     assert [chunk.heading_path for chunk in chunks] == [
         ("A",),
@@ -66,7 +66,7 @@ def test_nested_heading_paths_and_no_merging() -> None:
 
 def test_preamble_before_first_heading_has_empty_path() -> None:
     document = make_document("preamble text\n\n# A\n\nbody text\n")
-    chunks = list(chunk_document(document))
+    chunks = list(chunk_document(document, min_tokens=1))
 
     assert [chunk.heading_path for chunk in chunks] == [(), ("A",)]
     assert [chunk.text for chunk in chunks] == ["preamble text", "body text"]
@@ -82,7 +82,7 @@ def test_pages_keep_numbers_and_per_page_offsets() -> None:
             ParsedPage(number=2, markdown=page_two),
         ),
     )
-    chunks = list(chunk_document(document))
+    chunks = list(chunk_document(document, min_tokens=1))
 
     assert [chunk.page for chunk in chunks] == [1, 2]
     assert [chunk.heading_path for chunk in chunks] == [("One",), ("Two",)]
@@ -95,7 +95,7 @@ def test_pages_keep_numbers_and_per_page_offsets() -> None:
 
 def test_a_chunk_never_spans_a_heading_boundary() -> None:
     document = make_document("# A\n\nalpha\n\n# B\n\nbeta\n")
-    chunks = list(chunk_document(document))
+    chunks = list(chunk_document(document, min_tokens=1))
 
     assert all("# B" not in chunk.text and "beta" not in chunk.text for chunk in chunks[:1])
     assert chunks[0].text == "alpha"
@@ -174,8 +174,71 @@ def test_offsets_hold_for_a_mixed_document() -> None:
         "## B\n\n```\n# code\nbody\n```\n\n"
         "# C\n\nlast words here\n"
     )
-    chunks = list(chunk_document(document))
+    chunks = list(chunk_document(document, min_tokens=1))
 
     assert len(chunks) == 4
     assert_offsets(document, chunks)
     assert_sequence(chunks)
+
+
+def test_adjacent_short_sections_merge_with_shared_heading_prefix() -> None:
+    markdown = "# A\n\n## B\n\nalpha beta\n\n## C\n\ngamma delta\n"
+    document = make_document(markdown)
+    chunks = list(chunk_document(document, max_tokens=50, min_tokens=10, overlap_tokens=5))
+
+    assert len(chunks) == 1
+    assert chunks[0].heading_path == ("A",)
+    assert chunks[0].text == "alpha beta\n\n## C\n\ngamma delta"
+    assert chunks[0].char_start == markdown.index("alpha")
+    assert_offsets(document, chunks)
+
+
+def test_short_last_section_merges_into_the_preceding_one() -> None:
+    long_body = " ".join(f"w{i}" for i in range(12))
+    markdown = f"# A\n\n{long_body}\n\n# B\n\ntail\n"
+    document = make_document(markdown)
+    chunks = list(chunk_document(document, max_tokens=50, min_tokens=10, overlap_tokens=5))
+
+    assert len(chunks) == 1
+    assert chunks[0].heading_path == ()
+    assert chunks[0].text.endswith("# B\n\ntail")
+    assert_offsets(document, chunks)
+
+
+def test_short_sections_never_merge_across_pages() -> None:
+    document = make_document(
+        markdown="",
+        pages=(
+            ParsedPage(number=1, markdown="# A\n\nalpha\n"),
+            ParsedPage(number=2, markdown="# A\n\nbeta\n"),
+        ),
+    )
+    chunks = list(chunk_document(document, max_tokens=50, min_tokens=10, overlap_tokens=5))
+
+    assert [(chunk.page, chunk.text) for chunk in chunks] == [(1, "alpha"), (2, "beta")]
+    assert_offsets(document, chunks)
+
+
+def test_merging_never_exceeds_max_tokens() -> None:
+    sections = "".join(
+        f"## S{i}\n\n" + " ".join(f"s{i}w{j}" for j in range(4)) + "\n\n" for i in range(10)
+    )
+    document = make_document("# Top\n\n" + sections)
+    chunks = list(chunk_document(document, max_tokens=12, min_tokens=8, overlap_tokens=2))
+
+    assert len(chunks) > 1
+    assert all(len(chunk.text.split()) <= 12 for chunk in chunks)
+    assert all(chunk.heading_path[:1] == ("Top",) for chunk in chunks)
+    joined = " ".join(chunk.text for chunk in chunks)
+    assert all(f"s{i}w{j}" in joined for i in range(10) for j in range(4))
+    assert_offsets(document, chunks)
+    assert_sequence(chunks)
+
+
+def test_long_sections_are_not_merged() -> None:
+    body_a = " ".join(f"a{i}" for i in range(12))
+    body_b = " ".join(f"b{i}" for i in range(12))
+    document = make_document(f"# A\n\n{body_a}\n\n# B\n\n{body_b}\n")
+    chunks = list(chunk_document(document, max_tokens=50, min_tokens=10, overlap_tokens=5))
+
+    assert [chunk.text for chunk in chunks] == [body_a, body_b]

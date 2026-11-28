@@ -17,6 +17,7 @@ def chunks_of(html: str):
             content_type="text/html; charset=utf-8",
             url=URL,
             parser=HtmlParser(),
+            min_tokens=1,
         )
     )
 
