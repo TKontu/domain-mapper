@@ -32,7 +32,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from adapters.llm import LLM
-from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, Quote, _neutralise, _truncate
+from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, Quote, _neutralise, _pack_logged
 from core.attribute_store import _checked_value, record_attribute_value
 from core.grounding import VERBATIM_TIER_METHODS, ground_and_locate
 from core.scope_pack import Attribute
@@ -139,7 +139,7 @@ def extract_attribute(
         raise ValueError("max_chars must be >= 1")
     if not chunks:
         return AttributeExtraction(None, (), True, ())
-    used = _truncate(chunks, max_chars)
+    used = _pack_logged(chunks, max_chars, PURPOSE)
     result = llm.complete(
         build_prompt(attribute, used),
         purpose=PURPOSE,

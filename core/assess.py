@@ -167,18 +167,6 @@ def pack_chunks(
     return out, len(chunks) - len(out)
 
 
-def _truncate(chunks: Sequence[tuple[int, str]], max_chars: int) -> list[tuple[int, str]]:
-    """Legacy mid-text truncation; kept only for ``core.attribute_extract`` (outside EQ-03)."""
-    out: list[tuple[int, str]] = []
-    left = max_chars
-    for cid, text in chunks:
-        if left <= 0:
-            break
-        out.append((cid, text[:left]))
-        left -= len(text)
-    return out
-
-
 def _pack_logged(
     chunks: Sequence[tuple[int, str]],
     max_chars: int,
