@@ -13,6 +13,7 @@ from core.assess import (
     build_prompt,
     extract_criterion,
     extraction_schema,
+    pack_chunks,
 )
 
 from adapters.llm import LlmResult
@@ -195,17 +196,39 @@ def test_purpose_and_run_id() -> None:
     assert llm.calls[0]["schema"] is not None
 
 
-# (i) truncation
-def test_truncation_in_chunk_order() -> None:
+# (i) packing whole chunks into the budget (EQ-03)
+def test_whole_chunks_packed_in_rank_order_and_rest_omitted(caplog: Any) -> None:
     rubric, crit = _rubric()
-    chunks = [(1, "a" * 30), (2, "b" * 30), (3, "c" * 30)]
+    chunks = [(1, "a" * 30), (2, "b" * 30), (3, "c" * 10)]
     llm = FakeLLM(_out(status="silent", quotes=[]))
-    extract_criterion(llm, rubric, crit, chunks, run_id=1, max_chars=45)
+    with caplog.at_level("INFO", logger="core.assess"):
+        extract_criterion(llm, rubric, crit, chunks, run_id=1, max_chars=45)
     prompt: Any = llm.calls[0]["prompt"]
-    assert "a" * 30 in prompt and "b" * 15 in prompt and "b" * 16 not in prompt
-    assert "[chunk 3]" not in prompt
+    assert "a" * 30 in prompt
+
+    assert "[chunk 2]" not in prompt and "[chunk 3]" not in prompt  # packing stops at 2
     schema: Any = llm.calls[0]["schema"]
-    assert schema["properties"]["quotes"]["items"]["properties"]["chunk_id"]["enum"] == [1, 2]
+    assert schema["properties"]["quotes"]["items"]["properties"]["chunk_id"]["enum"] == [1]
+    assert "omitted=2" in caplog.text
+
+
+def test_pack_chunks_helper() -> None:
+    chunks = [(1, "a" * 10), (2, "b" * 10), (3, "c" * 50), (4, "d")]
+    assert pack_chunks(chunks, 20) == ([(1, "a" * 10), (2, "b" * 10)], 2)
+    assert pack_chunks(chunks, 25) == ([(1, "a" * 10), (2, "b" * 10)], 2)
+    assert pack_chunks([(7, "x" * 100), (8, "y")], 40) == ([(7, "x" * 40)], 1)
+    assert pack_chunks([], 10) == ([], 0)
+
+
+def test_oversized_top_chunk_cut_and_alone() -> None:
+    rubric, crit = _rubric()
+    chunks = [(1, "a" * 100), (2, "b" * 5)]
+    llm = FakeLLM(_out(status="silent", quotes=[]))
+    extract_criterion(llm, rubric, crit, chunks, run_id=1, max_chars=40)
+    prompt: Any = llm.calls[0]["prompt"]
+    assert "a" * 40 in prompt and "a" * 41 not in prompt and "[chunk 2]" not in prompt
+    schema: Any = llm.calls[0]["schema"]
+    assert schema["properties"]["quotes"]["items"]["properties"]["chunk_id"]["enum"] == [1]
 
 
 def test_max_chars_must_be_positive() -> None:

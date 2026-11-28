@@ -28,8 +28,8 @@ from core.assess import (
     AssessError,
     Extraction,
     _neutralise,
+    _pack_logged,
     _scale_ids,
-    _truncate,
 )
 from core.scope_pack import Criterion, Rubric
 
@@ -106,7 +106,7 @@ def verify_extraction(
         raise ValueError("max_chars must be >= 1")
     if extraction.status == SILENT:
         return None
-    used = _truncate(chunks, max_chars)
+    used = _pack_logged(chunks, max_chars, PURPOSE)
     result = llm.complete(
         build_verify_prompt(rubric, criterion, used, extraction),
         purpose=PURPOSE,

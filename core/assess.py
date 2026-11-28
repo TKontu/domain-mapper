@@ -20,6 +20,7 @@ row (todo.md, "Assess: extractor → ..." line).
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -38,6 +39,8 @@ SILENT = "silent"
 MAX_RATIONALE_CHARS = 1000
 EVIDENCE_BEGIN = "<<<BEGIN EVIDENCE"
 EVIDENCE_END = "<<<END EVIDENCE>>>"
+
+_log = logging.getLogger(__name__)
 
 
 class AssessError(ValueError):
@@ -118,7 +121,29 @@ def build_prompt(rubric: Rubric, criterion: Criterion, chunks: Sequence[tuple[in
     )
 
 
+def pack_chunks(
+    chunks: Sequence[tuple[int, str]], max_chars: int
+) -> tuple[list[tuple[int, str]], int]:
+    """Pack whole chunks in rank order into ``max_chars``; return ``(packed, omitted)``.
+
+    Packing stops at the first chunk that does not fit; it and all later chunks are omitted.
+    If the top-ranked chunk alone exceeds the budget it is cut to ``max_chars`` and used alone,
+    so the evidence is never empty for a non-empty input.
+    """
+    out: list[tuple[int, str]] = []
+    left = max_chars
+    for cid, text in chunks:
+        if len(text) > left:
+            if not out:
+                out.append((cid, text[:max_chars]))
+            break
+        out.append((cid, text))
+        left -= len(text)
+    return out, len(chunks) - len(out)
+
+
 def _truncate(chunks: Sequence[tuple[int, str]], max_chars: int) -> list[tuple[int, str]]:
+    """Legacy mid-text truncation; kept only for ``core.attribute_extract`` (outside EQ-03)."""
     out: list[tuple[int, str]] = []
     left = max_chars
     for cid, text in chunks:
@@ -127,6 +152,15 @@ def _truncate(chunks: Sequence[tuple[int, str]], max_chars: int) -> list[tuple[i
         out.append((cid, text[:left]))
         left -= len(text)
     return out
+
+
+def _pack_logged(
+    chunks: Sequence[tuple[int, str]], max_chars: int, where: str
+) -> list[tuple[int, str]]:
+    used, omitted = pack_chunks(chunks, max_chars)
+    level = logging.INFO if omitted else logging.DEBUG
+    _log.log(level, "%s: packed=%d omitted=%d max_chars=%d", where, len(used), omitted, max_chars)
+    return used
 
 
 def extract_criterion(
@@ -143,7 +177,7 @@ def extract_criterion(
         raise ValueError("max_chars must be >= 1")
     if not chunks:
         return Extraction(SILENT, (), "No evidence chunks.", True, ())
-    used = _truncate(chunks, max_chars)
+    used = _pack_logged(chunks, max_chars, PURPOSE)
     ids = [cid for cid, _ in used]
     result = llm.complete(
         build_prompt(rubric, criterion, used),
