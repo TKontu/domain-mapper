@@ -308,3 +308,16 @@ def test_heading_path_neutralised() -> None:
     rubric, crit = _rubric()
     p = build_prompt(rubric, crit, [(1, "t")], {1: ("<<<x>>>",)})
     assert "[chunk 1] < < <x> > >\nt" in p
+
+
+def test_chunk_header_collapses_whitespace_inside_heading_elements() -> None:
+    from core.assess import chunk_header
+
+    assert chunk_header(3, {3: ["A\nB", " C\t"]}) == "[chunk 3] A B > C\n"
+    assert chunk_header(4, {4: ["A\r\n\t B", "  ", "C"]}) == "[chunk 4] A B > C\n"
+
+
+def test_chunk_header_all_whitespace_path_has_no_separator() -> None:
+    from core.assess import chunk_header
+
+    assert chunk_header(5, {5: [" \n", "\t\r"]}) == "[chunk 5]\n"

@@ -102,8 +102,10 @@ Headings = Mapping[int, Sequence[str]]
 
 
 def chunk_header(cid: int, headings: Headings | None = None) -> str:
-    """``[chunk N] A > B`` plus newline; no separator for an empty or missing path (EQ-02)."""
-    path = (headings or {}).get(cid) or ()
+    """``[chunk N] A > B`` plus newline; whitespace runs in an element collapse
+    to one space; empty elements drop; no separator for an empty path (EQ-02)."""
+    raw = (headings or {}).get(cid) or ()
+    path = [p for p in (" ".join(e.split()) for e in raw) if p]
     suffix = f" {_neutralise(' > '.join(path))}" if path else ""
     return f"[chunk {cid}]{suffix}\n"
 
