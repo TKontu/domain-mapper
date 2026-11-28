@@ -36,7 +36,7 @@ def _answer(payload: dict[str, object]) -> dict[str, object]:
     elif "agree" in props:
         answer = {"agree": True, "reason": "fake verify"}
     else:
-        m = re.search(r"\[chunk (\d+)\]\n([^\n]+)", prompt)
+        m = re.search(r"\[chunk (\d+)\][^\n]*\n([^\n]+)", prompt)
         assert m is not None
         quote = m.group(2)[:30]
         answer = {

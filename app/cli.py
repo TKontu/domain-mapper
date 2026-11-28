@@ -184,7 +184,7 @@ from core.presence_store import (
 from core.recall import MAX_LIMIT as RECALL_MAX_LIMIT
 from core.recall import RecallError, recall_candidates, validate_request
 from core.resolve import ApplySummary, apply_resolution, group_candidates
-from core.retrieve import _with_texts, retrieve_evidence
+from core.retrieve import _with_texts, chunk_headings, retrieve_evidence
 from core.runs import (
     FAILED,
     FINISHED,
@@ -2409,9 +2409,18 @@ def _run_assess_unit(
         nonlocal outcome
         try:
             chunks = retrieve()
-            extraction = extract_criterion(llm, pack.rubric, criterion, chunks, run_id=run_id)
+            headings = chunk_headings(engine, [chunk_id for chunk_id, _ in chunks])
+            extraction = extract_criterion(
+                llm, pack.rubric, criterion, chunks, run_id=run_id, headings=headings
+            )
             verification = verify_extraction(
-                verify_llm, pack.rubric, criterion, chunks, extraction, run_id=run_id
+                verify_llm,
+                pack.rubric,
+                criterion,
+                chunks,
+                extraction,
+                run_id=run_id,
+                headings=headings,
             )
             routed = route(extraction, verification)
             assessment_id = record_assessment(

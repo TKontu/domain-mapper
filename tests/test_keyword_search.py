@@ -39,12 +39,16 @@ def add_snapshot(engine: Engine, entity_id: int | None) -> int:
         return row.id
 
 
-def add_chunks(engine: Engine, snapshot_id: int, texts: list[str]) -> None:
+def add_chunks(
+    engine: Engine,
+    snapshot_id: int,
+    texts: list[str],
+    headings: list[tuple[str, ...]] | None = None,
+) -> None:
+    paths = headings or [() for _ in texts]
     chunks = [
-        Chunk(
-            seq=i, text=t, page=None, heading_path=("Intro", f"S{i}"), char_start=0, char_end=len(t)
-        )
-        for i, t in enumerate(texts)
+        Chunk(seq=i, text=t, page=None, heading_path=h, char_start=0, char_end=len(t))
+        for i, (t, h) in enumerate(zip(texts, paths, strict=True))
     ]
     store_chunks(engine, snapshot_id, chunks)
 
@@ -70,7 +74,7 @@ def test_hand_computed_bm25_three_docs(tmp_path: Path) -> None:
     assert hits[0].score == pytest.approx(term(2, 3), abs=1e-9)
     assert hits[1].score == pytest.approx(term(1, 2), abs=1e-9)
     assert hits[0].snapshot_id == snap
-    assert hits[0].heading_path == ("Intro", "S1")
+    assert hits[0].heading_path == ()
     assert isinstance(hits[0], KeywordHit)
 
 
@@ -131,3 +135,22 @@ def test_paging_batch_sizes_agree(tmp_path: Path) -> None:
         ]
         assert results[0] == results[1] == results[2]
         assert len(results[0]) == 4
+
+
+# EQ-02 rank 3: heading path words count as chunk words
+def test_heading_path_words_match_and_count_in_length(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    snap = add_snapshot(engine, None)
+    add_chunks(
+        engine,
+        snap,
+        ["plain body words", "other text here"],
+        [("Pricing", "Fees"), ()],
+    )
+    hits = search_chunks(engine, "fees")
+    assert [h.seq for h in hits] == [0]
+    assert hits[0].heading_path == ("Pricing", "Fees")
+    # doc 0 has 3 text + 2 heading tokens; doc 1 has 3; avgdl = 8 / 2
+    idf = math.log(1 + (2 - 1 + 0.5) / 1.5)
+    norm = 1.2 * (1 - 0.75 + 0.75 * 5 / 4)
+    assert hits[0].score == pytest.approx(idf * 2.2 / (1 + norm), abs=1e-9)

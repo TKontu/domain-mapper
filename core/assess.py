@@ -21,7 +21,7 @@ row (todo.md, "Assess: extractor → ..." line).
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from adapters.llm import LLM
@@ -98,7 +98,26 @@ def _neutralise(text: str) -> str:
     return text.replace("<<<", "< < <").replace(">>>", "> > >")
 
 
-def build_prompt(rubric: Rubric, criterion: Criterion, chunks: Sequence[tuple[int, str]]) -> str:
+Headings = Mapping[int, Sequence[str]]
+
+
+def chunk_header(cid: int, headings: Headings | None = None) -> str:
+    """``[chunk N] A > B`` plus newline; no separator for an empty or missing path (EQ-02)."""
+    path = (headings or {}).get(cid) or ()
+    suffix = f" {_neutralise(' > '.join(path))}" if path else ""
+    return f"[chunk {cid}]{suffix}\n"
+
+
+def format_evidence(chunks: Sequence[tuple[int, str]], headings: Headings | None = None) -> str:
+    return "\n".join(f"{chunk_header(cid, headings)}{_neutralise(t)}" for cid, t in chunks)
+
+
+def build_prompt(
+    rubric: Rubric,
+    criterion: Criterion,
+    chunks: Sequence[tuple[int, str]],
+    headings: Headings | None = None,
+) -> str:
     labels = {s.id: s.label for s in rubric.status_scale}
     lines = []
     for sid in _scale_ids(rubric):
@@ -107,7 +126,7 @@ def build_prompt(rubric: Rubric, criterion: Criterion, chunks: Sequence[tuple[in
             definition = "The evidence does not address the question."
         if definition is not None:
             lines.append(f"- {sid} ({labels[sid]}): {definition}")
-    evidence = "\n".join(f"[chunk {cid}]\n{_neutralise(text)}" for cid, text in chunks)
+    evidence = format_evidence(chunks, headings)
     return (
         f"Criterion: {criterion.question}\n"
         f"Statuses:\n" + "\n".join(lines) + "\n\n"
@@ -122,9 +141,11 @@ def build_prompt(rubric: Rubric, criterion: Criterion, chunks: Sequence[tuple[in
 
 
 def pack_chunks(
-    chunks: Sequence[tuple[int, str]], max_chars: int
+    chunks: Sequence[tuple[int, str]], max_chars: int, headings: Headings | None = None
 ) -> tuple[list[tuple[int, str]], int]:
     """Pack whole chunks in rank order into ``max_chars``; return ``(packed, omitted)``.
+
+    Each chunk costs its :func:`chunk_header` plus its text (EQ-02).
 
     Packing stops at the first chunk that does not fit; it and all later chunks are omitted.
     If the top-ranked chunk alone exceeds the budget it is cut to ``max_chars`` and used alone,
@@ -133,12 +154,14 @@ def pack_chunks(
     out: list[tuple[int, str]] = []
     left = max_chars
     for cid, text in chunks:
-        if len(text) > left:
+        cost = len(chunk_header(cid, headings)) + len(text)
+        if cost > left:
             if not out:
-                out.append((cid, text[:max_chars]))
+                room = max(max_chars - len(chunk_header(cid, headings)), 1)
+                out.append((cid, text[:room]))
             break
         out.append((cid, text))
-        left -= len(text)
+        left -= cost
     return out, len(chunks) - len(out)
 
 
@@ -155,9 +178,12 @@ def _truncate(chunks: Sequence[tuple[int, str]], max_chars: int) -> list[tuple[i
 
 
 def _pack_logged(
-    chunks: Sequence[tuple[int, str]], max_chars: int, where: str
+    chunks: Sequence[tuple[int, str]],
+    max_chars: int,
+    where: str,
+    headings: Headings | None = None,
 ) -> list[tuple[int, str]]:
-    used, omitted = pack_chunks(chunks, max_chars)
+    used, omitted = pack_chunks(chunks, max_chars, headings)
     level = logging.INFO if omitted else logging.DEBUG
     _log.log(level, "%s: packed=%d omitted=%d max_chars=%d", where, len(used), omitted, max_chars)
     return used
@@ -171,16 +197,17 @@ def extract_criterion(
     *,
     run_id: int,
     max_chars: int = 12000,
+    headings: Headings | None = None,
 ) -> Extraction:
     """Run the extractor for one entity × criterion. ``LlmError`` propagates."""
     if max_chars < 1:
         raise ValueError("max_chars must be >= 1")
     if not chunks:
         return Extraction(SILENT, (), "No evidence chunks.", True, ())
-    used = _pack_logged(chunks, max_chars, PURPOSE)
+    used = _pack_logged(chunks, max_chars, PURPOSE, headings)
     ids = [cid for cid, _ in used]
     result = llm.complete(
-        build_prompt(rubric, criterion, used),
+        build_prompt(rubric, criterion, used, headings),
         purpose=PURPOSE,
         run_id=run_id,
         json_schema=extraction_schema(rubric, ids),

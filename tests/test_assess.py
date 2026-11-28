@@ -213,11 +213,16 @@ def test_whole_chunks_packed_in_rank_order_and_rest_omitted(caplog: Any) -> None
 
 
 def test_pack_chunks_helper() -> None:
+    # each "[chunk N]\n" header (10 chars) counts against the budget (EQ-02)
     chunks = [(1, "a" * 10), (2, "b" * 10), (3, "c" * 50), (4, "d")]
-    assert pack_chunks(chunks, 20) == ([(1, "a" * 10), (2, "b" * 10)], 2)
-    assert pack_chunks(chunks, 25) == ([(1, "a" * 10), (2, "b" * 10)], 2)
-    assert pack_chunks([(7, "x" * 100), (8, "y")], 40) == ([(7, "x" * 40)], 1)
+    assert pack_chunks(chunks, 40) == ([(1, "a" * 10), (2, "b" * 10)], 2)
+    assert pack_chunks(chunks, 45) == ([(1, "a" * 10), (2, "b" * 10)], 2)
+    assert pack_chunks(chunks, 39) == ([(1, "a" * 10)], 3)
+    assert pack_chunks([(7, "x" * 100), (8, "y")], 40) == ([(7, "x" * 30)], 1)
     assert pack_chunks([], 10) == ([], 0)
+    heads = {1: ("A", "B")}  # " A > B" adds 6 chars to chunk 1's header
+    assert pack_chunks(chunks, 40, heads) == ([(1, "a" * 10)], 3)
+    assert pack_chunks(chunks, 46, heads) == ([(1, "a" * 10), (2, "b" * 10)], 2)
 
 
 def test_oversized_top_chunk_cut_and_alone() -> None:
@@ -226,7 +231,7 @@ def test_oversized_top_chunk_cut_and_alone() -> None:
     llm = FakeLLM(_out(status="silent", quotes=[]))
     extract_criterion(llm, rubric, crit, chunks, run_id=1, max_chars=40)
     prompt: Any = llm.calls[0]["prompt"]
-    assert "a" * 40 in prompt and "a" * 41 not in prompt and "[chunk 2]" not in prompt
+    assert "a" * 30 in prompt and "a" * 31 not in prompt and "[chunk 2]" not in prompt
     schema: Any = llm.calls[0]["schema"]
     assert schema["properties"]["quotes"]["items"]["properties"]["chunk_id"]["enum"] == [1]
 
@@ -282,3 +287,24 @@ def test_outcome_matches_plain_ground_and_locate(chunk: str, quote: str) -> None
     assert q.grounded == (expected_span is not None)
     assert q.method == (method if expected_span is not None else None)
     assert q.span == expected_span
+
+
+# EQ-02 rank 3: heading path shown in chunk headers
+def test_prompt_shows_heading_path_and_omits_separator_when_empty() -> None:
+    rubric, crit = _rubric()
+    llm = FakeLLM(_out())
+    ext = extract_criterion(
+        llm, rubric, crit, CHUNKS, run_id=1, headings={11: ("Legal", "Terms"), 12: ()}
+    )
+    prompt: Any = llm.calls[0]["prompt"]
+    assert "[chunk 11] Legal > Terms\nOur general terms" in prompt
+    assert "[chunk 12]\nWe answer" in prompt
+    schema: Any = llm.calls[0]["schema"]
+    assert schema["properties"]["quotes"]["items"]["properties"]["chunk_id"]["enum"] == [11, 12]
+    assert [q.chunk_id for q in ext.quotes] == [11] and ext.checks_passed
+
+
+def test_heading_path_neutralised() -> None:
+    rubric, crit = _rubric()
+    p = build_prompt(rubric, crit, [(1, "t")], {1: ("<<<x>>>",)})
+    assert "[chunk 1] < < <x> > >\nt" in p
