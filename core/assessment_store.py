@@ -123,6 +123,22 @@ class EvidenceRow(Base):
     grounded: Mapped[bool] = mapped_column()
 
 
+class AssessmentRetrievalRow(Base):
+    """One chunk retrieval handed to the extractor for an assessment, with its rank (EQ-03).
+
+    Written for every assessment, silent ones included, so an audit can separate "crawled, not
+    retrieved" from "retrieved, judged silent". ``rank`` is 0-based, best first. ``chunk_id`` is
+    indexed without a foreign key, like ``evidence.chunk_id``. Production writer:
+    :func:`record_assessment` (via ``landscape assess``); reader: ``core.evidence_audit``.
+    """
+
+    __tablename__ = "assessment_retrieval"
+
+    assessment_id: Mapped[int] = mapped_column(sa.ForeignKey("assessment.id"), primary_key=True)
+    rank: Mapped[int] = mapped_column(primary_key=True)
+    chunk_id: Mapped[int] = mapped_column(index=True)
+
+
 def record_assessment(
     engine: Engine,
     *,
@@ -134,13 +150,15 @@ def record_assessment(
     extractor_model: str,
     verifier_model: str,
     run_id: int,
+    retrieved_chunk_ids: Sequence[int] = (),
 ) -> int:
     """Append one assessment and one evidence row per quote in one transaction; return its id.
 
     ``confidence`` stays NULL and ``decided_by`` is ``auto``: an accept route already records
     the extractor/verifier provenance, while cloud adjudication and human review are later
     stages. Any database error rolls the whole write back, so no assessment is stored without
-    its evidence.
+    its evidence. ``retrieved_chunk_ids`` (EQ-03) are the chunks retrieval handed the extractor,
+    best first; one ``assessment_retrieval`` row each is written in the same transaction.
     """
     with Session(engine) as session, session.begin():
         row = AssessmentRow(
@@ -167,6 +185,10 @@ def record_assessment(
                     quote=quote.text,
                     grounded=quote.grounded,
                 )
+            )
+        for rank, chunk_id in enumerate(retrieved_chunk_ids):
+            session.add(
+                AssessmentRetrievalRow(assessment_id=assessment_id, chunk_id=chunk_id, rank=rank)
             )
         return assessment_id
 

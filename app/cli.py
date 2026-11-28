@@ -2424,6 +2424,7 @@ def _run_assess_unit(
                 extractor_model=llm.model,
                 verifier_model=verify_llm.model,
                 run_id=run_id,
+                retrieved_chunk_ids=[chunk_id for chunk_id, _ in chunks],
             )
         except (AssessError, LlmError, EmbeddingError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)

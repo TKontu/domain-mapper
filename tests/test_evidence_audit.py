@@ -225,3 +225,65 @@ def test_cli_empty_db_zero_report(engine, tmp_path) -> None:
     assert report["evidence_total"] == 0
     assert report["only_one_short_chunk_share"] == 0.0
     assert report["assessments"] == []
+
+
+EXISTING_KEYS = {
+    "sample_requested",
+    "seed",
+    "sampled",
+    "silent",
+    "non_silent",
+    "evidence_total",
+    "chunk_length_buckets",
+    "page_types",
+    "only_one_short_chunk",
+    "only_one_short_chunk_share",
+    "assessments",
+}
+
+
+def test_retrieved_counts_added_existing_unchanged(engine) -> None:
+    """EQ-03: retrieved counts per silent/non-silent; existing keys unchanged on the fixture."""
+    from core.assessment_store import AssessmentRetrievalRow
+
+    rid = add_run(engine)
+    ent = add_entity(engine, "alpha")
+    home = add_chunk(engine, "https://alpha.example/", 50)
+    pdf = add_chunk(engine, "https://alpha.example/a.pdf", 500)
+    deep = add_chunk(engine, "https://alpha.example/x/y", 1500)
+    quoted = add(engine, rid, ent, "c1", "present", (home,))
+    silent = add(engine, rid, ent, "c2", "silent", ())
+    before = build_report(load_sample(engine, sample_current_ids(engine, 10, 0)), n=10, seed=0)
+    assert before["retrieved"]["total"] == 0
+    with Session(engine) as session, session.begin():
+        for aid, chunk_ids in ((quoted, (home, deep)), (silent, (pdf, deep, 999999))):
+            for rank, cid in enumerate(chunk_ids):
+                session.add(AssessmentRetrievalRow(assessment_id=aid, chunk_id=cid, rank=rank))
+    after = build_report(load_sample(engine, sample_current_ids(engine, 10, 0)), n=10, seed=0)
+    assert {k: after[k] for k in EXISTING_KEYS} == {k: before[k] for k in EXISTING_KEYS}
+    assert after["retrieved"] == {
+        "total": 5,
+        "assessments_with_retrieval": 2,
+        "silent": {
+            "total": 3,
+            "chunk_length_buckets": {
+                "<100": 0,
+                "100-300": 0,
+                "300-1000": 1,
+                ">=1000": 1,
+                "missing": 1,
+            },
+            "page_types": {"homepage": 0, "pdf": 1, "other": 1, "unknown": 1},
+        },
+        "non_silent": {
+            "total": 2,
+            "chunk_length_buckets": {
+                "<100": 1,
+                "100-300": 0,
+                "300-1000": 0,
+                ">=1000": 1,
+                "missing": 0,
+            },
+            "page_types": {"homepage": 1, "pdf": 0, "other": 1, "unknown": 0},
+        },
+    }

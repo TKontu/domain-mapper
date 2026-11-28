@@ -3,7 +3,9 @@
 :func:`sample_current_ids` streams the ids of current assessments (latest per entity × criterion ×
 rubric version, same ranking as :func:`core.assessment_store.iter_current_assessments`) and draws
 a seeded reservoir sample of ``n``; only sampled assessments' evidence is then loaded
-(:func:`audit_sample`). The report holds neutral counts only — no chunk text; :func:`frames`
+(:func:`audit_sample`). EQ-03 adds a ``retrieved`` section: neutral counts of the chunks retrieval
+handed the extractor (``assessment_retrieval``), split silent / non-silent; old DBs report zero.
+The report holds neutral counts only — no chunk text; :func:`frames`
 yields the optional (assessment, criterion, chunk text, URL) rows for a later relevance judgement.
 Read-only; no network and no LLM call. Production caller: ``landscape evidence-audit``.
 """
@@ -20,7 +22,7 @@ import sqlalchemy as sa
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
-from core.assessment_store import AssessmentRow, EvidenceRow
+from core.assessment_store import AssessmentRetrievalRow, AssessmentRow, EvidenceRow
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
 from core.snapshot_store import SnapshotRow
@@ -73,6 +75,7 @@ class AuditAssessment:
     criterion_id: str
     silent: bool
     evidence: tuple[AuditEvidence, ...]
+    retrieved: tuple[AuditEvidence, ...] = ()
 
 
 def sample_current_ids(
@@ -124,6 +127,7 @@ def load_sample(engine: Engine, ids: Sequence[int]) -> list[AuditAssessment]:
     """Load the sampled assessments and their evidence (chunk and snapshot by outer join)."""
     heads: dict[int, tuple[str, bool]] = {}
     evidence: dict[int, list[AuditEvidence]] = {}
+    retrieved: dict[int, list[AuditEvidence]] = {}
     with Session(engine) as session:
         for start in range(0, len(ids), _IN_CHUNK):
             part = list(ids[start : start + _IN_CHUNK])
@@ -161,10 +165,54 @@ def load_sample(engine: Engine, ids: Sequence[int]) -> list[AuditAssessment]:
                         text=text,
                     )
                 )
+            r = AssessmentRetrievalRow
+            retrieval = (
+                sa.select(
+                    r.assessment_id,
+                    r.chunk_id,
+                    ChunkRow.text,
+                    SnapshotRow.final_url,
+                    SnapshotRow.url,
+                )
+                .outerjoin(ChunkRow, ChunkRow.id == r.chunk_id)
+                .outerjoin(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id)
+                .where(r.assessment_id.in_(part))
+                .order_by(r.assessment_id, r.rank)
+            )
+            for aid, chunk_id, text, final_url, url in session.execute(retrieval):
+                link = final_url or url
+                retrieved.setdefault(aid, []).append(
+                    AuditEvidence(
+                        chunk_id=chunk_id,
+                        chunk_length=None if text is None else len(text),
+                        page_type=page_type(link),
+                        grounded=False,
+                        url=link,
+                        text=None,
+                    )
+                )
     return [
-        AuditAssessment(i, heads[i][0], heads[i][1], tuple(evidence.get(i, ())))
+        AuditAssessment(
+            i,
+            heads[i][0],
+            heads[i][1],
+            tuple(evidence.get(i, ())),
+            tuple(retrieved.get(i, ())),
+        )
         for i in sorted(heads)
     ]
+
+
+def _retrieved_counts(sample: Sequence[AuditAssessment], silent: bool) -> dict[str, Any]:
+    buckets = dict.fromkeys(BUCKETS, 0)
+    pages = dict.fromkeys(PAGE_TYPES, 0)
+    for item in sample:
+        if item.silent != silent:
+            continue
+        for ev in item.retrieved:
+            buckets[length_bucket(ev.chunk_length)] += 1
+            pages[ev.page_type] += 1
+    return {"total": sum(buckets.values()), "chunk_length_buckets": buckets, "page_types": pages}
 
 
 def build_report(sample: Sequence[AuditAssessment], *, n: int, seed: int) -> dict[str, Any]:
@@ -211,6 +259,12 @@ def build_report(sample: Sequence[AuditAssessment], *, n: int, seed: int) -> dic
         "only_one_short_chunk": only_short,
         "only_one_short_chunk_share": (only_short / total) if total else 0.0,
         "assessments": rows,
+        "retrieved": {
+            "total": sum(len(item.retrieved) for item in sample),
+            "assessments_with_retrieval": sum(1 for item in sample if item.retrieved),
+            "silent": _retrieved_counts(sample, True),
+            "non_silent": _retrieved_counts(sample, False),
+        },
     }
 
 

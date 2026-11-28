@@ -579,3 +579,54 @@ def test_rerank_model_blank_exit_2(engine, value: str) -> None:
     assert "error: --rerank-model must be non-empty" in result.output
     assert seam.call_count == 0
     assert runs(engine) == []
+
+
+def retrieval(engine) -> list[tuple[int, int, int]]:
+    with engine.connect() as conn:
+        return [
+            tuple(r)
+            for r in conn.execute(
+                sa.text(
+                    "SELECT assessment_id, chunk_id, rank FROM assessment_retrieval"
+                    " ORDER BY assessment_id, rank"
+                )
+            )
+        ]
+
+
+def test_retrieved_chunk_ids_stored_for_accept_and_silent(engine) -> None:
+    """EQ-03: both a quoted and a silent assessment store retrieval's chunk ids in rank order."""
+    eid, ids = seed(engine, "acme", ["Our general terms and conditions are published here."])
+    llm = FakeLLM(
+        {
+            "status": "strong",
+            "quotes": [{"chunk_id": ids[0], "quote": "general terms and conditions"}],
+            "rationale": "Published.",
+        }
+    )
+    assert invoke(llm, "--entity", str(eid), "--criterion", CRIT).exit_code == 0
+    silent_eid, silent_ids = seed(
+        engine, "beta", ["Terms and conditions apply.", "General terms are listed."]
+    )
+    silent = FakeLLM({"status": "silent", "quotes": [], "rationale": "none"})
+    result = invoke(silent, "--entity", str(silent_eid), "--criterion", CRIT)
+    assert result.exit_code == 0, result.output
+    first, second = assessments(engine)
+    assert second.status == "silent"
+    stored = retrieval(engine)
+    assert [(a, c) for a, c, _ in stored if a == first.id] == [(first.id, ids[0])]
+    silent_rows = [(c, r) for a, c, r in stored if a == second.id]
+    assert sorted(c for c, _ in silent_rows) == sorted(silent_ids)
+    assert [r for _, r in silent_rows] == list(range(len(silent_ids)))
+
+
+def test_assess_on_db_without_retrieval_table(engine) -> None:
+    """EQ-03: an existing DB lacking the new table gains it on the next assess."""
+    with engine.begin() as conn:
+        conn.execute(sa.text("DROP TABLE assessment_retrieval"))
+    eid, ids = seed(engine, "acme", ["Our general terms and conditions are published here."])
+    silent = FakeLLM({"status": "silent", "quotes": [], "rationale": "none"})
+    result = invoke(silent, "--entity", str(eid), "--criterion", CRIT)
+    assert result.exit_code == 0, result.output
+    [row] = assessments(engine)
+    assert retrieval(engine) == [(row.id, ids[0], 0)]

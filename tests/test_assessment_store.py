@@ -373,3 +373,31 @@ def test_iter_current_is_lazy_generator(engine) -> None:
 def test_iter_current_rejects_bad_batch_size(engine, batch_size: int) -> None:
     with pytest.raises(ValueError, match="batch_size"):
         iter_current_assessments(engine, batch_size=batch_size)
+
+
+def test_record_assessment_stores_retrieved_ids_in_rank_order(engine) -> None:
+    from core.assessment_store import AssessmentRetrievalRow
+
+    entity_id = add_entity(engine)
+    run_id = add_run(engine)
+    aid = record_assessment(
+        engine,
+        entity_id=entity_id,
+        criterion_id=CRIT,
+        extraction=extraction(status="silent"),
+        route=Route("silent", None, "none"),
+        rubric_version=RUBRIC_VERSION,
+        extractor_model="e",
+        verifier_model="v",
+        run_id=run_id,
+        retrieved_chunk_ids=(9, 3, 5),
+    )
+    with Session(engine) as session:
+        rows = list(
+            session.scalars(sa.select(AssessmentRetrievalRow).order_by(AssessmentRetrievalRow.rank))
+        )
+    assert [(r.assessment_id, r.chunk_id, r.rank) for r in rows] == [
+        (aid, 9, 0),
+        (aid, 3, 1),
+        (aid, 5, 2),
+    ]
