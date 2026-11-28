@@ -153,6 +153,7 @@ from core.eval_thresholds import (
     load_gate_report,
     load_thresholds,
 )
+from core.evidence_audit import build_report, frames, load_sample, sample_current_ids
 from core.gold_import import import_labels
 from core.gold_pages import write_gold_pages
 from core.gold_pick import (
@@ -1854,6 +1855,44 @@ def _scores_csv_row(obj: Mapping[str, Any], topic_ids: Sequence[str]) -> list[st
     return row
 
 
+def run_evidence_audit(
+    scope: Path, out: Path, sample: int, seed: int, frames_out: Path | None = None
+) -> None:
+    """Write the EQ-01 evidence-audit JSON report for a seeded sample of current assessments.
+
+    Samples at most ``sample`` current assessments of the scope's entities at the scope's rubric
+    version (:func:`core.evidence_audit.sample_current_ids`, seeded by ``seed``), loads only their
+    evidence, and writes neutral counts to ``out`` (no chunk text). ``frames_out`` also writes one
+    JSON line per evidence row with chunk text and URL. Setup or write errors exit 2; an empty DB
+    writes a zero report and exits 0. Production caller: the ``evidence-audit`` command.
+    """
+    settings = _load(scope)
+    try:
+        pack = load_scope_pack(scope)
+    except ScopePackError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    engine = _open_engine(settings)
+    try:
+        ids = sample_current_ids(
+            engine, sample, seed, scope_id=pack.scope.id, rubric_version=pack.scope.version
+        )
+        audited = load_sample(engine, ids)
+    finally:
+        engine.dispose()
+    report = build_report(audited, n=sample, seed=seed)
+    try:
+        out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if frames_out is not None:
+            with frames_out.open("w", encoding="utf-8") as handle:
+                for frame in frames(audited):
+                    handle.write(json.dumps(frame, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        typer.echo(f"error: cannot write report: {exc.strerror or exc}", err=True)
+        raise typer.Exit(2) from None
+    typer.echo(f"audited {report['sampled']} assessments, {report['evidence_total']} evidence rows")
+
+
 def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
     """Write one AG-03 scores object per screened entity of ``scope`` to ``out`` (AG-04).
 
@@ -3153,6 +3192,22 @@ def scores(
 ) -> None:
     """Score each rubric topic for one entity over its current assessments."""
     run_scores(scope, entity_id, segment, format)
+
+
+@app.command(
+    name="evidence-audit", help="Audit evidence of a seeded sample of current assessments."
+)
+def evidence_audit(
+    scope: ScopeOpt,
+    out: Annotated[Path, typer.Option("--out", help="Report JSON path.")],
+    sample: Annotated[int, typer.Option("--sample", min=0, help="Sample size N.")],
+    seed: Annotated[int, typer.Option("--seed", help="Random seed.")],
+    frames_out: Annotated[
+        Path | None, typer.Option("--frames", help="Optional JSONL of chunk text and URL.")
+    ] = None,
+) -> None:
+    """Write neutral evidence counts for a deterministic sample of current assessments."""
+    run_evidence_audit(scope, out, sample, seed, frames_out)
 
 
 @app.command(
