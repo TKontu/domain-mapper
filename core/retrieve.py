@@ -147,3 +147,14 @@ def _with_texts(engine: Engine, ids: Sequence[int]) -> list[tuple[int, str]]:
         rows = session.execute(sa.select(ChunkRow.id, ChunkRow.text).where(ChunkRow.id.in_(ids)))
         texts = {row.id: row.text for row in rows}
     return [(chunk_id, texts[chunk_id]) for chunk_id in ids]
+
+
+def chunk_headings(engine: Engine, ids: Sequence[int]) -> dict[int, tuple[str, ...]]:
+    """Heading path per chunk id for prompt headers (EQ-02); one query, empty for no ids."""
+    if not ids:
+        return {}
+    with Session(engine) as session:
+        rows = session.execute(
+            sa.select(ChunkRow.id, ChunkRow.heading_path).where(ChunkRow.id.in_(ids))
+        )
+        return {row.id: tuple(row.heading_path or ()) for row in rows}

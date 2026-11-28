@@ -27,9 +27,11 @@ from core.assess import (
     SILENT,
     AssessError,
     Extraction,
+    Headings,
     _neutralise,
     _pack_logged,
     _scale_ids,
+    format_evidence,
 )
 from core.scope_pack import Criterion, Rubric
 
@@ -62,6 +64,7 @@ def build_verify_prompt(
     criterion: Criterion,
     chunks: Sequence[tuple[int, str]],
     extraction: Extraction,
+    headings: Headings | None = None,
 ) -> str:
     labels = {s.id: s.label for s in rubric.status_scale}
     lines = []
@@ -71,7 +74,7 @@ def build_verify_prompt(
             definition = "The evidence does not address the question."
         if definition is not None:
             lines.append(f"- {sid} ({labels[sid]}): {definition}")
-    evidence = "\n".join(f"[chunk {cid}]\n{_neutralise(text)}" for cid, text in chunks)
+    evidence = format_evidence(chunks, headings)
     quotes = (
         "\n".join(f'- chunk {q.chunk_id}: "{_neutralise(q.text)}"' for q in extraction.quotes)
         or "- (none)"
@@ -100,15 +103,16 @@ def verify_extraction(
     *,
     run_id: int,
     max_chars: int = 12000,
+    headings: Headings | None = None,
 ) -> Verification | None:
     """Run the verifier; ``None`` (no call) for a ``silent`` extraction. ``LlmError`` propagates."""
     if max_chars < 1:
         raise ValueError("max_chars must be >= 1")
     if extraction.status == SILENT:
         return None
-    used = _pack_logged(chunks, max_chars, PURPOSE)
+    used = _pack_logged(chunks, max_chars, PURPOSE, headings)
     result = llm.complete(
-        build_verify_prompt(rubric, criterion, used, extraction),
+        build_verify_prompt(rubric, criterion, used, extraction, headings),
         purpose=PURPOSE,
         run_id=run_id,
         json_schema=VERIFY_SCHEMA,

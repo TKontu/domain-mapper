@@ -112,3 +112,13 @@ def test_verifier_packs_whole_chunks() -> None:
     p = str(llm.calls[0]["prompt"])
     assert "a" * 10 in p and "[chunk 2]" not in p and "b" not in p.split("[chunk 1]")[1][:12]
     assert "[chunk 3]" not in p
+
+
+def test_verifier_prompt_shows_heading_path() -> None:
+    rubric, crit = _rubric()
+    llm = FakeLLM({"agree": True, "reason": "r"})
+    chunks = [(1, "a" * 10), (2, "b" * 5)]
+    verify_extraction(llm, rubric, crit, chunks, _ext(), run_id=1, headings={1: ("Sec", "Sub")})
+    p = str(llm.calls[0]["prompt"])
+    assert "[chunk 1] Sec > Sub\n" + "a" * 10 in p
+    assert "[chunk 2]\n" + "b" * 5 in p

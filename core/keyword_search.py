@@ -2,6 +2,8 @@
 
 * :func:`tokenize` casefolds and splits into maximal runs of ``str.isalnum``
   characters; no stemming, no stopwords.
+* A chunk's document is its heading path words followed by its text words (EQ-02), in
+  both passes, so df, avgdl and scoring use the same length.
 * :func:`search_chunks` scores with BM25 (k1=1.2, b=0.75) over the corpus of all
   chunks, or only chunks whose snapshot has ``entity_id``. IDF is
   ``ln(1 + (N - df + 0.5) / (df + 0.5))``; repeated query terms count once.
@@ -79,7 +81,7 @@ def search_chunks(
     with Session(engine) as session:
         for page in _pages(session, entity_id, batch_size):
             for row in page:
-                tokens = tokenize(row.text)
+                tokens = _doc_tokens(row)
                 n_docs += 1
                 total_len += len(tokens)
                 df.update(terms.intersection(tokens))
@@ -91,7 +93,7 @@ def search_chunks(
         heap: list[tuple[float, int, KeywordHit]] = []
         for page in _pages(session, entity_id, batch_size):
             for row in page:
-                tokens = tokenize(row.text)
+                tokens = _doc_tokens(row)
                 score = _score(tokens, idf, avgdl)
                 if score <= 0:
                     continue
@@ -109,6 +111,11 @@ def search_chunks(
                 elif item[:2] > heap[0][:2]:
                     heapq.heapreplace(heap, item)
     return [h for _, _, h in sorted(heap, key=lambda i: (-i[0], -i[1]))]
+
+
+def _doc_tokens(row: Any) -> list[str]:
+    """Heading path words plus text words (EQ-02); one definition for both passes."""
+    return tokenize(" ".join(row.heading_path or ())) + tokenize(row.text)
 
 
 def _score(tokens: Sequence[str], idf: dict[str, float], avgdl: float) -> float:
