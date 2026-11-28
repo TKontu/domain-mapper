@@ -163,7 +163,9 @@ def test_parse_and_chunk_uses_html_heading_paths() -> None:
         b"<h1>Top</h1><p>intro</p><h2>Section</h2><p>body text</p>"
         b"</body></html>"
     )
-    chunks = list(parse_and_chunk(body, content_type=HTML, url=URL, parser=HtmlParser()))
+    chunks = list(
+        parse_and_chunk(body, content_type=HTML, url=URL, parser=HtmlParser(), min_tokens=1)
+    )
     paths = [chunk.heading_path for chunk in chunks]
     assert ("Top",) in paths
     assert ("Top", "Section") in paths
