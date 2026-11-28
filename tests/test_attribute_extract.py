@@ -228,15 +228,30 @@ def test_max_chars_must_be_positive() -> None:
         _run(_out(), max_chars=0)
 
 
-def test_truncation_follows_chunk_order() -> None:
+def _ids(llm: FakeLLM) -> list[int]:
+    schema: Any = llm.calls[0]["schema"]
+    return list(schema["properties"]["quotes"]["items"]["properties"]["chunk_id"]["enum"])
+
+
+def test_whole_chunks_in_rank_order_within_max_chars() -> None:
+    # Header "[chunk N]\n" is 10 chars: chunk 1 costs 40, chunk 2 would bring it to 80.
     chunks = [(1, "a" * 30), (2, "b" * 30), (3, "c" * 30)]
     llm = FakeLLM(_out(value=None, quotes=[]))
-    extract_attribute(llm, INT_ATTR, chunks, run_id=1, max_chars=45)
+    extract_attribute(llm, INT_ATTR, chunks, run_id=1, max_chars=60)
     prompt: Any = llm.calls[0]["prompt"]
-    assert "a" * 30 in prompt and "b" * 15 in prompt and "b" * 16 not in prompt
-    assert "[chunk 3]" not in prompt
-    schema: Any = llm.calls[0]["schema"]
-    assert schema["properties"]["quotes"]["items"]["properties"]["chunk_id"]["enum"] == [1, 2]
+    assert "a" * 30 in prompt
+    assert "bbb" not in prompt and "[chunk 2]" not in prompt and "[chunk 3]" not in prompt
+    assert _ids(llm) == [1]
+
+
+def test_oversized_first_chunk_is_cut_and_used_alone() -> None:
+    chunks = [(1, "a" * 100), (2, "b" * 5)]
+    llm = FakeLLM(_out(value=None, quotes=[]))
+    extract_attribute(llm, INT_ATTR, chunks, run_id=1, max_chars=50)
+    prompt: Any = llm.calls[0]["prompt"]
+    assert "a" * 40 in prompt and "a" * 41 not in prompt
+    assert "[chunk 2]" not in prompt
+    assert _ids(llm) == [1]
 
 
 # (g) store helper
