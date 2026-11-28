@@ -559,6 +559,8 @@ def _crawl_entity(
     With ``discover_links`` the remaining ``max_pages`` budget is filled breadth-first, in
     document order, with same-host links from this entity's successfully fetched HTML pages.
     Every URL counts against the budget once, fetched or not, and none is attempted twice.
+    Accepted link hosts are the primary domain plus the host the homepage fetch finally
+    answered on (e.g. a ``www.`` name or a redirect target); no other page widens them (EQ-02).
     State held: at most ``max_pages`` URLs in the seen set/frontier plus one page's links.
     """
     seen: set[str] = set()
@@ -568,16 +570,21 @@ def _crawl_entity(
         if key not in seen:
             seen.add(key)
             frontier.append(url)
-    host = entity.primary_domain.lower()
+    homepage = _homepage(entity, scheme)
+    hosts: tuple[str, ...] = (entity.primary_domain.lower(),)
     while frontier:
         url = frontier.popleft()
         result = crawler.crawl(url, entity.id)
+        if url == homepage and result is not None:
+            final_host = urlsplit(result.final_url).netloc.lower()
+            if final_host and final_host not in hosts:
+                hosts = (*hosts, final_host)
         if not policy.discover_links or result is None or len(seen) >= policy.max_pages:
             continue
         if "html" not in result.content_type.lower():
             continue
         html = result.body_bytes.decode("utf-8", errors="replace")
-        for link in extract_links(html, base_url=result.final_url, host=host):
+        for link in extract_links(html, base_url=result.final_url, host=hosts):
             if len(seen) >= policy.max_pages:
                 break
             key = crawl_key(link) or link

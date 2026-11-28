@@ -42,6 +42,7 @@ class _State:
         self.scrapes: list[str] = []
         self.pages: dict[str, str] = {}  # URL -> rawHtml; others serve HTML
         self.statuses: dict[str, int] = {}  # URL -> metadata.statusCode; default 200
+        self.final_urls: dict[str, str] = {}  # URL -> metadata.url (redirect target); default URL
 
 
 def _handler(state: _State) -> type[BaseHTTPRequestHandler]:
@@ -63,7 +64,7 @@ def _handler(state: _State) -> type[BaseHTTPRequestHandler]:
                         "rawHtml": state.pages.get(url, HTML),
                         "metadata": {
                             "statusCode": state.statuses.get(url, 200),
-                            "url": url,
+                            "url": state.final_urls.get(url, url),
                         },
                     },
                 }
@@ -592,6 +593,54 @@ class EntityCrawlCliTest(unittest.TestCase):
         expected = [home, f"http://{host}/a", f"http://{host}/b"]
         self.assertEqual(self.state.scrapes, expected)
         self.assertEqual(self.snapshots(), [(eid, url) for url in expected])
+
+    # EQ-02 (210/A1): discovery also accepts the homepage fetch's own final host.
+
+    def test_links_on_the_homepage_final_www_host_are_discovered(self) -> None:
+        (eid,) = self.seed([(SCOPE_ID, "example.com")])
+        self.state.final_urls["https://example.com/"] = "https://www.example.com/"
+        self.page(
+            "https://example.com/",
+            '<a href="/a">a</a><a href="https://www.example.com/b">b</a>'
+            '<a href="https://example.com/c">c</a><a href="/d">d</a>',
+        )
+        scope = self.scope_with_crawl("crawl:\n  max_pages: 4\n  discover_links: true\n")
+        result = self.crawl(scope=scope)
+        self.assertEqual(result.exit_code, 0, result.output)
+        expected = [
+            "https://example.com/",
+            "https://www.example.com/a",
+            "https://www.example.com/b",
+            "https://example.com/c",
+        ]
+        self.assertEqual(self.state.scrapes, expected)
+        self.assertEqual([e for e, _ in self.snapshots()], [eid] * 4)
+
+    def test_only_the_homepage_final_host_is_added(self) -> None:
+        self.seed([(SCOPE_ID, "example.com")])
+        self.state.final_urls["https://example.com/"] = "https://www.example.com/"
+        self.page(
+            "https://example.com/",
+            '<a href="https://other.invalid/x">x</a><a href="/a">a</a>',
+        )
+        # An inner page redirecting elsewhere must not widen the accepted hosts.
+        self.state.final_urls["https://www.example.com/a"] = "https://shop.example.com/a"
+        self.page("https://www.example.com/a", '<a href="https://shop.example.com/s">s</a>')
+        scope = self.scope_with_crawl("crawl:\n  max_pages: 5\n  discover_links: true\n")
+        result = self.crawl(scope=scope)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.state.scrapes, ["https://example.com/", "https://www.example.com/a"])
+
+    def test_www_links_are_not_discovered_without_a_homepage_redirect(self) -> None:
+        self.seed([(SCOPE_ID, "example.com")])
+        self.page(
+            "https://example.com/",
+            '<a href="https://www.example.com/w">w</a><a href="/a">a</a>',
+        )
+        scope = self.scope_with_crawl("crawl:\n  max_pages: 4\n  discover_links: true\n")
+        result = self.crawl(scope=scope)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.state.scrapes, ["https://example.com/", "https://example.com/a"])
 
     # RT-01 (133/A1): each entity is one StageRunner unit of the crawl run row.
 

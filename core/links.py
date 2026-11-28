@@ -74,16 +74,18 @@ def _host_parts(host: str) -> tuple[str, int | None]:
 
 
 def extract_links(
-    html: str, *, base_url: str, host: str, cap: int = MAX_HREFS_PER_PAGE
+    html: str, *, base_url: str, host: str | tuple[str, ...], cap: int = MAX_HREFS_PER_PAGE
 ) -> list[str]:
-    """Same-host page links in ``html`` resolved against ``base_url``, in document order."""
+    """Same-host page links in ``html`` resolved against ``base_url``, in document order.
+
+    ``host`` is one ``host[:port]`` or a tuple of them; a link matching any one is kept."""
     collector = _HrefCollector(cap)
     try:
         collector.feed(html)
         collector.close()
     except Exception:  # noqa: BLE001 - malformed markup: keep what was collected
         pass
-    want_host, want_port = _host_parts(host)
+    wanted = [_host_parts(h) for h in ((host,) if isinstance(host, str) else host)]
     seen: set[str] = set()
     links: list[str] = []
     for href in collector.hrefs:
@@ -95,7 +97,10 @@ def extract_links(
         if url is None:
             continue
         parts = urlsplit(url)
-        if parts.hostname != want_host or (want_port is not None and parts.port != want_port):
+        if not any(
+            parts.hostname == want_host and (want_port is None or parts.port == want_port)
+            for want_host, want_port in wanted
+        ):
             continue
         last = urlsplit(url).path.rsplit("/", 1)[-1].lower()
         if "." in last and last[last.rindex(".") :] in _SKIP_EXTENSIONS:
