@@ -440,7 +440,11 @@ class AnthropicTests(LlmAdapterTestCase):
 
         body = json.loads(transport.calls[0].body)
         self.assertEqual(body["tools"][0]["name"], "emit_result")
-        self.assertEqual(body["tools"][0]["input_schema"], SCHEMA)
+        self.assertIs(body["tools"][0]["strict"], True)
+        self.assertEqual(
+            body["tools"][0]["input_schema"], {**SCHEMA, "additionalProperties": False}
+        )
+        self.assertNotIn("additionalProperties", SCHEMA)  # the caller's schema is not mutated
         self.assertEqual(body["tool_choice"], {"type": "auto"})
         self.assertIn("emit_result", body["messages"][0]["content"])
         self.assertEqual(result.parsed, {"status": "in"})

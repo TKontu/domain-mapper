@@ -8,8 +8,8 @@ the cloud model. Both speak JSON over HTTP and expose the same
 * :class:`OpenAICompatibleLLM` posts to ``{base}/chat/completions``. Structured
   output rides on ``response_format`` (``json_schema``) or, for vLLM guided
   decoding, on the ``guided_json`` field.
-* :class:`AnthropicLLM` posts to ``/v1/messages`` and forces a single tool whose
-  ``input_schema`` is the caller's JSON schema.
+* :class:`AnthropicLLM` posts to ``/v1/messages`` and offers a single ``strict`` tool whose
+  ``input_schema`` is the caller's JSON schema normalised by :func:`_strict_schema`.
 
 Every call is wrapped in :func:`core.llm_calls.log_llm_call`, so exactly one
 ``llm_call`` row is written per call, on success and on failure. Prompt and
@@ -25,6 +25,7 @@ Screen and Assess stage rows (Phase 1), which will build it with
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import threading
@@ -201,6 +202,71 @@ def _parse_structured(text: str, *, source: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise LlmSchemaError(f"{source} is not a JSON object")
     return cast("dict[str, object]", value)
+
+
+# Keywords the strict tool grammar rejects; callers re-validate ranges and lengths themselves.
+_STRICT_UNSUPPORTED = frozenset(
+    {
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+    }
+)
+
+
+def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
+    """``schema`` that also admits null (an optional property under strict "all required")."""
+    if "anyOf" in schema:
+        options = list(schema["anyOf"])
+        if {"type": "null"} not in options:
+            options.append({"type": "null"})
+        return {**schema, "anyOf": options}
+    kind = schema.get("type")
+    if kind is None:
+        return {"anyOf": [schema, {"type": "null"}]}
+    kinds = list(kind) if isinstance(kind, list) else [kind]
+    out = dict(schema)
+    if "null" not in kinds:
+        out["type"] = [*kinds, "null"]
+    if "enum" in out and None not in out["enum"]:
+        out["enum"] = [*out["enum"], None]
+    return out
+
+
+def _strict_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of ``schema`` meeting strict tool-use constraints (AD-16), recursively.
+
+    Every object schema gets ``additionalProperties: false`` and lists all its properties in
+    ``required``; a property the caller left optional becomes nullable instead. Keywords the
+    strict grammar rejects are dropped. The caller's schema is not mutated.
+    """
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _STRICT_UNSUPPORTED:
+            continue
+        if key in ("properties", "$defs", "definitions") and isinstance(value, Mapping):
+            out[key] = {name: _strict_schema(sub) for name, sub in value.items()}
+        elif key in ("items", "not") and isinstance(value, Mapping):
+            out[key] = _strict_schema(value)
+        elif key in ("anyOf", "oneOf", "allOf", "prefixItems") and isinstance(value, list):
+            out[key] = [_strict_schema(sub) if isinstance(sub, Mapping) else sub for sub in value]
+        else:
+            out[key] = copy.deepcopy(value)
+    kind = out.get("type")
+    is_object = kind == "object" or (isinstance(kind, list) and "object" in kind)
+    if is_object or "properties" in out:
+        props: dict[str, Any] = out.setdefault("properties", {})
+        required = set(out.get("required", []))
+        for name in props:
+            if name not in required:
+                props[name] = _nullable(props[name])
+        out["required"] = list(props)
+        out["additionalProperties"] = False
+    return out
 
 
 class _BaseHttpLLM:
@@ -421,7 +487,8 @@ class AnthropicLLM(_BaseHttpLLM):
                 {
                     "name": RESULT_TOOL_NAME,
                     "description": "Return the result as a JSON object.",
-                    "input_schema": dict(json_schema),
+                    "input_schema": _strict_schema(json_schema),
+                    "strict": True,
                 }
             ]
             payload["tool_choice"] = {"type": "auto"}
