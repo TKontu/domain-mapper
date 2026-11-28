@@ -102,3 +102,13 @@ def test_evidence_truncated_to_max_chars() -> None:
     verify_extraction(llm, rubric, crit, chunks, _ext(), run_id=1, max_chars=20)
     p = str(llm.calls[0]["prompt"])
     assert "a" * 21 not in p and "ZZZ-second" not in p
+
+
+def test_verifier_packs_whole_chunks() -> None:
+    rubric, crit = _rubric()
+    llm = FakeLLM({"agree": True, "reason": "r"})
+    chunks = [(1, "a" * 10), (2, "b" * 20), (3, "c")]
+    verify_extraction(llm, rubric, crit, chunks, _ext(), run_id=1, max_chars=25)
+    p = str(llm.calls[0]["prompt"])
+    assert "a" * 10 in p and "[chunk 2]" not in p and "b" not in p.split("[chunk 1]")[1][:12]
+    assert "[chunk 3]" not in p
