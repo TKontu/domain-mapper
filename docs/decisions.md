@@ -76,3 +76,14 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   (gitignored here, D-003). This repo carries no domain words, names or findings from it. M1
   outputs go to a gitignored directory; the run record here stays neutral.
 - **Carried in:** `HANDOFF.md` operator rulings, `todo.md` (M1 run row).
+
+## D-008 — EQ-03 rank 3: in-process embedding and rerank models behind an optional extra (2026-11-29, operator via loop manager; drafted by planner, owed to operator)
+
+- **Ruling:** EQ-03 rank 3 takes option (b) of `docs/items/EQ-03.md`: embedding and rerank models
+  load in-process (for example a multilingual embedding model on CPU), installed only through a uv
+  optional extra (`[embed]`). No embedding base URL is required. CPU by default.
+- **Consequences:** the default install, local gate and CI stay light and do not install the extra.
+  Unit tests use fakes behind the existing embedder/reranker adapter interface, which keeps a later
+  local HTTP service (option a) possible. An opt-in live check runs only with the extra installed.
+  Implementing the extra and adapters is a normal backlog item under EQ-03 rank 3.
+- **Carried in:** `docs/items/EQ-03.md` rank 3, `todo.md` EQ-03 row.
