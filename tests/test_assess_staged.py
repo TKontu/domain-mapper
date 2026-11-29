@@ -490,3 +490,62 @@ def test_cli_flat_path_prompt_and_hash_unchanged(engine) -> None:  # noqa: F811
     assert unit.input_hash == hashlib.sha256(payload.encode()).hexdigest()
     [row] = assessments(engine)
     assert (row.pipeline, row.abstain_reason, row.entity_brief_id) == ("flat", None, None)
+
+
+# --- CV-14: --gate-confidence (opt-in relaxed gate) ------------------------------------------
+
+
+def test_gate_confidence_low_accepts_low_and_default_is_medium() -> None:
+    low = item(confidence="low")
+    assert assess_staged.gate(ISO, brief(low)) == assess_staged.GateResult(
+        "weak_delivery_evidence"
+    )
+    assert assess_staged.gate(ISO, brief(low), confidence="medium").reason == (
+        "weak_delivery_evidence"
+    )
+    assert assess_staged.gate(ISO, brief(low), confidence="low") == assess_staged.GateResult(
+        None, (low,)
+    )
+
+
+def test_gate_confidence_rejects_unknown_level() -> None:
+    with pytest.raises(ValueError):
+        assess_staged.gate(ISO, brief(item()), confidence="high")
+
+
+def test_cli_gate_confidence_low_passes_low_item_and_changes_hash(engine) -> None:  # noqa: F811
+    eid, ids = seed(engine, "acme", ["We deliver certified translation under ISO 17100 ourselves."])
+    store_brief(engine, eid, [offering(ids[0], confidence="low")])
+    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    llm = FakeLLM({})
+    default = invoke(llm, FakeLLM({}), *args)
+    assert default.exit_code == 0, default.output
+    assert llm.prompts == []
+    assert assessments(engine)[-1].abstain_reason == "weak_delivery_evidence"
+    explicit = invoke(llm, FakeLLM({}), *args, "--gate-confidence", "medium")
+    assert "skipped 1" in explicit.output  # default value: hash unchanged
+    llm = FakeLLM(
+        {
+            "status": "standard",
+            "quotes": [{"chunk_id": ids[0], "quote": "certified translation under ISO 17100"}],
+            "rationale": "Stated.",
+        }
+    )
+    ver = FakeLLM({"status": "standard", "self_quotes": [0], "reason": "Own delivery."})
+    relaxed = invoke(llm, ver, *args, "--gate-confidence", "low")
+    assert relaxed.exit_code == 0, relaxed.output
+    assert len(llm.prompts) == 1
+    with Session(engine) as session:
+        hashes = {u.input_hash for u in session.scalars(sa.select(WorkUnit))}
+    assert len(hashes) == 2
+
+
+def test_cli_gate_confidence_needs_staged(engine) -> None:  # noqa: F811
+    eid, _ = seed(engine, "acme", ["Text."])
+    result = invoke(
+        FakeLLM({}), FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100",
+        "--gate-confidence", "low",
+    )  # fmt: skip
+    assert result.exit_code == 2
+    assert "--gate-confidence needs --staged" in result.output
+    assert assessments(engine) == []
