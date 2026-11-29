@@ -69,6 +69,17 @@ def test_packed_neighbour_not_duplicated() -> None:
     assert kept == {1: ChunkNeighbours(None, None), 2: ChunkNeighbours(None, (3, "gamma"))}
 
 
+def test_shared_neighbour_shown_once() -> None:
+    nb = {
+        1: ChunkNeighbours(None, (5, "shared")),
+        3: ChunkNeighbours((5, "shared"), None),
+    }
+    kept = pack_neighbours([(1, "alpha"), (3, "gamma")], nb, 10_000)
+    assert kept == {1: ChunkNeighbours(None, (5, "shared")), 3: ChunkNeighbours(None, None)}
+    prompt = build_prompt(RUBRIC, CRIT, [(1, "alpha"), (3, "gamma")], neighbours=kept)
+    assert prompt.count("shared") == 1
+
+
 def test_budget_neighbours_drop_before_chunks() -> None:
     chunks = [(1, "a" * 50), (2, "b" * 50)]
     nb = {1: ChunkNeighbours((7, "c" * 50), None), 2: ChunkNeighbours(None, (8, "d" * 50))}
