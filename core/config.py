@@ -22,6 +22,10 @@ DEFAULT_LOCAL_MODEL = "local-model"
 DEFAULT_VERIFIER_MODEL = "verifier-model"
 DEFAULT_EMBEDDING_URL = "http://localhost:8001/v1"
 DEFAULT_RERANKER_URL = "http://localhost:8002/v1"
+# Embedding/rerank backend (EQ-03 rank 3, D-008): "http" services, or "local"
+# in-process models (needs `uv sync --extra embed`).
+EMBED_BACKENDS = ("http", "local")
+DEFAULT_EMBED_BACKEND = "http"
 DEFAULT_CLOUD_LLM_MODEL = "cloud-model"
 DEFAULT_LLM_BUDGET_USD = 0.0
 # Token cost rates in USD per million tokens; 0.0 keeps spend untracked.
@@ -44,6 +48,7 @@ class Settings:
     verifier_model: str = DEFAULT_VERIFIER_MODEL
     embedding_url: str = DEFAULT_EMBEDDING_URL
     reranker_url: str = DEFAULT_RERANKER_URL
+    embed_backend: str = DEFAULT_EMBED_BACKEND
     cloud_api_key: str | None = field(default=None, repr=False)
     cloud_llm_model: str = DEFAULT_CLOUD_LLM_MODEL
     llm_budget_usd: float = DEFAULT_LLM_BUDGET_USD
@@ -63,7 +68,8 @@ def load_settings(env_file: str | Path = DEFAULT_ENV_FILE) -> Settings:
 
     A missing ``env_file`` is not an error (fresh checkouts have no ``.env``).
     Raises ``ValueError`` naming the offending variable for malformed numbers,
-    a negative budget, a non-positive LLM timeout or token cap, or a crawl concurrency below one.
+    a negative budget, a non-positive LLM timeout or token cap, or a crawl concurrency below one,
+    or an unknown ``DM_EMBED_BACKEND``.
     """
     file_values = _read_env_file(Path(env_file))
 
@@ -84,6 +90,7 @@ def load_settings(env_file: str | Path = DEFAULT_ENV_FILE) -> Settings:
         verifier_model=_text(raw("VERIFIER_MODEL"), DEFAULT_VERIFIER_MODEL),
         embedding_url=_text(raw("EMBEDDING_URL"), DEFAULT_EMBEDDING_URL),
         reranker_url=_text(raw("RERANKER_URL"), DEFAULT_RERANKER_URL),
+        embed_backend=_parse_choice("EMBED_BACKEND", raw("EMBED_BACKEND"), EMBED_BACKENDS),
         cloud_api_key=None if cloud_key is None or not cloud_key.strip() else cloud_key,
         cloud_llm_model=_text(raw("CLOUD_LLM_MODEL"), DEFAULT_CLOUD_LLM_MODEL),
         llm_budget_usd=_parse_float(
@@ -125,6 +132,16 @@ def load_settings(env_file: str | Path = DEFAULT_ENV_FILE) -> Settings:
 
 def _text(value: str | None, default: str) -> str:
     return default if value is None or not value.strip() else value
+
+
+def _parse_choice(name: str, value: str | None, choices: tuple[str, ...]) -> str:
+    """Return ``choices[0]`` when unset, else one of ``choices`` (case-insensitive)."""
+    if value is None or not value.strip():
+        return choices[0]
+    parsed = value.strip().lower()
+    if parsed not in choices:
+        raise ValueError(f"{ENV_PREFIX}{name} must be one of {', '.join(choices)}, got {value!r}")
+    return parsed
 
 
 def _parse_float(name: str, value: str | None, default: float) -> float:
