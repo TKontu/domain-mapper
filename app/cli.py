@@ -116,7 +116,7 @@ from app.mosaic import (
     render_mosaic,
 )
 from core.aggregate import TopicScore, score_topics
-from core.assess import AssessError, extract_criterion
+from core.assess import SILENT, AssessError, extract_criterion
 from core.assessment_store import (
     CurrentAssessment,
     current_assessments,
@@ -1224,6 +1224,11 @@ def run_eval(
             raise typer.Exit(2) from None
     path = gold if gold is not None else scope / "gold" / "labels.jsonl"
     statuses = {s.id for s in pack.rubric.status_scale}
+    if abstention and SILENT not in statuses:
+        typer.echo(
+            f"error: --abstention needs status {SILENT!r} in the pack status_scale", err=True
+        )
+        raise typer.Exit(2)
     valued = [s for s in pack.rubric.status_scale if s.value is not None]
     top_status = max(valued, key=lambda s: s.value or 0).id if valued else ""
     by_domain: dict[str, dict[str, str]] = {}
@@ -1267,7 +1272,7 @@ def run_eval(
     pairs = ((key[1], row.status, human[key]) for key, row in auto.items())
     kwargs = {"top_status": top_status} if top_status else {}
     values = {s.id: s.value for s in pack.rubric.status_scale} if abstention else None
-    metrics = compute_metrics(pairs, values=values, **kwargs)
+    metrics = compute_metrics(pairs, silent_status=SILENT, values=values, **kwargs)
     for m in metrics:
         name = "overall" if m.criterion_id == OVERALL else m.criterion_id
         typer.echo(

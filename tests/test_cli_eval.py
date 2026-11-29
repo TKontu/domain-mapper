@@ -342,3 +342,26 @@ def test_compare_without_rubric_version_exits_2_before_db(tmp_path, monkeypatch)
     result = run("--gold", str(tmp_path / "g.jsonl"), "--compare-rubric-version", "2")
     assert result.exit_code == 2
     assert "--compare-rubric-version requires --rubric-version" in result.output
+
+
+def test_abstention_pack_without_silent_status_exits_2(engine, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "SILENT", "abstain_missing")
+    result = run("--gold", _abstention_fixture(engine, tmp_path), "--abstention")
+    assert result.exit_code == 2, result.output
+    assert "abstain_missing" in result.output
+
+
+def test_abstention_passes_engine_silent_constant(engine, tmp_path, monkeypatch):
+    from core.assess import SILENT
+
+    seen: dict[str, object] = {}
+    real = cli.compute_metrics
+
+    def spy(pairs, **kwargs):
+        seen.update(kwargs)
+        return real(pairs, **kwargs)
+
+    monkeypatch.setattr(cli, "compute_metrics", spy)
+    result = run("--gold", _abstention_fixture(engine, tmp_path), "--abstention")
+    assert result.exit_code == 0, result.output
+    assert seen["silent_status"] == SILENT
