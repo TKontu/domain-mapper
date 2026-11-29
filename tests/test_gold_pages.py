@@ -230,3 +230,50 @@ def test_old_cells_without_context_still_render(tmp_path: Path) -> None:
     html = (_gen(tmp_path) / "pages" / "c-0000000000000001.html").read_text(encoding="utf-8")
     assert "not evidence" not in html and "<mark>" not in html
     assert "Plain text." in html
+
+
+def _script(html: str) -> str:
+    m = re.search(r"<script>(.*)</script>", html, re.S)
+    assert m
+    return m.group(1)
+
+
+def test_page_script_parses_as_javascript(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed; cannot run node --check")
+    root = _gen(tmp_path)
+    for page in sorted((root / "pages").glob("*.html")):
+        js = tmp_path / f"{page.stem}.js"
+        js.write_text(_script(page.read_text(encoding="utf-8")), encoding="utf-8")
+        proc = subprocess.run([node, "--check", str(js)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+
+def test_page_script_loads_saved_answer(tmp_path: Path) -> None:
+    js = _script((_gen(tmp_path) / "pages" / "c-0000000000000001.html").read_text("utf-8"))
+    assert "fetch('/api/answer/' + CELL)" in js
+    assert "saved earlier" in js
+    assert "</" not in js
+
+
+def test_page_and_cell_ids_pinned(tmp_path: Path) -> None:
+    root = _gen(tmp_path)
+    assert json.loads((root / "pages.json").read_text("utf-8")) == {
+        "c-0000000000000001": "example.com / iso17100",
+        "c-0000000000000002": "example.org / public_terms",
+    }
+    assert sorted(p.name for p in (root / "pages").iterdir()) == [
+        "c-0000000000000001.html",
+        "c-0000000000000002.html",
+    ]
+
+
+def test_js_value_escapes_script_close() -> None:
+    from core.gold_pages import _js_value
+
+    out = _js_value({"t": "a</script>'\"b"})
+    assert "</" not in out and json.loads(out) == {"t": "a</script>'\"b"}

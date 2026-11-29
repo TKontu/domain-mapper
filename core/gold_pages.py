@@ -121,28 +121,55 @@ textarea{width:100%;min-height:4rem;}
 kbd{border:1px solid #999;padding:0 .2rem;border-radius:3px;}
 """
 
+_MSG = {
+    "pick": "pick a status first",
+    "reason": 'give a reason for "can\'t judge"',
+    "saving": "saving...",
+    "saved": "saved",
+    "failed": "failed (",
+    "network": "failed (network)",
+    "earlier": "saved earlier",
+}
+
+# Every text/data value reaches the script via _js_value (json.dumps, "</" escaped); the
+# template itself carries no hand-quoted text literals.
 _JS = """
 const CELL = __CELL__;
+const MSG = __MSG__;
 const radios = Array.from(document.querySelectorAll('input[name=status].scale'));
 const state = document.getElementById('state');
 function submitAnswer() {
   const sel = document.querySelector('input[name=status]:checked');
-  if (!sel) { state.textContent = 'pick a status first'; return; }
+  if (!sel) { state.textContent = MSG.pick; return; }
   const status = sel.value;
   const quote = document.getElementById('quote').value;
   const note = document.getElementById('note').value;
   const reason = document.getElementById('reason').value;
   if (status === 'cant_judge' && !reason.trim()) {
-    state.textContent = 'give a reason for "can\'t judge"'; return;
+    state.textContent = MSG.reason; return;
   }
-  state.textContent = 'saving...';
+  state.textContent = MSG.saving;
   fetch('/api/answer/' + CELL, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({cell_id: CELL, status: status, quote: quote, note: note, reason: reason})
   }).then(function (r) {
-    state.textContent = r.ok ? 'saved' : 'failed (' + r.status + ')';
-  }).catch(function () { state.textContent = 'failed (network)'; });
+    state.textContent = r.ok ? MSG.saved : MSG.failed + r.status + ')';
+  }).catch(function () { state.textContent = MSG.network; });
+}
+function loadAnswer() {
+  fetch('/api/answer/' + CELL).then(function (r) {
+    return r.ok ? r.json() : null;
+  }).then(function (a) {
+    if (!a || typeof a !== 'object') return;
+    const radio = Array.from(document.querySelectorAll('input[name=status]')).find(
+      function (el) { return el.value === a.status; });
+    if (radio) radio.checked = true;
+    ['quote', 'note', 'reason'].forEach(function (k) {
+      if (typeof a[k] === 'string') document.getElementById(k).value = a[k];
+    });
+    state.textContent = MSG.earlier;
+  }).catch(function () {});
 }
 document.getElementById('form').addEventListener('submit', function (e) {
   e.preventDefault(); submitAnswer();
@@ -162,7 +189,13 @@ document.addEventListener('keydown', function (e) {
     if (s) { e.preventDefault(); document.getElementById('quote').value = s; }
   }
 });
+loadAnswer();
 """
+
+
+def _js_value(value: object) -> str:
+    """JSON literal safe inside an inline ``<script>`` (``</`` cannot close the tag)."""
+    return json.dumps(value).replace("</", "<\\/")
 
 
 def _highlight(chunk: str, passage: str | None) -> str:
@@ -215,7 +248,7 @@ def _page(cell: _BlindCell, pack: ScopePack, next_id: str | None) -> str:
         if next_id
         else '<a href="/">Last page &mdash; back to index</a>'
     )
-    js = _JS.replace("__CELL__", json.dumps(cell.cell_id))
+    js = _JS.replace("__CELL__", _js_value(cell.cell_id)).replace("__MSG__", _js_value(_MSG))
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <title>{e(cell.cell_id)}</title>
