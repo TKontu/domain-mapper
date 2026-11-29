@@ -116,6 +116,7 @@ from app.mosaic import (
     render_mosaic,
 )
 from core import assess_staged, inventory_verify
+from core import silent_audit as silent_audit_mod
 from core import understand as understand_mod
 from core import understand_mapreduce as mapreduce_mod
 from core.aggregate import TopicScore, score_topics
@@ -4557,6 +4558,109 @@ def understand(
 ) -> None:
     """``--entity ID`` or ``--all``; writes entity_brief + offering rows."""
     run_understand(scope, entity_id, all_entities, cap, path.value, verify)
+
+
+def _make_silent_audit_llm(settings: Settings, db: DbTarget) -> LLM:
+    """Build the cloud model for ``landscape silent-audit`` (CV-13); the test seam."""
+    return build_llm(
+        settings,
+        "cloud",
+        db=db,
+        budget_usd=settings.llm_budget_usd,
+        timeout=settings.llm_timeout_s,
+    )
+
+
+def run_silent_audit(scope: Path, run: int, sample: int, seed: int) -> None:
+    """CV-13: seeded sample of staged gated-out cells of assess run ``run``; counts only.
+
+    :func:`core.silent_audit.sample_cells` draws up to ``sample`` cells with
+    ``route_kind='silent'`` and a non-null ``abstain_reason`` (SQL seeded-hash order, bounded
+    batches); :func:`core.silent_audit.prepare` retrieves each cell's most similar chunks (BM25).
+    Pre-flight like ``understand``: logged spend plus the worst-case cost of every planned call
+    must stay within ``DM_LLM_BUDGET_USD`` (budget and cloud rates above zero), otherwise exit 2
+    before any call or run row. Then one run row of stage ``silent_audit`` and one call per cell
+    (purpose ``silent_audit`` in the LLM call log). Prints ``sampled S yes Y no N ungrounded U
+    errors E no_evidence X`` and one ``reason R ...`` line per abstain reason; no assessment row
+    changes and no page text is printed.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    if settings.llm_budget_usd <= 0:
+        typer.echo(
+            "error: silent-audit needs DM_LLM_BUDGET_USD > 0 (the cap must be live)", err=True
+        )
+        raise typer.Exit(2)
+    if settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0:
+        typer.echo(
+            "error: silent-audit needs DM_CLOUD_COST_PER_MTOK_IN/OUT > 0 (the cap must be live)",
+            err=True,
+        )
+        raise typer.Exit(2)
+    engine = _open_engine(settings)
+    run_id: int | None = None
+    try:
+        try:
+            llm = _make_silent_audit_llm(settings, engine)
+        except (ValueError, LlmError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        cells = silent_audit_mod.sample_cells(engine, run, sample, seed)
+        items = silent_audit_mod.prepare(engine, pack.rubric, cells)
+        projected = sum(
+            understand_mod.worst_case_cost(
+                silent_audit_mod.build_prompt(crit, chunks),
+                rate_in=settings.cloud_cost_per_mtok_in,
+                rate_out=settings.cloud_cost_per_mtok_out,
+                max_tokens=DEFAULT_MAX_TOKENS,
+            )
+            for _, crit, chunks in items
+            if crit is not None and chunks
+        )
+        spent = prior_cloud_spend(engine, llm.model)
+        if spent + projected > settings.llm_budget_usd:
+            typer.echo(
+                f"error: budget: spent {spent:.4f} USD + planned calls up to {projected:.4f} USD"
+                f" exceeds DM_LLM_BUDGET_USD {settings.llm_budget_usd:.4f}",
+                err=True,
+            )
+            raise typer.Exit(2)
+        run_id = _open_run(engine, silent_audit_mod.STAGE)
+        try:
+            counts = silent_audit_mod.audit(llm, items, run_id=run_id, catch=(LlmError,))
+        except SQLAlchemyError:
+            raise
+        except BaseException as exc:
+            _close_run_aborting(engine, run_id, exc)
+            raise
+        _close_run(engine, run_id, FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    finally:
+        engine.dispose()
+    typer.echo(counts.line())
+    for reason in sorted(counts.by_reason):
+        per = counts.by_reason[reason]
+        typer.echo(f"reason {reason} " + " ".join(f"{k} {v}" for k, v in per.items()))
+
+
+@app.command(
+    name="silent-audit",
+    help=(
+        "CV-13: seeded sample of staged gated-out (silent, abstained) cells of one assess run;"
+        " one cloud call per cell asks whether a careful reader would find delivery evidence"
+        " and grounds the quote. Prints counts only; changes no assessment. Refuses (exit 2)"
+        " before any call when spend plus planned calls would exceed DM_LLM_BUDGET_USD."
+    ),
+)
+def silent_audit(
+    scope: ScopeOpt,
+    run: Annotated[int, typer.Option("--run", help="Assess run id.")],
+    sample: Annotated[int, typer.Option("--sample", min=0, help="Sample size N.")] = 20,
+    seed: Annotated[int, typer.Option("--seed", min=0, help="Sample seed.")] = 0,
+) -> None:
+    """``--run ID --sample N --seed S``; counts only."""
+    run_silent_audit(scope, run, sample, seed)
 
 
 def main() -> None:
