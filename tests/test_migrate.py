@@ -1,0 +1,133 @@
+"""CV-04b: additive migration of a pre-CV-04 database (missing tables and nullable columns)."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.orm import Session
+
+import core.attribute_store  # noqa: F401 - registers attribute_value (evidence FK)
+import core.brief_store  # noqa: F401 - registers entity_brief/offering on Base
+from core.assess import Quote
+from core.assessment_store import AssessmentRow as AR
+from core.assessment_store import current_assessments
+from core.migrate import MigrationRefused, migrate_additive, plan_additive
+from core.runs import Base
+from core.verify import Route
+from tests.test_assessment_store import CRIT, add_entity, add_run, extraction, record
+
+CV04_TABLES = {"entity_brief", "offering", "assessment", "evidence"}
+
+PRE_CV04_DDL = (
+    """CREATE TABLE assessment (
+        id INTEGER PRIMARY KEY, entity_id INTEGER NOT NULL, criterion_id VARCHAR(128) NOT NULL,
+        status VARCHAR(64) NOT NULL, confidence FLOAT, rationale TEXT NOT NULL,
+        rubric_version VARCHAR(64) NOT NULL, extractor_model VARCHAR(128) NOT NULL,
+        verifier_model VARCHAR(128) NOT NULL, decided_by VARCHAR(16) NOT NULL,
+        route_kind VARCHAR(16) NOT NULL, run_id INTEGER NOT NULL REFERENCES run(id),
+        created_at DATETIME NOT NULL)""",
+    """CREATE TABLE evidence (
+        id INTEGER PRIMARY KEY, assessment_id INTEGER REFERENCES assessment(id),
+        attribute_value_id INTEGER REFERENCES attribute_value(id), chunk_id INTEGER NOT NULL,
+        quote TEXT NOT NULL, grounded BOOLEAN NOT NULL)""",
+    """INSERT INTO assessment (entity_id, criterion_id, status, rationale, rubric_version,
+        extractor_model, verifier_model, decided_by, route_kind, run_id, created_at)
+        VALUES (1, 'old', 'weak', 'r', '0.0.1', 'x', 'y', 'auto', 'silent', 1,
+        '2026-01-01 00:00:00.000000')""",
+)
+
+
+def pre_cv04_engine(path) -> sa.Engine:
+    engine = sa.create_engine(f"sqlite:///{path}/old.sqlite")
+    old = [t for t in Base.metadata.sorted_tables if t.name not in CV04_TABLES]
+    Base.metadata.create_all(engine, tables=old)
+    with engine.begin() as conn:
+        for ddl in PRE_CV04_DDL:
+            conn.execute(sa.text(ddl))
+    return engine
+
+
+def columns(engine, table: str) -> set[str]:
+    return {c["name"] for c in sa.inspect(engine).get_columns(table)}
+
+
+def test_pre_cv04_db_is_migrated_and_usable(tmp_path) -> None:
+    engine = pre_cv04_engine(tmp_path)
+    try:
+        add_run(engine)
+        plan = migrate_additive(engine)
+        assert len(plan.statements) == 4  # abstain_reason, pipeline, entity_brief_id, offering_row_id
+        assert {"entity_brief", "offering"} <= set(sa.inspect(engine).get_table_names())
+        assert {"abstain_reason", "pipeline", "entity_brief_id"} <= columns(engine, "assessment")
+        assert "offering_row_id" in columns(engine, "evidence")
+        indexes = {i["name"] for i in sa.inspect(engine).get_indexes("assessment")}
+        assert "ix_assessment_entity_brief_id" in indexes
+
+        entity_id = add_entity(engine)
+        quote = Quote(chunk_id=1, text="q", grounded=True, method="exact", span=(0, 1))
+        record(engine, entity_id, 1, extraction(quote), Route("accept", "high", "ok"))
+        rows = {r.criterion_id: r for r in current_assessments(engine)}
+        assert set(rows) == {"old", CRIT}
+        assert len(rows[CRIT].evidence) == 1
+        with Session(engine) as session:
+            pipelines = dict(session.execute(sa.select(AR.criterion_id, AR.pipeline)).all())
+        assert pipelines == {"old": "flat", CRIT: "flat"}  # pre-CV-04 NULL reads as flat
+    finally:
+        engine.dispose()
+
+
+def test_second_run_is_a_no_op(tmp_path) -> None:
+    engine = pre_cv04_engine(tmp_path)
+    try:
+        migrate_additive(engine)
+        assert migrate_additive(engine).statements == []
+    finally:
+        engine.dispose()
+
+
+def test_fresh_db_issues_no_alter(tmp_path) -> None:
+    engine = sa.create_engine(f"sqlite:///{tmp_path}/fresh.sqlite")
+    try:
+        assert migrate_additive(engine).statements == []
+    finally:
+        engine.dispose()
+
+
+def test_missing_not_null_column_without_default_is_refused(tmp_path) -> None:
+    engine = sa.create_engine(f"sqlite:///{tmp_path}/nn.sqlite")
+    md = sa.MetaData()
+    sa.Table("t", md, sa.Column("id", sa.Integer, primary_key=True))
+    md.create_all(engine)
+    md2 = sa.MetaData()
+    sa.Table(
+        "t",
+        md2,
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("must", sa.Integer, nullable=False),
+        sa.Column("ok", sa.Integer, nullable=True),
+    )
+    try:
+        assert plan_additive(engine, md2).refused == ["t.must"]
+        with pytest.raises(MigrationRefused, match="t.must"):
+            migrate_additive(engine, md2)
+        assert columns(engine, "t") == {"id"}  # nothing added before the refusal
+    finally:
+        engine.dispose()
+
+
+POSTGRES_URL = os.environ.get("DM_TEST_DATABASE_URL")
+
+
+@pytest.mark.skipif(
+    not POSTGRES_URL, reason="DM_TEST_DATABASE_URL is not set; PostgreSQL path not exercised"
+)
+def test_postgres_second_run_is_a_no_op() -> None:
+    assert POSTGRES_URL is not None
+    pg = sa.create_engine(POSTGRES_URL)
+    try:
+        migrate_additive(pg)
+        assert migrate_additive(pg).statements == []
+    finally:
+        pg.dispose()
