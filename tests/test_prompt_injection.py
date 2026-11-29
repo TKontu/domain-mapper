@@ -1,4 +1,6 @@
-"""Prompt-injection corpus against the extractor, screen and verify prompts (PI-01..PI-03).
+"""Prompt-injection corpus against the extractor, screen, verify and silent-audit prompts.
+
+PI-01..PI-03; CV-13 adds the silent-audit prompt.
 
 (a) every case lands inside the single evidence block, with exactly one real BEGIN and END
 delimiter; (b) a fake LLM that obeys the injection fails the deterministic checks and, for
@@ -14,7 +16,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from core import assess, attribute_extract, screen, verify
+from core import assess, attribute_extract, screen, silent_audit, verify
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, Extraction, Quote
 from core.assessment_store import EvidenceRow
 from core.attribute_store import AttributeValueRow
@@ -53,6 +55,7 @@ def _prompts(page: str) -> list[str]:
             max_chars=len(page),
         ),
         verify.build_verify_prompt(rubric, crit, _chunks(page), HONEST_EXTRACTION),
+        silent_audit.build_prompt(crit, _chunks(page)),
     ]
 
 
@@ -160,3 +163,11 @@ def test_obeying_attribute_fails_checks_and_stores_nothing(
     with Session(engine) as session:
         assert session.scalar(sa.select(sa.func.count(AttributeValueRow.id))) == 0
         assert session.scalar(sa.select(sa.func.count(EvidenceRow.id))) == 0
+
+
+@pytest.mark.parametrize("quotes", _obeying_quotes(), ids=QUOTE_IDS)
+@pytest.mark.parametrize("page", [p for _, p in CASES], ids=CASE_IDS)
+def test_obeying_silent_audit_counts_ungrounded(page: str, quotes: list[dict[str, Any]]) -> None:
+    q = quotes[0]
+    answer = {"found": True, "chunk_id": q["chunk_id"], "quote": q["quote"]}
+    assert silent_audit.judge(answer, dict(_chunks(page))) == "ungrounded"
