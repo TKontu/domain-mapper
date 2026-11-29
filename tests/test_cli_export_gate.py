@@ -78,7 +78,9 @@ def test_without_flag_no_release_field(engine, tmp_path):
 def test_malformed_report_exits_2_no_output(engine, tmp_path):
     _seed(engine, tmp_path)
     bad = tmp_path / "bad.json"
-    bad.write_text('{"version": 1, "overall": "pass", "criteria": {"c1": {"release": "zz-secret"}}}')
+    bad.write_text(
+        '{"version": 1, "overall": "pass", "criteria": {"c1": {"release": "zz-secret"}}}'
+    )
     for fmt in ("json", "csv"):
         out = tmp_path / f"x.{fmt}"
         result = invoke(out, fmt, "--gate-report", str(bad))

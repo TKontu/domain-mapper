@@ -166,6 +166,7 @@ def test_omitted_key_means_no_check(tmp_path):
 
 # --- EV-04: gate report ---------------------------------------------------------------------
 
+
 def _results():
     return [
         GateResult("b", False, ("n<10", "accuracy<0.8")),

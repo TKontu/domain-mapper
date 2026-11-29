@@ -157,6 +157,7 @@ from core.eval_thresholds import (
     load_thresholds,
 )
 from core.evidence_audit import build_report, frames, load_sample, sample_current_ids
+from core.gold_anchor import pick_anchor, read_anchor, write_anchor
 from core.gold_import import import_labels
 from core.gold_pages import write_gold_pages
 from core.gold_pick import (
@@ -3753,15 +3754,38 @@ def gold_pages(
     scope: ScopeOpt,
     cells: Annotated[Path, typer.Option("--cells", help="GS-01 cells.jsonl (blind file).")],
     root: Annotated[Path, typer.Option("--root", help="GS-02 review-server root to write.")],
+    anchor: Annotated[
+        Path | None,
+        typer.Option("--anchor", help="GS-06 anchor JSON: mark those cells and list them first."),
+    ] = None,
 ) -> None:
     """Write pages/<cell_id>.html, pages.json and INSTRUCTIONS.md; never reads the key file."""
     pack = _load_pack_or_exit(scope)
     try:
-        registry = write_gold_pages(pack, cells, root)
+        ids = read_anchor(anchor) if anchor is not None else None
+        registry = write_gold_pages(pack, cells, root, anchor=ids)
     except (OSError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
     typer.echo(f"wrote {len(registry)} pages to {root}")
+
+
+@app.command(name="gold-anchor", help="Pick a stratified anchor subset of gold cells (GS-06).")
+def gold_anchor(
+    cells: Annotated[Path, typer.Option("--cells", help="GS-01 cells.jsonl (blind file).")],
+    key: Annotated[Path, typer.Option("--key", help="GS-01 cells.key.jsonl (model status).")],
+    out: Annotated[Path, typer.Option("--out", help="Anchor JSON to write.")],
+    n: Annotated[int, typer.Option("--n", help="Cells to pick (capped at the cell count).")] = 15,
+    seed: Annotated[int, typer.Option("--seed", help="Random seed.")] = 1,
+) -> None:
+    """Write {cell_ids, n, seed, strata}; prints only the count (no status text)."""
+    try:
+        result = pick_anchor(cells, key, n=n, seed=seed)
+        write_anchor(out, result)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    typer.echo(f"wrote {result['n']} anchor cells to {out}")
 
 
 @app.command(name="gold-import", help="Import GS-02 review answers as gold labels (GS-04).")

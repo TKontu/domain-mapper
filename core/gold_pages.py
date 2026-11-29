@@ -309,26 +309,48 @@ def _atomic_write(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def write_gold_pages(pack: ScopePack, cells_path: Path, root: Path) -> dict[str, str]:
+def write_gold_pages(
+    pack: ScopePack, cells_path: Path, root: Path, anchor: list[str] | None = None
+) -> dict[str, str]:
     """Write pages, ``pages.json`` and ``INSTRUCTIONS.md`` under ``root``; return the registry.
 
     Cells stream line by line; one page is held back so each page can link to the next.
-    Raises ``ValueError`` on a malformed line, an invalid cell id or a duplicate id.
+    With ``anchor`` (GS-06 cell ids), anchor cells come first (cells-file order) with titles
+    prefixed by a neutral ``anchor · `` badge; the file is then read twice. Without it, output is
+    unchanged. Raises ``ValueError`` on a malformed line, an invalid or duplicate cell id, or an
+    anchor id not in the cells file.
     """
     pages_dir = root / "pages"
     pages_dir.mkdir(parents=True, exist_ok=True)
     registry: dict[str, str] = {}
+    marked = set(anchor or ())
+    if anchor is not None:
+        known = {c.cell_id for c in _read_cells(cells_path)}
+        missing = sorted(marked - known)
+        if missing:
+            raise ValueError(f"anchor ids not in cells file: {', '.join(missing)}")
+        passes: list[Iterator[_BlindCell]] = [
+            (c for c in _read_cells(cells_path) if c.cell_id in marked),
+            (c for c in _read_cells(cells_path) if c.cell_id not in marked),
+        ]
+    else:
+        passes = [_read_cells(cells_path)]
+
+    def title(c: _BlindCell) -> str:
+        base = f"{c.primary_domain} / {c.criterion_id}"
+        return f"anchor \u00b7 {base}" if c.cell_id in marked else base
+
     prev: _BlindCell | None = None
-    for cell in _read_cells(cells_path):
+    for cell in (c for it in passes for c in it):
         if cell.cell_id in registry or (prev and prev.cell_id == cell.cell_id):
             raise ValueError(f"duplicate cell_id {cell.cell_id!r}")
         if prev is not None:
             _atomic_write(pages_dir / f"{prev.cell_id}.html", _page(prev, pack, cell.cell_id))
-            registry[prev.cell_id] = f"{prev.primary_domain} / {prev.criterion_id}"
+            registry[prev.cell_id] = title(prev)
         prev = cell
     if prev is not None:
         _atomic_write(pages_dir / f"{prev.cell_id}.html", _page(prev, pack, None))
-        registry[prev.cell_id] = f"{prev.primary_domain} / {prev.criterion_id}"
+        registry[prev.cell_id] = title(prev)
     _atomic_write(root / "INSTRUCTIONS.md", INSTRUCTIONS)
     _atomic_write(root / "pages.json", json.dumps(registry, indent=2, sort_keys=False) + "\n")
     return registry

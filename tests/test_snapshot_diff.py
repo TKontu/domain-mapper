@@ -282,5 +282,10 @@ def test_stale_matches_evidence_citing_final_url(engine):
         ("c5", a5, [("changed", "https://e/a")]),
     ]
     assert [d.url for d in plan.diff.urls] == [
-        "https://e/a", "https://e/g", "https://e/n", "https://e/p", "https://e/s", "https://e/x"
+        "https://e/a",
+        "https://e/g",
+        "https://e/n",
+        "https://e/p",
+        "https://e/s",
+        "https://e/x",
     ]

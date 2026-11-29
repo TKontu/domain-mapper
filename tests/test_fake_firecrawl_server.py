@@ -60,7 +60,11 @@ def fetcher(base: str) -> FirecrawlFetcher:
 
 def test_robots_txt_allows_everything(start: StartServer) -> None:
     _, base = start()
-    assert get_robots(base + "/robots.txt", user_agent="test-agent", timeout_s=5) == (200, ROBOTS, None)
+    assert get_robots(base + "/robots.txt", user_agent="test-agent", timeout_s=5) == (
+        200,
+        ROBOTS,
+        None,
+    )
 
 
 def test_scrape_root_returns_heading_and_same_host_links(start: StartServer) -> None:
