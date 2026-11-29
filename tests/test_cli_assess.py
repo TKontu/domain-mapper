@@ -632,3 +632,19 @@ def test_assess_on_db_without_retrieval_table(engine) -> None:
     assert result.exit_code == 0, result.output
     [row] = assessments(engine)
     assert retrieval(engine) == [(row.id, ids[0], 0)]
+
+
+def test_neighbours_flag_shows_context_in_extractor_only(engine) -> None:
+    texts = ["Intro alpha.", "Our general terms and conditions are published here.", "Tail omega."]
+    eid, ids = seed(engine, "acme", texts)
+    out = {"status": "silent", "quotes": [], "rationale": "none"}
+    off, on = FakeLLM(out), FakeLLM(out)
+    assert invoke(off, "--entity", str(eid), "--criterion", CRIT).exit_code == 0
+    assert "not quotable" not in off.prompts[0]
+    result = invoke(on, "--entity", str(eid), "--criterion", CRIT, "--neighbours")
+    assert result.exit_code == 0, result.output
+    assert "skipped" not in result.output  # the flag changes the unit hash
+    prompt = on.prompts[0]
+    assert f"[chunk {ids[0]}]" not in prompt and f"[chunk {ids[2]}]" not in prompt
+    assert f"[context before chunk {ids[1]}, not quotable]\nIntro alpha.\n[chunk {ids[1]}]" in prompt
+    assert f"[context after chunk {ids[1]}, not quotable]\nTail omega." in prompt

@@ -185,7 +185,7 @@ from core.presence_store import (
 from core.recall import MAX_LIMIT as RECALL_MAX_LIMIT
 from core.recall import RecallError, recall_candidates, validate_request
 from core.resolve import ApplySummary, apply_resolution, group_candidates
-from core.retrieve import _with_texts, chunk_labels, retrieve_evidence
+from core.retrieve import _with_texts, chunk_labels, chunk_neighbours, retrieve_evidence
 from core.runs import (
     FAILED,
     FINISHED,
@@ -2358,6 +2358,7 @@ def _run_assess_unit(
     embedding_model: str | None,
     reranker: Any,
     rerank_model: str | None,
+    neighbours: bool = False,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2376,9 +2377,11 @@ def _run_assess_unit(
 
     def units() -> Iterator[tuple[str, str]]:
         chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
-        payload = json.dumps(
-            [pack.scope.id, criterion_json, n, k, embedding_model, rerank_model, chunks]
-        )
+        parts: list[Any] = [pack.scope.id, criterion_json, n, k, embedding_model, rerank_model]
+        parts.append(chunks)
+        if neighbours:  # EQ-03 rank 4: hash unchanged when the flag is off
+            parts.append("neighbours")
+        payload = json.dumps(parts)
         yield key, hashlib.sha256(payload.encode()).hexdigest()
 
     def retrieve() -> list[Any]:
@@ -2413,9 +2416,17 @@ def _run_assess_unit(
         nonlocal outcome
         try:
             chunks = retrieve()
-            headings = chunk_labels(engine, [chunk_id for chunk_id, _ in chunks])
+            ids = [chunk_id for chunk_id, _ in chunks]
+            headings = chunk_labels(engine, ids)
+            context = chunk_neighbours(engine, ids) if neighbours else None
             extraction = extract_criterion(
-                llm, pack.rubric, criterion, chunks, run_id=run_id, headings=headings
+                llm,
+                pack.rubric,
+                criterion,
+                chunks,
+                run_id=run_id,
+                headings=headings,
+                neighbours=context,
             )
             verification = verify_extraction(
                 verify_llm,
@@ -2457,6 +2468,7 @@ def run_assess(
     dry_run: bool,
     embedding_model: str | None = None,
     rerank_model: str | None = None,
+    neighbours: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -2475,6 +2487,8 @@ def run_assess(
     With ``rerank_model`` set (AS-09), a Reranker is built via :func:`_make_reranker` the same way
     and reranks the top-``k`` pool to ``n``; ``EmbeddingError`` or an out-of-range hit
     ``ValueError`` closes the run ``failed`` and exits 1.
+    With ``neighbours`` (EQ-03 rank 4) the extractor prompt shows each packed chunk's
+    same-snapshot previous/next chunk as context that cannot be quoted (verifier unchanged).
     RT-01: the body runs as one StageRunner unit (:func:`_run_assess_unit`); an unchanged pair
     already ``done`` prints ``skipped 1``, exits 0 and closes the run ``finished``.
     """
@@ -2536,6 +2550,7 @@ def run_assess(
                 embedding_model=embedding_model,
                 reranker=reranker,
                 rerank_model=rerank_model,
+                neighbours=neighbours,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -3008,9 +3023,17 @@ def assess(
         str | None,
         typer.Option("--rerank-model", help="Reranker model (DM_RERANKER_URL) over the top-k."),
     ] = None,
+    neighbours: Annotated[
+        bool,
+        typer.Option(
+            "--neighbours", help="Show previous/next chunk as unquotable context (extractor)."
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
-    run_assess(scope, entity_id, criterion, n, k, dry_run, embedding_model, rerank_model)
+    run_assess(
+        scope, entity_id, criterion, n, k, dry_run, embedding_model, rerank_model, neighbours
+    )
 
 
 @app.command(name="index", help="Embed pending chunks with the configured embedding service.")
