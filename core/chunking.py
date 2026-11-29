@@ -36,6 +36,9 @@ Semantics:
 * Page-local boilerplate paragraphs (consent banners, debug/template dumps;
   :mod:`core.page_boilerplate`) are dropped before chunking (EQ-02); no chunk
   spans dropped text. Pages without such paragraphs chunk as before.
+* Structural junk and a link-dense preamble (:mod:`core.content_cleaner`, EQ-04) are
+  dropped the same way, before chunks are cut: a word overlapping a removed span is
+  dropped and splits its paragraph. Pages where neither layer fires chunk as before.
 * Invalid parameters raise :class:`ValueError` eagerly, before iteration.
 
 Scale: a generator that holds one already-bounded document (the Parser's caps
@@ -46,10 +49,12 @@ lookahead section; no further bound is imposed here.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
 
 from adapters.parser import ParsedDocument
+from core.content_cleaner import removed_spans
 from core.page_boilerplate import is_page_boilerplate
 
 _ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
@@ -198,26 +203,59 @@ def _word_sections(source: str) -> Iterator[_Span]:
     follows dropped text is not joinable, so a merge never re-includes it. A page with no
     flagged paragraph yields exactly the spans it did before.
     """
+    removed = removed_spans(source)
+    removed_starts = [start for start, _ in removed]
     dropped = False  # boilerplate dropped since the last yielded span
     for heading_path, body_start, body_end in _sections(source):
         run: list[tuple[int, int]] = []
         joinable = True
         for para_start, para_end in _paragraphs(source, body_start, body_end):
-            words = [match.span() for match in _WORD.finditer(source, para_start, para_end)]
-            if not words:
-                continue
-            if is_page_boilerplate(source[words[0][0] : words[-1][1]]):
-                if run:
-                    yield _Span(heading_path, run[0][0], run[-1][1], len(run), joinable)
-                    run = []
-                dropped = True
-                continue
-            if not run:
-                joinable = not dropped
-                dropped = False
-            run.extend(words)
+            all_words = [match.span() for match in _WORD.finditer(source, para_start, para_end)]
+            for words, cut_before in _split_removed(all_words, removed, removed_starts):
+                if cut_before:
+                    if run:
+                        yield _Span(heading_path, run[0][0], run[-1][1], len(run), joinable)
+                        run = []
+                    dropped = True
+                if not words:
+                    continue
+                if is_page_boilerplate(source[words[0][0] : words[-1][1]]):
+                    if run:
+                        yield _Span(heading_path, run[0][0], run[-1][1], len(run), joinable)
+                        run = []
+                    dropped = True
+                    continue
+                if not run:
+                    joinable = not dropped
+                    dropped = False
+                run.extend(words)
         if run:
             yield _Span(heading_path, run[0][0], run[-1][1], len(run), joinable)
+
+
+def _split_removed(
+    words: list[tuple[int, int]],
+    removed: list[tuple[int, int]],
+    removed_starts: list[int],
+) -> Iterator[tuple[list[tuple[int, int]], bool]]:
+    """Yield runs of ``words`` outside ``removed`` spans, flagging runs that follow a drop.
+
+    With no removed span overlapping the paragraph this yields ``(words, False)`` once
+    (or nothing for an empty paragraph), so clean text is untouched.
+    """
+    run: list[tuple[int, int]] = []
+    cut = False
+    for start, end in words:
+        index = bisect_right(removed_starts, end - 1) - 1
+        if index >= 0 and removed[index][1] > start:
+            if run:
+                yield run, cut
+                run = []
+            cut = True
+            continue
+        run.append((start, end))
+    if run or cut:
+        yield run, cut  # an empty run only signals junk at the paragraph's end
 
 
 def _paragraphs(source: str, start: int, end: int) -> Iterator[tuple[int, int]]:
