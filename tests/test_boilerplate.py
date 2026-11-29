@@ -185,3 +185,60 @@ def test_heading_and_text_parts_do_not_collide(engine: Engine) -> None:
     add_page(engine, 1, "https://e1.test/p1", ["b"], [["x a"]])
     add_page(engine, 1, "https://e1.test/p2", ["x a b"], [[]])
     assert strip_entity_boilerplate(engine, 1, min_share=0.6) == 0
+
+
+# --- EQ-04: path-prefix section fingerprints -------------------------------------------------
+
+
+def test_path_prefix() -> None:
+    from core.boilerplate import path_prefix
+
+    assert path_prefix("https://x.test/news/2026/a") == "/news"
+    assert path_prefix("https://x.test/news/2026/a", depth=2) == "/news/2026"
+    assert path_prefix("https://x.test/") == "/"
+    assert path_prefix("https://x.test") == "/"
+
+
+def test_section_repeat_stripped_within_group_only(engine: Engine) -> None:
+    # 10 pages: 4 under /news share a sidebar (40% < 50% entity-wide), 6 elsewhere.
+    news = [
+        add_page(engine, 1, f"https://e1.test/news/{i}", [f"story {i}", "Section sidebar"])
+        for i in range(4)
+    ]
+    other = [add_page(engine, 1, f"https://e1.test/p{i}", [f"page {i}"]) for i in range(6)]
+    removed = strip_entity_boilerplate(engine, 1)
+    assert removed == 3
+    remaining = dict(texts(engine))
+    assert news[0][1] in remaining  # first copy in the group kept
+    assert all(ids[1] not in remaining for ids in news[1:])
+    assert all(ids[0] in remaining for ids in news)  # unique sections stay
+    assert all(ids[0] in remaining for ids in other)
+
+
+def test_section_below_min_pages_untouched(engine: Engine) -> None:
+    for i in range(2):
+        add_page(engine, 1, f"https://e1.test/news/{i}", [f"story {i}", "Section sidebar"])
+    for i in range(6):
+        add_page(engine, 1, f"https://e1.test/p{i}", [f"page {i}"])
+    assert strip_entity_boilerplate(engine, 1) == 0
+
+
+def test_section_repeat_below_floor_untouched(engine: Engine) -> None:
+    # In a group of 4, a block on 2 pages meets 50% but not the absolute floor of 3.
+    for i in range(4):
+        extra = ["Pair block"] if i < 2 else []
+        add_page(engine, 1, f"https://e1.test/news/{i}", [f"story {i}", *extra])
+    for i in range(6):
+        add_page(engine, 1, f"https://e1.test/p{i}", [f"page {i}"])
+    assert strip_entity_boilerplate(engine, 1) == 0
+
+
+def test_section_repeat_not_applied_across_groups(engine: Engine) -> None:
+    # The same text, repeated in /news, appears once under /docs and must stay there.
+    for i in range(4):
+        add_page(engine, 1, f"https://e1.test/news/{i}", [f"story {i}", "Shared text"])
+    docs = add_page(engine, 1, "https://e1.test/docs/a", ["doc", "Shared text"])
+    for i in range(6):  # 5 of 11 pages: below the entity-wide 50%
+        add_page(engine, 1, f"https://e1.test/p{i}", [f"page {i}"])
+    assert strip_entity_boilerplate(engine, 1) == 3
+    assert docs[1] in dict(texts(engine))
