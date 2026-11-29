@@ -34,7 +34,7 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from sqlalchemy import Dialect, Engine
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
 from sqlalchemy.types import TypeDecorator
 
 from adapters.fetcher import FetchResult
@@ -120,3 +120,25 @@ def record_snapshot(
         session.flush()
         snapshot_id = snapshot.id
     return snapshot_id
+
+
+def latest_snapshot_ids(entity_id: int | None = None) -> sa.Select[int]:
+    """Select the id of the latest snapshot per page (EQ-03 rank 2).
+
+    A page is ``(entity_id, final_url)``, NULL entity_id its own group; latest is the
+    greatest ``fetched_at``, ties broken by the greatest id. With ``entity_id`` given,
+    only that entity's snapshots are selected. One portable SQL statement (NOT EXISTS).
+    """
+    newer = aliased(SnapshotRow)
+    beaten = sa.exists().where(
+        newer.final_url == SnapshotRow.final_url,
+        newer.entity_id.is_not_distinct_from(SnapshotRow.entity_id),
+        sa.or_(
+            newer.fetched_at > SnapshotRow.fetched_at,
+            sa.and_(newer.fetched_at == SnapshotRow.fetched_at, newer.id > SnapshotRow.id),
+        ),
+    )
+    stmt = sa.select(SnapshotRow.id).where(~beaten)
+    if entity_id is not None:
+        stmt = stmt.where(SnapshotRow.entity_id == entity_id)
+    return stmt

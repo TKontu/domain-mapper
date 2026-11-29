@@ -5,7 +5,8 @@
 * A chunk's document is its heading path words followed by its text words (EQ-02), in
   both passes, so df, avgdl and scoring use the same length.
 * :func:`search_chunks` scores with BM25 (k1=1.2, b=0.75) over the corpus of all
-  chunks, or only chunks whose snapshot has ``entity_id``. IDF is
+  chunks of the latest snapshot per page (EQ-03 rank 2, ``latest_snapshot_ids``),
+  optionally only snapshots with ``entity_id``; N, df and avgdl use that corpus. IDF is
   ``ln(1 + (N - df + 0.5) / (df + 0.5))``; repeated query terms count once.
 * Two keyset passes over ``chunk.id`` ascending, ``batch_size`` rows per page:
   pass 1 gathers N, total length and df of query terms; pass 2 scores and keeps
@@ -27,7 +28,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from core.chunk_store import ChunkRow
-from core.snapshot_store import SnapshotRow
+from core.snapshot_store import latest_snapshot_ids
 
 K1: Final = 1.2
 B: Final = 0.75
@@ -130,10 +131,8 @@ def _pages(session: Session, entity_id: int | None, batch_size: int) -> Iterator
     stmt = sa.select(
         ChunkRow.id, ChunkRow.snapshot_id, ChunkRow.seq, ChunkRow.text, ChunkRow.heading_path
     )
-    if entity_id is not None:
-        stmt = stmt.join(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id).where(
-            SnapshotRow.entity_id == entity_id
-        )
+    # EQ-03 rank 2: only chunks of the latest snapshot per page (and entity, if given).
+    stmt = stmt.where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)))
     last_id = 0
     while True:
         page = session.execute(

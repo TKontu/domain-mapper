@@ -12,7 +12,8 @@ Semantics:
   non-null are considered; other models and unembedded chunks are skipped.
 * Keyset paging by ``chunk.id`` ascending, ``batch_size`` rows per page; memory
   is one page plus the top-``limit`` heap. Optional ``entity_id`` restricts the
-  corpus through the chunk's snapshot, as in :mod:`core.keyword_search`.
+  corpus through the chunk's snapshot, as in :mod:`core.keyword_search`; only
+  chunks of the latest snapshot per page are read (EQ-03 rank 2).
 * Scores are cosine similarity; a stored zero-norm vector scores ``0.0``.
 * A query vector that is empty, non-numeric, non-finite or zero-norm raises
   :class:`ValueError`; so does any stored vector whose dimension differs from the
@@ -40,7 +41,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from core.chunk_store import ChunkRow
-from core.snapshot_store import SnapshotRow
+from core.snapshot_store import latest_snapshot_ids
 
 DEFAULT_BATCH_SIZE: Final = 500
 
@@ -152,10 +153,8 @@ def _pages(
         ChunkRow.heading_path,
         ChunkRow.embedding,
     ).where(ChunkRow.embedding_model == model)
-    if entity_id is not None:
-        stmt = stmt.join(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id).where(
-            SnapshotRow.entity_id == entity_id
-        )
+    # EQ-03 rank 2: only chunks of the latest snapshot per page (and entity, if given).
+    stmt = stmt.where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)))
     last_id = 0
     while True:
         page = session.execute(
