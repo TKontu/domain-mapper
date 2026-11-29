@@ -280,6 +280,11 @@ def test_top_status_needs_high_item() -> None:
     assert (stored.status, routed.confidence) == ("strong", "high")
 
 
+def test_top_status_without_gated_items_is_kept() -> None:
+    stored, routed, _ = assess_staged.staged_route(RUBRIC, ISO, ext("strong"), verdict("strong"), [])
+    assert (stored.status, routed.confidence) == ("strong", "high")
+
+
 def test_extractor_silent_is_not_addressed() -> None:
     e = Extraction(SILENT, (), "Nothing.", True, ())
     stored, routed, reason = assess_staged.staged_route(RUBRIC, TERMS, e, None, [])

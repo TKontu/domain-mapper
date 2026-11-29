@@ -264,7 +264,9 @@ def staged_route(
         return _silent(extraction, VERIFIER_DOWNGRADE, note)
     status = extraction.status
     notes: list[str] = []
-    if status == top_status(rubric) and not any(i.confidence == "high" for i in items):
+    # The top status needs a gated item at high; a criterion without `requires` has no gated
+    # items (design 3.4.5: profile context only), so the cap does not apply to it.
+    if items and status == top_status(rubric) and not any(i.confidence == "high" for i in items):
         status = _below_top(rubric)
         notes.append("top status needs an inventory item at high confidence")
     order = _value_order(rubric)
