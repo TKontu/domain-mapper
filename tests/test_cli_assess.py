@@ -173,7 +173,7 @@ def test_happy_path_grounded(engine) -> None:
     # (f) only this entity's chunks reach the prompt
     assert len(llm.prompts) == 1 and OTHER_MARKER not in llm.prompts[0]
     # EQ-02: the stored heading path reaches both prompts' chunk headers
-    assert f"[chunk {ids[0]}] S\n" in llm.prompts[0]
+    assert f"[chunk {ids[0]}] https://acme.example/ | S\n" in llm.prompts[0]
 
 
 def test_ungrounded_fails_checks(engine) -> None:

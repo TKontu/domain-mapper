@@ -98,15 +98,37 @@ def _neutralise(text: str) -> str:
     return text.replace("<<<", "< < <").replace(">>>", "> > >")
 
 
-Headings = Mapping[int, Sequence[str]]
+MAX_LABEL_URL_CHARS = 200
+
+
+@dataclass(frozen=True)
+class ChunkLabel:
+    """Label context for one chunk: heading path and its snapshot's ``final_url`` (EQ-03)."""
+
+    heading_path: tuple[str, ...] = ()
+    url: str | None = None
+
+
+# A bare heading sequence is the EQ-02 form (no URL).
+Headings = Mapping[int, Sequence[str] | ChunkLabel]
 
 
 def chunk_header(cid: int, headings: Headings | None = None) -> str:
-    """``[chunk N] A > B`` plus newline; whitespace runs in an element collapse
-    to one space; empty elements drop; no separator for an empty path (EQ-02)."""
-    raw = (headings or {}).get(cid) or ()
+    """``[chunk N] <url> | A > B`` plus newline (EQ-02, EQ-03 rank 4).
+
+    Whitespace runs in the URL and in each path element collapse to one space; empty
+    elements drop; the URL is cut to ``MAX_LABEL_URL_CHARS``; both are neutralised like
+    chunk text. The URL is omitted when unknown, `` | `` appears only when both are present,
+    and no separator follows the id when neither is."""
+    entry = (headings or {}).get(cid)
+    if isinstance(entry, ChunkLabel):
+        raw: Sequence[str] = entry.heading_path
+        url = " ".join((entry.url or "").split())[:MAX_LABEL_URL_CHARS]
+    else:
+        raw, url = entry or (), ""
     path = [p for p in (" ".join(e.split()) for e in raw) if p]
-    suffix = f" {_neutralise(' > '.join(path))}" if path else ""
+    parts = [p for p in (url, " > ".join(path)) if p]
+    suffix = f" {_neutralise(' | '.join(parts))}" if parts else ""
     return f"[chunk {cid}]{suffix}\n"
 
 
