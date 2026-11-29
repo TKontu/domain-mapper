@@ -2479,9 +2479,7 @@ def _run_assess_unit(
     ``EmbeddingError`` or an out-of-range rerank hit print one line and raise
     :class:`_AssessUnitFailed` with the unit ``failed``; other errors fail the unit and propagate.
     """
-    criterion_json = json.dumps(
-        criterion.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
-    )
+    criterion_json = criterion.canonical_json()
     key = f"{entity_id}:{criterion.id}"
     outcome: _AssessOutcome | None = None
 
@@ -3479,6 +3477,7 @@ def validate(scope: ScopeOpt) -> None:
     typer.echo(f"layers: {len(pack.scope.layers)}")
     typer.echo(f"topics: {len(topics)}")
     typer.echo(f"criteria: {sum(len(t.criteria) for t in topics)}")
+    typer.echo(f"offerings: {len(pack.rubric.offerings)}")
     optional = {
         "vocabulary": len(pack.vocabulary.entries),
         "sources": len(pack.sources.sources),

@@ -6,6 +6,7 @@ by `landscape schema` (SP-03).
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from collections.abc import Iterable
@@ -121,6 +122,30 @@ class Status(_Model):
     color: str
 
 
+# ARCHITECTURE.md glossary "Offering": relations an inventory item can hold (stage 7b).
+Relation = Literal[
+    "self_delivered",
+    "subcontracted",
+    "resold",
+    "brokered",
+    "mentioned_only",
+    "planned_or_past",
+    "unclear",
+]
+
+_DEFAULT_DELIVERY: list[Relation] = ["self_delivered"]
+
+
+class Offering(_Model):
+    """One pack-declared offering (D-009); ``not_alone``/``not_this`` are the pack's word traps."""
+
+    id: str
+    label: str
+    definition: str
+    not_alone: list[str] = Field(default_factory=list)
+    not_this: str | None = None
+
+
 class Criterion(_Model):
     id: str
     question: str
@@ -130,6 +155,19 @@ class Criterion(_Model):
     verify_with: str | None = None
     evidence_min: int = Field(default=1, ge=0)
     core: bool = False
+    # D-009: offering ids that gate this criterion, and the relations accepted for them.
+    requires: list[str] = Field(default_factory=list)
+    delivery: list[Relation] = Field(default_factory=lambda: list(_DEFAULT_DELIVERY))
+
+    def canonical_json(self) -> str:
+        """Canonical JSON for unit hashes; ``requires``/``delivery`` are left out at defaults so
+        a criterion without them hashes as it did before CV-03."""
+        data = self.model_dump(mode="json")
+        if not self.requires:
+            data.pop("requires")
+        if self.delivery == _DEFAULT_DELIVERY:
+            data.pop("delivery")
+        return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
 
 class Topic(_Model):
@@ -140,6 +178,7 @@ class Topic(_Model):
 
 
 class Rubric(_Model):
+    offerings: list[Offering] = Field(default_factory=list)
     status_scale: list[Status] = Field(min_length=1)
     topics: list[Topic] = Field(min_length=1)
 
@@ -291,6 +330,8 @@ def _check(pack: ScopePack) -> None:
     _unique((s.id for s in rubric.status_scale), "rubric.yaml", "status")
     _unique((t.id for t in rubric.topics), "rubric.yaml", "topic")
     _unique((c.id for t in rubric.topics for c in t.criteria), "rubric.yaml", "criterion")
+    _unique((o.id for o in rubric.offerings), "rubric.yaml", "offering")
+    offerings = {o.id for o in rubric.offerings}
     segments = {s.id for s in scope.segments}
     statuses = {s.id for s in rubric.status_scale}
     for topic in rubric.topics:
@@ -299,6 +340,7 @@ def _check(pack: ScopePack) -> None:
             where = f"topics.{topic.id}.criteria.{c.id}"
             _known(c.applies_to, segments, "rubric.yaml", f"{where}.applies_to")
             _known(c.statuses, statuses, "rubric.yaml", f"{where}.statuses")
+            _known(c.requires, offerings, "rubric.yaml", f"{where}.requires")
     _unique((e.id for e in pack.vocabulary.entries), "vocabulary.yaml", "entry")
     for e in pack.vocabulary.entries:
         _known(e.segments, segments, "vocabulary.yaml", f"entries.{e.id}.segments")

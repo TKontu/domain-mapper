@@ -1,3 +1,10 @@
+offerings:
+  - id: certified_translation
+    label: Certified translation
+    definition: Translating documents and certifying the translation for official use.
+    not_alone: [translation, certified, documents]
+    not_this: Selling translation software; articles about certification.
+
 status_scale:
   - {id: strong,   label: Strong,         value: 3,    color: green}
   - {id: standard, label: Standard,       value: 2,    color: grey}
@@ -13,6 +20,7 @@ topics:
       - id: iso17100
         question: Is the provider certified to ISO 17100 by an accredited certification body?
         applies_to: [agency]
+        requires: [certified_translation]
         statuses:
           strong:   Certified; certificate found in the certification body's public register.
           standard: Certified; certificate referenced but register entry not public.
