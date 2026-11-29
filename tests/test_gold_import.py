@@ -87,6 +87,16 @@ def test_non_object_answer_names_cell_and_writes_nothing(tmp_path, value):
     assert not (tmp_path / "out").exists()
 
 
+def test_null_answer_for_known_cell_is_refused(tmp_path):
+    a1 = cell_id("a.example", "iso17100")
+    a2 = cell_id("a.example", "public_terms")
+    cells, root = write_fixture(tmp_path, {a1: answer("strong"), a2: None})
+    with pytest.raises(GoldImportError) as exc:
+        import_labels(root, cells, tmp_path / "out", STATUSES)
+    assert str(exc.value) == f"cell {a2}: answer is not a JSON object"
+    assert not (tmp_path / "out").exists()
+
+
 def test_absent_and_empty_status_stay_unanswered(tmp_path):
     a1 = cell_id("a.example", "iso17100")
     a2 = cell_id("a.example", "public_terms")

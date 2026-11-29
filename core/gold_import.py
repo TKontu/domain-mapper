@@ -87,9 +87,9 @@ def import_labels(
     notes: list[dict[str, object]] = []
     unanswered = 0
     for cid, (domain, criterion) in cells.items():
-        ans = answers.get(cid)
-        if ans is not None and not isinstance(ans, dict):
+        if cid in answers and not isinstance(answers[cid], dict):
             raise GoldImportError(f"cell {cid}: answer is not a JSON object")
+        ans = answers.get(cid)
         status = ans.get("status") if ans is not None else None
         if status is None or status == "":
             unanswered += 1
