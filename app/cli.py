@@ -141,6 +141,8 @@ from core.boilerplate import strip_entity_boilerplate
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.chunk_store import ChunkRow
 from core.config import Settings, load_settings
+from core.digest import DEFAULT_CAP as DIGEST_DEFAULT_CAP
+from core.digest import build_digest, iter_digests
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
 from core.entity_store import STATUS_UNSCREENED, Entity, EntityRef, iter_entities
 from core.eval_metrics import OVERALL, compute_metrics
@@ -3790,6 +3792,52 @@ def reassess_plan(
 ) -> None:
     """Read-only plan of stale assessments from a snapshot diff (SD-02); no re-assessment."""
     run_reassess_plan(entity_id, base_run, head_run)
+
+
+@app.command(name="digest", help="Print a deterministic per-entity site digest (CV-01).")
+def digest(
+    entity_id: Annotated[int | None, typer.Option("--entity", help="Entity id.")] = None,
+    all_entities: Annotated[bool, typer.Option("--all", help="Every entity.")] = False,
+    stats: Annotated[bool, typer.Option("--stats", help="With --all: stats lines.")] = False,
+    text: Annotated[bool, typer.Option("--text", help="With --entity: print the text.")] = False,
+    cap: Annotated[int, typer.Option("--cap", min=0, help="Character cap per entity.")] = (
+        DIGEST_DEFAULT_CAP
+    ),
+) -> None:
+    """``--entity ID [--text]`` or ``--all --stats``; read-only, no model call."""
+    if (entity_id is None) == (not all_entities) or (all_entities and not stats):
+        typer.echo("error: give --entity ID or --all --stats", err=True)
+        raise typer.Exit(2)
+    try:
+        settings = load_settings()
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    engine = _open_engine(settings)
+    try:
+        if entity_id is not None:
+            d = build_digest(engine, entity_id, cap=cap)
+            typer.echo(
+                f"entity {d.entity_id} pages {d.pages_included} omitted {d.pages_omitted}"
+                f" chars {d.chars} sha256 {d.sha256}"
+            )
+            if text:
+                typer.echo(d.text)
+            return
+        sizes: list[int] = []
+        for d in iter_digests(engine, cap=cap):
+            sizes.append(d.chars)
+            typer.echo(
+                f"entity {d.entity_id} pages {d.pages_included} omitted {d.pages_omitted}"
+                f" chars {d.chars}"
+            )
+        sizes.sort()
+        median = sizes[(len(sizes) - 1) // 2] if sizes else 0
+        typer.echo(f"entities {len(sizes)} median_chars {median} max_chars {max(sizes, default=0)}")
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
 
 
 def main() -> None:
