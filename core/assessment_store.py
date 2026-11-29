@@ -31,6 +31,7 @@ from sqlalchemy import Dialect, Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 from sqlalchemy.types import TypeDecorator
 
+import core.brief_store  # noqa: F401  (registers entity_brief/offering for the new FKs)
 from core.assess import Extraction
 from core.chunk_store import ChunkRow
 from core.runs import Base
@@ -39,6 +40,9 @@ from core.verify import Route
 
 DECIDED_BY_AUTO: Final = "auto"
 """Every row this stage writes is decided automatically (not by cloud LLM or a human)."""
+
+PIPELINE_FLAT: Final = "flat"
+"""Pipeline of every row the flat assess chain writes; NULL (rows before CV-04) reads as flat."""
 
 _IN_CHUNK: Final = 500
 """Evidence ids per ``IN`` list, well under SQLite and PostgreSQL bind limits."""
@@ -74,6 +78,16 @@ class UtcDateTime(TypeDecorator[datetime]):
         return value.astimezone(UTC)
 
 
+class FlatDefaultPipeline(TypeDecorator[str]):
+    """``assessment.pipeline``: NULL (rows written before CV-04) reads back as ``flat``."""
+
+    impl = sa.String(16)
+    cache_ok = True
+
+    def process_result_value(self, value: str | None, dialect: Dialect) -> str:
+        return PIPELINE_FLAT if value is None else value
+
+
 class AssessmentRow(Base):
     """One entity × criterion assessment; append-only, one row per completed assess."""
 
@@ -85,6 +99,7 @@ class AssessmentRow(Base):
         sa.CheckConstraint(
             "route_kind IN ('accept', 'adjudicate', 'silent')", name="ck_assessment_route_kind"
         ),
+        sa.CheckConstraint("pipeline IN ('flat', 'staged')", name="ck_assessment_pipeline"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -100,6 +115,15 @@ class AssessmentRow(Base):
     verifier_model: Mapped[str] = mapped_column(sa.String(128))
     decided_by: Mapped[str] = mapped_column(sa.String(16), default=DECIDED_BY_AUTO)
     route_kind: Mapped[str] = mapped_column(sa.String(16))
+    # CV-04 (D-009): why a silent row abstained (design §6.1); NULL for rows that did not.
+    abstain_reason: Mapped[str | None] = mapped_column(sa.String(64))
+    # CV-04: ``flat`` (today's chain) or ``staged``; nullable so older rows stay valid.
+    pipeline: Mapped[str] = mapped_column(
+        FlatDefaultPipeline(), nullable=True, default=PIPELINE_FLAT
+    )
+    entity_brief_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("entity_brief.id"), index=True
+    )
     run_id: Mapped[int] = mapped_column(sa.ForeignKey("run.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=_utcnow)
 
@@ -118,6 +142,8 @@ class EvidenceRow(Base):
     attribute_value_id: Mapped[int | None] = mapped_column(
         sa.ForeignKey("attribute_value.id"), index=True
     )
+    # CV-04: offering-inventory evidence references its ``offering`` row.
+    offering_row_id: Mapped[int | None] = mapped_column(sa.ForeignKey("offering.id"), index=True)
     chunk_id: Mapped[int] = mapped_column(index=True)
     quote: Mapped[str] = mapped_column(sa.Text)
     grounded: Mapped[bool] = mapped_column()
@@ -172,6 +198,7 @@ def record_assessment(
             verifier_model=verifier_model,
             decided_by=DECIDED_BY_AUTO,
             route_kind=route.kind,
+            pipeline=PIPELINE_FLAT,
             run_id=run_id,
         )
         session.add(row)
