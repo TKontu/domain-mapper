@@ -2739,14 +2739,16 @@ def _run_assess_batch(
     reranker: Any,
     rerank_model: str | None,
     brief: Any,
-) -> int:
+) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
 
     Gated-out criteria are stored with their abstain reason and no call; units already ``done``
     for their (batch) hash are skipped. Prints ``criterion ID skipped|failed`` or ``criterion ID
-    status S route KIND assessment N`` per criterion, then ``skipped N``. Returns the failed-unit
-    count; a batch ``AssessError``/``LlmError``/``EmbeddingError`` fails every gated-in unit.
+    status S route KIND assessment N`` per criterion, then ``skipped N``. Returns ``(failed,
+    adjudicated)``: the failed-unit count and the count of stored outcomes whose checks failed or
+    that route ``adjudicate``; a batch ``AssessError``/``LlmError``/``EmbeddingError`` fails every
+    gated-in unit.
     """
     criteria = [c for t in pack.rubric.topics for c in t.criteria]
     todo: list[Any] = []
@@ -2780,7 +2782,7 @@ def _run_assess_batch(
     except (AssessError, LlmError, EmbeddingError) as exc:
         typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
         error = AssessError(f"batch failed: {type(exc).__name__}")
-    failed = skipped = 0
+    failed = skipped = adjudicated = 0
     for criterion in criteria:
         try:
             outcome = _run_assess_unit(
@@ -2798,12 +2800,14 @@ def _run_assess_batch(
             typer.echo(f"criterion {criterion.id} skipped")
             continue
         _, extraction, routed, assessment_id = outcome
+        if not extraction.checks_passed or routed.kind == "adjudicate":
+            adjudicated += 1
         typer.echo(
             f"criterion {criterion.id} status {extraction.status} route {routed.kind} "
             f"assessment {assessment_id}"
         )
     typer.echo(f"skipped {skipped}")
-    return failed
+    return failed, adjudicated
 
 
 def run_assess(
@@ -2848,7 +2852,10 @@ def run_assess(
     an entity with no chunks is recorded ``silent`` with ``no_pages``. ``--neighbours`` is not
     combined with ``--staged`` (exit 2).
     ``batch`` (CV-07 batched criteria) needs ``--staged`` and ``--entity`` and no ``--criterion``
-    (exit 2 otherwise) and runs :func:`_run_assess_batch` over every rubric criterion.
+    (exit 2 otherwise) and runs :func:`_run_assess_batch` over every rubric criterion. It exits 1
+    after all criteria when any unit failed (run ``failed``) or any outcome stored by this run
+    failed its checks or routes ``adjudicate`` (run ``finished``, as for one criterion); skipped
+    units do not count.
     ``cloud`` (CV-10 eval runs) builds extractor and verifier on the cloud model instead of the
     local gateway; the unit hash does not include the backend (as for the model today).
     """
@@ -2915,7 +2922,7 @@ def run_assess(
         run_id = _open_run(engine, "assess")
         if batch:
             try:
-                failed = _run_assess_batch(
+                failed, adjudicated = _run_assess_batch(
                     engine, run_id, pack, entity_id, n, k, llm=llm, verify_llm=verify_llm,
                     embedder=embedder, embedding_model=embedding_model, reranker=reranker,
                     rerank_model=rerank_model, brief=brief,
@@ -2926,7 +2933,7 @@ def run_assess(
                 _close_run_aborting(engine, run_id, exc)
                 raise
             _close_run(engine, run_id, FAILED if failed else FINISHED)
-            if failed:
+            if failed or adjudicated:
                 raise typer.Exit(1)
             return
         assert criterion is not None
