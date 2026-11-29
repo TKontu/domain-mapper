@@ -1,12 +1,14 @@
-"""Per-criterion evaluation metrics for auto vs. human status labels (EV-01).
+"""Per-criterion evaluation metrics for auto vs. human status labels (EV-01, CV-02).
 
 Implements the metrics of ARCHITECTURE.md §7 over status ids from §3.2: n, accuracy,
 unweighted Cohen's kappa, silent-rate (share of auto labels that are ``silent``) and
 false-"strong" rate (share of pairs where auto is the top status but human is not).
 
-Unwired by design: the future eval-harness CLI / gold-set loader (EV-02) calls
-:func:`compute_metrics`. The input iterable is consumed once; memory is
-O(criteria x statuses) counts, never the whole list.
+CV-02 abstention fields (only when :func:`compute_metrics` gets ``values``):
+over-claim rate, miss rate and correct-abstention share; ``None`` otherwise.
+
+The input iterable is consumed once; memory is O(criteria x statuses) counts, never the
+whole list.
 
 Kappa convention: when expected agreement is 1 (every label is one class), kappa is
 undefined in the textbook formula; we return 1.0 if observed agreement is also 1, else 0.0.
@@ -16,7 +18,7 @@ Empty groups yield ``n=0`` and ``None`` for every metric.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 OVERALL = "__overall__"
@@ -30,6 +32,9 @@ class CriterionMetrics:
     kappa: float | None
     silent_rate: float | None
     false_strong_rate: float | None
+    over_claim_rate: float | None = None
+    miss_rate: float | None = None
+    correct_abstention_share: float | None = None
 
 
 @dataclass
@@ -38,18 +43,38 @@ class _Counts:
     agree: int = 0
     silent: int = 0
     false_strong: int = 0
+    over_claim: int = 0
+    miss: int = 0
+    both_silent: int = 0
     auto: Counter[str] = field(default_factory=Counter)
     human: Counter[str] = field(default_factory=Counter)
 
-    def add(self, auto: str, human: str, top_status: str, silent_status: str) -> None:
+    def add(
+        self,
+        auto: str,
+        human: str,
+        top_status: str,
+        silent_status: str,
+        values: Mapping[str, float | None] | None = None,
+    ) -> None:
         self.n += 1
         self.agree += auto == human
         self.silent += auto == silent_status
         self.false_strong += auto == top_status and human != top_status
         self.auto[auto] += 1
         self.human[human] += 1
+        if values is None:
+            return
+        human_silent = human == silent_status
+        if auto == silent_status:
+            self.miss += not human_silent
+            self.both_silent += human_silent
+        else:
+            va, vh = values.get(auto), values.get(human)
+            higher = va is not None and vh is not None and va > vh
+            self.over_claim += human_silent or higher
 
-    def finish(self, criterion_id: str) -> CriterionMetrics:
+    def finish(self, criterion_id: str, abstention: bool = False) -> CriterionMetrics:
         if self.n == 0:
             return CriterionMetrics(criterion_id, 0, None, None, None, None)
         n = self.n
@@ -59,7 +84,21 @@ class _Counts:
             kappa = 1.0 if p_o >= 1.0 else 0.0
         else:
             kappa = (p_o - p_e) / (1.0 - p_e)
-        return CriterionMetrics(criterion_id, n, p_o, kappa, self.silent / n, self.false_strong / n)
+        row = CriterionMetrics(criterion_id, n, p_o, kappa, self.silent / n, self.false_strong / n)
+        if not abstention:
+            return row
+        share = self.both_silent / self.silent if self.silent else None
+        return CriterionMetrics(
+            criterion_id,
+            n,
+            p_o,
+            kappa,
+            self.silent / n,
+            self.false_strong / n,
+            self.over_claim / n,
+            self.miss / n,
+            share,
+        )
 
 
 def compute_metrics(
@@ -67,16 +106,26 @@ def compute_metrics(
     *,
     top_status: str = "strong",
     silent_status: str = "silent",
+    values: Mapping[str, float | None] | None = None,
 ) -> list[CriterionMetrics]:
     """Compute metrics from ``(criterion_id, auto_status, human_status)`` triples.
+
+    With ``values`` (status id -> status_scale value; silent/na map to ``None``) the CV-02
+    fields are filled: ``over_claim_rate`` = auto non-silent and (human silent or
+    value(auto) > value(human)) over n; ``miss_rate`` = auto silent and human non-silent over
+    n; ``correct_abstention_share`` = both silent / auto silent (``None`` if no auto silent).
+    A comparison involving a ``None`` value is not an over-claim. Without ``values`` the
+    fields stay ``None``.
 
     Returns one row per criterion sorted by id, followed by an ``OVERALL`` row.
     """
     groups: dict[str, _Counts] = {}
     overall = _Counts()
     for criterion_id, auto, human in pairs:
-        groups.setdefault(criterion_id, _Counts()).add(auto, human, top_status, silent_status)
-        overall.add(auto, human, top_status, silent_status)
-    rows = [groups[c].finish(c) for c in sorted(groups)]
-    rows.append(overall.finish(OVERALL))
+        group = groups.setdefault(criterion_id, _Counts())
+        group.add(auto, human, top_status, silent_status, values)
+        overall.add(auto, human, top_status, silent_status, values)
+    on = values is not None
+    rows = [groups[c].finish(c, on) for c in sorted(groups)]
+    rows.append(overall.finish(OVERALL, on))
     return rows

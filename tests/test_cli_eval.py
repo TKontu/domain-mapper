@@ -183,7 +183,9 @@ def test_gate_fails_one_criterion_exit_1(engine, tmp_path):
 def test_gate_override_file_makes_it_pass(engine, tmp_path):
     path = _gate_fixture(engine, tmp_path)
     override = tmp_path / "t.yaml"
-    override.write_text("criteria: {public_terms: {min_accuracy: 0.0, min_kappa: 0.0}}\n", encoding="utf-8")
+    override.write_text(
+        "criteria: {public_terms: {min_accuracy: 0.0, min_kappa: 0.0}}\n", encoding="utf-8"
+    )
     result = run("--gold", path, "--gate", "--thresholds", str(override))
     assert result.exit_code == 0, result.output
     assert result.output.splitlines()[-1] == "gate overall pass"
@@ -200,9 +202,7 @@ def test_gate_scope_override_file_is_used(engine, tmp_path):
         "criteria: {public_terms: {min_accuracy: 0.0, min_kappa: 0.0}}\n", encoding="utf-8"
     )
     path = _gate_fixture(engine, tmp_path)
-    result = CliRunner().invoke(
-        cli.app, ["eval", "--scope", str(scope), "--gold", path, "--gate"]
-    )
+    result = CliRunner().invoke(cli.app, ["eval", "--scope", str(scope), "--gold", path, "--gate"])
     assert result.exit_code == 0, result.output
     assert result.output.splitlines()[-1] == "gate overall pass"
 
@@ -258,3 +258,87 @@ def test_gate_out_without_gate_exits_2_before_db(tmp_path, monkeypatch):
     assert result.exit_code == 2
     assert "--gate-out requires --gate" in result.output
     assert not out.exists()
+
+
+def _abstention_fixture(engine, tmp_path):
+    a = entity(engine, "a.example")
+    b = entity(engine, "b.example")
+    c = entity(engine, "c.example")
+    assess(engine, a, "iso17100", "strong")  # human weak: over-claim
+    assess(engine, b, "iso17100", "silent")  # human silent: correct abstention
+    assess(engine, c, "iso17100", "silent")  # human standard: miss
+    assess(engine, a, "public_terms", "weak")  # human silent: over-claim
+    return gold(
+        tmp_path,
+        [
+            label("a.example", "iso17100", "weak"),
+            label("b.example", "iso17100", "silent"),
+            label("c.example", "iso17100", "standard"),
+            label("a.example", "public_terms", "silent"),
+        ],
+    )
+
+
+def test_default_output_unchanged_by_cv02(engine, tmp_path):
+    result = run("--gold", _abstention_fixture(engine, tmp_path))
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "unmatched 0",
+        "iso17100 n 3 accuracy 0.333 kappa 0.143 silent_rate 0.667 false_strong_rate 0.333",
+        "public_terms n 1 accuracy 0.000 kappa 0.000 silent_rate 0.000 false_strong_rate 0.000",
+        "overall n 4 accuracy 0.250 kappa -0.091 silent_rate 0.500 false_strong_rate 0.250",
+    ]
+
+
+def test_abstention_lines(engine, tmp_path):
+    result = run("--gold", _abstention_fixture(engine, tmp_path), "--abstention")
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[2] == "iso17100 over_claim_rate 0.333 miss_rate 0.333 correct_abstention 0.500"
+    assert lines[4] == "public_terms over_claim_rate 1.000 miss_rate 0.000 correct_abstention -"
+    assert lines[6] == "overall over_claim_rate 0.500 miss_rate 0.250 correct_abstention 0.500"
+    assert len(lines) == 7
+
+
+def test_compare_rubric_version_paired_table(engine, tmp_path):
+    a = entity(engine, "a.example")
+    b = entity(engine, "b.example")
+    c = entity(engine, "c.example")
+    d = entity(engine, "d.example")
+    e = entity(engine, "e.example")
+    for eid, base, cmp_ in [
+        (a, "strong", "strong"),  # both right
+        (b, "strong", "weak"),  # only base right
+        (c, "weak", "strong"),  # only compare right
+        (d, "weak", "weak"),  # both wrong
+    ]:
+        assess(engine, eid, "iso17100", base, version="1")
+        assess(engine, eid, "iso17100", cmp_, version="2")
+    assess(engine, e, "iso17100", "strong", version="1")  # only in base: excluded
+    assess(engine, a, "public_terms", "silent", version="1")
+    assess(engine, a, "public_terms", "silent", version="2")
+    rows = [label(x, "iso17100", "strong") for x in ("a", "b", "c", "d", "e")]
+    path = gold(
+        tmp_path,
+        [{**r, "primary_domain": r["primary_domain"] + ".example"} for r in rows]
+        + [label("a.example", "public_terms", "silent")],
+    )
+    result = run("--gold", path, "--rubric-version", "1", "--compare-rubric-version", "2")
+    assert result.exit_code == 0, result.output
+    tail = result.output.splitlines()[-3:]
+    assert tail == [
+        "paired iso17100 n 4 both_right 1 only_base_right 1 only_compare_right 1 both_wrong 1",
+        "paired public_terms n 1 both_right 1 only_base_right 0 only_compare_right 0 both_wrong 0",
+        "paired overall n 5 both_right 2 only_base_right 1 only_compare_right 1 both_wrong 1",
+    ]
+
+
+def test_compare_without_rubric_version_exits_2_before_db(tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("DM_"):
+            monkeypatch.delenv(key)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DM_DATABASE_URL", "postgresql://u:p@127.0.0.1:1/none")
+    result = run("--gold", str(tmp_path / "g.jsonl"), "--compare-rubric-version", "2")
+    assert result.exit_code == 2
+    assert "--compare-rubric-version requires --rubric-version" in result.output
