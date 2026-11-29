@@ -115,12 +115,13 @@ from app.mosaic import (
     render_entity_page,
     render_mosaic,
 )
-from core import inventory_verify
+from core import assess_staged, inventory_verify
 from core import understand as understand_mod
 from core import understand_mapreduce as mapreduce_mod
 from core.aggregate import TopicScore, score_topics
 from core.assess import SILENT, AssessError, extract_criterion
 from core.assessment_store import (
+    PIPELINE_STAGED,
     CurrentAssessment,
     current_assessments,
     iter_current_assessments,
@@ -141,6 +142,7 @@ from core.attribute_store import (
     record_attribute_value,
 )
 from core.boilerplate import strip_entity_boilerplate
+from core.brief_store import current_briefs
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.chunk_store import ChunkRow
 from core.config import Settings, load_settings
@@ -2477,6 +2479,8 @@ def _run_assess_unit(
     reranker: Any,
     rerank_model: str | None,
     neighbours: bool = False,
+    staged: bool = False,
+    brief: Any = None,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2486,17 +2490,37 @@ def _run_assess_unit(
     the same hash returns ``None`` (no retrieval or LLM call). ``AssessError``/``LlmError``/
     ``EmbeddingError`` or an out-of-range rerank hit print one line and raise
     :class:`_AssessUnitFailed` with the unit ``failed``; other errors fail the unit and propagate.
+    With ``staged`` (CV-07) the unit runs step 7c (:mod:`core.assess_staged`) against ``brief``
+    and the hash also covers the staged prompt version, the brief id, the gate outcome and the
+    gated inventory item ids; without it the hash is unchanged.
     """
     criterion_json = criterion.canonical_json()
     key = f"{entity_id}:{criterion.id}"
     outcome: _AssessOutcome | None = None
+    gated: Any = None
 
     def units() -> Iterator[tuple[str, str]]:
+        nonlocal gated
         chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
         parts: list[Any] = [pack.scope.id, criterion_json, n, k, embedding_model, rerank_model]
         parts.append(chunks)
         if neighbours:  # EQ-03 rank 4: hash unchanged when the flag is off
             parts.append("neighbours")
+        if staged:  # CV-07 §3.6: hash unchanged when the flag is off
+            gated = (
+                assess_staged.GateResult(assess_staged.NO_PAGES)
+                if not chunks
+                else assess_staged.gate(criterion, brief)
+            )
+            parts.append(
+                [
+                    "staged",
+                    assess_staged.PROMPT_VERSION,
+                    None if brief is None else brief.id,
+                    gated.reason,
+                    [item.id for item in gated.items],
+                ]
+            )
         payload = json.dumps(parts)
         yield key, hashlib.sha256(payload.encode()).hexdigest()
 
@@ -2528,8 +2552,51 @@ def _run_assess_unit(
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
             raise _AssessUnitFailed(str(exc)) from exc
 
+    def handle_staged() -> _AssessOutcome:
+        chunks: list[Any] = []
+        if gated.reason is not None:
+            result = assess_staged.gated_outcome(gated.reason)
+        else:
+            first = _with_texts_present(engine, assess_staged.item_chunk_ids(gated.items))
+            chunks = assess_staged.order_evidence(first, retrieve())
+            result = assess_staged.assess_staged(
+                llm,
+                verify_llm,
+                pack.rubric,
+                criterion,
+                chunks,
+                brief,
+                gated.items,
+                run_id=run_id,
+                headings=chunk_labels(engine, [cid for cid, _ in chunks]),
+            )
+        assessment_id = record_assessment(
+            engine,
+            entity_id=entity_id,
+            criterion_id=criterion.id,
+            extraction=result.extraction,
+            route=result.route,
+            rubric_version=pack.scope.version,
+            extractor_model=llm.model,
+            verifier_model=verify_llm.model,
+            run_id=run_id,
+            retrieved_chunk_ids=[chunk_id for chunk_id, _ in chunks],
+            evidence_sources=chunk_sources(engine, [q.chunk_id for q in result.extraction.quotes]),
+            pipeline=PIPELINE_STAGED,
+            abstain_reason=result.abstain_reason,
+            entity_brief_id=None if brief is None else brief.id,
+        )
+        return (chunks, result.extraction, result.route, assessment_id)
+
     def handle(_key: str) -> None:
         nonlocal outcome
+        if staged:
+            try:
+                outcome = handle_staged()
+            except (AssessError, LlmError, EmbeddingError) as exc:
+                typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
+                raise _AssessUnitFailed(str(exc)) from exc
+            return
         try:
             chunks = retrieve()
             ids = [chunk_id for chunk_id, _ in chunks]
@@ -2577,6 +2644,16 @@ def _run_assess_unit(
     return None if summary.skipped else outcome
 
 
+def _with_texts_present(engine: Engine, ids: list[int]) -> list[tuple[int, str]]:
+    """``(id, text)`` for the stored chunks among ``ids``, in ``ids`` order (CV-07)."""
+    if not ids:
+        return []
+    with Session(engine) as session:
+        rows = session.execute(select(ChunkRow.id, ChunkRow.text).where(ChunkRow.id.in_(ids)))
+        texts = {row.id: row.text for row in rows}
+    return [(cid, texts[cid]) for cid in ids if cid in texts]
+
+
 def run_assess(
     scope: Path,
     entity_id: int | None,
@@ -2587,6 +2664,7 @@ def run_assess(
     embedding_model: str | None = None,
     rerank_model: str | None = None,
     neighbours: bool = False,
+    staged: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -2610,6 +2688,11 @@ def run_assess(
     shows the same context.
     RT-01: the body runs as one StageRunner unit (:func:`_run_assess_unit`); an unchanged pair
     already ``done`` prints ``skipped 1``, exits 0 and closes the run ``finished``.
+    CV-07: ``staged`` runs step 7c (gate, conditioned prompt, blind criterion verifier) and stores
+    ``pipeline = staged`` with ``abstain_reason`` and ``entity_brief_id``. An entity with stored
+    chunks but no entity brief exits 2 before any run row (run ``landscape understand`` first);
+    an entity with no chunks is recorded ``silent`` with ``no_pages``. ``--neighbours`` is not
+    combined with ``--staged`` (exit 2).
     """
     settings = _load(scope)
     if dry_run:
@@ -2639,10 +2722,22 @@ def run_assess(
     if rerank_model is not None and not rerank_model.strip():
         typer.echo("error: --rerank-model must be non-empty", err=True)
         raise typer.Exit(2)
+    if staged and neighbours:
+        typer.echo("error: --neighbours is not supported with --staged", err=True)
+        raise typer.Exit(2)
 
     engine = _open_engine(settings)
     run_id: int | None = None
+    brief: Any = None
     try:
+        if staged and _chunk_fingerprints(engine, [entity_id]).get(entity_id):
+            brief = next(iter(current_briefs(engine, [entity_id])), None)
+            if brief is None:
+                typer.echo(
+                    f"error: no entity brief for entity {entity_id}; run landscape understand",
+                    err=True,
+                )
+                raise typer.Exit(2)
         try:
             llm = _make_assess_llm(settings, engine)
             verify_llm = _make_verify_llm(settings, engine)
@@ -2670,6 +2765,8 @@ def run_assess(
                 reranker=reranker,
                 rerank_model=rerank_model,
                 neighbours=neighbours,
+                staged=staged,
+                brief=brief,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -3165,10 +3262,23 @@ def assess(
             help="Show previous/next chunk as unquotable context (extractor, verifier).",
         ),
     ] = False,
+    staged: Annotated[
+        bool,
+        typer.Option("--staged", help="Step 7c: gate on the stored inventory (CV-07, opt-in)."),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
-        scope, entity_id, criterion, n, k, dry_run, embedding_model, rerank_model, neighbours
+        scope,
+        entity_id,
+        criterion,
+        n,
+        k,
+        dry_run,
+        embedding_model,
+        rerank_model,
+        neighbours,
+        staged,
     )
 
 

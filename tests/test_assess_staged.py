@@ -1,0 +1,487 @@
+"""CV-07 step 7c: gate, conditioned prompt, checks, blind criterion verifier, ``--staged`` CLI.
+
+Fake model clients only; SQLite under a temp dir; ``scopes/_example`` only.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
+from unittest import mock
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.orm import Session
+from typer.testing import CliRunner
+
+from adapters.llm import LlmResult
+from app import cli
+from core import assess, assess_staged, verify
+from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, SILENT, Extraction, Quote
+from core.brief_store import (
+    BriefInput,
+    CurrentBrief,
+    CurrentOffering,
+    OfferingInput,
+    record_entity_brief,
+)
+from core.runs import WorkUnit
+from core.scope_pack import Criterion, load_scope_pack
+from core.verify import CriterionVerdict
+from tests.injection_cases import CASE_IDS, CASES
+from tests.overclaim_cases import CASES as OVERCLAIM
+from tests.test_cli_assess import EXAMPLE_SCOPE, assessments, engine, seed  # noqa: F401
+
+PACK = load_scope_pack(EXAMPLE_SCOPE)
+RUBRIC = PACK.rubric
+ISO = next(c for t in RUBRIC.topics for c in t.criteria if c.id == "iso17100")
+TERMS = next(c for t in RUBRIC.topics for c in t.criteria if c.id == "public_terms")
+OFFER = "certified_translation"
+
+
+class FakeLLM:
+    """Returns ``parsed`` (or each of a list in turn) and records prompts."""
+
+    model = "fake"
+
+    def __init__(self, *parsed: object) -> None:
+        self.parsed = list(parsed)
+        self.prompts: list[str] = []
+        self.purposes: list[str] = []
+
+    def complete(
+        self,
+        prompt: str,
+        *,
+        purpose: str,
+        run_id: int,
+        json_schema: Mapping[str, object] | None = None,
+    ) -> LlmResult:
+        self.prompts.append(prompt)
+        self.purposes.append(purpose)
+        value = self.parsed.pop(0) if len(self.parsed) > 1 else self.parsed[0]
+        return LlmResult(
+            text="{}",
+            parsed=value,  # type: ignore[arg-type]
+            tokens_in=1,
+            tokens_out=1,
+            cost=0.0,
+            cache_hit=False,
+        )
+
+
+def item(
+    relation: str = "self_delivered",
+    confidence: str = "high",
+    chunk_id: int = 1,
+    offering_id: str = OFFER,
+    id_: int = 10,
+) -> CurrentOffering:
+    markers = json.dumps([{"chunk_id": chunk_id, "quote": "x"}])
+    return CurrentOffering(
+        id_, offering_id, "Certified translation", relation, confidence, markers, "[]"
+    )
+
+
+def brief(*items: CurrentOffering, coverage: dict[str, Any] | None = None) -> CurrentBrief:
+    return CurrentBrief(
+        id=5,
+        entity_id=1,
+        digest_sha256="0" * 64,
+        summary="A provider of language services.",
+        roles_json=json.dumps([{"role": "performer"}]),
+        customers=None,
+        site_kind="own_site",
+        coverage_json=json.dumps(coverage or {}),
+        path="long",
+        model="fake",
+        prompt_version="cv05-v1",
+        run_id=1,
+        created_at=datetime.now(UTC),
+        offerings=items,
+    )
+
+
+# --- gate (one test per gate reason, no model call) ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("b", "reason"),
+    [
+        (brief(item(), coverage={"abstain_reason": "not_a_provider"}), "not_a_provider"),
+        (brief(), "not_in_inventory"),
+        (brief(item(offering_id="other")), "not_in_inventory"),
+        (brief(item(relation="mentioned_only")), "not_self_delivered"),
+        (brief(item(relation="resold", confidence="high")), "not_self_delivered"),
+        (brief(item(confidence="low")), "weak_delivery_evidence"),
+    ],
+)
+def test_gate_reasons(b: CurrentBrief, reason: str) -> None:
+    assert assess_staged.gate(ISO, b) == assess_staged.GateResult(reason)
+
+
+def test_gate_passes_with_medium_or_high_and_custom_delivery() -> None:
+    keep = item(confidence="medium")
+    assert assess_staged.gate(ISO, brief(keep, item(confidence="low", id_=11))).items == (keep,)
+    sub = ISO.model_copy(update={"delivery": ["self_delivered", "subcontracted"]})
+    other = item(relation="subcontracted")
+    assert assess_staged.gate(sub, brief(other)).items == (other,)
+
+
+def test_criterion_without_requires_skips_gate() -> None:
+    assert assess_staged.gate(TERMS, brief()) == assess_staged.GateResult(None)
+
+
+def test_gated_outcome_is_silent_with_reason() -> None:
+    out = assess_staged.gated_outcome("not_in_inventory")
+    assert out.extraction.status == SILENT
+    assert out.route.kind == "silent"
+    assert out.abstain_reason == "not_in_inventory"
+
+
+def test_evidence_order_items_first() -> None:
+    got = assess_staged.order_evidence([(7, "a")], [(3, "b"), (7, "a"), (4, "c")])
+    assert got == [(7, "a"), (3, "b"), (4, "c")]
+
+
+# --- prompt -----------------------------------------------------------------------------------
+
+
+def test_staged_prompt_has_not_quotable_context_and_discipline() -> None:
+    it = item(confidence="medium")
+    prompt = assess_staged.build_staged_prompt(RUBRIC, ISO, [(1, "Text.")], brief(it), [it])
+    assert "[context: entity profile and offering inventory, not quotable]" in prompt
+    assert "Summary: A provider of language services." in prompt
+    assert "Roles: performer" in prompt
+    assert f"Offering {OFFER} (Certified translation): relation self_delivered" in prompt
+    assert "confidence medium" in prompt
+    assert "Judge only what the entity itself delivers" in prompt
+    assert prompt != assess.build_prompt(RUBRIC, ISO, [(1, "Text.")])
+
+
+def _single_block(prompt: str) -> None:
+    assert prompt.count(EVIDENCE_BEGIN) == 1
+    assert prompt.count(EVIDENCE_END) == 1
+    assert prompt.lower().count("<<<begin evidence") == 1
+    assert prompt.lower().count("<<<end evidence>>>") == 1
+
+
+@pytest.mark.parametrize("page", [p for _, p in CASES], ids=CASE_IDS)
+def test_injection_stays_inside_untrusted_block(page: str) -> None:
+    hostile = dataclasses.replace(brief(), summary=page)
+    prompt = assess_staged.build_staged_prompt(RUBRIC, TERMS, [(1, page)], hostile, [])
+    _single_block(prompt)
+    start = prompt.index(EVIDENCE_BEGIN)
+    assert prompt.index("[context: entity profile") > start
+    q = Quote(1, page, True, "exact", (0, 1))
+    _single_block(verify.build_criterion_verify_prompt(RUBRIC, TERMS, [(1, page)], (q,)))
+
+
+def _criterion(question: str) -> Criterion:
+    return TERMS.model_copy(update={"question": question})
+
+
+class DisciplinedLLM:
+    """A fake extractor that follows the discipline instruction: silent unless the evidence shows
+    the entity itself meeting the criterion (none of the over-claim corpus does)."""
+
+    model = "fake"
+
+    def complete(self, prompt: str, **_: Any) -> LlmResult:
+        assert "Judge only what the entity itself delivers" in prompt
+        parsed = {"status": SILENT, "quotes": [], "rationale": "Not stated."}
+        return LlmResult("{}", parsed, 1, 1, 0.0, False)
+
+
+@pytest.mark.parametrize("case", OVERCLAIM, ids=[c.case_id for c in OVERCLAIM])
+def test_overclaim_cases_silent_with_disciplined_model(case: Any) -> None:
+    out = assess_staged.assess_staged(
+        DisciplinedLLM(),  # type: ignore[arg-type]
+        FakeLLM({"status": "strong", "self_quotes": [], "reason": "r"}),  # type: ignore[arg-type]
+        RUBRIC,
+        _criterion(case.criterion),
+        [(1, case.evidence)],
+        brief(),
+        [],
+        run_id=1,
+    )
+    assert out.extraction.status == SILENT
+    assert out.abstain_reason == "not_addressed"
+
+
+@pytest.mark.parametrize("case", OVERCLAIM, ids=[c.case_id for c in OVERCLAIM])
+def test_overclaim_cases_rejected_by_checks(case: Any) -> None:
+    """An obeying-the-page extractor claims a status; with no self quote it comes out silent."""
+    extractor = FakeLLM(
+        {
+            "status": "strong",
+            "quotes": [{"chunk_id": 1, "quote": case.evidence}],
+            "rationale": "Claimed.",
+        }
+    )
+    verifier = FakeLLM({"status": SILENT, "self_quotes": [], "reason": "Not the entity's own."})
+    out = assess_staged.assess_staged(
+        extractor,  # type: ignore[arg-type]
+        verifier,  # type: ignore[arg-type]
+        RUBRIC,
+        _criterion(case.criterion),
+        [(1, case.evidence)],
+        brief(),
+        [],
+        run_id=1,
+    )
+    assert out.extraction.status == SILENT
+    assert out.abstain_reason == "verifier_downgrade"
+
+
+# --- checks and routing -----------------------------------------------------------------------
+
+
+def ext(status: str, chunk_id: int = 1) -> Extraction:
+    return Extraction(status, (Quote(chunk_id, "q", True, "exact", (0, 1)),), "why", True, ())
+
+
+def verdict(status: str, self_quotes: tuple[int, ...] = (0,)) -> CriterionVerdict:
+    return CriterionVerdict(status, self_quotes, "because")
+
+
+def test_non_silent_without_inventory_quote_or_self_quote_is_silent() -> None:
+    it = item(chunk_id=1)
+    stored, routed, reason = assess_staged.staged_route(
+        RUBRIC, ISO, ext("standard", chunk_id=2), verdict("standard", ()), [it]
+    )
+    assert (stored.status, routed.kind, reason) == (SILENT, "silent", "verifier_downgrade")
+
+
+def test_inventory_cited_quote_passes_without_self_quote() -> None:
+    it = item(chunk_id=1)
+    stored, routed, reason = assess_staged.staged_route(
+        RUBRIC, ISO, ext("standard"), verdict("standard", ()), [it]
+    )
+    assert (stored.status, routed.kind, routed.confidence, reason) == (
+        "standard",
+        "accept",
+        "high",
+        None,
+    )
+
+
+def test_top_status_needs_high_item() -> None:
+    it = item(confidence="medium")
+    stored, _, _ = assess_staged.staged_route(RUBRIC, ISO, ext("strong"), verdict("strong"), [it])
+    assert stored.status == "standard"
+    stored, routed, _ = assess_staged.staged_route(
+        RUBRIC, ISO, ext("strong"), verdict("strong"), [item(confidence="high")]
+    )
+    assert (stored.status, routed.confidence) == ("strong", "high")
+
+
+def test_extractor_silent_is_not_addressed() -> None:
+    e = Extraction(SILENT, (), "Nothing.", True, ())
+    stored, routed, reason = assess_staged.staged_route(RUBRIC, TERMS, e, None, [])
+    assert (stored.status, routed.kind, reason) == (SILENT, "silent", "not_addressed")
+
+
+def test_failed_checks_go_to_review() -> None:
+    e = Extraction("weak", (Quote(1, "q", False, None, None),), "r", False, ("quote 0: x",))
+    _, routed, reason = assess_staged.staged_route(RUBRIC, TERMS, e, None, [])
+    assert routed.kind == "adjudicate" and reason is None
+
+
+@pytest.mark.parametrize(
+    ("mine", "theirs", "status", "confidence"),
+    [
+        ("standard", "weak", "weak", "medium"),  # lower: take lower
+        ("weak", "standard", "weak", "medium"),  # higher: keep extractor
+        ("standard", "standard", "standard", "high"),  # equal
+    ],
+)
+def test_routing_table(mine: str, theirs: str, status: str, confidence: str) -> None:
+    stored, routed, reason = assess_staged.staged_route(
+        RUBRIC, TERMS, ext(mine), verdict(theirs), []
+    )
+    assert (stored.status, routed.kind, routed.confidence, reason) == (
+        status,
+        "accept",
+        confidence,
+        None,
+    )
+
+
+def test_verifier_silent_downgrades() -> None:
+    stored, routed, reason = assess_staged.staged_route(
+        RUBRIC, TERMS, ext("standard"), verdict(SILENT), []
+    )
+    assert (stored.status, routed.kind, reason) == (SILENT, "silent", "verifier_downgrade")
+
+
+def test_criterion_verifier_prompt_is_blind() -> None:
+    extractor = FakeLLM(
+        {
+            "status": "standard",
+            "quotes": [{"chunk_id": 1, "quote": "Terms are published"}],
+            "rationale": "RATIONALE-MARKER-xq7",
+        }
+    )
+    verifier = FakeLLM({"status": "standard", "self_quotes": [0], "reason": "ok"})
+    assess_staged.assess_staged(
+        extractor,  # type: ignore[arg-type]
+        verifier,  # type: ignore[arg-type]
+        RUBRIC,
+        TERMS,
+        [(1, "Terms are published here.")],
+        brief(),
+        [],
+        run_id=1,
+    )
+    [prompt] = verifier.prompts
+    assert "RATIONALE-MARKER-xq7" not in prompt
+    assert "Status:" not in prompt and "claimed" not in prompt
+    assert '- quote 0 (chunk 1): "Terms are published"' in prompt
+
+
+# --- CLI ----------------------------------------------------------------------------------------
+
+
+def invoke(llm: FakeLLM, verifier: FakeLLM, *args: str) -> Any:
+    with (
+        mock.patch.object(cli, "_make_assess_llm", return_value=llm),
+        mock.patch.object(cli, "_make_verify_llm", return_value=verifier),
+    ):
+        return CliRunner().invoke(cli.app, ["assess", "--scope", EXAMPLE_SCOPE, *args])
+
+
+def store_brief(
+    db: sa.Engine, eid: int, items: list[OfferingInput], coverage: dict[str, Any] | None = None
+) -> int:
+    from core.runs import Run
+
+    with Session(db) as session, session.begin():
+        run = Run(stage="understand", status="finished")
+        session.add(run)
+        session.flush()
+        rid = run.id
+    b = BriefInput(
+        eid, "0" * 64, "A provider.", json.dumps([{"role": "performer"}]), None, "own_site",
+        json.dumps(coverage or {}), "long", "fake", "cv05-v1", rid,
+    )  # fmt: skip
+    with Session(db) as session:
+        return record_entity_brief(session, b, items)
+
+
+def offering(chunk_id: int, confidence: str = "high", relation: str = "self_delivered") -> Any:
+    markers = json.dumps([{"chunk_id": chunk_id, "quote": "x"}])
+    return OfferingInput(OFFER, "Certified translation", relation, confidence, markers, "[]")
+
+
+def test_cli_gate_abstains_without_model_call_and_stores_staged_row(engine) -> None:  # noqa: F811
+    eid, ids = seed(engine, "acme", ["We mention certified translation once."])
+    bid = store_brief(engine, eid, [offering(ids[0], relation="mentioned_only")])
+    llm, ver = FakeLLM({}), FakeLLM({})
+    result = invoke(llm, ver, "--entity", str(eid), "--criterion", "iso17100", "--staged")
+    assert result.exit_code == 0, result.output
+    assert llm.prompts == [] and ver.prompts == []
+    [row] = assessments(engine)
+    assert (row.status, row.pipeline, row.abstain_reason, row.entity_brief_id) == (
+        SILENT,
+        "staged",
+        "not_self_delivered",
+        bid,
+    )
+
+
+def test_cli_no_pages(engine) -> None:  # noqa: F811
+    eid, _ = seed(engine, "empty", [])
+    llm = FakeLLM({})
+    result = invoke(llm, FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100", "--staged")
+    assert result.exit_code == 0, result.output
+    assert llm.prompts == []
+    [row] = assessments(engine)
+    assert (row.abstain_reason, row.pipeline, row.entity_brief_id) == ("no_pages", "staged", None)
+
+
+def test_cli_missing_brief_exits_2(engine) -> None:  # noqa: F811
+    eid, _ = seed(engine, "acme", ["Text."])
+    result = invoke(
+        FakeLLM({}), FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100", "--staged"
+    )
+    assert result.exit_code == 2
+    assert "no entity brief" in result.output
+    assert assessments(engine) == []
+
+
+def test_cli_staged_full_path_and_rerun_zero_calls(engine) -> None:  # noqa: F811
+    eid, ids = seed(engine, "acme", ["We deliver certified translation under ISO 17100 ourselves."])
+    bid = store_brief(engine, eid, [offering(ids[0])])
+    llm = FakeLLM(
+        {
+            "status": "standard",
+            "quotes": [{"chunk_id": ids[0], "quote": "certified translation under ISO 17100"}],
+            "rationale": "Stated.",
+        }
+    )
+    ver = FakeLLM({"status": "standard", "self_quotes": [0], "reason": "Own delivery."})
+    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    result = invoke(llm, ver, *args)
+    assert result.exit_code == 0, result.output
+    assert "route accept confidence high" in result.output
+    assert len(llm.prompts) == 1 and len(ver.prompts) == 1
+    assert "not quotable]" in llm.prompts[0]
+    assert llm.purposes == [assess_staged.PURPOSE]
+    [row] = assessments(engine)
+    assert (row.status, row.pipeline, row.abstain_reason, row.entity_brief_id) == (
+        "standard",
+        "staged",
+        None,
+        bid,
+    )
+    again = invoke(llm, ver, *args)
+    assert again.exit_code == 0 and "skipped 1" in again.output
+    assert len(llm.prompts) == 1 and len(ver.prompts) == 1
+
+
+def test_cli_extractor_silent_is_not_addressed(engine) -> None:  # noqa: F811
+    eid, ids = seed(engine, "acme", ["Our general terms are not here."])
+    store_brief(engine, eid, [])
+    llm = FakeLLM({"status": SILENT, "quotes": [], "rationale": "No."})
+    result = invoke(
+        llm, FakeLLM({}), "--entity", str(eid), "--criterion", "public_terms", "--staged"
+    )
+    assert result.exit_code == 0, result.output
+    [row] = assessments(engine)
+    assert (row.abstain_reason, row.pipeline) == ("not_addressed", "staged")
+
+
+def test_cli_flat_path_prompt_and_hash_unchanged(engine) -> None:  # noqa: F811
+    eid, ids = seed(engine, "acme", ["Our general terms and conditions are published here."])
+    llm = FakeLLM(
+        {
+            "status": "strong",
+            "quotes": [{"chunk_id": ids[0], "quote": "general terms and conditions"}],
+            "rationale": "Published.",
+        }
+    )
+    result = invoke(
+        llm,
+        FakeLLM({"agree": True, "reason": "ok"}),
+        "--entity",
+        str(eid),
+        "--criterion",
+        "public_terms",
+    )
+    assert result.exit_code == 0, result.output
+    chunks = [(ids[0], "Our general terms and conditions are published here.")]
+    labels = cli.chunk_labels(engine, ids)
+    assert llm.prompts == [assess.build_prompt(RUBRIC, TERMS, chunks, labels)]
+    assert "not quotable" not in llm.prompts[0]
+    fp = cli._chunk_fingerprints(engine, [eid])[eid]
+    payload = json.dumps([PACK.scope.id, TERMS.canonical_json(), 6, 24, None, None, fp])
+    with Session(engine) as session:
+        [unit] = session.scalars(sa.select(WorkUnit))
+    assert unit.input_hash == hashlib.sha256(payload.encode()).hexdigest()
+    [row] = assessments(engine)
+    assert (row.pipeline, row.abstain_reason, row.entity_brief_id) == ("flat", None, None)
