@@ -44,6 +44,7 @@ DECIDED_BY_AUTO: Final = "auto"
 """Every row this stage writes is decided automatically (not by cloud LLM or a human)."""
 
 PIPELINE_FLAT: Final = "flat"
+PIPELINE_STAGED: Final = "staged"
 """Pipeline of every row the flat assess chain writes; NULL (rows before CV-04) reads as flat."""
 
 _IN_CHUNK: Final = 500
@@ -193,6 +194,9 @@ def record_assessment(
     run_id: int,
     retrieved_chunk_ids: Sequence[int] = (),
     evidence_sources: Mapping[int, tuple[str | None, str | None]] | None = None,
+    pipeline: str = PIPELINE_FLAT,
+    abstain_reason: str | None = None,
+    entity_brief_id: int | None = None,
 ) -> int:
     """Append one assessment and one evidence row per quote in one transaction; return its id.
 
@@ -203,6 +207,8 @@ def record_assessment(
     best first; one ``assessment_retrieval`` row each is written in the same transaction.
     ``evidence_sources`` (CV-08) maps a quote's chunk id to ``(source_tier, page_kind)``
     (:func:`core.source_tier.chunk_sources`); chunks absent from it are stored NULL.
+    ``pipeline``/``abstain_reason``/``entity_brief_id`` (CV-07) are set by ``--staged``; the flat
+    chain leaves them at their defaults (``flat``, NULL, NULL).
     """
     sources = evidence_sources or {}
     with Session(engine) as session, session.begin():
@@ -217,7 +223,9 @@ def record_assessment(
             verifier_model=verifier_model,
             decided_by=DECIDED_BY_AUTO,
             route_kind=route.kind,
-            pipeline=PIPELINE_FLAT,
+            pipeline=pipeline,
+            abstain_reason=abstain_reason,
+            entity_brief_id=entity_brief_id,
             run_id=run_id,
         )
         session.add(row)

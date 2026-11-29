@@ -12,6 +12,10 @@ local = 0
 module = 1
 local = 0
 
+["core/assess_staged.py".adapters]
+module = 1
+local = 0
+
 ["core/attribute_extract.py".adapters]
 module = 1
 local = 0
