@@ -58,7 +58,9 @@ def test_pre_cv04_db_is_migrated_and_usable(tmp_path) -> None:
     try:
         add_run(engine)
         plan = migrate_additive(engine)
-        assert len(plan.statements) == 4  # abstain_reason, pipeline, entity_brief_id, offering_row_id
+        added = {stmt.split(" ADD COLUMN ")[1].split()[0] for stmt in plan.statements}
+        # The CV-04 columns; later models may add more (the helper is generic over the ORM).
+        assert {"abstain_reason", "pipeline", "entity_brief_id", "offering_row_id"} <= added
         assert {"entity_brief", "offering"} <= set(sa.inspect(engine).get_table_names())
         assert {"abstain_reason", "pipeline", "entity_brief_id"} <= columns(engine, "assessment")
         assert "offering_row_id" in columns(engine, "evidence")
