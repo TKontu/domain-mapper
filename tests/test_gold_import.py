@@ -137,7 +137,7 @@ def test_cli_import_then_eval(tmp_path, db):
     args = ["gold-import", "--scope", EXAMPLE_SCOPE, "--root", str(root), "--cells", str(cells)]
     result = CliRunner().invoke(cli.app, [*args, "--out", str(out)])
     assert result.exit_code == 0, result.output
-    assert "imported 1" in result.output and "unanswered 2" in result.output
+    assert f"imported 1 unanswered 2 cant_judge 0 to {out}" in result.output
     assert SECRET not in result.output
     again = CliRunner().invoke(cli.app, [*args, "--out", str(out)])
     assert again.exit_code == 2
@@ -158,3 +158,15 @@ def test_cant_judge_is_skipped_and_counted(tmp_path):
     assert (summary.imported, summary.cant_judge, summary.unanswered) == (1, 1, 1)
     labels = list(load_gold_set(tmp_path / "out" / "labels.jsonl", STATUSES))
     assert [x.status for x in labels] == ["strong"]
+
+
+def test_cli_reports_cant_judge_count(tmp_path, db):
+    a1 = cell_id("a.example", "iso17100")
+    a2 = cell_id("a.example", "public_terms")
+    bad = {"status": "cant_judge", "quote": "", "note": "", "reason": "garbled text"}
+    cells, root = write_fixture(tmp_path, {a1: answer("strong"), a2: bad})
+    out = tmp_path / "out"
+    args = ["gold-import", "--scope", EXAMPLE_SCOPE, "--root", str(root), "--cells", str(cells)]
+    result = CliRunner().invoke(cli.app, [*args, "--out", str(out)])
+    assert result.exit_code == 0, result.output
+    assert f"imported 1 unanswered 1 cant_judge 1 to {out}" in result.output
