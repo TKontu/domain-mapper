@@ -167,3 +167,16 @@ def test_stop_and_status_ignore_foreign_pid(root: Path) -> None:
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_get_answer_reads_back_stored_answer(server: tuple[Path, int]) -> None:
+    root, port = server
+    status, body = _req(port, "GET", "/api/answer/alpha")
+    assert status == 404 and json.loads(body) == {"error": "no answer"}
+    answer = {"status": "met", "quote": "it's \"x\" </script>", "note": "", "reason": ""}
+    assert _req(port, "POST", "/api/answer/alpha", json.dumps(answer).encode())[0] == 200
+    status, body = _req(port, "GET", "/api/answer/alpha")
+    assert status == 200 and json.loads(body) == answer
+    assert json.loads((root / "answers.json").read_text()) == {"alpha": answer}
+    assert _req(port, "GET", "/api/answer/hidden")[0] == 404
+    assert _req(port, "GET", "/api/answer/../secret.txt")[0] == 404
