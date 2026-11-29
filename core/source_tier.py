@@ -7,8 +7,9 @@ path and ``heading_path`` with conservative defaults (an own-site page is ``mark
 unrecognised page kind is ``None``). :func:`tier_ceiling` is the pure cap.
 
 Connections: :func:`derive_source` / :func:`chunk_sources` are called by ``landscape assess``
-(:func:`app.cli.run_assess`, through ``record_assessment``). :func:`tier_ceiling` is unwired by
-design: its production caller is the staged confidence gate (CV-07).
+(:func:`app.cli.run_assess`, through ``record_assessment``). :func:`tier_ceiling` is called by the
+CV-05 inventory confidence rule (``core.understand``, via ``landscape understand``); the staged
+confidence gate (CV-07) will call it too.
 """
 
 from __future__ import annotations
@@ -132,7 +133,7 @@ def tier_ceiling(
 
     ``independent_quotes`` counts quotes independent in the §7.3 sense (the caller decides
     independence). ``None`` means no ceiling (``expert_note``: as the expert states). An own-site
-    page of unknown kind is capped ``low``. Unwired by design; production caller is CV-07.
+    page of unknown kind is capped ``low``. Called by ``core.understand``.
     """
     if tier not in SOURCE_TIERS:
         raise ValueError(f"unknown source tier {tier!r}")

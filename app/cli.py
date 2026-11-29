@@ -115,6 +115,7 @@ from app.mosaic import (
     render_entity_page,
     render_mosaic,
 )
+from core import understand as understand_mod
 from core.aggregate import TopicScore, score_topics
 from core.assess import SILENT, AssessError, extract_criterion
 from core.assessment_store import (
@@ -142,7 +143,7 @@ from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.chunk_store import ChunkRow
 from core.config import Settings, load_settings
 from core.digest import DEFAULT_CAP as DIGEST_DEFAULT_CAP
-from core.digest import build_digest, iter_digests
+from core.digest import SiteDigest, build_digest, iter_digests
 from core.discovery_recall import (
     ReferenceFileError,
     discovery_recall,
@@ -175,6 +176,7 @@ from core.gold_pick import (
     Judge,
     make_cloud_judge,
     pick_cells,
+    prior_cloud_spend,
     write_cells,
 )
 from core.gold_set import GoldSetError, load_gold_set
@@ -197,11 +199,13 @@ from core.recall import RecallError, recall_candidates, validate_request
 from core.resolve import ApplySummary, apply_resolution, group_candidates
 from core.retrieve import _with_texts, chunk_labels, chunk_neighbours, retrieve_evidence
 from core.runs import (
+    DONE,
     FAILED,
     FINISHED,
     RUNNING,
     Run,
     StageRunner,
+    WorkUnit,
     create_all,
     create_db_engine,
 )
@@ -228,6 +232,7 @@ from core.snapshot_diff import SnapshotDiffError, diff_entity_runs, stale_assess
 from core.snapshot_store import SnapshotRow
 from core.source_catalogue import SeedSummary, Source, seed_sources
 from core.source_tier import chunk_sources
+from core.understand import UnderstandError, store_understanding, understand_entity
 from core.verify import route, verify_extraction
 
 STAGES: tuple[str, ...] = (
@@ -4022,6 +4027,176 @@ def digest(
         _exit_database_unavailable(engine, None, exc)
     finally:
         engine.dispose()
+
+
+def _make_understand_llm(settings: Settings, db: DbTarget) -> LLM:
+    """Build the cloud model for ``landscape understand`` (CV-05 long path); the test seam."""
+    return build_llm(
+        settings,
+        "cloud",
+        db=db,
+        budget_usd=settings.llm_budget_usd,
+        timeout=settings.llm_timeout_s,
+    )
+
+
+def _unit_done(engine: Engine, stage: str, key: str, input_hash: str) -> bool:
+    with Session(engine) as session:
+        status = session.scalar(
+            select(WorkUnit.status).where(
+                WorkUnit.stage == stage,
+                WorkUnit.unit_key == key,
+                WorkUnit.input_hash == input_hash,
+            )
+        )
+    return status == DONE
+
+
+def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: int) -> None:
+    """Steps 7a+7b, long path: one cloud call per entity over its digest (CV-05).
+
+    ``--entity ID`` or ``--all`` (digests streamed one at a time). Each entity is one StageRunner
+    unit of stage ``understand`` keyed by entity id with :func:`core.understand.cache_hash`
+    (digest hash, pack offering hash, prompt version, model) as input hash: an unchanged entity
+    is skipped with no call. Pre-flight (§4.3 rule 1): cumulative logged spend
+    (:func:`core.gold_pick.prior_cloud_spend`) plus the worst-case cost of every uncached call
+    must stay within ``DM_LLM_BUDGET_USD``, and budget and cloud rates must be above zero;
+    otherwise exit 2 before any call or run row. Per entity: one ``entity_brief`` and its
+    ``offering`` rows in one transaction. Prints ``entity N brief B items I roles R site_kind K
+    abstain A`` per stored entity and ``understood X skipped Y failed Z``; any failed unit exits 1.
+    """
+    if (entity_id is None) == (not all_entities):
+        typer.echo("error: give --entity ID or --all", err=True)
+        raise typer.Exit(2)
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    if settings.llm_budget_usd <= 0:
+        typer.echo("error: understand needs DM_LLM_BUDGET_USD > 0 (the cap must be live)", err=True)
+        raise typer.Exit(2)
+    if settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0:
+        typer.echo(
+            "error: understand needs DM_CLOUD_COST_PER_MTOK_IN/OUT > 0 (the cap must be live)",
+            err=True,
+        )
+        raise typer.Exit(2)
+    offerings = pack.rubric.offerings
+    offer_hash = understand_mod.offering_hash(offerings)
+    engine = _open_engine(settings)
+    run_id: int | None = None
+
+    def digests() -> Iterator[SiteDigest]:
+        if entity_id is not None:
+            yield build_digest(engine, entity_id, cap=cap)
+        else:
+            yield from iter_digests(engine, cap=cap)
+
+    try:
+        try:
+            llm = _make_understand_llm(settings, engine)
+        except (ValueError, LlmError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        model = llm.model
+
+        def pending(d: SiteDigest) -> str | None:
+            h = understand_mod.cache_hash(d.entity_id, d.sha256, offer_hash, model)
+            if d.pages_included == 0 or _unit_done(
+                engine, understand_mod.STAGE, str(d.entity_id), h
+            ):
+                return None
+            return h
+
+        projected = 0.0
+        for d in digests():
+            if pending(d) is not None:
+                projected += understand_mod.worst_case_cost(
+                    understand_mod.build_prompt(d.text, offerings),
+                    rate_in=settings.cloud_cost_per_mtok_in,
+                    rate_out=settings.cloud_cost_per_mtok_out,
+                    max_tokens=DEFAULT_MAX_TOKENS,
+                )
+        spent = prior_cloud_spend(engine, model)
+        if spent + projected > settings.llm_budget_usd:
+            typer.echo(
+                f"error: budget: spent {spent:.4f} USD + planned calls up to {projected:.4f} USD"
+                f" exceeds DM_LLM_BUDGET_USD {settings.llm_budget_usd:.4f}",
+                err=True,
+            )
+            raise typer.Exit(2)
+
+        run_id = _open_run(engine, understand_mod.STAGE)
+        current: dict[str, SiteDigest] = {}
+
+        def units() -> Iterator[tuple[str, str]]:
+            for d in digests():
+                current.clear()
+                current[str(d.entity_id)] = d
+                yield (
+                    str(d.entity_id),
+                    understand_mod.cache_hash(d.entity_id, d.sha256, offer_hash, model),
+                )
+
+        def handler(key: str) -> None:
+            d = current[key]
+            if d.pages_included == 0:
+                typer.echo(f"entity {d.entity_id} no_pages")
+                return
+            assert run_id is not None
+            u = understand_entity(engine, llm, run_id, d, offerings)
+            brief_id = store_understanding(engine, u, d.sha256, model=model, run_id=run_id)
+            typer.echo(
+                f"entity {d.entity_id} brief {brief_id} items {len(u.items)}"
+                f" roles {','.join(u.roles)} site_kind {u.site_kind}"
+                f" abstain {u.abstain_reason or '-'} dropped_quotes {u.dropped_quotes}"
+            )
+
+        try:
+            summary = StageRunner(engine).run(
+                understand_mod.STAGE,
+                units(),
+                handler,
+                run_id=run_id,
+                catch=(UnderstandError, LlmError),
+            )
+        except SQLAlchemyError:
+            raise
+        except BaseException as exc:
+            _close_run_aborting(engine, run_id, exc)
+            raise
+        _close_run(engine, run_id, FAILED if summary.failed else FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    finally:
+        engine.dispose()
+    typer.echo(
+        f"understood {summary.executed - summary.failed} skipped {summary.skipped}"
+        f" failed {summary.failed}"
+    )
+    if summary.failed:
+        raise typer.Exit(1)
+
+
+@app.command(
+    name="understand",
+    help=(
+        "Steps 7a+7b (CV-05): one cloud call per entity over its site digest; stores an"
+        " entity brief and its offering inventory. Refuses before any call when cumulative"
+        " spend plus planned calls would exceed DM_LLM_BUDGET_USD; unchanged entities are"
+        " skipped with no call."
+    ),
+)
+def understand(
+    scope: ScopeOpt,
+    entity_id: Annotated[int | None, typer.Option("--entity", help="Entity id.")] = None,
+    all_entities: Annotated[
+        bool, typer.Option("--all", help="Every entity with snapshots, one at a time.")
+    ] = False,
+    cap: Annotated[int, typer.Option("--cap", min=0, help="Digest character cap.")] = (
+        DIGEST_DEFAULT_CAP
+    ),
+) -> None:
+    """``--entity ID`` or ``--all``; writes entity_brief + offering rows."""
+    run_understand(scope, entity_id, all_entities, cap)
 
 
 def main() -> None:

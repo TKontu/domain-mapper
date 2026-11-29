@@ -11,7 +11,7 @@ Enum-like columns (``path``, ``relation``) are strings guarded by CHECK constrai
 them; there is no migration helper, so an existing database does not gain these tables or the new
 ``assessment``/``evidence`` columns (schema migrations remain a separate item).
 
-Public symbols are unwired by design; the production caller is CV-05 ``landscape understand``.
+Production caller: CV-05 ``landscape understand`` (``core.understand.store_understanding``).
 """
 
 from __future__ import annotations
