@@ -1,15 +1,16 @@
 """Per-entity cross-page boilerplate strip (EQ-02 rank 5, ARCHITECTURE.md §4 Parse & chunk).
 
-After an entity's crawl, chunk rows whose normalised text (casefolded, whitespace collapsed)
-repeats on at least ``min_share`` of the entity's pages are deleted, keeping one copy (the lowest
+After an entity's crawl, chunk rows whose normalised text AND normalised heading path
+(casefolded, whitespace collapsed; empty heading elements dropped) repeat on at least
+``min_share`` of the entity's pages are deleted, keeping one copy (the lowest
 chunk id), so repeated menus and banners stop competing for retrieval slots. Pages counted are
 the entity's latest snapshot per URL that has chunks or an HTML media type (so a page emptied by
 an earlier pass still counts). A chunk referenced by ``evidence.chunk_id`` or
 ``assessment_retrieval.chunk_id`` is never deleted. Fewer than ``min_pages`` pages strip nothing.
 
-Memory bound: one entity's page ids plus, per distinct chunk text, a 32-byte digest, the first
-chunk id and the set of page ids it occurs on; chunk texts are streamed in two passes and never
-held. Deletes run in batches of :data:`DELETE_BATCH_SIZE` ids.
+Memory bound: one entity's page ids plus, per distinct (heading path, chunk text) key, a 32-byte
+digest, the first chunk id and the set of page ids it occurs on; chunk texts are streamed in two
+passes and never held. Deletes run in batches of :data:`DELETE_BATCH_SIZE` ids.
 
 Production caller: ``_crawl_entity`` in ``app/cli.py``.
 """
@@ -17,6 +18,7 @@ Production caller: ``_crawl_entity`` in ``app/cli.py``.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Iterator
 from typing import Final
 
@@ -35,8 +37,14 @@ STREAM_BATCH_SIZE: Final = 1000
 _CHUNKABLE_TYPES: Final = ("text/html", "application/xhtml+xml")  # adapters/html_parser.py
 
 
-def _digest(text: str) -> bytes:
-    return hashlib.sha256(" ".join(text.split()).casefold().encode("utf-8")).digest()
+def _norm(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _digest(text: str, heading_path: list[str] | None) -> bytes:
+    """SHA-256 of JSON ``[normalised path, normalised text]``; the encoding cannot collide."""
+    path = [n for n in (_norm(h) for h in heading_path or []) if n]
+    return hashlib.sha256(json.dumps([path, _norm(text)]).encode("utf-8")).digest()
 
 
 def _page_ids(session: Session, entity_id: int) -> list[int]:
@@ -58,13 +66,13 @@ def _page_ids(session: Session, entity_id: int) -> list[int]:
 
 def _stream(session: Session, page_ids: list[int]) -> Iterator[tuple[int, int, bytes]]:
     stmt = (
-        sa.select(ChunkRow.id, ChunkRow.snapshot_id, ChunkRow.text)
+        sa.select(ChunkRow.id, ChunkRow.snapshot_id, ChunkRow.text, ChunkRow.heading_path)
         .where(ChunkRow.snapshot_id.in_(page_ids))
         .order_by(ChunkRow.id)
         .execution_options(yield_per=STREAM_BATCH_SIZE)
     )
-    for chunk_id, snapshot_id, text in session.execute(stmt):
-        yield chunk_id, snapshot_id, _digest(text)
+    for chunk_id, snapshot_id, text, heading_path in session.execute(stmt):
+        yield chunk_id, snapshot_id, _digest(text, heading_path)
 
 
 def _delete(session: Session, ids: list[int]) -> int:

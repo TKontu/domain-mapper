@@ -31,7 +31,13 @@ def engine() -> Engine:
     return eng
 
 
-def add_page(engine: Engine, entity_id: int, url: str, texts: list[str]) -> list[int]:
+def add_page(
+    engine: Engine,
+    entity_id: int,
+    url: str,
+    texts: list[str],
+    headings: list[list[str]] | None = None,
+) -> list[int]:
     """Store one snapshot of ``url`` with one chunk per text; return the chunk ids."""
     with Session(engine) as session, session.begin():
         snap = SnapshotRow(
@@ -50,7 +56,7 @@ def add_page(engine: Engine, entity_id: int, url: str, texts: list[str]) -> list
                 snapshot_id=snap.id,
                 seq=i,
                 text=t,
-                heading_path=[],
+                heading_path=headings[i] if headings else [],
                 char_start=0,
                 char_end=len(t),
             )
@@ -156,3 +162,26 @@ def test_non_html_snapshots_without_chunks_not_counted(engine: Engine) -> None:
         add_bare_page(engine, 1, f"https://e1.test/doc{i}.bin", "application/octet-stream")
     # Denominator stays 3 pages, so the footer (3 of 3) is still stripped.
     assert strip_entity_boilerplate(engine, 1) == 2
+
+
+def test_same_text_under_different_heading_paths_not_stripped(engine: Engine) -> None:
+    for i in range(4):
+        add_page(
+            engine, 1, f"https://e1.test/p{i}", [f"body {i}", "Read more"], [[], [f"Product {i}"]]
+        )
+    assert strip_entity_boilerplate(engine, 1) == 0
+    assert len(texts(engine)) == 8
+
+
+def test_same_text_under_normalised_same_heading_path_stripped(engine: Engine) -> None:
+    paths = [["Footer"], ["  footer ", ""], ["FOOTER"], ["", "Footer"]]
+    for i, path in enumerate(paths):
+        add_page(engine, 1, f"https://e1.test/p{i}", [f"body {i}", FOOTER], [[], path])
+    assert strip_entity_boilerplate(engine, 1) == 3
+
+
+def test_heading_and_text_parts_do_not_collide(engine: Engine) -> None:
+    add_page(engine, 1, "https://e1.test/p0", ["a b"], [["x"]])
+    add_page(engine, 1, "https://e1.test/p1", ["b"], [["x a"]])
+    add_page(engine, 1, "https://e1.test/p2", ["x a b"], [[]])
+    assert strip_entity_boilerplate(engine, 1, min_share=0.6) == 0
