@@ -3694,7 +3694,10 @@ def gold_import(
     except (OSError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
-    typer.echo(f"imported {summary.imported} unanswered {summary.unanswered} to {out}")
+    typer.echo(
+        f"imported {summary.imported} unanswered {summary.unanswered}"
+        f" cant_judge {summary.cant_judge} to {out}"
+    )
 
 
 def run_snapshot_diff(entity_id: int, base_run_id: int | None, head_run_id: int | None) -> None:
