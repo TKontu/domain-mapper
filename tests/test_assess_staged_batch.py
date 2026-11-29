@@ -18,7 +18,7 @@ from app import cli
 from adapters.llm import LlmError
 from core import assess_staged
 from core.assess import EVIDENCE_BEGIN, SILENT
-from core.runs import WorkUnit
+from core.runs import FINISHED, Run, WorkUnit
 from tests.injection_cases import CASE_IDS, CASES
 from tests.test_assess_staged import (
     ISO,
@@ -100,6 +100,30 @@ def test_gated_out_stored_with_reason_and_one_call(engine) -> None:  # noqa: F81
         "not_self_delivered",
     )
     assert got["public_terms"].status == "standard"
+
+
+def test_adjudicate_route_exits_1_after_all_criteria(engine) -> None:  # noqa: F811
+    eid, ids = two_pages(engine)
+    llm = FakeLLM(
+        {
+            "answers": [
+                # first in rubric order fails its quote check, so a later criterion still runs
+                answer("iso17100", "standard", ids[0], "words that are on no page"),
+                answer("public_terms", "standard", ids[1], "general terms and conditions"),
+            ]
+        }
+    )
+    result = invoke(llm, FakeLLM(VERDICT), "--entity", str(eid), "--staged", "--batch")
+    assert result.exit_code == 1, result.output
+    got = rows(engine)
+    assert set(got) == {"iso17100", "public_terms"}
+    for cid, kind in (("iso17100", "adjudicate"), ("public_terms", "accept")):
+        line = f"criterion {cid} status standard route {kind} assessment {got[cid].id}"
+        assert line in result.output
+    assert "skipped 0" in result.output
+    with Session(engine) as session:
+        [run] = session.scalars(sa.select(Run).where(Run.stage == "assess"))
+    assert run.status == FINISHED  # as the single-criterion path closes an adjudicate outcome
 
 
 @pytest.mark.parametrize(
