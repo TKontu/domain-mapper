@@ -634,17 +634,26 @@ def test_assess_on_db_without_retrieval_table(engine) -> None:
     assert retrieval(engine) == [(row.id, ids[0], 0)]
 
 
-def test_neighbours_flag_shows_context_in_extractor_only(engine) -> None:
+def test_neighbours_flag_shows_context_to_extractor_and_verifier(engine) -> None:
     texts = ["Intro alpha.", "Our general terms and conditions are published here.", "Tail omega."]
     eid, ids = seed(engine, "acme", texts)
-    out = {"status": "silent", "quotes": [], "rationale": "none"}
+    out = {
+        "status": "strong",
+        "quotes": [{"chunk_id": ids[1], "quote": "general terms and conditions"}],
+        "rationale": "Published.",
+    }
     off, on = FakeLLM(out), FakeLLM(out)
-    assert invoke(off, "--entity", str(eid), "--criterion", CRIT).exit_code == 0
+    voff, von = FakeLLM(AGREE), FakeLLM(AGREE)
+    assert invoke(off, "--entity", str(eid), "--criterion", CRIT, verifier=voff).exit_code == 0
     assert "not quotable" not in off.prompts[0]
-    result = invoke(on, "--entity", str(eid), "--criterion", CRIT, "--neighbours")
+    assert "not quotable" not in voff.prompts[0]
+    args = ("--entity", str(eid), "--criterion", CRIT, "--neighbours")
+    result = invoke(on, *args, verifier=von)
     assert result.exit_code == 0, result.output
     assert "skipped" not in result.output  # the flag changes the unit hash
-    prompt = on.prompts[0]
-    assert f"[chunk {ids[0]}]" not in prompt and f"[chunk {ids[2]}]" not in prompt
-    assert f"[context before chunk {ids[1]}, not quotable]\nIntro alpha.\n[chunk {ids[1]}]" in prompt
-    assert f"[context after chunk {ids[1]}, not quotable]\nTail omega." in prompt
+    for prompt in (on.prompts[0], von.prompts[0]):
+        assert f"[chunk {ids[0]}]" not in prompt and f"[chunk {ids[2]}]" not in prompt
+        before = f"[context before chunk {ids[1]}, not quotable]\nIntro alpha.\n[chunk {ids[1]}]"
+        assert before in prompt
+        assert f"[context after chunk {ids[1]}, not quotable]\nTail omega." in prompt
+        assert "must not be quoted or cited" in prompt

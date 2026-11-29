@@ -2436,6 +2436,7 @@ def _run_assess_unit(
                 extraction,
                 run_id=run_id,
                 headings=headings,
+                neighbours=context,
             )
             routed = route(extraction, verification)
             assessment_id = record_assessment(
@@ -2488,7 +2489,8 @@ def run_assess(
     and reranks the top-``k`` pool to ``n``; ``EmbeddingError`` or an out-of-range hit
     ``ValueError`` closes the run ``failed`` and exits 1.
     With ``neighbours`` (EQ-03 rank 4) the extractor prompt shows each packed chunk's
-    same-snapshot previous/next chunk as context that cannot be quoted (verifier unchanged).
+    same-snapshot previous/next chunk as context that cannot be quoted; the verifier prompt
+    shows the same context.
     RT-01: the body runs as one StageRunner unit (:func:`_run_assess_unit`); an unchanged pair
     already ``done`` prints ``skipped 1``, exits 0 and closes the run ``finished``.
     """
@@ -3026,7 +3028,8 @@ def assess(
     neighbours: Annotated[
         bool,
         typer.Option(
-            "--neighbours", help="Show previous/next chunk as unquotable context (extractor)."
+            "--neighbours",
+            help="Show previous/next chunk as unquotable context (extractor, verifier).",
         ),
     ] = False,
 ) -> None:
