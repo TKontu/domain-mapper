@@ -93,6 +93,18 @@ class Counts:
         per = self.by_reason.setdefault(reason, dict.fromkeys(OUTCOMES, 0))
         per[outcome] += 1
 
+    def to_dict(self) -> dict[str, object]:
+        """Totals and per-reason breakdown, the same figures :meth:`line` and the CLI print."""
+        return {
+            "sampled": self.sampled,
+            "yes": self.yes,
+            "no": self.no,
+            "ungrounded": self.ungrounded,
+            "errors": self.errors,
+            "no_evidence": self.no_evidence,
+            "by_reason": {r: dict(self.by_reason[r]) for r in sorted(self.by_reason)},
+        }
+
     def line(self) -> str:
         return (
             f"sampled {self.sampled} yes {self.yes} no {self.no} ungrounded {self.ungrounded}"
