@@ -661,3 +661,20 @@ def test_neighbours_flag_shows_context_to_extractor_and_verifier(engine) -> None
         assert before in prompt
         assert f"[context after chunk {ids[1]}, not quotable]\nTail omega." in prompt
         assert "must not be quoted or cited" in prompt
+
+
+@pytest.mark.parametrize("flag", [[], ["--cloud"]], ids=["local", "cloud"])
+def test_cloud_flag_selects_the_backend_of_both_seams(engine, flag: list[str]) -> None:
+    """CV-10: ``--cloud`` builds extractor and verifier with ``cloud=True``; default stays local."""
+    eid, ids = seed(engine, "acme", ["Our general terms and conditions are published here."])
+    with (
+        mock.patch.object(cli, "_make_assess_llm", return_value=FakeLLM(_grounded(ids))) as a,
+        mock.patch.object(cli, "_make_verify_llm", return_value=FakeLLM(AGREE)) as v,
+    ):
+        result = CliRunner().invoke(
+            cli.app,
+            ["assess", "--scope", EXAMPLE_SCOPE, "--entity", str(eid), "--criterion", CRIT, *flag],
+        )
+    assert result.exit_code == 0, result.output
+    assert a.call_args.kwargs == {"cloud": bool(flag)}
+    assert v.call_args.kwargs == {"cloud": bool(flag)}
