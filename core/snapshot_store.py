@@ -75,6 +75,11 @@ class SnapshotRow(Base):
     """One fetched observation; append-only, no update or delete path."""
 
     __tablename__ = "snapshot"
+    # Covers the latest_snapshot_ids NOT EXISTS probe (EQ-03): page, then recency.
+    # create_all does not add it to tables that already exist.
+    __table_args__ = (
+        sa.Index("ix_snapshot_page_latest", "entity_id", "final_url", "fetched_at", "id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     # Indexed without a foreign key: the entity table row lands in a later item.
