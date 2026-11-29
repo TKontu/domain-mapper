@@ -143,6 +143,12 @@ from core.chunk_store import ChunkRow
 from core.config import Settings, load_settings
 from core.digest import DEFAULT_CAP as DIGEST_DEFAULT_CAP
 from core.digest import build_digest, iter_digests
+from core.discovery_recall import (
+    ReferenceFileError,
+    discovery_recall,
+    iter_candidate_urls,
+    load_reference,
+)
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
 from core.entity_store import STATUS_UNSCREENED, Entity, EntityRef, iter_entities
 from core.eval_metrics import OVERALL, compute_metrics
@@ -703,6 +709,54 @@ class _Crawler:
             blob_store=self.blob_store,
             run_id=self.run_id,
         )
+
+
+_MISSED_TEXT_CAP = 20
+
+
+def run_discovery_recall(reference: Path, channels: list[str], format: str) -> None:
+    """Print discovery recall of stored candidates against ``reference``; exit 2 on bad input."""
+    if format not in ("text", "json"):
+        typer.echo("error: --format must be text or json", err=True)
+        raise typer.Exit(2)
+    try:
+        domains = load_reference(reference)
+    except OSError as exc:
+        typer.echo(f"error: cannot read reference file ({type(exc).__name__})", err=True)
+        raise typer.Exit(2) from None
+    except (ReferenceFileError, UnicodeDecodeError) as exc:
+        typer.echo(f"error: reference file: {exc}", err=True)
+        raise typer.Exit(2) from None
+    if not domains:
+        typer.echo("error: reference file is empty (no domains)", err=True)
+        raise typer.Exit(2)
+    engine = _open_engine(load_settings())
+    try:
+        result = discovery_recall(domains, iter_candidate_urls(engine, channels=tuple(channels)))
+    finally:
+        engine.dispose()
+    if format == "json":
+        obj = {
+            "reference": result.reference,
+            "found": result.found,
+            "missed": result.missed,
+            "recall": result.recall,
+            "by_channel": dict(result.by_channel),
+            "missed_domains": list(result.missed_domains),
+        }
+        typer.echo(json.dumps(obj, sort_keys=True))
+        return
+    typer.echo(
+        f"found {result.found} of {result.reference} reference domains "
+        f"(recall {_fmt_metric(result.recall)}), missed {result.missed}"
+    )
+    for channel, count in result.by_channel.items():
+        typer.echo(f"  channel {channel}: {count}")
+    shown = result.missed_domains[:_MISSED_TEXT_CAP]
+    for domain in shown:
+        typer.echo(f"  missed {domain}")
+    if len(result.missed_domains) > len(shown):
+        typer.echo(f"  +{len(result.missed_domains) - len(shown)} more")
 
 
 def run_resolve(scope: Path, apply: bool = False) -> None:
@@ -3040,6 +3094,22 @@ for _stage in STAGES:
     # resolve, screen, index and assess have their own bodies below
     if _stage not in ("resolve", "screen", "index", "assess"):
         _register(_stage)
+
+
+@app.command(
+    name="discovery-recall", help="Report how many reference domains stored candidates found."
+)
+def discovery_recall_cmd(
+    reference: Annotated[
+        Path, typer.Option("--reference", help="Text file: one URL or domain per line.")
+    ],
+    channel: Annotated[
+        list[str] | None, typer.Option("--channel", help="Count only this channel (repeatable).")
+    ] = None,
+    format: Annotated[str, typer.Option("--format", help="text or json.")] = "text",
+) -> None:
+    """Print reference size, found, missed, recall and per-channel found counts."""
+    run_discovery_recall(reference, channel or [], format)
 
 
 @app.command(name="resolve", help="Group unresolved candidates by normalised domain.")
