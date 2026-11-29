@@ -9,9 +9,10 @@ assessment and all its evidence in one transaction, so a row is never left witho
 criterion and rubric version with its evidence, read by ``landscape assessments``.
 
 Only the §5 columns that this stage can fill are present now. ``prompt_version``,
-``inherited_from_entity_id`` and the evidence ``source_id``/``source_tier`` need later stages
-(cache keys, group inheritance and the source catalogue); schema migrations remain a separate
-item, as in ``core.screen_store``.
+``inherited_from_entity_id`` and the evidence ``source_id`` need later stages (cache keys, group
+inheritance and the source catalogue); schema migrations remain a separate item, as in
+``core.screen_store``. CV-08 adds evidence ``source_tier`` and own-site ``page_kind``
+(nullable; derived by ``core.source_tier`` and passed in by the writer).
 
 The declarative base is ``core.runs.Base`` (reused, not duplicated), so
 ``core.runs.create_all`` creates both tables. Consumers (the review queue, current-view queries
@@ -21,7 +22,7 @@ and reporting) are later rows, unwired by design; the production writer is ``lan
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
@@ -36,6 +37,7 @@ from core.assess import Extraction
 from core.chunk_store import ChunkRow
 from core.runs import Base
 from core.snapshot_store import SnapshotRow
+from core.source_tier import PAGE_KINDS, SOURCE_TIERS
 from core.verify import Route
 
 DECIDED_BY_AUTO: Final = "auto"
@@ -136,6 +138,16 @@ class EvidenceRow(Base):
     """
 
     __tablename__ = "evidence"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "source_tier IN (" + ", ".join(f"'{t}'" for t in SOURCE_TIERS) + ")",
+            name="ck_evidence_source_tier",
+        ),
+        sa.CheckConstraint(
+            "page_kind IN (" + ", ".join(f"'{k}'" for k in PAGE_KINDS) + ")",
+            name="ck_evidence_page_kind",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     assessment_id: Mapped[int | None] = mapped_column(sa.ForeignKey("assessment.id"), index=True)
@@ -147,6 +159,9 @@ class EvidenceRow(Base):
     chunk_id: Mapped[int] = mapped_column(index=True)
     quote: Mapped[str] = mapped_column(sa.Text)
     grounded: Mapped[bool] = mapped_column()
+    # CV-08: design §7 tier and own-site page kind; NULL when not derived (older rows included).
+    source_tier: Mapped[str | None] = mapped_column(sa.String(32))
+    page_kind: Mapped[str | None] = mapped_column(sa.String(32))
 
 
 class AssessmentRetrievalRow(Base):
@@ -177,6 +192,7 @@ def record_assessment(
     verifier_model: str,
     run_id: int,
     retrieved_chunk_ids: Sequence[int] = (),
+    evidence_sources: Mapping[int, tuple[str | None, str | None]] | None = None,
 ) -> int:
     """Append one assessment and one evidence row per quote in one transaction; return its id.
 
@@ -185,7 +201,10 @@ def record_assessment(
     stages. Any database error rolls the whole write back, so no assessment is stored without
     its evidence. ``retrieved_chunk_ids`` (EQ-03) are the chunks retrieval handed the extractor,
     best first; one ``assessment_retrieval`` row each is written in the same transaction.
+    ``evidence_sources`` (CV-08) maps a quote's chunk id to ``(source_tier, page_kind)``
+    (:func:`core.source_tier.chunk_sources`); chunks absent from it are stored NULL.
     """
+    sources = evidence_sources or {}
     with Session(engine) as session, session.begin():
         row = AssessmentRow(
             entity_id=entity_id,
@@ -205,12 +224,15 @@ def record_assessment(
         session.flush()
         assessment_id: int = row.id
         for quote in extraction.quotes:
+            tier, kind = sources.get(quote.chunk_id, (None, None))
             session.add(
                 EvidenceRow(
                     assessment_id=assessment_id,
                     chunk_id=quote.chunk_id,
                     quote=quote.text,
                     grounded=quote.grounded,
+                    source_tier=tier,
+                    page_kind=kind,
                 )
             )
         for rank, chunk_id in enumerate(retrieved_chunk_ids):

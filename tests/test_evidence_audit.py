@@ -66,7 +66,7 @@ def add_entity(engine: Engine, name: str) -> int:
         return entity.id
 
 
-def add_chunk(engine: Engine, url: str, length: int) -> int:
+def add_chunk(engine: Engine, url: str, length: int, source_kind: str = "crawl") -> int:
     with Session(engine) as session, session.begin():
         snap = SnapshotRow(
             entity_id=None,
@@ -75,7 +75,7 @@ def add_chunk(engine: Engine, url: str, length: int) -> int:
             content_type="text/html",
             sha256="0" * 64,
             fetched_at=datetime.now(UTC),
-            source_kind="crawl",
+            source_kind=source_kind,
         )
         session.add(snap)
         session.flush()
@@ -286,4 +286,46 @@ def test_retrieved_counts_added_existing_unchanged(engine) -> None:
             },
             "page_types": {"homepage": 1, "pdf": 0, "other": 1, "unknown": 0},
         },
+    }
+
+
+def test_report_counts_evidence_per_source_tier(engine) -> None:
+    rid = add_run(engine)
+    ent = add_entity(engine, "alpha")
+    own = add_chunk(engine, "https://alpha.example/services/x", 50, "web")
+    other = add_chunk(engine, "https://alpha.example/y", 50)
+    record_assessment(
+        engine,
+        entity_id=ent,
+        criterion_id="c1",
+        extraction=Extraction(
+            status="present",
+            quotes=(Quote(own, "q", True, "exact", (0, 1)), Quote(other, "q", True, "exact", (0, 1))),
+            rationale="x",
+            checks_passed=True,
+            failures=(),
+        ),
+        route=Route("accept", None, "r"),
+        rubric_version=VERSION,
+        extractor_model="e",
+        verifier_model="v",
+        run_id=rid,
+        evidence_sources={own: ("marketing_page", "dedicated")},
+    )
+    report = build_report(load_sample(engine, sample_current_ids(engine, 10, 0)), n=10, seed=0)
+    assert report["source_tiers"] == {
+        "registry": 0,
+        "formal_document": 0,
+        "marketing_page": 1,
+        "third_party": 0,
+        "expert_note": 0,
+        "unset": 1,
+    }
+    assert report["page_kinds"] == {
+        "dedicated": 1,
+        "about": 0,
+        "homepage": 0,
+        "navigation": 0,
+        "news": 0,
+        "unset": 1,
     }

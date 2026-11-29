@@ -170,6 +170,10 @@ def test_happy_path_grounded(engine) -> None:
     assert [(e.chunk_id, e.quote, e.grounded) for e in evidence(engine)] == [
         (ids[0], "general terms and conditions", True)
     ]
+    # CV-08: own-site homepage evidence is labelled on write
+    assert [(e.source_tier, e.page_kind) for e in evidence(engine)] == [
+        ("marketing_page", "homepage")
+    ]
     # (f) only this entity's chunks reach the prompt
     assert len(llm.prompts) == 1 and OTHER_MARKER not in llm.prompts[0]
     # EQ-02: the stored heading path reaches both prompts' chunk headers
