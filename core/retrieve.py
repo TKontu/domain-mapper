@@ -46,9 +46,11 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from adapters.embedding import Embedder, Reranker
+from core.assess import ChunkLabel
 from core.chunk_store import ChunkRow
 from core.keyword_search import KeywordHit, search_chunks
 from core.scope_pack import Criterion
+from core.snapshot_store import SnapshotRow
 from core.vector_search import VectorHit, search_chunks_by_vector
 
 RRF_K: Final = 60
@@ -149,12 +151,17 @@ def _with_texts(engine: Engine, ids: Sequence[int]) -> list[tuple[int, str]]:
     return [(chunk_id, texts[chunk_id]) for chunk_id in ids]
 
 
-def chunk_headings(engine: Engine, ids: Sequence[int]) -> dict[int, tuple[str, ...]]:
-    """Heading path per chunk id for prompt headers (EQ-02); one query, empty for no ids."""
+def chunk_labels(engine: Engine, ids: Sequence[int]) -> dict[int, ChunkLabel]:
+    """Heading path and snapshot ``final_url`` per chunk id for prompt labels (EQ-02,
+    EQ-03 rank 4); one query joining chunk to snapshot, empty for no ids."""
     if not ids:
         return {}
     with Session(engine) as session:
         rows = session.execute(
-            sa.select(ChunkRow.id, ChunkRow.heading_path).where(ChunkRow.id.in_(ids))
+            sa.select(ChunkRow.id, ChunkRow.heading_path, SnapshotRow.final_url)
+            .outerjoin(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id)
+            .where(ChunkRow.id.in_(ids))
         )
-        return {row.id: tuple(row.heading_path or ()) for row in rows}
+        return {
+            row.id: ChunkLabel(tuple(row.heading_path or ()), row.final_url or None) for row in rows
+        }
