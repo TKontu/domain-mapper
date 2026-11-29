@@ -21,7 +21,7 @@ from adapters.fetcher import FetchResult
 from core.chunk_store import ChunkRow, store_chunks
 from core.chunking import Chunk
 from core.runs import create_all
-from core.snapshot_store import SnapshotRow, record_snapshot
+from core.snapshot_store import SnapshotRow, latest_snapshot_ids, record_snapshot
 
 POSTGRES_URL = os.environ.get("DM_TEST_DATABASE_URL")
 URL = "https://example.test/page"
@@ -311,3 +311,16 @@ class TestPostgres:
                     SnapshotRow.__table__.drop(connection, checkfirst=True)
         finally:
             engine.dispose()
+
+
+def test_snapshot_has_composite_latest_index() -> None:
+    """EQ-03: the latest-snapshot NOT EXISTS probe is covered by one composite index."""
+    engine = memory_engine()
+    create_all(engine)
+    indexes = {ix["name"]: ix["column_names"] for ix in sa.inspect(engine).get_indexes("snapshot")}
+    assert indexes.get("ix_snapshot_page_latest") == ["entity_id", "final_url", "fetched_at", "id"]
+
+    sql = str(latest_snapshot_ids().compile(engine, compile_kwargs={"literal_binds": True}))
+    with engine.connect() as conn:
+        plan = conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+    assert any("ix_snapshot_page_latest" in str(row) for row in plan), plan
