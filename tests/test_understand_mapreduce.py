@@ -299,3 +299,19 @@ def test_cli_rejects_unknown_path(engine) -> None:
 def test_cli_help_lists_path() -> None:
     result = CliRunner().invoke(cli.app, ["understand", "--help"])
     assert "--path" in result.output and "map-reduce" in result.output
+
+
+def test_cli_map_reduce_does_not_build_verifier(engine) -> None:
+    """CV-06 verifier is long path only: map-reduce never builds or calls it."""
+    eid, ids = standard_site(engine)
+    fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
+    with (
+        mock.patch.object(cli, "_make_understand_llm", return_value=fake),
+        mock.patch.object(cli, "_make_verify_llm") as make_verify,
+    ):
+        result = CliRunner().invoke(
+            cli.app,
+            ["understand", "--scope", str(EXAMPLE_SCOPE), "--entity", str(eid), "--path", "map-reduce"],
+        )
+    assert result.exit_code == 0, result.output
+    make_verify.assert_not_called()

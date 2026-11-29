@@ -65,13 +65,15 @@ class IterCandidatesTest(unittest.TestCase):
         engine = sa.create_engine("sqlite://")
         create_all(engine)
         rows = [
-            NewCandidate(name="n", url=f"https://h{i}.example", channel=ch, query=None,
-                         found_at=FOUND_AT)
+            NewCandidate(
+                name="n", url=f"https://h{i}.example", channel=ch, query=None, found_at=FOUND_AT
+            )
             for i, ch in enumerate(["a", "b", "a", "c", "a"])
         ]
         record_candidates(engine, rows)
         got = list(iter_candidate_urls(engine, channels=("a",), batch_size=2))
-        self.assertEqual([u for u, _ in got], ["https://h0.example", "https://h2.example",
-                                                "https://h4.example"])
+        self.assertEqual(
+            [u for u, _ in got], ["https://h0.example", "https://h2.example", "https://h4.example"]
+        )
         self.assertEqual(len(list(iter_candidate_urls(engine, batch_size=2))), 5)
         engine.dispose()

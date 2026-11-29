@@ -9,7 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-STATUS_VALUES: dict[str, float | None] = {"strong": 3.0, "partial": 2.0, "weak": 1.0, "silent": None}
+STATUS_VALUES: dict[str, float | None] = {
+    "strong": 3.0,
+    "partial": 2.0,
+    "weak": 1.0,
+    "silent": None,
+}
 
 
 @dataclass(frozen=True)

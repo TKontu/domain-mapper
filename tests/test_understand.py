@@ -348,7 +348,11 @@ def test_injection_stays_in_untrusted_block(engine, case_id: str, text: str) -> 
 
 
 def invoke(fake: FakeLLM, *args: str) -> Any:
-    with mock.patch.object(cli, "_make_understand_llm", return_value=fake):
+    verifier = FakeLLM({"quotes": []})  # CV-06 verifier stub; covered in test_inventory_verify
+    with (
+        mock.patch.object(cli, "_make_understand_llm", return_value=fake),
+        mock.patch.object(cli, "_make_verify_llm", return_value=verifier),
+    ):
         return CliRunner().invoke(cli.app, ["understand", "--scope", str(EXAMPLE_SCOPE), *args])
 
 
