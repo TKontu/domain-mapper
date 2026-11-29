@@ -76,6 +76,25 @@ def test_unknown_cell_errors(tmp_path):
     assert "deadbeef" in str(exc.value) and SECRET not in str(exc.value)
 
 
+@pytest.mark.parametrize("value", ["keep", 3, ["strong"]])
+def test_non_object_answer_names_cell_and_writes_nothing(tmp_path, value):
+    a1 = cell_id("a.example", "iso17100")
+    a2 = cell_id("a.example", "public_terms")
+    cells, root = write_fixture(tmp_path, {a1: answer("strong"), a2: value})
+    with pytest.raises(GoldImportError) as exc:
+        import_labels(root, cells, tmp_path / "out", STATUSES)
+    assert a2 in str(exc.value) and "not a JSON object" in str(exc.value)
+    assert not (tmp_path / "out").exists()
+
+
+def test_absent_and_empty_status_stay_unanswered(tmp_path):
+    a1 = cell_id("a.example", "iso17100")
+    a2 = cell_id("a.example", "public_terms")
+    cells, root = write_fixture(tmp_path, {a1: {"status": ""}, a2: {"quote": "q"}})
+    summary = import_labels(root, cells, tmp_path / "out", STATUSES)
+    assert (summary.imported, summary.unanswered) == (0, 3)
+
+
 def test_refuses_overwrite_without_force(tmp_path):
     a1 = cell_id("a.example", "iso17100")
     cells, root = write_fixture(tmp_path, {a1: answer("weak")})
