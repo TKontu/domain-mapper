@@ -309,10 +309,9 @@ UrlOpt = Annotated[
 
 
 class GateConfidence(StrEnum):
-    """``assess --staged --gate-confidence`` levels (CV-14); ``medium`` is today's gate."""
+    """``assess --staged --gate-confidence`` levels (CV-14); only ``medium`` (``low`` removed)."""
 
     medium = "medium"
-    low = "low"
 
 
 class EntityScheme(StrEnum):
@@ -2873,9 +2872,8 @@ def run_assess(
     units do not count.
     ``cloud`` (CV-10 eval runs) builds extractor and verifier on the cloud model instead of the
     local gateway; the unit hash does not include the backend (as for the model today).
-    ``gate_confidence`` (CV-14, ``medium``|``low``) needs ``--staged`` (exit 2 otherwise) and sets
-    the minimum accepted inventory confidence of the gate; ``medium`` is the default and leaves
-    the hash unchanged, ``low`` is added to the unit hash.
+    ``gate_confidence`` (CV-14, ``medium`` only; ``low`` was removed after the §8.7 rerun) needs
+    ``--staged`` (exit 2 otherwise); ``medium`` is the default and leaves the hash unchanged.
     """
     settings = _load(scope)
     if dry_run:

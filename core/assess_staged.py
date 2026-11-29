@@ -62,7 +62,8 @@ VERIFIER_DOWNGRADE: Final = "verifier_downgrade"
 _ACCEPTED_CONFIDENCE: Final = ("medium", "high")
 # CV-14 (§8.7): the minimum accepted inventory confidence; ``medium`` is today's gate.
 GATE_CONFIDENCE_DEFAULT: Final = "medium"
-_GATE_ACCEPTED: Final = {"medium": _ACCEPTED_CONFIDENCE, "low": ("low", *_ACCEPTED_CONFIDENCE)}
+# ``low`` was removed after the §8.7 relaxed-gate rerun (round 270: rule 2 failed).
+_GATE_ACCEPTED: Final = {"medium": _ACCEPTED_CONFIDENCE}
 MAX_CONTEXT_SUMMARY: Final = 1500
 
 
@@ -98,8 +99,8 @@ def gate(
 ) -> GateResult:
     """§3.4.1 gate over the stored (verifier-lowered) inventory; never calls a model.
 
-    ``confidence`` (CV-14) is the minimum accepted item confidence: ``medium`` (default) accepts
-    medium and high, ``low`` also accepts low. Any other value raises ``ValueError``.
+    ``confidence`` (CV-14) is the minimum accepted item confidence: only ``medium`` (default,
+    accepts medium and high); any other value, including the removed ``low``, raises ``ValueError``.
     """
     if confidence not in _GATE_ACCEPTED:
         raise ValueError(f"unknown gate confidence {confidence!r}")
