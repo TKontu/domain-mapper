@@ -46,7 +46,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from adapters.embedding import Embedder, Reranker
-from core.assess import ChunkLabel
+from core.assess import ChunkLabel, ChunkNeighbours
 from core.chunk_store import ChunkRow
 from core.keyword_search import KeywordHit, search_chunks
 from core.scope_pack import Criterion
@@ -165,3 +165,36 @@ def chunk_labels(engine: Engine, ids: Sequence[int]) -> dict[int, ChunkLabel]:
         return {
             row.id: ChunkLabel(tuple(row.heading_path or ()), row.final_url or None) for row in rows
         }
+
+
+def chunk_neighbours(engine: Engine, ids: Sequence[int]) -> dict[int, ChunkNeighbours]:
+    """Same-snapshot ``seq-1``/``seq+1`` chunk per id as ``(chunk_id, text)`` (EQ-03 rank 4).
+
+    One self-join query over ``ids`` (at most two neighbour rows each); a chunk at a snapshot
+    edge has ``None`` on that side; ids not found are absent; empty for no ids. Production
+    caller: ``landscape assess --neighbours`` (``app/cli.py``)."""
+    if not ids:
+        return {}
+    base = sa.orm.aliased(ChunkRow)
+    near = sa.orm.aliased(ChunkRow)
+    stmt = (
+        sa.select(base.id, base.seq, near.id.label("nid"), near.seq.label("nseq"), near.text)
+        .join(
+            near,
+            sa.and_(
+                near.snapshot_id == base.snapshot_id,
+                near.seq.in_([base.seq - 1, base.seq + 1]),
+            ),
+        )
+        .where(base.id.in_(ids))
+    )
+    found: dict[int, dict[str, tuple[int, str]]] = {}
+    with Session(engine) as session:
+        for row in session.execute(stmt):
+            side = "before" if row.nseq < row.seq else "after"
+            found.setdefault(row.id, {})[side] = (row.nid, row.text)
+    return {
+        cid: ChunkNeighbours(found.get(cid, {}).get("before"), found.get(cid, {}).get("after"))
+        for cid in ids
+        if cid in found
+    }
