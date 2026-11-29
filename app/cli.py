@@ -1165,6 +1165,8 @@ def run_eval(
     gate: bool = False,
     thresholds_path: Path | None = None,
     gate_out: Path | None = None,
+    abstention: bool = False,
+    compare_rubric_version: str | None = None,
 ) -> None:
     """Score current assessments against a gold set (EV-02) and print EV-01 metrics.
 
@@ -1186,9 +1188,19 @@ def run_eval(
     EV-04 ``gate_out``: after the gate lines writes :func:`core.eval_thresholds.gate_report`
     as JSON atomically (``<FILE>.tmp`` then rename), also on failure (exit stays 1).
     ``gate_out`` without ``gate`` exits 2 before any setup or database read.
+
+    CV-02 ``abstention``: after each metric line prints
+    ``<name> over_claim_rate X miss_rate Y correct_abstention Z``. ``compare_rubric_version``
+    (needs ``rubric_version``, else exit 2 before any setup or database read) reads that version
+    with the same batched iterator and, after the metric lines, prints per criterion (sorted)
+    then overall ``paired <name> n N both_right A only_base_right B only_compare_right C
+    both_wrong D`` over gold pairs matched in both versions (base = ``rubric_version``).
     """
     if gate_out is not None and not gate:
         typer.echo("error: --gate-out requires --gate", err=True)
+        raise typer.Exit(2)
+    if compare_rubric_version is not None and rubric_version is None:
+        typer.echo("error: --compare-rubric-version requires --rubric-version", err=True)
         raise typer.Exit(2)
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -1223,21 +1235,26 @@ def run_eval(
     total = sum(len(v) for v in by_domain.values())
     human: dict[tuple[int, str], str] = {}
     auto: dict[tuple[int, str], CurrentAssessment] = {}
+    other: dict[tuple[int, str], CurrentAssessment] = {}
     engine = _open_engine(settings)
+
+    def collect(version: str | None, into: dict[tuple[int, str], CurrentAssessment]) -> None:
+        entity_ids = sorted({key[0] for key in human})
+        for row in iter_current_assessments(engine, entity_ids=entity_ids, rubric_version=version):
+            key = (row.entity_id, row.criterion_id)
+            if key in human:
+                prev = into.get(key)
+                if prev is None or (row.created_at, row.id) > (prev.created_at, prev.id):
+                    into[key] = row
+
     try:
         for ref in iter_entities(engine, pack.scope.id):
             for criterion_id, status in by_domain.get(ref.primary_domain, {}).items():
                 human[(ref.id, criterion_id)] = status
         if human:
-            entity_ids = sorted({key[0] for key in human})
-            for row in iter_current_assessments(
-                engine, entity_ids=entity_ids, rubric_version=rubric_version
-            ):
-                key = (row.entity_id, row.criterion_id)
-                if key in human:
-                    prev = auto.get(key)
-                    if prev is None or (row.created_at, row.id) > (prev.created_at, prev.id):
-                        auto[key] = row
+            collect(rubric_version, auto)
+            if compare_rubric_version is not None:
+                collect(compare_rubric_version, other)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
     finally:
@@ -1245,7 +1262,8 @@ def run_eval(
     typer.echo(f"unmatched {total - len(auto)}")
     pairs = ((key[1], row.status, human[key]) for key, row in auto.items())
     kwargs = {"top_status": top_status} if top_status else {}
-    metrics = compute_metrics(pairs, **kwargs)
+    values = {s.id: s.value for s in pack.rubric.status_scale} if abstention else None
+    metrics = compute_metrics(pairs, values=values, **kwargs)
     for m in metrics:
         name = "overall" if m.criterion_id == OVERALL else m.criterion_id
         typer.echo(
@@ -1253,6 +1271,14 @@ def run_eval(
             f" silent_rate {_fmt_metric(m.silent_rate)}"
             f" false_strong_rate {_fmt_metric(m.false_strong_rate)}"
         )
+        if abstention:
+            typer.echo(
+                f"{name} over_claim_rate {_fmt_metric(m.over_claim_rate)}"
+                f" miss_rate {_fmt_metric(m.miss_rate)}"
+                f" correct_abstention {_fmt_metric(m.correct_abstention_share)}"
+            )
+    if compare_rubric_version is not None:
+        _print_paired(human, auto, other)
     if limits is not None:
         results = check_gate(metrics, limits)
         for r in results:
@@ -1264,6 +1290,27 @@ def run_eval(
             _write_atomic(gate_out, json.dumps(gate_report(results), indent=2) + "\n")
         if not ok:
             raise typer.Exit(1)
+
+
+def _print_paired(
+    human: dict[tuple[int, str], str],
+    base: dict[tuple[int, str], CurrentAssessment],
+    compare: dict[tuple[int, str], CurrentAssessment],
+) -> None:
+    """Print the CV-02 paired table over gold pairs matched in both rubric versions."""
+    tables: dict[str, list[int]] = {}
+    overall = [0, 0, 0, 0]
+    for key in base.keys() & compare.keys():
+        b = base[key].status == human[key]
+        c = compare[key].status == human[key]
+        cell = 0 if b and c else 1 if b else 2 if c else 3
+        tables.setdefault(key[1], [0, 0, 0, 0])[cell] += 1
+        overall[cell] += 1
+    for name, t in [*sorted(tables.items()), ("overall", overall)]:
+        typer.echo(
+            f"paired {name} n {sum(t)} both_right {t[0]} only_base_right {t[1]}"
+            f" only_compare_right {t[2]} both_wrong {t[3]}"
+        )
 
 
 def _parse_attribute_text(attribute: Attribute, text: str) -> object:
@@ -3096,9 +3143,22 @@ def eval_(
             "--gate-out", help="Write the per-criterion gate verdict JSON (needs --gate)."
         ),
     ] = None,
+    abstention: Annotated[
+        bool,
+        typer.Option("--abstention", help="Also print over-claim, miss, correct-abstention."),
+    ] = False,
+    compare_rubric_version: Annotated[
+        str | None,
+        typer.Option(
+            "--compare-rubric-version",
+            help="Paired right/wrong table vs. this version (needs --rubric-version).",
+        ),
+    ] = None,
 ) -> None:
     """Print per-criterion and overall metrics of current assessments vs. gold labels."""
-    run_eval(scope, rubric_version, gold, gate, thresholds, gate_out)
+    run_eval(
+        scope, rubric_version, gold, gate, thresholds, gate_out, abstention, compare_rubric_version
+    )
 
 
 @app.command(name="attribute-set", help="Record one manual attribute value for an entity.")
