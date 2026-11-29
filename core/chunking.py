@@ -33,6 +33,9 @@ Semantics:
   words. ``min_tokens`` is also the preferred stopping point for splitting.
 * Headings inside fenced code blocks (``` or ~~~) are not headings.
   Whitespace-only spans produce no chunk; an empty document yields none.
+* Page-local boilerplate paragraphs (consent banners, debug/template dumps;
+  :mod:`core.page_boilerplate`) are dropped before chunking (EQ-02); no chunk
+  spans dropped text. Pages without such paragraphs chunk as before.
 * Invalid parameters raise :class:`ValueError` eagerly, before iteration.
 
 Scale: a generator that holds one already-bounded document (the Parser's caps
@@ -47,6 +50,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from adapters.parser import ParsedDocument
+from core.page_boilerplate import is_page_boilerplate
 
 _ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _CLOSING_HASHES = re.compile(r"[ \t]+#+[ \t]*$")
@@ -137,6 +141,7 @@ class _Span:
     start: int
     end: int
     words: int
+    joinable: bool = True  # False when dropped boilerplate lies between this and the last span
 
 
 def _page_spans(
@@ -157,7 +162,7 @@ def _page_spans(
         following = next(sections, None)
         if held is not None:
             merged_words = _count_words(source, held.start, current.end)
-            fits = merged_words <= max_tokens
+            fits = merged_words <= max_tokens and current.joinable
             if fits and (
                 held.words < min_tokens or (current.words < min_tokens and following is None)
             ):
@@ -186,11 +191,42 @@ def _page_spans(
 
 
 def _word_sections(source: str) -> Iterator[_Span]:
-    """Yield each non-empty section trimmed to its first and last word."""
+    """Yield each non-empty section trimmed to its first and last word.
+
+    Paragraphs :func:`~core.page_boilerplate.is_page_boilerplate` flags are dropped (EQ-02):
+    the section is yielded as the runs of kept paragraphs between them, and a span that
+    follows dropped text is not joinable, so a merge never re-includes it. A page with no
+    flagged paragraph yields exactly the spans it did before.
+    """
+    dropped = False  # boilerplate dropped since the last yielded span
     for heading_path, body_start, body_end in _sections(source):
-        words = [match.span() for match in _WORD.finditer(source, body_start, body_end)]
-        if words:
-            yield _Span(heading_path, words[0][0], words[-1][1], len(words))
+        run: list[tuple[int, int]] = []
+        joinable = True
+        for para_start, para_end in _paragraphs(source, body_start, body_end):
+            words = [match.span() for match in _WORD.finditer(source, para_start, para_end)]
+            if not words:
+                continue
+            if is_page_boilerplate(source[words[0][0] : words[-1][1]]):
+                if run:
+                    yield _Span(heading_path, run[0][0], run[-1][1], len(run), joinable)
+                    run = []
+                dropped = True
+                continue
+            if not run:
+                joinable = not dropped
+                dropped = False
+            run.extend(words)
+        if run:
+            yield _Span(heading_path, run[0][0], run[-1][1], len(run), joinable)
+
+
+def _paragraphs(source: str, start: int, end: int) -> Iterator[tuple[int, int]]:
+    """Yield ``(start, end)`` of each blank-line separated block in ``source[start:end]``."""
+    position = start
+    for match in _BLANK_LINE.finditer(source, start, end):
+        yield position, match.start()
+        position = match.end()
+    yield position, end
 
 
 def _count_words(source: str, start: int, end: int) -> int:
