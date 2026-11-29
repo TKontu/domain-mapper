@@ -4396,6 +4396,7 @@ def run_understand(
     cap: int,
     path: str = "long",
     verify: bool = True,
+    cloud_verifier: bool = False,
 ) -> None:
     """Steps 7a+7b, long path: one cloud call per entity over its digest (CV-05).
 
@@ -4419,6 +4420,8 @@ def run_understand(
     case (:func:`core.inventory_verify.preflight_prompt`, priced at the cloud rates) joins the
     pre-flight. Long path only: with ``path="map-reduce"`` the verifier is not built or called
     and ``verifier_json`` stays ``"[]"`` (residual, CV-06 follow-up).
+    ``cloud_verifier`` (``--cloud-verifier``, CV-10) builds that verifier on the cloud model
+    instead; its model joins the cache key the same way. No effect when no verifier is built.
     """
     if (entity_id is None) == (not all_entities):
         typer.echo("error: give --entity ID or --all", err=True)
@@ -4456,7 +4459,7 @@ def run_understand(
         verifier: LLM | None = None
         if verify and not mr:  # CV-06 verifier: long path only (map-reduce residual)
             try:
-                verifier = _make_verify_llm(settings, engine)
+                verifier = _make_verify_llm(settings, engine, cloud=cloud_verifier)
             except (ValueError, LlmError) as exc:
                 typer.echo(f"error: {exc}", err=True)
                 raise typer.Exit(2) from None
@@ -4583,7 +4586,7 @@ class UnderstandPath(StrEnum):
         " spend plus planned calls would exceed DM_LLM_BUDGET_USD; unchanged entities are"
         " skipped with no call. --verify (default) adds one blind inventory verifier call"
         " per entity on DM_VERIFIER_MODEL that may lower relations (long path only);"
-        " --no-verify skips it."
+        " --no-verify skips it. --cloud-verifier runs that verifier on the cloud model."
     ),
 )
 def understand(
@@ -4606,12 +4609,25 @@ def understand(
         bool,
         typer.Option(
             "--verify/--no-verify",
-            help="Blind inventory verifier (CV-06) on DM_VERIFIER_MODEL; long path only.",
+            help=(
+                "Blind inventory verifier (CV-06) on DM_VERIFIER_MODEL (or the cloud model with"
+                " --cloud-verifier); long path only."
+            ),
         ),
     ] = True,
+    cloud_verifier: Annotated[
+        bool,
+        typer.Option(
+            "--cloud-verifier",
+            help=(
+                "Inventory verifier on the cloud model (DM_CLOUD_LLM_MODEL); no effect with"
+                " --no-verify or --path map-reduce."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """``--entity ID`` or ``--all``; writes entity_brief + offering rows."""
-    run_understand(scope, entity_id, all_entities, cap, path.value, verify)
+    run_understand(scope, entity_id, all_entities, cap, path.value, verify, cloud_verifier)
 
 
 def _make_silent_audit_llm(settings: Settings, db: DbTarget) -> LLM:
