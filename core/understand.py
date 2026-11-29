@@ -15,8 +15,11 @@ quote each, customers, site kind) and zero or more inventory items (pack offerin
   establish* when :func:`core.source_tier.tier_ceiling` for its source is ``medium`` or higher.
   ``high``: a ``registry``/``formal_document`` quote, or quotes from two different pages, one
   carrying a marker and one that can establish. ``medium``: one quote that carries a marker and
-  can establish. ``low``: anything else grounded. The inventory verifier (CV-06) is not run yet,
-  so ``verifier_json`` is ``"[]"`` and every grounded quote counts.
+  can establish. ``low``: anything else grounded. With a ``verifier`` (CV-06,
+  :mod:`core.inventory_verify`) one blind call checks every inventory quote; relations are
+  lowered and confidence recomputed over verifier-confirmed (``self``) quotes, and per-quote
+  verdicts go to ``verifier_json``. Without one, ``verifier_json`` is ``"[]"`` and every
+  grounded quote counts.
 - Empty-inventory rule (§3.2): roles only ``publisher``/``association`` or site kind
   ``listing_page``/``parked_or_empty`` give no inventory and ``abstain_reason`` ``not_a_provider``
   (§6.1), stored in ``coverage_json`` beside the code-filled page and character counts.
@@ -41,6 +44,7 @@ import sqlalchemy as sa
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
+from core import inventory_verify
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.brief_store import RELATIONS, BriefInput, OfferingInput, record_entity_brief
 from core.chunk_store import ChunkRow
@@ -52,6 +56,7 @@ from core.grounding import (
     ground_and_locate_precomputed,
     precompute_content_maps,
 )
+from core.inventory_verify import QuoteVerdict
 from core.scope_pack import Offering
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 from core.source_tier import chunk_sources, tier_ceiling
@@ -140,6 +145,7 @@ class Item:
     relation: str
     confidence: str
     quotes: tuple[GroundedQuote, ...]
+    verdicts: tuple[QuoteVerdict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -163,9 +169,22 @@ def offering_hash(offerings: Sequence[Offering]) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def cache_hash(entity_id: int, digest_sha256: str, offer_hash: str, model: str) -> str:
-    """StageRunner input hash: (entity, digest hash, pack offering hash, prompt version, model)."""
-    payload = json.dumps([entity_id, digest_sha256, offer_hash, PROMPT_VERSION, model])
+def cache_hash(
+    entity_id: int,
+    digest_sha256: str,
+    offer_hash: str,
+    model: str,
+    *,
+    verifier_model: str | None = None,
+) -> str:
+    """StageRunner input hash: (entity, digest hash, pack offering hash, prompt version, model).
+
+    With ``verifier_model`` (CV-06) the verifier model and prompt version join the key, so an
+    unchanged entity and inventory makes no extractor or verifier call on rerun."""
+    parts: list[object] = [entity_id, digest_sha256, offer_hash, PROMPT_VERSION, model]
+    if verifier_model is not None:
+        parts += [verifier_model, inventory_verify.PROMPT_VERSION]
+    payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -308,8 +327,13 @@ def understand_entity(
     run_id: int,
     digest: SiteDigest,
     offerings: Sequence[Offering],
+    *,
+    verifier: LLM | None = None,
 ) -> Understanding:
-    """One model call over ``digest``; parse, ground, and decide confidence by rule."""
+    """One model call over ``digest``; parse, ground, and decide confidence by rule.
+
+    With ``verifier`` one more call (:func:`core.inventory_verify.verify_inventory`) checks all
+    inventory quotes blind; a bad verifier answer raises :class:`UnderstandError`."""
     prompt = build_prompt(digest.text, offerings)
     result = llm.complete(
         prompt, purpose=PURPOSE, run_id=run_id, json_schema=response_schema(offerings)
@@ -388,6 +412,14 @@ def understand_entity(
         abstain = NOT_A_PROVIDER
         dropped_items += len(items)
         items = []
+    if verifier is not None and items:
+        try:
+            verdicts = inventory_verify.verify_inventory(
+                engine, verifier, run_id, items, offerings, MARKERS
+            )
+        except inventory_verify.VerifyError as exc:
+            raise UnderstandError(str(exc)) from None
+        items = inventory_verify.apply_verdicts(items, verdicts, _confidence)
     coverage: dict[str, object] = {
         "pages_read": digest.pages_included,
         "pages_omitted": digest.pages_omitted,
@@ -446,7 +478,7 @@ def store_understanding(
             relation=i.relation,
             confidence=i.confidence,
             markers_json=json.dumps([_quote_json(q) for q in i.quotes]),
-            verifier_json="[]",
+            verifier_json=json.dumps(inventory_verify.verdicts_json(i)),
         )
         for i in u.items
     ]

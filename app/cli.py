@@ -115,6 +115,7 @@ from app.mosaic import (
     render_entity_page,
     render_mosaic,
 )
+from core import inventory_verify
 from core import understand as understand_mod
 from core.aggregate import TopicScore, score_topics
 from core.assess import SILENT, AssessError, extract_criterion
@@ -4052,7 +4053,9 @@ def _unit_done(engine: Engine, stage: str, key: str, input_hash: str) -> bool:
     return status == DONE
 
 
-def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: int) -> None:
+def run_understand(
+    scope: Path, entity_id: int | None, all_entities: bool, cap: int, verify: bool = True
+) -> None:
     """Steps 7a+7b, long path: one cloud call per entity over its digest (CV-05).
 
     ``--entity ID`` or ``--all`` (digests streamed one at a time). Each entity is one StageRunner
@@ -4064,6 +4067,12 @@ def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: 
     otherwise exit 2 before any call or run row. Per entity: one ``entity_brief`` and its
     ``offering`` rows in one transaction. Prints ``entity N brief B items I roles R site_kind K
     abstain A`` per stored entity and ``understood X skipped Y failed Z``; any failed unit exits 1.
+
+    ``verify`` (default on; ``--no-verify`` turns it off) adds the CV-06 blind inventory
+    verifier: one call per entity with a nonempty inventory on the local verifier model
+    (``_make_verify_llm``, ``DM_VERIFIER_MODEL``). Its model joins the cache key and its worst
+    case (:func:`core.inventory_verify.preflight_prompt`, priced at the cloud rates) joins the
+    pre-flight.
     """
     if (entity_id is None) == (not all_entities):
         typer.echo("error: give --entity ID or --all", err=True)
@@ -4097,9 +4106,22 @@ def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: 
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
         model = llm.model
+        verifier: LLM | None = None
+        if verify:
+            try:
+                verifier = _make_verify_llm(settings, engine)
+            except (ValueError, LlmError) as exc:
+                typer.echo(f"error: {exc}", err=True)
+                raise typer.Exit(2) from None
+        vmodel = verifier.model if verifier is not None else None
+
+        def key_hash(d: SiteDigest) -> str:
+            return understand_mod.cache_hash(
+                d.entity_id, d.sha256, offer_hash, model, verifier_model=vmodel
+            )
 
         def pending(d: SiteDigest) -> str | None:
-            h = understand_mod.cache_hash(d.entity_id, d.sha256, offer_hash, model)
+            h = key_hash(d)
             if d.pages_included == 0 or _unit_done(
                 engine, understand_mod.STAGE, str(d.entity_id), h
             ):
@@ -4115,6 +4137,13 @@ def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: 
                     rate_out=settings.cloud_cost_per_mtok_out,
                     max_tokens=DEFAULT_MAX_TOKENS,
                 )
+                if verifier is not None:
+                    projected += understand_mod.worst_case_cost(
+                        inventory_verify.preflight_prompt(d.text, offerings),
+                        rate_in=settings.cloud_cost_per_mtok_in,
+                        rate_out=settings.cloud_cost_per_mtok_out,
+                        max_tokens=DEFAULT_MAX_TOKENS,
+                    )
         spent = prior_cloud_spend(engine, model)
         if spent + projected > settings.llm_budget_usd:
             typer.echo(
@@ -4131,10 +4160,7 @@ def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: 
             for d in digests():
                 current.clear()
                 current[str(d.entity_id)] = d
-                yield (
-                    str(d.entity_id),
-                    understand_mod.cache_hash(d.entity_id, d.sha256, offer_hash, model),
-                )
+                yield (str(d.entity_id), key_hash(d))
 
         def handler(key: str) -> None:
             d = current[key]
@@ -4142,7 +4168,7 @@ def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: 
                 typer.echo(f"entity {d.entity_id} no_pages")
                 return
             assert run_id is not None
-            u = understand_entity(engine, llm, run_id, d, offerings)
+            u = understand_entity(engine, llm, run_id, d, offerings, verifier=verifier)
             brief_id = store_understanding(engine, u, d.sha256, model=model, run_id=run_id)
             typer.echo(
                 f"entity {d.entity_id} brief {brief_id} items {len(u.items)}"
@@ -4182,7 +4208,8 @@ def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: 
         "Steps 7a+7b (CV-05): one cloud call per entity over its site digest; stores an"
         " entity brief and its offering inventory. Refuses before any call when cumulative"
         " spend plus planned calls would exceed DM_LLM_BUDGET_USD; unchanged entities are"
-        " skipped with no call."
+        " skipped with no call. --verify (default) adds one blind inventory verifier call"
+        " per entity on DM_VERIFIER_MODEL that may lower relations; --no-verify skips it."
     ),
 )
 def understand(
@@ -4194,9 +4221,15 @@ def understand(
     cap: Annotated[int, typer.Option("--cap", min=0, help="Digest character cap.")] = (
         DIGEST_DEFAULT_CAP
     ),
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify/--no-verify", help="Blind inventory verifier (CV-06) on DM_VERIFIER_MODEL."
+        ),
+    ] = True,
 ) -> None:
     """``--entity ID`` or ``--all``; writes entity_brief + offering rows."""
-    run_understand(scope, entity_id, all_entities, cap)
+    run_understand(scope, entity_id, all_entities, cap, verify)
 
 
 def main() -> None:
