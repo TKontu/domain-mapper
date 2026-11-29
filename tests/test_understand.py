@@ -24,12 +24,15 @@ from core.chunk_store import store_chunks
 from core.chunking import Chunk
 from core.digest import build_digest
 from core.entity_store import Entity
-from core.runs import Run, create_all
+from core.runs import Run, WorkUnit, create_all
 from core.scope_pack import load_scope_pack
 from core.snapshot_store import SnapshotRow
 from core.understand import (
     NOT_A_PROVIDER,
+    STAGE,
     build_prompt,
+    cache_hash,
+    offering_hash,
     store_understanding,
     understand_entity,
 )
@@ -411,3 +414,74 @@ def test_cli_help_documented() -> None:
     assert result.exit_code == 0
     assert "--entity" in result.output and "--all" in result.output
     assert "DM_LLM_BUDGET_USD" in result.output
+
+
+class LocalFakeVerifier(FakeLLM):
+    model = "fake-local-verifier"
+
+
+def invoke_seam(*args: str) -> tuple[Any, mock.MagicMock]:
+    """Run ``understand`` with a verifier seam whose model follows its ``cloud`` argument."""
+
+    def build(settings: object, db: object, *, cloud: bool = False) -> FakeLLM:
+        return (FakeLLM if cloud else LocalFakeVerifier)({"quotes": []})
+
+    extractor = FakeLLM(response([]))
+    with (
+        mock.patch.object(cli, "_make_understand_llm", return_value=extractor),
+        mock.patch.object(cli, "_make_verify_llm", side_effect=build) as seam,
+    ):
+        result = CliRunner().invoke(cli.app, ["understand", "--scope", str(EXAMPLE_SCOPE), *args])
+    return result, seam
+
+
+def unit_hashes(engine) -> set[str]:
+    with Session(engine) as session:
+        return set(session.scalars(sa.select(WorkUnit.input_hash).where(WorkUnit.stage == STAGE)))
+
+
+def expected_hash(engine, eid: int, verifier_model: str) -> str:
+    d = build_digest(engine, eid)
+    return cache_hash(
+        eid, d.sha256, offering_hash(OFFERINGS), "fake-cloud", verifier_model=verifier_model
+    )
+
+
+def test_cli_default_builds_local_verifier(engine) -> None:
+    eid, _ = standard_site(engine)
+    result, seam = invoke_seam("--entity", str(eid))
+    assert result.exit_code == 0, result.output
+    seam.assert_called_once()
+    assert seam.call_args.kwargs.get("cloud", False) is False
+    assert unit_hashes(engine) == {expected_hash(engine, eid, "fake-local-verifier")}
+
+
+def test_cli_cloud_verifier_uses_cloud_model_and_rekeys(engine) -> None:
+    eid, _ = standard_site(engine)
+    local, _seam = invoke_seam("--entity", str(eid))
+    assert local.exit_code == 0, local.output
+    result, seam = invoke_seam("--entity", str(eid), "--cloud-verifier")
+    assert result.exit_code == 0, result.output
+    seam.assert_called_once()
+    assert seam.call_args.kwargs == {"cloud": True}
+    assert "understood 1 skipped 0" in result.output  # not served by the local-verifier key
+    assert unit_hashes(engine) == {
+        expected_hash(engine, eid, model) for model in ("fake-local-verifier", "fake-cloud")
+    }
+
+
+@pytest.mark.parametrize(
+    "extra", [["--no-verify"], ["--path", "map-reduce"]], ids=["no-verify", "map-reduce"]
+)
+def test_cli_cloud_verifier_builds_nothing_without_verifier(engine, extra: list[str]) -> None:
+    # an entity without pages: the verifier is built (or not) before any entity is processed
+    eid, _ = seed(engine, "empty", {})
+    result, seam = invoke_seam("--entity", str(eid), "--cloud-verifier", *extra)
+    assert result.exit_code == 0, result.output
+    seam.assert_not_called()
+
+
+def test_cli_help_documents_cloud_verifier() -> None:
+    result = CliRunner().invoke(cli.app, ["understand", "--help"], env={"COLUMNS": "200"})
+    assert result.exit_code == 0
+    assert "--cloud-verifier" in result.output
