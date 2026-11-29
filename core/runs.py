@@ -103,12 +103,15 @@ def create_db_engine(database_url: str) -> Engine:
 
 
 def create_all(engine: Engine) -> None:
-    """Create the run-tracking tables if they are absent.
+    """Create missing tables and add missing nullable columns (CV-04b).
 
-    Schema migrations are a separate item; this helper exists so tests and a
-    fresh database can start without one (recorded residual in RT-01).
+    Delegates to :func:`core.migrate.migrate_additive`, so a database created by an older schema
+    gains new tables and nullable columns; a fresh database gets exactly ``create_all``. Raises
+    ``core.migrate.MigrationRefused`` if a missing column is NOT NULL without a default.
     """
-    Base.metadata.create_all(engine)
+    from core.migrate import migrate_additive  # local: core.migrate imports this module
+
+    migrate_additive(engine)
 
 
 class StageRunner:
