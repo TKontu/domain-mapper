@@ -6,10 +6,11 @@ cell id -> (primary_domain, criterion_id) map is kept). Outputs, written atomica
 (``.tmp`` then rename): ``<out>/labels.jsonl`` in the :mod:`core.gold_set` format and the
 sidecar ``<out>/label_notes.jsonl`` keeping each answered cell's quote and note.
 
-Cells without an answer (or with an empty status) are skipped and counted. An answer naming an
-unknown cell, or whose status is outside the rubric scale, raises :class:`GoldImportError`
-naming the cell id, never the quote or note text. An existing ``labels.jsonl`` is refused unless
-``force``. Production caller: ``landscape gold-import`` (:func:`app.cli.gold_import`).
+Cells without an answer (or with an empty status) are skipped and counted; so are
+``cant_judge`` answers ("bad input / can't judge", GS-05), which never become labels.
+An answer naming an unknown cell, or whose status is outside the rubric scale, raises
+:class:`GoldImportError` naming the cell id, never the quote or note text. An existing
+``labels.jsonl`` is refused unless ``force``. Production caller: ``landscape gold-import`` (:func:`app.cli.gold_import`).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+CANT_JUDGE: Final = "cant_judge"  # GS-05 review answer outside the rubric scale; never a label
 LABELS_FILE: Final = "labels.jsonl"
 NOTES_FILE: Final = "label_notes.jsonl"
 
@@ -33,6 +35,7 @@ class GoldImportError(ValueError):
 class ImportSummary:
     imported: int
     unanswered: int
+    cant_judge: int = 0
 
 
 def _cells(path: Path) -> dict[str, tuple[str, str]]:
@@ -86,6 +89,7 @@ def import_labels(
     labels: list[dict[str, object]] = []
     notes: list[dict[str, object]] = []
     unanswered = 0
+    cant_judge = 0
     for cid, (domain, criterion) in cells.items():
         if cid in answers and not isinstance(answers[cid], dict):
             raise GoldImportError(f"cell {cid}: answer is not a JSON object")
@@ -93,6 +97,9 @@ def import_labels(
         status = ans.get("status") if ans is not None else None
         if status is None or status == "":
             unanswered += 1
+            continue
+        if status == CANT_JUDGE:
+            cant_judge += 1
             continue
         if not isinstance(status, str) or status not in statuses:
             raise GoldImportError(f"cell {cid}: status not in the rubric status scale")
@@ -111,4 +118,4 @@ def import_labels(
     out.mkdir(parents=True, exist_ok=True)
     _write(out / NOTES_FILE, notes)
     _write(labels_path, labels)
-    return ImportSummary(imported=len(labels), unanswered=unanswered)
+    return ImportSummary(imported=len(labels), unanswered=unanswered, cant_judge=cant_judge)

@@ -3542,6 +3542,7 @@ def run_gold_pick(
     per_entity: int,
     clean: bool,
     backend: str,
+    min_evidence_chars: int = 0,
 ) -> None:
     """Write blind ``cells.jsonl`` and ``cells.key.jsonl`` from current assessments (GS-01).
 
@@ -3600,6 +3601,7 @@ def run_gold_pick(
             per_entity=per_entity,
             judge=judge,
             max_judge_calls=2 * entities * per_entity if clean else None,
+            min_evidence_chars=min_evidence_chars,
         )
     except (GoldPickError, ValueError) as exc:
         if run_id is not None:
@@ -3627,6 +3629,7 @@ def run_gold_pick(
     typer.echo(
         f"cells {len(result.cells)} entities {len({c.primary_domain for c in result.cells})}"
         f" statuses {statuses} judged {result.judged} rejected {result.rejected}"
+        f" too_short {result.too_short}"
     )
     if result.exhausted_calls:
         typer.echo("warning: cloud call bound (2 x target) reached before the target was met")
@@ -3645,9 +3648,16 @@ def gold_pick(
         bool, typer.Option("--clean/--no-clean", help="Cloud-judge each candidate cell.")
     ] = False,
     backend: Annotated[str, typer.Option("--backend", help="Judge backend (cloud).")] = "cloud",
+    min_evidence_chars: Annotated[
+        int,
+        typer.Option(
+            "--min-evidence-chars",
+            help="Skip cells whose summed evidence chunk text is shorter (0 = keep all).",
+        ),
+    ] = 0,
 ) -> None:
     """Write cells.jsonl (blind) and cells.key.jsonl (model status) for labelling."""
-    run_gold_pick(scope, db, out, entities, per_entity, clean, backend)
+    run_gold_pick(scope, db, out, entities, per_entity, clean, backend, min_evidence_chars)
 
 
 @app.command(name="gold-pages", help="Write blind review pages for a gold-set cells file (GS-03).")

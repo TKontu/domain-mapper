@@ -147,3 +147,14 @@ def test_cli_import_then_eval(tmp_path, db):
     ev = CliRunner().invoke(cli.app, ["eval", "--scope", EXAMPLE_SCOPE, "--gold", gold])
     assert ev.exit_code == 0, ev.output
     assert "unmatched 1" in ev.output
+
+
+def test_cant_judge_is_skipped_and_counted(tmp_path):
+    a1 = cell_id("a.example", "iso17100")
+    a2 = cell_id("a.example", "public_terms")
+    bad = {"status": "cant_judge", "quote": "", "note": "", "reason": "garbled text"}
+    cells, root = write_fixture(tmp_path, {a1: answer("strong"), a2: bad})
+    summary = import_labels(root, cells, tmp_path / "out", STATUSES)
+    assert (summary.imported, summary.cant_judge, summary.unanswered) == (1, 1, 1)
+    labels = list(load_gold_set(tmp_path / "out" / "labels.jsonl", STATUSES))
+    assert [x.status for x in labels] == ["strong"]
