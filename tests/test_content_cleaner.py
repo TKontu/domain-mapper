@@ -190,3 +190,30 @@ def test_chunking_clean_page_byte_identical(monkeypatch: pytest.MonkeyPatch) -> 
     without = list(chunk_document(_doc(text), max_tokens=200, min_tokens=50))
     assert with_cleaner == without
     assert len(without) > 3
+
+
+PROSE = "\n".join(f"This is prose line number {i} with enough length." for i in range(3))
+
+
+def test_removed_spans_keeps_short_leading_lines() -> None:
+    text = "Intro\n\nPrice: 5\n\n" + PROSE
+    assert find_content_by_line_density(text) > 0
+    assert removed_spans(text) == []
+
+
+def test_removed_spans_removes_link_dense_preamble() -> None:
+    spans = removed_spans(NAV)
+    assert spans and spans[0][0] == 0
+    assert "[Home]" in NAV[: spans[0][1]]
+    assert "widgets" not in NAV[: spans[0][1]]
+
+
+def test_chunking_short_leading_lines_byte_identical(monkeypatch: pytest.MonkeyPatch) -> None:
+    import core.chunking
+
+    text = "Intro\n\nPrice: 5\n\n" + PROSE + "\n"
+    with_cleaner = list(chunk_document(_doc(text), max_tokens=200, min_tokens=5))
+    monkeypatch.setattr(core.chunking, "removed_spans", lambda _source: [])
+    without = list(chunk_document(_doc(text), max_tokens=200, min_tokens=5))
+    assert with_cleaner == without
+    assert any("Intro" in c.text for c in with_cleaner)

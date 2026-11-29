@@ -8,6 +8,8 @@ Two layers, language- and template-agnostic and deliberately conservative:
 * Layer 2 (:func:`find_content_by_line_density`): scans from the top for the first run of
   ``min_content_lines`` low-link-density lines and treats everything before it as preamble
   (navigation). Returns 0 (keep everything) when no clear region is found.
+  :func:`removed_spans` applies that preamble only when it contains at least one link-dense
+  line, so short leading non-link lines ("Intro", "Price: 5") ahead of prose are kept.
 
 :func:`removed_spans` is the offset-preserving form the chunker uses: it returns the
 ``(start, end)`` ranges of the *original* text that the two layers would remove, so chunk
@@ -56,10 +58,13 @@ def compute_line_link_density(line: str) -> float:
     return min(1.0, link_chars / len(line))
 
 
+_DENSITY_THRESHOLD: Final = 0.4
+
+
 def find_content_by_line_density(
     content: str,
     min_content_lines: int = 3,
-    density_threshold: float = 0.4,
+    density_threshold: float = _DENSITY_THRESHOLD,
     min_line_length: int = 20,
     max_scan_lines: int = 200,
 ) -> int:
@@ -134,8 +139,12 @@ def removed_spans(content: str) -> list[tuple[int, int]]:
     if not content:
         return []
     spans = _pattern_spans(content)
-    offset = find_content_by_line_density(_blank_spans(content, spans))
-    if offset > 0:
+    blanked = _blank_spans(content, spans)
+    offset = find_content_by_line_density(blanked)
+    if offset > 0 and any(
+        line.strip() and compute_line_link_density(line.strip()) >= _DENSITY_THRESHOLD
+        for line in blanked[:offset].split("\n")
+    ):
         spans = _merge([*spans, (0, offset)])
     return spans
 
