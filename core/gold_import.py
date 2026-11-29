@@ -10,7 +10,8 @@ Cells without an answer (or with an empty status) are skipped and counted; so ar
 ``cant_judge`` answers ("bad input / can't judge", GS-05), which never become labels.
 An answer naming an unknown cell, or whose status is outside the rubric scale, raises
 :class:`GoldImportError` naming the cell id, never the quote or note text. An existing
-``labels.jsonl`` is refused unless ``force``. Production caller: ``landscape gold-import`` (:func:`app.cli.gold_import`).
+``labels.jsonl`` is refused unless ``force``. Production caller: ``landscape gold-import``
+(:func:`app.cli.gold_import`).
 """
 
 from __future__ import annotations
