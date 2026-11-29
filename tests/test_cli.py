@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
 from typer.testing import CliRunner
 
 from app.cli import STAGES, app
@@ -130,6 +131,7 @@ class ValidateTest(unittest.TestCase):
         self.assertEqual(
             lines[5:],
             [
+                "offerings: 1",
                 "vocabulary: 2",
                 "sources: 3",
                 "attributes: 3",
@@ -148,9 +150,24 @@ class ValidateTest(unittest.TestCase):
         lines = result.stdout.splitlines()
         self.assertEqual(lines[0], "scope: example")
         self.assertEqual(
-            lines[5:],
+            lines[6:],
             [f"{n}: absent" for n in ("vocabulary", "sources", "attributes", "profiles", "views")],
         )
+
+    def test_pack_without_offerings_prints_zero(self) -> None:
+        bare = Path(self.tmp.name) / "bare"
+        bare.mkdir()
+        shutil.copy(Path(EXAMPLE_SCOPE) / "scope.yaml", bare / "scope.yaml")
+        rubric = yaml.safe_load((Path(EXAMPLE_SCOPE) / "rubric.yaml").read_text())
+        rubric.pop("offerings", None)
+        for topic in rubric["topics"]:
+            for c in topic["criteria"]:
+                c.pop("requires", None)
+                c.pop("delivery", None)
+        (bare / "rubric.yaml").write_text(yaml.safe_dump(rubric))
+        result = self.invoke("validate", "--scope", str(bare))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(result.stdout.splitlines()[5], "offerings: 0")
 
     def test_invalid_pack_names_file_and_exits_1(self) -> None:
         broken = Path(self.tmp.name) / "broken"
