@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from app import cli
+from adapters.llm import LlmError
 from core import assess_staged
 from core.assess import EVIDENCE_BEGIN, SILENT
 from core.runs import WorkUnit
@@ -239,3 +240,62 @@ def test_invalid_batch_flags_exit_2(args: tuple[str, ...]) -> None:
     result = invoke(FakeLLM({}), FakeLLM({}), *args)
     assert result.exit_code == 2
     assert "--batch needs --staged and --entity" in result.output
+
+
+class FailingLLM(FakeLLM):
+    """Raises ``LlmError`` on the n-th call of ``purpose`` (1-based; 0 means every call)."""
+
+    def __init__(self, purpose: str, nth: int, *parsed: object) -> None:
+        super().__init__(*parsed)
+        self.fail_purpose, self.nth, self.seen = purpose, nth, 0
+
+    def complete(self, prompt: str, *, purpose: str, **kw: Any) -> Any:
+        if purpose == self.fail_purpose:
+            self.seen += 1
+            if self.nth in (0, self.seen):
+                self.prompts.append(prompt)
+                self.purposes.append(purpose)
+                raise LlmError("boom")
+        return super().complete(prompt, purpose=purpose, **kw)
+
+
+def _units() -> tuple[list[assess_staged.BatchUnit], Any]:
+    it = item(confidence="high", chunk_id=1)
+    return [
+        assess_staged.BatchUnit(ISO, ((1, "certified translation under ISO 17100"),), (it,)),
+        assess_staged.BatchUnit(TERMS, ((2, "general terms and conditions"),)),
+    ], it
+
+
+def test_failed_batch_call_falls_back_per_criterion(caplog: pytest.LogCaptureFixture) -> None:
+    units, it = _units()
+    silent = {"status": SILENT, "quotes": [], "rationale": "Not stated."}
+    llm = FailingLLM(assess_staged.BATCH_PURPOSE, 0, silent)
+    with caplog.at_level("INFO"):
+        out = assess_staged.assess_staged_batch(
+            llm, FakeLLM(VERDICT), RUBRIC, units, brief(it), run_id=1
+        )
+    assert llm.purposes == [assess_staged.BATCH_PURPOSE] + [assess_staged.PURPOSE] * 2
+    assert set(out) == {"iso17100", "public_terms"}
+    assert all(o.abstain_reason == "not_addressed" for o in out.values())
+    failed = [r for r in caplog.records if "batch call failed" in r.getMessage()]
+    assert len(failed) == 1 and "boom" in failed[0].getMessage()
+
+
+def test_failed_single_fallback_call_propagates() -> None:
+    units, it = _units()
+    silent = {"status": SILENT, "quotes": [], "rationale": "Not stated."}
+    both = FailingLLM(assess_staged.BATCH_PURPOSE, 0, silent)
+    # batch fails, then the first single fallback fails too
+    orig = both.complete
+
+    def complete(prompt: str, *, purpose: str, **kw: Any) -> Any:
+        if purpose == assess_staged.PURPOSE:
+            raise LlmError("single boom")
+        return orig(prompt, purpose=purpose, **kw)
+
+    both.complete = complete  # type: ignore[method-assign]
+    with pytest.raises(LlmError, match="single boom"):
+        assess_staged.assess_staged_batch(
+            both, FakeLLM(VERDICT), RUBRIC, units, brief(it), run_id=1
+        )

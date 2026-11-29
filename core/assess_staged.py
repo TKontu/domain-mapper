@@ -27,7 +27,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Final, Literal
 
-from adapters.llm import LLM
+from adapters.llm import LLM, LlmError
 from core.assess import (
     EVIDENCE_BEGIN,
     EVIDENCE_END,
@@ -495,7 +495,8 @@ def assess_staged_batch(
     Each criterion's evidence is packed as the single path packs it; batches are split by
     :func:`plan_batches`. A missing, duplicated or unparseable entry falls back to one
     :func:`assess_staged` call for that criterion. Verifier and routing run per criterion.
-    ``LlmError`` propagates.
+    An ``LlmError`` from a batch call sends every criterion of that batch to the same
+    single-call fallback; an ``LlmError`` from a single call propagates.
     """
     if max_batch_chars < 1:
         raise ValueError("max_batch_chars must be >= 1")
@@ -511,13 +512,19 @@ def assess_staged_batch(
         used = _pack_logged(unit.chunks, max_chars, PURPOSE, headings)
         packed.append((unit, used))
     for group in plan_batches(packed, max_batch_chars, headings):
-        result = llm.complete(
-            build_batch_prompt(rubric, group, brief, headings),
-            purpose=BATCH_PURPOSE,
-            run_id=run_id,
-            json_schema=batch_schema(rubric, group),
-        )
-        answers = parse_batch(result.parsed, [u.criterion.id for u, _ in group])
+        ids = [u.criterion.id for u, _ in group]
+        try:
+            result = llm.complete(
+                build_batch_prompt(rubric, group, brief, headings),
+                purpose=BATCH_PURPOSE,
+                run_id=run_id,
+                json_schema=batch_schema(rubric, group),
+            )
+        except LlmError as exc:
+            _log.info("%s: batch call failed for %s: %s", BATCH_PURPOSE, ", ".join(ids), exc)
+            answers = {}
+        else:
+            answers = parse_batch(result.parsed, ids)
         for unit, used in group:
             c = unit.criterion
             entry = answers.get(c.id)
