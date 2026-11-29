@@ -249,33 +249,34 @@ unit cost is the gold-pick cleaning judge: 0.389 USD for 52 calls, about 0.0075 
 evidence of median 3,545 characters (same record). Latest crawl: 324 snapshots over 48 entities
 with snapshots, pack policy `max_pages` 8 (`docs/runs/EQ-02.md`, round 215).
 
-Not known: tokens per site digest, and the configured cloud rates (they are in `.env`, not read).
-The table below therefore states its assumptions. The first backlog item (CV-01) measures digest
-sizes on the run DB and replaces these numbers before any cloud call.
-
-Assumptions: 7 pages per entity, about 3,000 tokens per page after cleaning, so 20,000 input tokens
-per digest; rates of 3 USD per million input tokens and 15 USD per million output tokens.
+Measured (CV-01, `docs/runs/CV-01.md`, round 238): gold v2 digests median 49,163 characters,
+mean 60,999, max 189,435; all 51 entities mean 61,863. At about 4 characters per token, the gold
+mean digest is about 15,300 tokens (the earlier assumption was 20,000). Not known: the configured
+cloud rates (they are in `.env`, not read); rates of 3 USD per million input tokens and 15 USD per
+million output tokens stay assumed.
 
 | Call (long path) | Input tokens | Output tokens | USD at assumed rates |
 | --- | --- | --- | --- |
-| Profile and inventory | 21,000 | 2,500 | 0.10 |
+| Profile and inventory | 16,300 | 2,500 | 0.09 |
 | Inventory verifier | 6,000 | 800 | 0.03 |
 | Criteria, batched | 9,000 | 2,500 | 0.06 |
-| **Per entity** | 36,000 | 5,800 | **about 0.19** |
+| **Per entity (gold mean)** | 31,300 | 5,800 | **about 0.18** |
+| Largest gold entity | 63,400 | 5,800 | about 0.28 |
 
 | Use | Entities | USD |
 | --- | --- | --- |
 | One evaluation pass on the gold v2 entities | 8 | about 1.5 |
-| Development on non-gold entities (section 8.6), 3 passes | 8 | about 4.5 |
-| Three ablation passes on gold entities | 8 | about 4.5 |
+| Development on non-gold entities (section 8.6), 3 passes | 8 | about 4.4 |
+| Three ablation passes on gold entities | 8 | about 4.4 |
 | Final pass on gold entities | 8 | about 1.5 |
 | **Planned total** | | **about 12** |
-| One pass over all entities with snapshots | 48 | about 9 |
+| One pass over all entities with snapshots | 51 | about 9.3 |
 
 So the cap covers the evaluation with margin, and one population pass only if the evaluation
 spends less than planned. A population pass is not needed to decide adoption and is not planned
-here. If the measured digest is three times the assumption, the planned total passes the cap:
-then drop to two ablations and run development on the local path.
+here. The measured digest is below the assumption, so the plan stands; if actual tokens from the first
+live CV-05 call exceed these estimates threefold, drop to two ablations and run development on the
+local path.
 
 Budget rules for every cloud run of these steps:
 
@@ -595,7 +596,7 @@ by CV-11 when the adoption rule is decided either way.
 
 | Id | Item | Needs | Decision | Acceptance |
 | --- | --- | --- | --- | --- |
-| CV-01 | Site digest builder and `landscape digest --entity/--all --stats`: deterministic text per 4.1, prints pages, characters, omitted pages. No model call. | EQ-03 rank 2 (merged) | none | Stats on the gold v2 run DB recorded in `docs/runs/`; section 4.3 table recomputed from them. |
+| CV-01 | Site digest builder and `landscape digest --entity/--all --stats`: deterministic text per 4.1, prints pages, characters, omitted pages. No model call. | EQ-03 rank 2 (merged) | none | Stats on the gold v2 run DB recorded in `docs/runs/`; section 4.3 table recomputed from them (done round 238, `docs/runs/CV-01.md`). |
 | CV-02 | Eval additions: over-claim rate, miss rate, correct-abstention share; `landscape eval --pipeline`; paired B-versus-C table. | EV-01, EV-02 | none (adds metrics, removes none) | Hand-computed fixtures; existing output unchanged without the new options. |
 | CV-03 | Pack schema: optional `offerings` and criterion `requires` / `delivery`; `_example` pack gains one offering; `landscape validate` counts them. | decision D-009 | **(D)** | A pack without them validates and assesses byte-identically. |
 | CV-04 | Stores: `entity_brief`, `offering`, `evidence.offering_row_id`, `assessment.abstain_reason`, `assessment.pipeline`; append-only; current views. | D-009 | **(D)** | Round trip on SQLite and Postgres; bounded reads. |
