@@ -58,7 +58,16 @@ def _run(engine) -> int:
         return row.id
 
 
-def seed(engine, domain: str, statuses: dict[str, str], text: str = READABLE) -> int:
+def seed(
+    engine,
+    domain: str,
+    statuses: dict[str, str],
+    text: str = READABLE,
+    *,
+    seq: int = 0,
+    neighbours: dict[int, str] | None = None,
+    heading: list[str] | None = None,
+) -> int:
     with Session(engine) as session, session.begin():
         ent = Entity(scope_id="example", name=domain, primary_domain=domain, status="in_scope")
         session.add(ent)
@@ -76,15 +85,29 @@ def seed(engine, domain: str, statuses: dict[str, str], text: str = READABLE) ->
         session.flush()
         chunk = ChunkRow(
             snapshot_id=snap.id,
-            seq=0,
+            seq=seq,
             text=text,
             lang="en",
             page=None,
-            heading_path=[],
+            heading_path=heading or [],
             char_start=0,
             char_end=len(text),
         )
         session.add(chunk)
+        session.flush()
+        for n_seq, n_text in (neighbours or {}).items():
+            session.add(
+                ChunkRow(
+                    snapshot_id=snap.id,
+                    seq=n_seq,
+                    text=n_text,
+                    lang="en",
+                    page=None,
+                    heading_path=[],
+                    char_start=0,
+                    char_end=len(n_text),
+                )
+            )
         session.flush()
         entity_id, chunk_id = ent.id, chunk.id
     run_id = _run(engine)
@@ -193,6 +216,10 @@ def test_evidence_frozen_with_url_and_fetched_at(engine, tmp_path):
             "chunk_text": READABLE,
             "url": f"https://{cell['primary_domain']}/terms",
             "fetched_at": "2026-05-01T12:00:00+00:00",
+            "heading_path": [],
+            "prev_text": None,
+            "next_text": None,
+            "passage": None,
         }
 
 
@@ -267,7 +294,9 @@ def test_clean_replaces_rejected_and_logs_each_call(engine, tmp_path, cloud_env,
     cells = lines(tmp_path / "out" / "cells.jsonl")
     assert len(cells) == 2
     assert first not in {c["primary_domain"] for c in cells}
-    assert all(c["evidence"][0]["chunk_text"] == "They cover liability" for c in cells)
+    # GS-05: cleaning keeps the whole chunk and stores the verified passage beside it.
+    assert all(c["evidence"][0]["chunk_text"] == READABLE for c in cells)
+    assert all(c["evidence"][0]["passage"] == "They cover liability" for c in cells)
     rows = llm_rows(engine)
     assert len(rows) == transport.calls >= 3
     assert all(r.model == "cloud-test" and r.purpose == "gold_clean" for r in rows)
@@ -334,3 +363,42 @@ def test_clean_refuses_without_live_cap(engine, tmp_path, cloud_env, monkeypatch
 def test_clean_requires_cloud_backend(engine, tmp_path, cloud_env):
     result = pick(engine, tmp_path / "out", "--clean", "--backend", "local")
     assert result.exit_code == 2
+
+
+# --- GS-05: page context and minimum evidence ----------------------------------
+
+
+def test_neighbours_by_seq_within_snapshot(engine, tmp_path):
+    seed(
+        engine,
+        "a.example",
+        {"iso17100": "strong"},
+        seq=5,
+        neighbours={4: "before text", 6: "after text", 9: "far away"},
+        heading=["Terms", "Liability"],
+    )
+    seed(engine, "b.example", {"iso17100": "weak"}, seq=0, neighbours={1: "b next"})
+    # a third snapshot whose seq 4/6 must never leak into a.example
+    seed(engine, "c.example", {}, seq=4, neighbours={6: "other snapshot"})
+    assert pick(engine, tmp_path / "out").exit_code == 0
+    by = {c["primary_domain"]: c["evidence"][0] for c in lines(tmp_path / "out" / "cells.jsonl")}
+    a, b = by["a.example"], by["b.example"]
+    assert (a["prev_text"], a["next_text"]) == ("before text", "after text")
+    assert a["heading_path"] == ["Terms", "Liability"]
+    assert a["chunk_text"] == READABLE
+    assert (b["prev_text"], b["next_text"]) == (None, "b next")
+
+
+def test_min_evidence_chars_skips_before_judge(engine, tmp_path, cloud_env, monkeypatch):
+    short = ("Short readable evidence text about terms. " * 5)[:200]
+    seed(engine, "a.example", {"iso17100": "strong"}, text=short)
+    transport = FakeTransport()
+    use_transport(monkeypatch, transport)
+    result = pick(engine, tmp_path / "out", "--clean", "--min-evidence-chars", "300")
+    assert result.exit_code == 0, result.output
+    assert transport.calls == 0
+    assert lines(tmp_path / "out" / "cells.jsonl") == []
+    assert "too_short 1" in result.output
+    default = pick(engine, tmp_path / "d")
+    assert default.exit_code == 0 and len(lines(tmp_path / "d" / "cells.jsonl")) == 1
+    assert "too_short 0" in default.output

@@ -32,6 +32,20 @@ class SettingsTestCase(unittest.TestCase):
         return self.tmp_path / "absent.env"
 
 
+class EmbedBackendTests(SettingsTestCase):
+    def test_default_is_http(self) -> None:
+        self.assertEqual(load_settings(self.absent_env_file()).embed_backend, "http")
+
+    def test_local_is_accepted(self) -> None:
+        with mock.patch.dict(os.environ, {"DM_EMBED_BACKEND": "local"}):
+            self.assertEqual(load_settings(self.absent_env_file()).embed_backend, "local")
+
+    def test_invalid_is_rejected(self) -> None:
+        with mock.patch.dict(os.environ, {"DM_EMBED_BACKEND": "gpu"}):
+            with self.assertRaisesRegex(ValueError, "DM_EMBED_BACKEND"):
+                load_settings(self.absent_env_file())
+
+
 class DefaultsTests(SettingsTestCase):
     def test_defaults_apply_without_env_or_file(self) -> None:
         settings = load_settings(self.absent_env_file())

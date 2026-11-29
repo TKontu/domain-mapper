@@ -173,7 +173,7 @@ def test_happy_path_grounded(engine) -> None:
     # (f) only this entity's chunks reach the prompt
     assert len(llm.prompts) == 1 and OTHER_MARKER not in llm.prompts[0]
     # EQ-02: the stored heading path reaches both prompts' chunk headers
-    assert f"[chunk {ids[0]}] S\n" in llm.prompts[0]
+    assert f"[chunk {ids[0]}] https://acme.example/ | S\n" in llm.prompts[0]
 
 
 def test_ungrounded_fails_checks(engine) -> None:
@@ -632,3 +632,28 @@ def test_assess_on_db_without_retrieval_table(engine) -> None:
     assert result.exit_code == 0, result.output
     [row] = assessments(engine)
     assert retrieval(engine) == [(row.id, ids[0], 0)]
+
+
+def test_neighbours_flag_shows_context_to_extractor_and_verifier(engine) -> None:
+    texts = ["Intro alpha.", "Our general terms and conditions are published here.", "Tail omega."]
+    eid, ids = seed(engine, "acme", texts)
+    out = {
+        "status": "strong",
+        "quotes": [{"chunk_id": ids[1], "quote": "general terms and conditions"}],
+        "rationale": "Published.",
+    }
+    off, on = FakeLLM(out), FakeLLM(out)
+    voff, von = FakeLLM(AGREE), FakeLLM(AGREE)
+    assert invoke(off, "--entity", str(eid), "--criterion", CRIT, verifier=voff).exit_code == 0
+    assert "not quotable" not in off.prompts[0]
+    assert "not quotable" not in voff.prompts[0]
+    args = ("--entity", str(eid), "--criterion", CRIT, "--neighbours")
+    result = invoke(on, *args, verifier=von)
+    assert result.exit_code == 0, result.output
+    assert "skipped" not in result.output  # the flag changes the unit hash
+    for prompt in (on.prompts[0], von.prompts[0]):
+        assert f"[chunk {ids[0]}]" not in prompt and f"[chunk {ids[2]}]" not in prompt
+        before = f"[context before chunk {ids[1]}, not quotable]\nIntro alpha.\n[chunk {ids[1]}]"
+        assert before in prompt
+        assert f"[context after chunk {ids[1]}, not quotable]\nTail omega." in prompt
+        assert "must not be quoted or cited" in prompt

@@ -77,6 +77,42 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   outputs go to a gitignored directory; the run record here stays neutral.
 - **Carried in:** `HANDOFF.md` operator rulings, `todo.md` (M1 run row).
 
+## D-009 — Staged entity understanding before criterion assessment (2026-11-29, operator direction and ruling; drafted by a planning lane, merged by the operator)
+
+- **Context:** the operator observed that per-criterion keyword retrieval plus extraction
+  over-claims: a page that contains a general word is read as proof that the entity delivers the
+  specific thing. Direction: reason top-down from long input, converge to what the entity actually
+  offers, then judge criteria. Design: `docs/reviews/convergence-design-236.md` (separate PR).
+- **Ruling (option a, operator 2026-11-29):** stage 7 becomes 7a entity brief, 7b offering inventory (relation,
+  quotes, rule-based confidence, blind per-quote verifier) and 7c criterion assessment gated on the
+  inventory, with abstention reasons and source ceilings, as now written in `ARCHITECTURE.md`. It
+  is built behind a flag. Making it the default is a second decision, taken on the gold v2
+  comparison (design section 8), measured as set out under *Evaluation labels* below.
+- **Options not taken:** (b) gate only, inventory from retrieved chunks, no long input; (c) keep
+  the flat chain and tighten the prompt and verifier per criterion, no schema change.
+- **Consequences:** optional pack keys `offerings` and criterion `requires` / `delivery` (a pack
+  without them is assessed as before); new append-only tables `entity_brief` and `offering`; new
+  columns `assessment.abstain_reason`, `assessment.entity_brief_id`, `evidence.offering_row_id`;
+  the verifier no longer sees the extractor's status; cloud spend for 7a/7b stays under
+  `DM_LLM_BUDGET_USD` with a cumulative pre-flight, and a local map-reduce path writes the same
+  records. Offering lists and their word traps are pack content (D-003); the engine holds none.
+- **Adoption rule (operator 2026-11-29):** design section 8.7 as proposed: over-claim rate at most
+  half of B0; false-strong rate at most B0 and at most 0.05; miss rate at most B0 + 2; κ at least
+  B0; inventory precision at least 0.9 at medium confidence and above.
+- **Evaluation labels (operator 2026-11-29, minimum human review; supersedes the first ruling's
+  "yes" on design 8.4):** the operator labels at most about 15 gold v2 cells, a fixed stratified
+  anchor subset named by the planner, and no offering inventory. Silver labels for all gold v2
+  cells and the offering inventory come from blind LLM judges run as Claude Code lanes (two
+  independent judges, an adjudicator on disagreement), each marked LLM-built. Silver counts for
+  adoption only if κ(judge, operator) ≥ 0.7 on the anchor. The 8.7 rule is computed on silver
+  labels plus that anchor check; its inventory rule uses silver inventory labels.
+- **Increments:** each CV item ships behind the flag and is hill-climbed on silver labels with a
+  train/validation split, the operator anchor held out as test; a change is kept only if the
+  metrics improve, and each iteration is recorded. Cloud API spend stays within
+  `DM_LLM_BUDGET_USD` = 25; judging prefers Claude Code lanes (no API spend).
+- **Carried in:** `ARCHITECTURE.md` (sections 1, 2, 3.2, 4 stage 7, 5, 6, 7); proposed backlog
+  items CV-01 to CV-13 in the design review, to be entered in `todo.md` by the planner.
+
 ## D-008 — EQ-03 rank 3: in-process embedding and rerank models behind an optional extra (2026-11-29, operator via loop manager; drafted by planner, owed to operator)
 
 - **Ruling:** EQ-03 rank 3 takes option (b) of `docs/items/EQ-03.md`: embedding and rerank models

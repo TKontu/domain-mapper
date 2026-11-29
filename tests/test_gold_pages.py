@@ -111,7 +111,10 @@ def test_submit_script_shape_and_next_link(tmp_path: Path) -> None:
     html = (root / "pages" / "c-0000000000000001.html").read_text(encoding="utf-8")
     assert "fetch('/api/answer/' + CELL" in html
     assert 'const CELL = "c-0000000000000001";' in html
-    assert "JSON.stringify({cell_id: CELL, status: status, quote: quote, note: note})" in html
+    assert (
+        "JSON.stringify({cell_id: CELL, status: status, quote: quote, note: note, reason: reason})"
+        in html
+    )
     assert 'href="/p/c-0000000000000002"' in html
     last = (root / "pages" / "c-0000000000000002.html").read_text(encoding="utf-8")
     assert 'href="/"' in last
@@ -163,3 +166,114 @@ def test_cli_command(tmp_path: Path) -> None:
     assert res.exit_code == 0, res.output
     assert (root / "pages" / "c-0000000000000002.html").is_file()
     assert "2 pages" in res.output
+
+
+def _rich(tmp_path: Path) -> str:
+    chunk = "Intro. They cover <b>liability</b> fully. End."
+    row = {
+        "cell_id": "c-00000000000000aa",
+        "primary_domain": "example.com",
+        "criterion_id": "iso17100",
+        "criterion": "q",
+        "evidence": [
+            {
+                "chunk_text": chunk,
+                "url": "https://example.com/t?<script>",
+                "fetched_at": "2026-11-01",
+                "heading_path": ["Terms", "<script>h</script>"],
+                "prev_text": "<script>prev</script> before",
+                "next_text": "after <script>next</script>",
+                "passage": "They cover <b>liability</b> fully.",
+            },
+            {
+                "chunk_text": "No link here at all, plain.",
+                "url": "ftp://example.com/x",
+                "fetched_at": "",
+                "passage": "not a substring",
+            },
+        ],
+    }
+    path = tmp_path / "rich.jsonl"
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    root = tmp_path / "rich"
+    write_gold_pages(load_scope_pack(EXAMPLE), path, root)
+    return (root / "pages" / "c-00000000000000aa.html").read_text(encoding="utf-8")
+
+
+def test_rich_context_rendered_and_escaped(tmp_path: Path) -> None:
+    html = _rich(tmp_path)
+    assert "<script>h" not in html and "<script>prev" not in html and "<script>next" not in html
+    assert "<b>liability" not in html
+    assert "Terms &gt; &lt;script&gt;h&lt;/script&gt;" in html
+    assert "context before (not evidence)" in html and "context after (not evidence)" in html
+    assert "&lt;script&gt;prev&lt;/script&gt; before" in html
+    assert "<mark>They cover &lt;b&gt;liability&lt;/b&gt; fully.</mark>" in html
+    assert html.count("<mark>") == 1  # non-substring passage is not highlighted
+    assert (
+        '<a href="https://example.com/t?&lt;script&gt;" target="_blank" '
+        'rel="noopener noreferrer">source</a>'
+    ) in html
+    assert 'href="ftp:' not in html
+    assert html.count(">source</a>") == 1
+
+
+def test_cant_judge_option_requires_reason(tmp_path: Path) -> None:
+    html = _rich(tmp_path)
+    assert 'value="cant_judge"' in html and "bad input / can&#x27;t judge" in html
+    assert "<kbd>0</kbd>" in html
+    assert 'id="reason"' in html
+    assert "status === 'cant_judge' && !reason.trim()" in html
+    assert "reason: reason" in html
+
+
+def test_old_cells_without_context_still_render(tmp_path: Path) -> None:
+    html = (_gen(tmp_path) / "pages" / "c-0000000000000001.html").read_text(encoding="utf-8")
+    assert "not evidence" not in html and "<mark>" not in html
+    assert "Plain text." in html
+
+
+def _script(html: str) -> str:
+    m = re.search(r"<script>(.*)</script>", html, re.S)
+    assert m
+    return m.group(1)
+
+
+def test_page_script_parses_as_javascript(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed; cannot run node --check")
+    root = _gen(tmp_path)
+    for page in sorted((root / "pages").glob("*.html")):
+        js = tmp_path / f"{page.stem}.js"
+        js.write_text(_script(page.read_text(encoding="utf-8")), encoding="utf-8")
+        proc = subprocess.run([node, "--check", str(js)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+
+def test_page_script_loads_saved_answer(tmp_path: Path) -> None:
+    js = _script((_gen(tmp_path) / "pages" / "c-0000000000000001.html").read_text("utf-8"))
+    assert "fetch('/api/answer/' + CELL)" in js
+    assert "saved earlier" in js
+    assert "</" not in js
+
+
+def test_page_and_cell_ids_pinned(tmp_path: Path) -> None:
+    root = _gen(tmp_path)
+    assert json.loads((root / "pages.json").read_text("utf-8")) == {
+        "c-0000000000000001": "example.com / iso17100",
+        "c-0000000000000002": "example.org / public_terms",
+    }
+    assert sorted(p.name for p in (root / "pages").iterdir()) == [
+        "c-0000000000000001.html",
+        "c-0000000000000002.html",
+    ]
+
+
+def test_js_value_escapes_script_close() -> None:
+    from core.gold_pages import _js_value
+
+    out = _js_value({"t": "a</script>'\"b"})
+    assert "</" not in out and json.loads(out) == {"t": "a</script>'\"b"}

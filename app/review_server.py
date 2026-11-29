@@ -4,7 +4,8 @@
 
 The root holds ``pages.json`` (a JSON object mapping page id to title; only listed pages are
 registered) and ``pages/<page_id>.html``. ``GET /`` lists registered pages, ``GET /p/<page_id>``
-serves one, ``POST /api/answer/<page_id>`` with a JSON object body (at most 64 KiB) stores it in
+serves one, ``GET /api/answer/<page_id>`` returns the stored answer for a registered page (404
+when none), ``POST /api/answer/<page_id>`` with a JSON object body (at most 64 KiB) stores it in
 ``answers.json`` keyed by page id (atomic tmp + ``os.replace``, last write wins) and appends one
 timestamped file under ``history/``. Binding is limited to loopback, RFC1918 and link-local
 addresses; ``0.0.0.0``/``::`` require ``--allow-any-lan`` and public addresses are always refused.
@@ -39,6 +40,14 @@ _LOCK = threading.Lock()
 
 class _BindRefused(ValueError):
     pass
+
+
+_ANCHOR = "anchor · "
+
+
+def _index_key(item: tuple[str, str]) -> tuple[bool, str]:
+    """Anchor cells (GS-06 ``anchor · `` title) first; otherwise by page id as before."""
+    return (not item[1].startswith(_ANCHOR), item[0])
 
 
 def _check_bind(host: str, allow_any_lan: bool) -> None:
@@ -102,6 +111,16 @@ def _store_answer(root: Path, page_id: str, answer: dict[str, Any]) -> None:
         _atomic_write(target, json.dumps(record, indent=2, sort_keys=True) + "\n")
 
 
+def _load_answer(root: Path, page_id: str) -> dict[str, Any] | None:
+    with _LOCK:
+        try:
+            current = json.loads((root / "answers.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    answer = current.get(page_id) if isinstance(current, dict) else None
+    return answer if isinstance(answer, dict) else None
+
+
 def _make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -124,7 +143,7 @@ def _make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
             if path == "/":
                 items = "".join(
                     f'<li><a href="/p/{escape(k)}">{escape(v)}</a></li>'
-                    for k, v in sorted(pages.items())
+                    for k, v in sorted(pages.items(), key=_index_key)
                 )
                 head = "<!doctype html><title>Review pages</title><h1>Review pages</h1>"
                 html = f"{head}<ul>{items}</ul>"
@@ -133,6 +152,18 @@ def _make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
             if path.startswith("/p/") and path[3:] in pages:
                 text = (root / "pages" / f"{path[3:]}.html").read_text(encoding="utf-8")
                 self._send(200, text, "text/html; charset=utf-8")
+                return
+            prefix = "/api/answer/"
+            if path.startswith(prefix):
+                page_id = path[len(prefix) :]
+                if page_id not in pages:
+                    self._json(404, {"error": "unknown page"})
+                    return
+                answer = _load_answer(root, page_id)
+                if answer is None:
+                    self._json(404, {"error": "no answer"})
+                else:
+                    self._json(200, answer)
                 return
             self._send(404, "not found\n")
 

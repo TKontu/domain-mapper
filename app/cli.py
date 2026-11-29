@@ -116,7 +116,7 @@ from app.mosaic import (
     render_mosaic,
 )
 from core.aggregate import TopicScore, score_topics
-from core.assess import AssessError, extract_criterion
+from core.assess import SILENT, AssessError, extract_criterion
 from core.assessment_store import (
     CurrentAssessment,
     current_assessments,
@@ -141,6 +141,14 @@ from core.boilerplate import strip_entity_boilerplate
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.chunk_store import ChunkRow
 from core.config import Settings, load_settings
+from core.digest import DEFAULT_CAP as DIGEST_DEFAULT_CAP
+from core.digest import build_digest, iter_digests
+from core.discovery_recall import (
+    ReferenceFileError,
+    discovery_recall,
+    iter_candidate_urls,
+    load_reference,
+)
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
 from core.entity_store import STATUS_UNSCREENED, Entity, EntityRef, iter_entities
 from core.eval_metrics import OVERALL, compute_metrics
@@ -155,6 +163,8 @@ from core.eval_thresholds import (
     load_thresholds,
 )
 from core.evidence_audit import build_report, frames, load_sample, sample_current_ids
+from core.gold_adjudicate import adjudicate
+from core.gold_anchor import pick_anchor, read_anchor, write_anchor
 from core.gold_import import import_labels
 from core.gold_pages import write_gold_pages
 from core.gold_pick import (
@@ -185,7 +195,7 @@ from core.presence_store import (
 from core.recall import MAX_LIMIT as RECALL_MAX_LIMIT
 from core.recall import RecallError, recall_candidates, validate_request
 from core.resolve import ApplySummary, apply_resolution, group_candidates
-from core.retrieve import _with_texts, chunk_headings, retrieve_evidence
+from core.retrieve import _with_texts, chunk_labels, chunk_neighbours, retrieve_evidence
 from core.runs import (
     FAILED,
     FINISHED,
@@ -701,6 +711,54 @@ class _Crawler:
         )
 
 
+_MISSED_TEXT_CAP = 20
+
+
+def run_discovery_recall(reference: Path, channels: list[str], format: str) -> None:
+    """Print discovery recall of stored candidates against ``reference``; exit 2 on bad input."""
+    if format not in ("text", "json"):
+        typer.echo("error: --format must be text or json", err=True)
+        raise typer.Exit(2)
+    try:
+        domains = load_reference(reference)
+    except OSError as exc:
+        typer.echo(f"error: cannot read reference file ({type(exc).__name__})", err=True)
+        raise typer.Exit(2) from None
+    except (ReferenceFileError, UnicodeDecodeError) as exc:
+        typer.echo(f"error: reference file: {exc}", err=True)
+        raise typer.Exit(2) from None
+    if not domains:
+        typer.echo("error: reference file is empty (no domains)", err=True)
+        raise typer.Exit(2)
+    engine = _open_engine(load_settings())
+    try:
+        result = discovery_recall(domains, iter_candidate_urls(engine, channels=tuple(channels)))
+    finally:
+        engine.dispose()
+    if format == "json":
+        obj = {
+            "reference": result.reference,
+            "found": result.found,
+            "missed": result.missed,
+            "recall": result.recall,
+            "by_channel": dict(result.by_channel),
+            "missed_domains": list(result.missed_domains),
+        }
+        typer.echo(json.dumps(obj, sort_keys=True))
+        return
+    typer.echo(
+        f"found {result.found} of {result.reference} reference domains "
+        f"(recall {_fmt_metric(result.recall)}), missed {result.missed}"
+    )
+    for channel, count in result.by_channel.items():
+        typer.echo(f"  channel {channel}: {count}")
+    shown = result.missed_domains[:_MISSED_TEXT_CAP]
+    for domain in shown:
+        typer.echo(f"  missed {domain}")
+    if len(result.missed_domains) > len(shown):
+        typer.echo(f"  +{len(result.missed_domains) - len(shown)} more")
+
+
 def run_resolve(scope: Path, apply: bool = False) -> None:
     """Print unresolved candidates grouped by normalised domain; exit 2 on a database error.
 
@@ -1165,6 +1223,8 @@ def run_eval(
     gate: bool = False,
     thresholds_path: Path | None = None,
     gate_out: Path | None = None,
+    abstention: bool = False,
+    compare_rubric_version: str | None = None,
 ) -> None:
     """Score current assessments against a gold set (EV-02) and print EV-01 metrics.
 
@@ -1186,9 +1246,19 @@ def run_eval(
     EV-04 ``gate_out``: after the gate lines writes :func:`core.eval_thresholds.gate_report`
     as JSON atomically (``<FILE>.tmp`` then rename), also on failure (exit stays 1).
     ``gate_out`` without ``gate`` exits 2 before any setup or database read.
+
+    CV-02 ``abstention``: after each metric line prints
+    ``<name> over_claim_rate X miss_rate Y correct_abstention Z``. ``compare_rubric_version``
+    (needs ``rubric_version``, else exit 2 before any setup or database read) reads that version
+    with the same batched iterator and, after the metric lines, prints per criterion (sorted)
+    then overall ``paired <name> n N both_right A only_base_right B only_compare_right C
+    both_wrong D`` over gold pairs matched in both versions (base = ``rubric_version``).
     """
     if gate_out is not None and not gate:
         typer.echo("error: --gate-out requires --gate", err=True)
+        raise typer.Exit(2)
+    if compare_rubric_version is not None and rubric_version is None:
+        typer.echo("error: --compare-rubric-version requires --rubric-version", err=True)
         raise typer.Exit(2)
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -1208,6 +1278,11 @@ def run_eval(
             raise typer.Exit(2) from None
     path = gold if gold is not None else scope / "gold" / "labels.jsonl"
     statuses = {s.id for s in pack.rubric.status_scale}
+    if abstention and SILENT not in statuses:
+        typer.echo(
+            f"error: --abstention needs status {SILENT!r} in the pack status_scale", err=True
+        )
+        raise typer.Exit(2)
     valued = [s for s in pack.rubric.status_scale if s.value is not None]
     top_status = max(valued, key=lambda s: s.value or 0).id if valued else ""
     by_domain: dict[str, dict[str, str]] = {}
@@ -1223,21 +1298,26 @@ def run_eval(
     total = sum(len(v) for v in by_domain.values())
     human: dict[tuple[int, str], str] = {}
     auto: dict[tuple[int, str], CurrentAssessment] = {}
+    other: dict[tuple[int, str], CurrentAssessment] = {}
     engine = _open_engine(settings)
+
+    def collect(version: str | None, into: dict[tuple[int, str], CurrentAssessment]) -> None:
+        entity_ids = sorted({key[0] for key in human})
+        for row in iter_current_assessments(engine, entity_ids=entity_ids, rubric_version=version):
+            key = (row.entity_id, row.criterion_id)
+            if key in human:
+                prev = into.get(key)
+                if prev is None or (row.created_at, row.id) > (prev.created_at, prev.id):
+                    into[key] = row
+
     try:
         for ref in iter_entities(engine, pack.scope.id):
             for criterion_id, status in by_domain.get(ref.primary_domain, {}).items():
                 human[(ref.id, criterion_id)] = status
         if human:
-            entity_ids = sorted({key[0] for key in human})
-            for row in iter_current_assessments(
-                engine, entity_ids=entity_ids, rubric_version=rubric_version
-            ):
-                key = (row.entity_id, row.criterion_id)
-                if key in human:
-                    prev = auto.get(key)
-                    if prev is None or (row.created_at, row.id) > (prev.created_at, prev.id):
-                        auto[key] = row
+            collect(rubric_version, auto)
+            if compare_rubric_version is not None:
+                collect(compare_rubric_version, other)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
     finally:
@@ -1245,7 +1325,8 @@ def run_eval(
     typer.echo(f"unmatched {total - len(auto)}")
     pairs = ((key[1], row.status, human[key]) for key, row in auto.items())
     kwargs = {"top_status": top_status} if top_status else {}
-    metrics = compute_metrics(pairs, **kwargs)
+    values = {s.id: s.value for s in pack.rubric.status_scale} if abstention else None
+    metrics = compute_metrics(pairs, silent_status=SILENT, values=values, **kwargs)
     for m in metrics:
         name = "overall" if m.criterion_id == OVERALL else m.criterion_id
         typer.echo(
@@ -1253,6 +1334,14 @@ def run_eval(
             f" silent_rate {_fmt_metric(m.silent_rate)}"
             f" false_strong_rate {_fmt_metric(m.false_strong_rate)}"
         )
+        if abstention:
+            typer.echo(
+                f"{name} over_claim_rate {_fmt_metric(m.over_claim_rate)}"
+                f" miss_rate {_fmt_metric(m.miss_rate)}"
+                f" correct_abstention {_fmt_metric(m.correct_abstention_share)}"
+            )
+    if compare_rubric_version is not None:
+        _print_paired(human, auto, other)
     if limits is not None:
         results = check_gate(metrics, limits)
         for r in results:
@@ -1264,6 +1353,27 @@ def run_eval(
             _write_atomic(gate_out, json.dumps(gate_report(results), indent=2) + "\n")
         if not ok:
             raise typer.Exit(1)
+
+
+def _print_paired(
+    human: dict[tuple[int, str], str],
+    base: dict[tuple[int, str], CurrentAssessment],
+    compare: dict[tuple[int, str], CurrentAssessment],
+) -> None:
+    """Print the CV-02 paired table over gold pairs matched in both rubric versions."""
+    tables: dict[str, list[int]] = {}
+    overall = [0, 0, 0, 0]
+    for key in base.keys() & compare.keys():
+        b = base[key].status == human[key]
+        c = compare[key].status == human[key]
+        cell = 0 if b and c else 1 if b else 2 if c else 3
+        tables.setdefault(key[1], [0, 0, 0, 0])[cell] += 1
+        overall[cell] += 1
+    for name, t in [*sorted(tables.items()), ("overall", overall)]:
+        typer.echo(
+            f"paired {name} n {sum(t)} both_right {t[0]} only_base_right {t[1]}"
+            f" only_compare_right {t[2]} both_wrong {t[3]}"
+        )
 
 
 def _parse_attribute_text(attribute: Attribute, text: str) -> object:
@@ -2358,6 +2468,7 @@ def _run_assess_unit(
     embedding_model: str | None,
     reranker: Any,
     rerank_model: str | None,
+    neighbours: bool = False,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2376,9 +2487,11 @@ def _run_assess_unit(
 
     def units() -> Iterator[tuple[str, str]]:
         chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
-        payload = json.dumps(
-            [pack.scope.id, criterion_json, n, k, embedding_model, rerank_model, chunks]
-        )
+        parts: list[Any] = [pack.scope.id, criterion_json, n, k, embedding_model, rerank_model]
+        parts.append(chunks)
+        if neighbours:  # EQ-03 rank 4: hash unchanged when the flag is off
+            parts.append("neighbours")
+        payload = json.dumps(parts)
         yield key, hashlib.sha256(payload.encode()).hexdigest()
 
     def retrieve() -> list[Any]:
@@ -2413,9 +2526,17 @@ def _run_assess_unit(
         nonlocal outcome
         try:
             chunks = retrieve()
-            headings = chunk_headings(engine, [chunk_id for chunk_id, _ in chunks])
+            ids = [chunk_id for chunk_id, _ in chunks]
+            headings = chunk_labels(engine, ids)
+            context = chunk_neighbours(engine, ids) if neighbours else None
             extraction = extract_criterion(
-                llm, pack.rubric, criterion, chunks, run_id=run_id, headings=headings
+                llm,
+                pack.rubric,
+                criterion,
+                chunks,
+                run_id=run_id,
+                headings=headings,
+                neighbours=context,
             )
             verification = verify_extraction(
                 verify_llm,
@@ -2425,6 +2546,7 @@ def _run_assess_unit(
                 extraction,
                 run_id=run_id,
                 headings=headings,
+                neighbours=context,
             )
             routed = route(extraction, verification)
             assessment_id = record_assessment(
@@ -2457,6 +2579,7 @@ def run_assess(
     dry_run: bool,
     embedding_model: str | None = None,
     rerank_model: str | None = None,
+    neighbours: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -2475,6 +2598,9 @@ def run_assess(
     With ``rerank_model`` set (AS-09), a Reranker is built via :func:`_make_reranker` the same way
     and reranks the top-``k`` pool to ``n``; ``EmbeddingError`` or an out-of-range hit
     ``ValueError`` closes the run ``failed`` and exits 1.
+    With ``neighbours`` (EQ-03 rank 4) the extractor prompt shows each packed chunk's
+    same-snapshot previous/next chunk as context that cannot be quoted; the verifier prompt
+    shows the same context.
     RT-01: the body runs as one StageRunner unit (:func:`_run_assess_unit`); an unchanged pair
     already ``done`` prints ``skipped 1``, exits 0 and closes the run ``finished``.
     """
@@ -2536,6 +2662,7 @@ def run_assess(
                 embedding_model=embedding_model,
                 reranker=reranker,
                 rerank_model=rerank_model,
+                neighbours=neighbours,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -2969,6 +3096,22 @@ for _stage in STAGES:
         _register(_stage)
 
 
+@app.command(
+    name="discovery-recall", help="Report how many reference domains stored candidates found."
+)
+def discovery_recall_cmd(
+    reference: Annotated[
+        Path, typer.Option("--reference", help="Text file: one URL or domain per line.")
+    ],
+    channel: Annotated[
+        list[str] | None, typer.Option("--channel", help="Count only this channel (repeatable).")
+    ] = None,
+    format: Annotated[str, typer.Option("--format", help="text or json.")] = "text",
+) -> None:
+    """Print reference size, found, missed, recall and per-channel found counts."""
+    run_discovery_recall(reference, channel or [], format)
+
+
 @app.command(name="resolve", help="Group unresolved candidates by normalised domain.")
 def resolve(
     scope: ScopeOpt,
@@ -3008,9 +3151,18 @@ def assess(
         str | None,
         typer.Option("--rerank-model", help="Reranker model (DM_RERANKER_URL) over the top-k."),
     ] = None,
+    neighbours: Annotated[
+        bool,
+        typer.Option(
+            "--neighbours",
+            help="Show previous/next chunk as unquotable context (extractor, verifier).",
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
-    run_assess(scope, entity_id, criterion, n, k, dry_run, embedding_model, rerank_model)
+    run_assess(
+        scope, entity_id, criterion, n, k, dry_run, embedding_model, rerank_model, neighbours
+    )
 
 
 @app.command(name="index", help="Embed pending chunks with the configured embedding service.")
@@ -3070,9 +3222,22 @@ def eval_(
             "--gate-out", help="Write the per-criterion gate verdict JSON (needs --gate)."
         ),
     ] = None,
+    abstention: Annotated[
+        bool,
+        typer.Option("--abstention", help="Also print over-claim, miss, correct-abstention."),
+    ] = False,
+    compare_rubric_version: Annotated[
+        str | None,
+        typer.Option(
+            "--compare-rubric-version",
+            help="Paired right/wrong table vs. this version (needs --rubric-version).",
+        ),
+    ] = None,
 ) -> None:
     """Print per-criterion and overall metrics of current assessments vs. gold labels."""
-    run_eval(scope, rubric_version, gold, gate, thresholds, gate_out)
+    run_eval(
+        scope, rubric_version, gold, gate, thresholds, gate_out, abstention, compare_rubric_version
+    )
 
 
 @app.command(name="attribute-set", help="Record one manual attribute value for an entity.")
@@ -3542,6 +3707,7 @@ def run_gold_pick(
     per_entity: int,
     clean: bool,
     backend: str,
+    min_evidence_chars: int = 0,
 ) -> None:
     """Write blind ``cells.jsonl`` and ``cells.key.jsonl`` from current assessments (GS-01).
 
@@ -3600,6 +3766,7 @@ def run_gold_pick(
             per_entity=per_entity,
             judge=judge,
             max_judge_calls=2 * entities * per_entity if clean else None,
+            min_evidence_chars=min_evidence_chars,
         )
     except (GoldPickError, ValueError) as exc:
         if run_id is not None:
@@ -3627,6 +3794,7 @@ def run_gold_pick(
     typer.echo(
         f"cells {len(result.cells)} entities {len({c.primary_domain for c in result.cells})}"
         f" statuses {statuses} judged {result.judged} rejected {result.rejected}"
+        f" too_short {result.too_short}"
     )
     if result.exhausted_calls:
         typer.echo("warning: cloud call bound (2 x target) reached before the target was met")
@@ -3645,9 +3813,16 @@ def gold_pick(
         bool, typer.Option("--clean/--no-clean", help="Cloud-judge each candidate cell.")
     ] = False,
     backend: Annotated[str, typer.Option("--backend", help="Judge backend (cloud).")] = "cloud",
+    min_evidence_chars: Annotated[
+        int,
+        typer.Option(
+            "--min-evidence-chars",
+            help="Skip cells whose summed evidence chunk text is shorter (0 = keep all).",
+        ),
+    ] = 0,
 ) -> None:
     """Write cells.jsonl (blind) and cells.key.jsonl (model status) for labelling."""
-    run_gold_pick(scope, db, out, entities, per_entity, clean, backend)
+    run_gold_pick(scope, db, out, entities, per_entity, clean, backend, min_evidence_chars)
 
 
 @app.command(name="gold-pages", help="Write blind review pages for a gold-set cells file (GS-03).")
@@ -3655,15 +3830,38 @@ def gold_pages(
     scope: ScopeOpt,
     cells: Annotated[Path, typer.Option("--cells", help="GS-01 cells.jsonl (blind file).")],
     root: Annotated[Path, typer.Option("--root", help="GS-02 review-server root to write.")],
+    anchor: Annotated[
+        Path | None,
+        typer.Option("--anchor", help="GS-06 anchor JSON: mark those cells and list them first."),
+    ] = None,
 ) -> None:
     """Write pages/<cell_id>.html, pages.json and INSTRUCTIONS.md; never reads the key file."""
     pack = _load_pack_or_exit(scope)
     try:
-        registry = write_gold_pages(pack, cells, root)
+        ids = read_anchor(anchor) if anchor is not None else None
+        registry = write_gold_pages(pack, cells, root, anchor=ids)
     except (OSError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
     typer.echo(f"wrote {len(registry)} pages to {root}")
+
+
+@app.command(name="gold-anchor", help="Pick a stratified anchor subset of gold cells (GS-06).")
+def gold_anchor(
+    cells: Annotated[Path, typer.Option("--cells", help="GS-01 cells.jsonl (blind file).")],
+    key: Annotated[Path, typer.Option("--key", help="GS-01 cells.key.jsonl (model status).")],
+    out: Annotated[Path, typer.Option("--out", help="Anchor JSON to write.")],
+    n: Annotated[int, typer.Option("--n", help="Cells to pick (capped at the cell count).")] = 15,
+    seed: Annotated[int, typer.Option("--seed", help="Random seed.")] = 1,
+) -> None:
+    """Write {cell_ids, n, seed, strata}; prints only the count (no status text)."""
+    try:
+        result = pick_anchor(cells, key, n=n, seed=seed)
+        write_anchor(out, result)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    typer.echo(f"wrote {result['n']} anchor cells to {out}")
 
 
 @app.command(name="gold-import", help="Import GS-02 review answers as gold labels (GS-04).")
@@ -3684,7 +3882,33 @@ def gold_import(
     except (OSError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
-    typer.echo(f"imported {summary.imported} unanswered {summary.unanswered} to {out}")
+    typer.echo(
+        f"imported {summary.imported} unanswered {summary.unanswered}"
+        f" cant_judge {summary.cant_judge} to {out}"
+    )
+
+
+@app.command(name="gold-adjudicate", help="Split two judges' answers into agreed/disputed.")
+def gold_adjudicate(
+    a: Annotated[Path, typer.Option("--a", help="Judge A answers.json.")],
+    b: Annotated[Path, typer.Option("--b", help="Judge B answers.json.")],
+    cells: Annotated[Path, typer.Option("--cells", help="GS-01 cells.jsonl (blind file).")],
+    out: Annotated[Path, typer.Option("--out", help="Output directory.")],
+    resolved: Annotated[
+        Path | None, typer.Option("--resolved", help="Adjudicator answers.json for disputes.")
+    ] = None,
+    force: Annotated[bool, typer.Option("--force", help="Overwrite existing outputs.")] = False,
+) -> None:
+    """Write <out>/agreed.json + disputed.jsonl; with --resolved also <out>/answers.json (GS-07)."""
+    try:
+        s = adjudicate(a, b, cells, out, resolved_path=resolved, force=force)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    line = f"agreed {s.agreed} disputed {s.disputed} unjudged {s.unjudged}"
+    if resolved is not None:
+        line += f" resolved {s.resolved} open {s.open}"
+    typer.echo(f"{line} to {out}")
 
 
 def run_snapshot_diff(entity_id: int, base_run_id: int | None, head_run_id: int | None) -> None:
@@ -3751,6 +3975,52 @@ def reassess_plan(
 ) -> None:
     """Read-only plan of stale assessments from a snapshot diff (SD-02); no re-assessment."""
     run_reassess_plan(entity_id, base_run, head_run)
+
+
+@app.command(name="digest", help="Print a deterministic per-entity site digest (CV-01).")
+def digest(
+    entity_id: Annotated[int | None, typer.Option("--entity", help="Entity id.")] = None,
+    all_entities: Annotated[bool, typer.Option("--all", help="Every entity.")] = False,
+    stats: Annotated[bool, typer.Option("--stats", help="With --all: stats lines.")] = False,
+    text: Annotated[bool, typer.Option("--text", help="With --entity: print the text.")] = False,
+    cap: Annotated[int, typer.Option("--cap", min=0, help="Character cap per entity.")] = (
+        DIGEST_DEFAULT_CAP
+    ),
+) -> None:
+    """``--entity ID [--text]`` or ``--all --stats``; read-only, no model call."""
+    if (entity_id is None) == (not all_entities) or (all_entities and not stats):
+        typer.echo("error: give --entity ID or --all --stats", err=True)
+        raise typer.Exit(2)
+    try:
+        settings = load_settings()
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    engine = _open_engine(settings)
+    try:
+        if entity_id is not None:
+            d = build_digest(engine, entity_id, cap=cap)
+            typer.echo(
+                f"entity {d.entity_id} pages {d.pages_included} omitted {d.pages_omitted}"
+                f" chars {d.chars} sha256 {d.sha256}"
+            )
+            if text:
+                typer.echo(d.text)
+            return
+        sizes: list[int] = []
+        for d in iter_digests(engine, cap=cap):
+            sizes.append(d.chars)
+            typer.echo(
+                f"entity {d.entity_id} pages {d.pages_included} omitted {d.pages_omitted}"
+                f" chars {d.chars}"
+            )
+        sizes.sort()
+        median = sizes[(len(sizes) - 1) // 2] if sizes else 0
+        typer.echo(f"entities {len(sizes)} median_chars {median} max_chars {max(sizes, default=0)}")
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
 
 
 def main() -> None:

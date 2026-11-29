@@ -1,6 +1,7 @@
 """Tests for core.eval_metrics (EV-01). Neutral fixtures only (D-003)."""
 
 import pytest
+
 from core.eval_metrics import OVERALL, compute_metrics
 
 
@@ -74,3 +75,49 @@ def test_grouping_and_order_with_overall():
     assert by["a"].n == 1 and by["b"].n == 2
     assert by[OVERALL].n == 3
     assert by[OVERALL].accuracy == pytest.approx(2 / 3)
+
+
+VALUES = {"strong": 3, "standard": 2, "weak": 1, "red_flag": 0, "silent": None, "na": None}
+
+
+def test_abstention_fields_none_without_values():
+    row = _by_id(compute_metrics([("c1", "strong", "weak")]))["c1"]
+    assert row.over_claim_rate is None
+    assert row.miss_rate is None
+    assert row.correct_abstention_share is None
+
+
+def test_abstention_hand_computed():
+    # c1 (n=6): over-claims (strong>weak), (weak vs human silent) -> 2;
+    # not over-claims: (weak<strong), (standard vs na: no value); misses (silent, strong) -> 1;
+    # auto silent 2, both silent 1 -> share 0.5. c2: one agreeing pair, no auto silent -> None.
+    pairs = [
+        ("c1", "strong", "weak"),
+        ("c1", "weak", "silent"),
+        ("c1", "weak", "strong"),
+        ("c1", "standard", "na"),
+        ("c1", "silent", "strong"),
+        ("c1", "silent", "silent"),
+        ("c2", "strong", "strong"),
+    ]
+    rows = _by_id(compute_metrics(pairs, values=VALUES))
+    c1 = rows["c1"]
+    assert c1.over_claim_rate == pytest.approx(2 / 6)
+    assert c1.miss_rate == pytest.approx(1 / 6)
+    assert c1.correct_abstention_share == pytest.approx(0.5)
+    c2 = rows["c2"]
+    assert c2.over_claim_rate == 0.0
+    assert c2.miss_rate == 0.0
+    assert c2.correct_abstention_share is None
+    ov = rows[OVERALL]
+    assert ov.over_claim_rate == pytest.approx(2 / 7)
+    assert ov.miss_rate == pytest.approx(1 / 7)
+    assert ov.correct_abstention_share == pytest.approx(0.5)
+
+
+def test_abstention_empty_group_is_none():
+    row = compute_metrics([], values=VALUES)[0]
+    assert row.n == 0
+    assert row.over_claim_rate is None
+    assert row.miss_rate is None
+    assert row.correct_abstention_share is None

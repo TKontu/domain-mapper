@@ -14,7 +14,9 @@ model's (LLM-built) status, confidence and assessment id.
 
 An optional *judge* (``landscape gold-pick --clean``) is consulted once per candidate before it
 is accepted; it may reject the cell (the next candidate replaces it) and may trim each evidence
-text to a passage, applied only when the passage is a verbatim substring. At most
+text to a passage, kept only when the passage is a verbatim substring; the passage is stored
+beside the whole chunk (GS-05), which also carries its heading path and same-snapshot
+neighbours as context. At most
 ``max_judge_calls`` judgements are made. The judge sees no model status (blind cleaning).
 
 Bounds: entities are read in keyset pages; per entity only its current assessments are read.
@@ -26,6 +28,7 @@ Read-only on the database apart from the judge's own logged calls. Production ca
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -83,12 +86,31 @@ def cell_id(primary_domain: str, criterion_id: str) -> str:
 
 @dataclass(frozen=True)
 class FrozenEvidence:
+    """One evidence chunk, whole, with its page context (GS-05).
+
+    ``prev_text``/``next_text`` are the chunks at ``seq - 1``/``seq + 1`` of the same snapshot
+    (shown as context, not evidence); ``passage`` is the judge's verified verbatim passage
+    inside ``chunk_text`` (``None`` when uncleaned or kept whole).
+    """
+
     chunk_text: str
     url: str
     fetched_at: str
+    heading_path: tuple[str, ...] = ()
+    prev_text: str | None = None
+    next_text: str | None = None
+    passage: str | None = None
 
-    def as_json(self) -> dict[str, str]:
-        return {"chunk_text": self.chunk_text, "url": self.url, "fetched_at": self.fetched_at}
+    def as_json(self) -> dict[str, object]:
+        return {
+            "chunk_text": self.chunk_text,
+            "url": self.url,
+            "fetched_at": self.fetched_at,
+            "heading_path": list(self.heading_path),
+            "prev_text": self.prev_text,
+            "next_text": self.next_text,
+            "passage": self.passage,
+        }
 
 
 @dataclass(frozen=True)
@@ -135,6 +157,7 @@ class PickResult:
     cells: list[Cell] = field(default_factory=list)
     judged: int = 0
     rejected: int = 0
+    too_short: int = 0
     exhausted_calls: bool = False
 
 
@@ -152,23 +175,57 @@ def _iso(value: datetime) -> str:
     return value.isoformat()
 
 
-def _evidence_of(engine: Engine, row: CurrentAssessment) -> list[FrozenEvidence]:
-    """Frozen evidence of one assessment: distinct readable chunks, in evidence order."""
+def _evidence_of(
+    engine: Engine, row: CurrentAssessment, *, context: bool = False
+) -> list[FrozenEvidence]:
+    """Frozen evidence of one assessment: distinct readable chunks, in evidence order.
+
+    With ``context`` the heading path and the same-snapshot neighbours (seq +/- 1) are added;
+    neighbours come from one query bounded by the cell's evidence count.
+    """
     chunk_ids = sorted({e.chunk_id for e in row.evidence})
     if not chunk_ids:
         return []
     with Session(engine) as session:
-        stmt = sa.select(ChunkRow.id, ChunkRow.text).where(ChunkRow.id.in_(chunk_ids))
-        texts = {cid: text for cid, text in session.execute(stmt)}
+        stmt = sa.select(
+            ChunkRow.id, ChunkRow.text, ChunkRow.snapshot_id, ChunkRow.seq, ChunkRow.heading_path
+        ).where(ChunkRow.id.in_(chunk_ids))
+        rows = {r.id: r for r in session.execute(stmt)}
+        near: dict[tuple[int, int], str] = {}
+        if context and rows:
+            wanted = {(r.snapshot_id, r.seq + d) for r in rows.values() for d in (-1, 1)}
+            nstmt = sa.select(ChunkRow.snapshot_id, ChunkRow.seq, ChunkRow.text).where(
+                ChunkRow.snapshot_id.in_({w[0] for w in wanted}),
+                ChunkRow.seq.in_({w[1] for w in wanted}),
+            )
+            near = {
+                (sid, seq): text
+                for sid, seq, text in session.execute(nstmt)
+                if (sid, seq) in wanted
+            }
     out: list[FrozenEvidence] = []
     seen: set[int] = set()
     for ev in row.evidence:
-        text = texts.get(ev.chunk_id)
-        if ev.chunk_id in seen or text is None or ev.url is None or ev.fetched_at is None:
+        chunk = rows.get(ev.chunk_id)
+        if ev.chunk_id in seen or chunk is None or ev.url is None or ev.fetched_at is None:
             continue
         seen.add(ev.chunk_id)
-        if is_readable(text):
-            out.append(FrozenEvidence(text, ev.url, _iso(ev.fetched_at)))
+        if not is_readable(chunk.text):
+            continue
+        if not context:
+            out.append(FrozenEvidence(chunk.text, ev.url, _iso(ev.fetched_at)))
+            continue
+        heading = chunk.heading_path if isinstance(chunk.heading_path, list) else []
+        out.append(
+            FrozenEvidence(
+                chunk.text,
+                ev.url,
+                _iso(ev.fetched_at),
+                tuple(str(h) for h in heading),
+                near.get((chunk.snapshot_id, chunk.seq - 1)),
+                near.get((chunk.snapshot_id, chunk.seq + 1)),
+            )
+        )
     return out
 
 
@@ -177,7 +234,7 @@ def _reload_evidence(engine: Engine, cand: _Candidate) -> list[FrozenEvidence]:
         engine, entity_id=cand.entity_id, criterion_id=cand.criterion_id
     ):
         if row.id == cand.assessment_id:
-            return _evidence_of(engine, row)
+            return _evidence_of(engine, row, context=True)
     return []  # pragma: no cover - the assessment was current a moment ago
 
 
@@ -217,13 +274,18 @@ def pick_cells(
     per_entity: int = 5,
     judge: Judge | None = None,
     max_judge_calls: int | None = None,
+    min_evidence_chars: int = 0,
 ) -> PickResult:
     """Choose cells deterministically; see the module docstring for the order and bounds.
 
     ``criteria`` maps criterion id -> criterion text; assessments of other criteria are ignored.
+    A cell whose summed whole-chunk text (neighbours not counted) is shorter than
+    ``min_evidence_chars`` is skipped before any judge call and counted in ``too_short``.
     """
     if entities < 1 or per_entity < 1:
         raise GoldPickError("--entities and --per-entity must be at least 1")
+    if min_evidence_chars < 0:
+        raise GoldPickError("--min-evidence-chars must be at least 0")
     groups = sorted(_candidates(engine, scope_id, criteria), key=_rank)
     rank = {g[0].entity_id: i for i, g in enumerate(groups)}
     pool = [c for g in groups for c in g]
@@ -257,6 +319,9 @@ def pick_cells(
             assessment_id=best.assessment_id,
             entity_id=best.entity_id,
         )
+        if sum(len(ev.chunk_text) for ev in cell.evidence) < min_evidence_chars:
+            result.too_short += 1
+            continue
         if judge is not None:
             if max_judge_calls is not None and result.judged >= max_judge_calls:
                 result.exhausted_calls = True
@@ -273,13 +338,14 @@ def pick_cells(
 
 
 def _apply_trim(cell: Cell, passages: Iterable[str]) -> Cell:
+    """Store each verified verbatim passage beside its whole chunk (GS-05: never replace it)."""
     trimmed = list(cell.evidence)
     for i, passage in enumerate(passages):
         if i < len(trimmed) and isinstance(passage, str):
             ev = trimmed[i]
-            trimmed[i] = FrozenEvidence(
-                trim_to_passage(ev.chunk_text, passage), ev.url, ev.fetched_at
-            )
+            kept = trim_to_passage(ev.chunk_text, passage)
+            if kept != ev.chunk_text:
+                trimmed[i] = dataclasses.replace(ev, passage=kept)
     return Cell(
         cell.cell_id,
         cell.primary_domain,

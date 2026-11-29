@@ -354,7 +354,16 @@ def build_embedder(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     batch_size: int = DEFAULT_BATCH_SIZE,
 ) -> Embedder:
-    """Build an :class:`Embedder` for ``settings.embedding_url`` and ``model``."""
+    """Build an :class:`Embedder` for ``settings.embedding_url`` and ``model``.
+
+    With ``settings.embed_backend == "local"`` it builds an in-process
+    :class:`~adapters.local_embedding.LocalEmbedder` instead (``transport`` and
+    ``timeout`` unused; needs the ``embed`` extra at first use).
+    """
+    if settings.embed_backend == "local":
+        from adapters.local_embedding import LocalEmbedder
+
+        return LocalEmbedder(model, batch_size=batch_size)
     return HttpEmbedder(
         settings.embedding_url,
         model,
@@ -376,6 +385,11 @@ def build_reranker(
     ``Settings`` carries the embedding and reranking services as separate
     endpoints (``DEFAULT_EMBEDDING_URL`` / ``DEFAULT_RERANKER_URL``), so the
     reranker reads ``reranker_url`` rather than posting ``/rerank`` to the
-    embedder's URL.
+    embedder's URL. With ``settings.embed_backend == "local"`` it builds an
+    in-process :class:`~adapters.local_embedding.LocalReranker` instead.
     """
+    if settings.embed_backend == "local":
+        from adapters.local_embedding import LocalReranker
+
+        return LocalReranker(model)
     return HttpReranker(settings.reranker_url, model, transport=transport, timeout=timeout)
