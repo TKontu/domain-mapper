@@ -5,6 +5,7 @@ rubric version, same ranking as :func:`core.assessment_store.iter_current_assess
 a seeded reservoir sample of ``n``; only sampled assessments' evidence is then loaded
 (:func:`audit_sample`). EQ-03 adds a ``retrieved`` section: neutral counts of the chunks retrieval
 handed the extractor (``assessment_retrieval``), split silent / non-silent; old DBs report zero.
+CV-08 adds ``source_tiers`` / ``page_kinds`` counts over sampled evidence (``unset`` for NULL).
 The report holds neutral counts only — no chunk text; :func:`frames`
 yields the optional (assessment, criterion, chunk text, URL) rows for a later relevance judgement.
 Read-only; no network and no LLM call. Production caller: ``landscape evidence-audit``.
@@ -26,9 +27,11 @@ from core.assessment_store import AssessmentRetrievalRow, AssessmentRow, Evidenc
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
 from core.snapshot_store import SnapshotRow
+from core.source_tier import PAGE_KINDS, SOURCE_TIERS
 
 SILENT: Final = "silent"
 SHORT_CHUNK: Final = 300
+UNSET: Final = "unset"
 BUCKETS: Final = ("<100", "100-300", "300-1000", ">=1000", "missing")
 PAGE_TYPES: Final = ("homepage", "pdf", "other", "unknown")
 _IN_CHUNK: Final = 500
@@ -67,6 +70,8 @@ class AuditEvidence:
     grounded: bool
     url: str | None
     text: str | None
+    source_tier: str | None = None
+    page_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -142,6 +147,8 @@ def load_sample(engine: Engine, ids: Sequence[int]) -> list[AuditAssessment]:
                     EvidenceRow.assessment_id,
                     EvidenceRow.chunk_id,
                     EvidenceRow.grounded,
+                    EvidenceRow.source_tier,
+                    EvidenceRow.page_kind,
                     ChunkRow.text,
                     SnapshotRow.final_url,
                     SnapshotRow.url,
@@ -151,7 +158,7 @@ def load_sample(engine: Engine, ids: Sequence[int]) -> list[AuditAssessment]:
                 .where(EvidenceRow.assessment_id.in_(part))
                 .order_by(EvidenceRow.assessment_id, EvidenceRow.id)
             )
-            for aid, chunk_id, grounded, text, final_url, url in session.execute(stmt):
+            for aid, chunk_id, grounded, tier, kind, text, final_url, url in session.execute(stmt):
                 if aid is None:  # pragma: no cover - excluded by the IN filter
                     continue
                 link = final_url or url
@@ -163,6 +170,8 @@ def load_sample(engine: Engine, ids: Sequence[int]) -> list[AuditAssessment]:
                         grounded=bool(grounded),
                         url=link,
                         text=text,
+                        source_tier=tier,
+                        page_kind=kind,
                     )
                 )
             r = AssessmentRetrievalRow
@@ -219,12 +228,16 @@ def build_report(sample: Sequence[AuditAssessment], *, n: int, seed: int) -> dic
     """The neutral-count JSON report for ``sample``; never contains chunk text or URLs."""
     buckets = dict.fromkeys(BUCKETS, 0)
     pages = dict.fromkeys(PAGE_TYPES, 0)
+    tiers = dict.fromkeys((*SOURCE_TIERS, UNSET), 0)
+    kinds = dict.fromkeys((*PAGE_KINDS, UNSET), 0)
     only_short = 0
     rows: list[dict[str, Any]] = []
     for item in sample:
         for ev in item.evidence:
             buckets[length_bucket(ev.chunk_length)] += 1
             pages[ev.page_type] += 1
+            tiers[ev.source_tier or UNSET] += 1
+            kinds[ev.page_kind or UNSET] += 1
         if len(item.evidence) == 1:
             length = item.evidence[0].chunk_length
             if length is not None and length < SHORT_CHUNK:
@@ -256,6 +269,8 @@ def build_report(sample: Sequence[AuditAssessment], *, n: int, seed: int) -> dic
         "evidence_total": sum(buckets.values()),
         "chunk_length_buckets": buckets,
         "page_types": pages,
+        "source_tiers": tiers,
+        "page_kinds": kinds,
         "only_one_short_chunk": only_short,
         "only_one_short_chunk_share": (only_short / total) if total else 0.0,
         "assessments": rows,

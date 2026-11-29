@@ -14,3 +14,4 @@
 "core/brief_store.py::record_entity_brief" = "unwired by design until CV-05: entity brief and offering-inventory store awaits landscape understand"
 "core/grounding.py::is_negation_quote" = "unwired by design until GR-01: precomputed-map, negation and fuzzy-verify grounding helpers have no stage caller yet"
 "core/grounding.py::verify_quote_in_source" = "unwired by design until GR-01: precomputed-map, negation and fuzzy-verify grounding helpers have no stage caller yet"
+"core/source_tier.py::tier_ceiling" = "unwired by design until CV-07: design section 7 tier ceilings await the staged confidence gate"

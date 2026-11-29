@@ -227,6 +227,7 @@ from core.screen_store import (
 from core.snapshot_diff import SnapshotDiffError, diff_entity_runs, stale_assessments
 from core.snapshot_store import SnapshotRow
 from core.source_catalogue import SeedSummary, Source, seed_sources
+from core.source_tier import chunk_sources
 from core.verify import route, verify_extraction
 
 STAGES: tuple[str, ...] = (
@@ -2558,6 +2559,7 @@ def _run_assess_unit(
                 verifier_model=verify_llm.model,
                 run_id=run_id,
                 retrieved_chunk_ids=[chunk_id for chunk_id, _ in chunks],
+                evidence_sources=chunk_sources(engine, [q.chunk_id for q in extraction.quotes]),
             )
         except (AssessError, LlmError, EmbeddingError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)

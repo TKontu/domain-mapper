@@ -401,3 +401,42 @@ def test_record_assessment_stores_retrieved_ids_in_rank_order(engine) -> None:
         (aid, 3, 1),
         (aid, 5, 2),
     ]
+
+
+def test_source_tier_defaults_null_and_is_stored_when_given(engine) -> None:
+    entity_id = add_entity(engine)
+    run_id = add_run(engine)
+    q1 = Quote(7, "a", True, "exact", (0, 1))
+    q2 = Quote(9, "b", True, "exact", (0, 1))
+    record(engine, entity_id, run_id, extraction(q1), Route("accept", "high", "ok"))
+    record_assessment(
+        engine,
+        entity_id=entity_id,
+        criterion_id=CRIT,
+        extraction=extraction(q1, q2),
+        route=Route("accept", "high", "ok"),
+        rubric_version=RUBRIC_VERSION,
+        extractor_model="e",
+        verifier_model="v",
+        run_id=run_id,
+        evidence_sources={7: ("marketing_page", "dedicated")},
+    )
+    _, evidence = assert_rows(engine)
+    assert [(e.source_tier, e.page_kind) for e in evidence] == [
+        (None, None),
+        ("marketing_page", "dedicated"),
+        (None, None),
+    ]
+
+
+@pytest.mark.parametrize("column", ["source_tier", "page_kind"])
+def test_source_tier_and_page_kind_are_enum_checked(engine, column: str) -> None:
+    entity_id = add_entity(engine)
+    run_id = add_run(engine)
+    aid = record(engine, entity_id, run_id, extraction(), Route("silent", None, "none"))
+    with pytest.raises(IntegrityError), Session(engine) as session, session.begin():
+        session.add(
+            EvidenceRow(
+                assessment_id=aid, chunk_id=1, quote="q", grounded=True, **{column: "bogus"}
+            )
+        )
