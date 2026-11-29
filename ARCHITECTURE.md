@@ -19,7 +19,7 @@ flowchart LR
     end
 
     subgraph Assess
-      I --> A[7 Criterion assessment<br/>extract → verify → escalate]
+      I --> A[7 Entity understanding & assessment<br/>profile → inventory → criteria]
       I --> Q[8 Quantitative attributes]
       REG[(Authoritative<br/>registers)] --> V[9 Claim verification]
       A --> V
@@ -58,6 +58,8 @@ Every stage:
 | **Layer** | Named, nested set of countries (e.g. home ⊂ region ⊂ continent ⊂ global). Membership derived from market presence |
 | **Segment** | Category of provider; many-to-many with entities |
 | **Topic / Criterion** | Rubric row / cell. A criterion has a question, status definitions, retrieval hints and evidence rules |
+| **Entity brief** | What an entity is and how it earns money (roles such as performer, producer, reseller, broker, publisher), read from its whole stored site, with quotes. Distinct from weight profiles and from the published profile of stage 11 |
+| **Offering** | One thing an entity offers, mapped to a pack-declared offering id, with a relation (`self_delivered`, `subcontracted`, `resold`, `brokered`, `mentioned_only`, `planned_or_past`, `unclear`), quotes and a rule-based confidence. The set per entity is its **offering inventory** |
 | **Assessment** | Entity × criterion → status + evidence + rationale + confidence + provenance |
 | **Attribute** | Typed quantitative/categorical fact (int, float, enum, bool, date) with evidence |
 | **Snapshot** | Immutable copy of a fetched document (HTML/PDF) at a point in time |
@@ -123,6 +125,13 @@ languages:
 The status scale is defined per scope so it can carry the right polarity (risk-oriented for consumer terms, capability-oriented for professional services).
 
 ```yaml
+offerings:                  # optional; what a provider in this scope can deliver
+  - id: certified_translation
+    label: Certified translation
+    definition: Translating documents and certifying the translation for official use.
+    not_alone: [translation, certified, documents]   # words that are not evidence alone
+    not_this: Selling translation software; articles about certification.
+
 status_scale:
   - {id: strong,    label: Strong,     value: 3,    color: green}
   - {id: standard,  label: Standard,   value: 2,    color: grey}
@@ -138,6 +147,8 @@ topics:
       - id: iso17100
         question: Is the provider certified to ISO 17100 by an accredited certification body?
         applies_to: [agency]
+        requires: [certified_translation]       # optional; judged only if the inventory holds it
+        delivery: [self_delivered]              # optional; accepted relations (default shown)
         statuses:
           strong:   Certified; certificate found in the certification body's public register.
           standard: Certified; certificate referenced but register entry not public.
@@ -149,6 +160,8 @@ topics:
 ```
 
 Each criterion declares the segments it applies to (others get `na`). A segment may have **its own topics**: this is the genericity mechanism in practice — one scope pack, segment-specific rubric rows. A `rubric_depth: core` subset (≈12 criteria) is flagged for outer layers.
+
+`offerings` and a criterion's `requires` / `delivery` are optional. A criterion with `requires` is judged only for entities whose offering inventory (stage 7b) holds that offering with an accepted relation; a pack without them is assessed without the gate. `not_alone` and `not_this` are the pack's own word traps; the engine holds none.
 
 ---
 
@@ -219,33 +232,48 @@ Output: `candidate(name, url, country_hint, segment_hint, channel, query, found_
 - BM25 / Postgres full-text in parallel.
 - Retrieval for a criterion = hybrid (BM25 on `retrieval_hints` + vector on question) → top-k → **reranker** → top-n (e.g. 6) chunks per entity × criterion.
 
-### 7 · Criterion assessment
+### 7 · Entity understanding and criterion assessment
 
-Per entity × applicable criterion:
+The chain reasons top-down: first what the entity is, then what it offers, only then the criteria. Each step uses only what the earlier one established.
 
 ```
-retrieve top-n chunks
+Site digest (deterministic): latest snapshot per page, page order, chunk ids kept, size cap
    │
    ▼
-Extractor (local, small)  ──► JSON: {status, quotes[], chunk_ids[], rationale}
+7a Entity brief ──► roles, customers, site kind, each with quotes
    │
    ▼
-Deterministic checks:  every quote appears verbatim in its chunk? status ∈ scale?
-   │
+7b Offering inventory ──► offering × relation × quotes × delivery markers
+   │      Inventory verifier (different model, blind to the claimed relation):
+   │      per quote  self / other_party / mention / unclear
+   │      Confidence by rule from tier, page kind, markers and independent quotes
    ▼
-Verifier (local, different model) ──► agree / disagree + reason
-   │
-   ├─ agree & checks pass ─────────────► accept (confidence = high)
-   ├─ disagree / check fail ──► cloud LLM adjudicates with same evidence
-   │                              ├─ resolved ─► accept (confidence = medium)
-   │                              └─ unclear ──► human review
-   └─ no relevant evidence ───────────► status = silent ("Not stated")
+7c Per entity × applicable criterion:
+   gate: criterion `requires` an offering?
+   ├─ no accepted item at confidence ≥ medium ─► status = silent + abstain reason (no model call)
+   └─ gate passed / not needed
+        retrieve top-n chunks + the gated items' chunks
+           ▼
+        Extractor ──► JSON: {status, quotes[], chunk_ids[], rationale}
+           ▼
+        Deterministic checks: quotes verbatim? status ∈ scale? delivery evidence quoted?
+        top status only with an item at confidence high
+           ▼
+        Verifier (different model, not shown the extractor's status) ──► own status
+           ├─ equal & checks pass ───────────► accept (confidence = high)
+           ├─ differ ────────────────────────► the lower status (confidence = medium)
+           ├─ check fail / source conflict ──► cloud LLM adjudicates, else human review
+           └─ no relevant evidence ──────────► status = silent + abstain reason
 ```
 
+- **7a/7b read long input**: the whole site digest in one call where it fits the model window and the cloud budget; otherwise map-reduce (one call per page for page notes, one to merge). Both paths write the same records; the path is recorded.
+- **Disambiguation**: an item is `self_delivered` only when the entity is the actor of a specific, current action. A general word, a menu entry, a partner's or customer's activity, a plan or a past fact does not establish it. Mentions are stored with their relation so abstention is explainable.
+- **Abstention**: the burden of proof is on the non-silent status. Every `silent` assessment records a reason (`no_pages`, `not_a_provider`, `not_in_inventory`, `not_self_delivered`, `weak_delivery_evidence`, `not_addressed`, `verifier_downgrade`, `conflict`).
+- **Source ceilings**: each evidence tier limits what it can establish (registry and formal documents: high; a dedicated own-site section: medium alone, high with a second independent quote; navigation, lists and third-party listings: low). Conflicts are surfaced as review items, never averaged.
 - Structured output via JSON schema / constrained decoding (vLLM guided decoding).
-- **Scraped text is untrusted input**: it is placed in a delimited evidence block; instructions inside it are ignored; output must match the schema and quotes must match verbatim.
+- **Scraped text is untrusted input**: it is placed in a delimited evidence block; instructions inside it are ignored; output must match the schema and quotes must match verbatim. The brief and inventory shown to the criterion step are context that cannot be quoted.
 - Group-level documents (e.g. shared general terms) can satisfy criteria for all group entities, marked as `inherited`.
-- Cache key: `(entity, criterion_id, rubric_version, prompt_version, model_id, hash(evidence chunks))`.
+- Cache keys: brief and inventory by `(entity, hash(digest), hash(pack offerings), prompt_version, model_id)`; assessment by `(entity, criterion_id, rubric_version, prompt_version, model_id, inventory item ids, hash(evidence chunks))`.
 
 ### 8 · Quantitative attributes
 
@@ -321,10 +349,16 @@ candidate(id, name, url, country_hint, segment_hint, source_id, query, found_at,
 snapshot(id, entity_id, url, final_url, content_type, sha256, fetched_at, source_kind)
 chunk(id, snapshot_id, seq, text, lang, page, heading_path, char_start, char_end, embedding vector)
 
-assessment(id, entity_id, criterion_id, status, confidence, rationale,
-           rubric_version, prompt_version, extractor_model, verifier_model,
+entity_brief(id, entity_id, digest_sha256, summary, roles_json, customers, site_kind, coverage_json,
+             path {long|map_reduce}, model, prompt_version, run_id, created_at)
+offering(id, entity_brief_id, entity_id, offering_id, label, relation, confidence,
+         markers_json, verifier_json, created_at)
+
+assessment(id, entity_id, criterion_id, status, confidence, rationale, abstain_reason NULL,
+           rubric_version, prompt_version, extractor_model, verifier_model, entity_brief_id NULL,
            decided_by {auto|cloud_llm|human}, inherited_from_entity_id, run_id, created_at)
-evidence(id, assessment_id NULL, attribute_value_id NULL, chunk_id NULL, source_id, quote,
+evidence(id, assessment_id NULL, attribute_value_id NULL, offering_row_id NULL, chunk_id NULL,
+         source_id, quote,
          source_tier {registry|formal_document|marketing_page|third_party|expert_note})
 claim_check(id, assessment_id, registry, outcome, details_json, checked_at)
 
@@ -334,7 +368,7 @@ review_item(id, kind, ref_id, reason, priority, status, reviewer, decision_json,
 llm_call(id, run_id, model, purpose, prompt_hash, tokens_in, tokens_out, cost, latency_ms, cache_hit)
 ```
 
-History: assessments are append-only; the "current" view is the latest per (entity, criterion, rubric_version). Diffs between runs power change tracking.
+History: assessments, entity briefs and offerings are append-only; the "current" view is the latest per (entity, criterion, rubric_version). Diffs between runs power change tracking.
 
 ---
 
@@ -344,11 +378,12 @@ History: assessments are append-only; the "current" view is the latest per (enti
 |---|---|---|
 | Synonym / query generation | Cloud LLM (once per scope, human-approved) | local large |
 | Relevance screening, segment classification | local small | local large |
+| Entity brief and offering inventory (7a/7b) | Cloud LLM, whole-site digest, within the run budget | local extractor, map-reduce over pages |
 | Criterion extraction | local extractor | — |
-| Verification | local verifier (different model family) | — |
+| Verification (inventory quotes, criterion status) | local verifier (different model family) | — |
 | Adjudication | Cloud LLM | human |
 | Attribute extraction | local extractor + verifier | cloud LLM |
-| Entity profiles | local large | cloud LLM |
+| Published entity profiles (stage 11) | local large | cloud LLM |
 | Landscape narratives, rubric drafting | Cloud LLM | — |
 | Embeddings, reranking | local GPU service | — |
 
@@ -359,7 +394,8 @@ Backends sit behind one interface (OpenAI-compatible client for vLLM; Anthropic 
 ## 7. Evaluation & quality
 
 - **Gold set** (per scope pack, in its `gold/`): ~30 entities across all segments, hand-labelled by a domain expert on the full rubric (with evidence).
-- Metrics per criterion: accuracy, Cohen's κ (auto vs. human), silent-rate, false "strong" rate (most harmful error).
+- Metrics per criterion: accuracy, Cohen's κ (auto vs. human), silent-rate, false "strong" rate (most harmful error), over-claim rate (auto non-silent where the human label is silent or lower) and miss rate (auto silent where the human label is not).
+- Offering inventory: precision and recall of `self_delivered` items against expert labels per entity × offering.
 - Discovery: recall vs. expert list (innermost layer), capture–recapture estimates elsewhere, precision of screening.
 - Entity resolution: pairwise precision/recall on a labelled sample.
 - Release gate per layer: thresholds defined in `eval/thresholds.yaml` (overridable per scope); criteria below threshold are published as "experimental" or hidden.
