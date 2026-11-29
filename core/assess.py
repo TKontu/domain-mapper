@@ -174,19 +174,22 @@ def pack_neighbours(
     used: Sequence[tuple[int, str]], neighbours: Neighbours, left: int
 ) -> dict[int, ChunkNeighbours]:
     """Keep neighbour context that fits in ``left`` chars, in chunk rank order (before, then
-    after). A neighbour that is itself a packed chunk is dropped. Called after
+    after). A neighbour that is itself a packed chunk is dropped, and a neighbour shared by
+    two packed chunks is shown once, the first time it is kept. Called after
     :func:`pack_chunks`, so context never displaces a retrieved chunk."""
     packed = {cid for cid, _ in used}
+    shown: set[int] = set()
     out: dict[int, ChunkNeighbours] = {}
     for cid, _ in used:
         nb = neighbours.get(cid, ChunkNeighbours())
         kept: dict[str, tuple[int, str] | None] = {"before": None, "after": None}
         for where, item in (("before", nb.before), ("after", nb.after)):
-            if item is None or item[0] in packed:
+            if item is None or item[0] in packed or item[0] in shown:
                 continue
             cost = _context_cost(where, cid, item[1])
             if cost <= left:
                 kept[where] = item
+                shown.add(item[0])
                 left -= cost
         out[cid] = ChunkNeighbours(kept["before"], kept["after"])
     return out
