@@ -3966,12 +3966,23 @@ def _cost_line(row: CostSummaryRow) -> str:
     )
 
 
-def run_cost_report(run_id: int | None) -> None:
+def run_cost_report(run_id: int | None, since: str | None = None) -> None:
     """Print one line per (stage, purpose, model) from ``llm_call`` plus a ``total`` line (CO-01).
 
-    Aggregation happens in SQL via :func:`core.llm_calls.summarise_llm_calls`; an unknown
+    Aggregation happens in SQL via :func:`core.llm_calls.summarise_llm_calls`; ``since`` (an
+    ISO-8601 timestamp, UTC when it has no offset) keeps only calls created at or after it. A
+    bad ``since`` exits 2 with ``error: --since must be an ISO-8601 timestamp``; an unknown
     ``run_id`` exits 2 with ``error: run <ID> not found``; database errors exit 2.
     """
+    cutoff: datetime | None = None
+    if since is not None:
+        try:
+            parsed = datetime.fromisoformat(since)
+            # OverflowError: an offset can push year 1 or 9999 out of range in UTC.
+            cutoff = parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        except (ValueError, OverflowError):
+            typer.echo("error: --since must be an ISO-8601 timestamp", err=True)
+            raise typer.Exit(2) from None
     try:
         settings = load_settings()
     except ValueError as exc:
@@ -3983,7 +3994,7 @@ def run_cost_report(run_id: int | None) -> None:
             if run_id is not None and session.get(Run, run_id) is None:
                 typer.echo(f"error: run {run_id} not found", err=True)
                 raise typer.Exit(2)
-            rows = summarise_llm_calls(session, run_id=run_id)
+            rows = summarise_llm_calls(session, run_id=run_id, since=cutoff)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
     finally:
@@ -4010,9 +4021,20 @@ def run_cost_report(run_id: int | None) -> None:
 @app.command(name="cost-report", help="Print LLM call cost and latency per stage, purpose, model.")
 def cost_report(
     run_id: Annotated[int | None, typer.Option("--run", help="Only this run id.")] = None,
+    since: Annotated[
+        str | None,
+        typer.Option(
+            "--since",
+            metavar="ISO_TIMESTAMP",
+            help="Only calls created at or after this ISO-8601 time (UTC if no offset).",
+        ),
+    ] = None,
 ) -> None:
-    """Aggregate ``llm_call`` rows per (run.stage, purpose, model); read-only (CO-01)."""
-    run_cost_report(run_id)
+    """Aggregate ``llm_call`` rows per (run.stage, purpose, model); read-only (CO-01).
+
+    ``--since`` excludes earlier rows, e.g. those a copied database inherited.
+    """
+    run_cost_report(run_id, since)
 
 
 def _gold_pick_transport() -> Transport | None:
