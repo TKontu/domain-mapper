@@ -2463,6 +2463,89 @@ class _AssessUnitFailed(Exception):
 _AssessOutcome = tuple[list[Any], Any, Any, int]
 
 
+def _assess_unit_hash(
+    engine: Engine,
+    pack: ScopePack,
+    criterion: Any,
+    entity_id: int,
+    n: int,
+    k: int,
+    embedding_model: str | None,
+    rerank_model: str | None,
+    *,
+    neighbours: bool = False,
+    staged: bool = False,
+    brief: Any = None,
+    batch: bool = False,
+) -> tuple[str, Any]:
+    """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
+    gated: Any = None
+    chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
+    parts: list[Any] = [pack.scope.id, criterion.canonical_json(), n, k]
+    parts += [embedding_model, rerank_model]
+    parts.append(chunks)
+    if neighbours:  # EQ-03 rank 4: hash unchanged when the flag is off
+        parts.append("neighbours")
+    if staged:  # CV-07 §3.6: hash unchanged when the flag is off
+        gated = (
+            assess_staged.GateResult(assess_staged.NO_PAGES)
+            if not chunks
+            else assess_staged.gate(criterion, brief)
+        )
+        parts.append(
+            [
+                "staged",
+                assess_staged.PROMPT_VERSION,
+                None if brief is None else brief.id,
+                gated.reason,
+                [item.id for item in gated.items],
+            ]
+        )
+    if batch:  # hash unchanged when the flag is off
+        parts.append(["batch", assess_staged.BATCH_PROMPT_VERSION])
+    payload = json.dumps(parts)
+    return hashlib.sha256(payload.encode()).hexdigest(), gated
+
+
+def _assess_retrieve(
+    engine: Engine,
+    criterion: Any,
+    entity_id: int,
+    n: int,
+    k: int,
+    embedder: Any,
+    embedding_model: str | None,
+    reranker: Any,
+) -> list[Any]:
+    """Evidence retrieval of one assess unit (BM25, hybrid or reranked)."""
+    if reranker is None and embedder is None:
+        return retrieve_evidence(engine, criterion, entity_id=entity_id, n=n, k=k)
+    if reranker is None:
+        return retrieve_evidence(
+            engine,
+            criterion,
+            entity_id=entity_id,
+            n=n,
+            k=k,
+            embedder=embedder,
+            model=embedding_model,
+        )
+    try:
+        return retrieve_evidence(
+            engine,
+            criterion,
+            entity_id=entity_id,
+            n=n,
+            k=k,
+            embedder=embedder,
+            model=embedding_model,
+            reranker=reranker,
+        )
+    except ValueError as exc:  # out-of-range rerank hit (AS-08)
+        typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
+        raise _AssessUnitFailed(str(exc)) from exc
+
+
 def _run_assess_unit(
     engine: Engine,
     run_id: int,
@@ -2481,6 +2564,8 @@ def _run_assess_unit(
     neighbours: bool = False,
     staged: bool = False,
     brief: Any = None,
+    batch: bool = False,
+    batched: Any = None,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2493,69 +2578,38 @@ def _run_assess_unit(
     With ``staged`` (CV-07) the unit runs step 7c (:mod:`core.assess_staged`) against ``brief``
     and the hash also covers the staged prompt version, the brief id, the gate outcome and the
     gated inventory item ids; without it the hash is unchanged.
+    With ``batch`` (CV-07 batched criteria) the hash also covers the batch prompt version and a
+    gated-in unit stores ``batched`` (a :class:`core.assess_staged.StagedOutcome` from
+    :func:`core.assess_staged.assess_staged_batch`, or the exception it raised) instead of a call.
     """
-    criterion_json = criterion.canonical_json()
     key = f"{entity_id}:{criterion.id}"
     outcome: _AssessOutcome | None = None
     gated: Any = None
 
     def units() -> Iterator[tuple[str, str]]:
         nonlocal gated
-        chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
-        parts: list[Any] = [pack.scope.id, criterion_json, n, k, embedding_model, rerank_model]
-        parts.append(chunks)
-        if neighbours:  # EQ-03 rank 4: hash unchanged when the flag is off
-            parts.append("neighbours")
-        if staged:  # CV-07 §3.6: hash unchanged when the flag is off
-            gated = (
-                assess_staged.GateResult(assess_staged.NO_PAGES)
-                if not chunks
-                else assess_staged.gate(criterion, brief)
-            )
-            parts.append(
-                [
-                    "staged",
-                    assess_staged.PROMPT_VERSION,
-                    None if brief is None else brief.id,
-                    gated.reason,
-                    [item.id for item in gated.items],
-                ]
-            )
-        payload = json.dumps(parts)
-        yield key, hashlib.sha256(payload.encode()).hexdigest()
+        digest, gated = _assess_unit_hash(
+            engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
+            neighbours=neighbours, staged=staged, brief=brief, batch=batch,
+        )  # fmt: skip
+        yield key, digest
 
     def retrieve() -> list[Any]:
-        if reranker is None and embedder is None:
-            return retrieve_evidence(engine, criterion, entity_id=entity_id, n=n, k=k)
-        if reranker is None:
-            return retrieve_evidence(
-                engine,
-                criterion,
-                entity_id=entity_id,
-                n=n,
-                k=k,
-                embedder=embedder,
-                model=embedding_model,
-            )
-        try:
-            return retrieve_evidence(
-                engine,
-                criterion,
-                entity_id=entity_id,
-                n=n,
-                k=k,
-                embedder=embedder,
-                model=embedding_model,
-                reranker=reranker,
-            )
-        except ValueError as exc:  # out-of-range rerank hit (AS-08)
-            typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
-            raise _AssessUnitFailed(str(exc)) from exc
+        return _assess_retrieve(
+            engine, criterion, entity_id, n, k, embedder, embedding_model, reranker
+        )
 
     def handle_staged() -> _AssessOutcome:
         chunks: list[Any] = []
         if gated.reason is not None:
             result = assess_staged.gated_outcome(gated.reason)
+        elif batch:
+            if isinstance(batched, BaseException):
+                raise batched
+            if batched is None:
+                raise AssessError(f"no batched outcome for criterion {criterion.id}")
+            result = batched
+            chunks = list(result.chunks)
         else:
             first = _with_texts_present(engine, assess_staged.item_chunk_ids(gated.items))
             chunks = assess_staged.order_evidence(first, retrieve())
@@ -2654,6 +2708,88 @@ def _with_texts_present(engine: Engine, ids: list[int]) -> list[tuple[int, str]]
     return [(cid, texts[cid]) for cid in ids if cid in texts]
 
 
+def _run_assess_batch(
+    engine: Engine,
+    run_id: int,
+    pack: ScopePack,
+    entity_id: int,
+    n: int,
+    k: int,
+    *,
+    llm: Any,
+    verify_llm: Any,
+    embedder: Any,
+    embedding_model: str | None,
+    reranker: Any,
+    rerank_model: str | None,
+    brief: Any,
+) -> int:
+    """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
+    through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
+
+    Gated-out criteria are stored with their abstain reason and no call; units already ``done``
+    for their (batch) hash are skipped. Prints ``criterion ID skipped|failed`` or ``criterion ID
+    status S route KIND assessment N`` per criterion, then ``skipped N``. Returns the failed-unit
+    count; a batch ``AssessError``/``LlmError``/``EmbeddingError`` fails every gated-in unit.
+    """
+    criteria = [c for t in pack.rubric.topics for c in t.criteria]
+    todo: list[Any] = []
+    for criterion in criteria:
+        digest, gated = _assess_unit_hash(
+            engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
+            staged=True, brief=brief, batch=True,
+        )  # fmt: skip
+        key = f"{entity_id}:{criterion.id}"
+        if gated.reason is None and not _unit_done(engine, "assess", key, digest):
+            todo.append((criterion, gated))
+    results: dict[str, Any] = {}
+    error: BaseException | None = None
+    try:
+        units: list[assess_staged.BatchUnit] = []
+        for criterion, gated in todo:
+            first = _with_texts_present(engine, assess_staged.item_chunk_ids(gated.items))
+            retrieved = _assess_retrieve(
+                engine, criterion, entity_id, n, k, embedder, embedding_model, reranker
+            )
+            ordered = assess_staged.order_evidence(first, retrieved)
+            units.append(assess_staged.BatchUnit(criterion, tuple(ordered), gated.items))
+        if units:
+            all_ids = [cid for u in units for cid, _ in u.chunks]
+            results = assess_staged.assess_staged_batch(
+                llm, verify_llm, pack.rubric, units, brief, run_id=run_id,
+                headings=chunk_labels(engine, all_ids),
+            )  # fmt: skip
+    except _AssessUnitFailed as exc:
+        error = exc
+    except (AssessError, LlmError, EmbeddingError) as exc:
+        typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
+        error = AssessError(f"batch failed: {type(exc).__name__}")
+    failed = skipped = 0
+    for criterion in criteria:
+        try:
+            outcome = _run_assess_unit(
+                engine, run_id, pack, criterion, entity_id, n, k, llm=llm,
+                verify_llm=verify_llm, embedder=embedder, embedding_model=embedding_model,
+                reranker=reranker, rerank_model=rerank_model, staged=True, brief=brief,
+                batch=True, batched=error if error is not None else results.get(criterion.id),
+            )  # fmt: skip
+        except _AssessUnitFailed:
+            failed += 1
+            typer.echo(f"criterion {criterion.id} failed")
+            continue
+        if outcome is None:
+            skipped += 1
+            typer.echo(f"criterion {criterion.id} skipped")
+            continue
+        _, extraction, routed, assessment_id = outcome
+        typer.echo(
+            f"criterion {criterion.id} status {extraction.status} route {routed.kind} "
+            f"assessment {assessment_id}"
+        )
+    typer.echo(f"skipped {skipped}")
+    return failed
+
+
 def run_assess(
     scope: Path,
     entity_id: int | None,
@@ -2665,6 +2801,7 @@ def run_assess(
     rerank_model: str | None = None,
     neighbours: bool = False,
     staged: bool = False,
+    batch: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -2693,12 +2830,20 @@ def run_assess(
     chunks but no entity brief exits 2 before any run row (run ``landscape understand`` first);
     an entity with no chunks is recorded ``silent`` with ``no_pages``. ``--neighbours`` is not
     combined with ``--staged`` (exit 2).
+    ``batch`` (CV-07 batched criteria) needs ``--staged`` and ``--entity`` and no ``--criterion``
+    (exit 2 otherwise) and runs :func:`_run_assess_batch` over every rubric criterion.
     """
     settings = _load(scope)
     if dry_run:
         _print_plan("assess", scope, None, None, settings)
         return
-    if entity_id is None or criterion_id is None:
+    if batch and (not staged or entity_id is None or criterion_id is not None):
+        typer.echo(
+            "error: --batch needs --staged and --entity and is not combined with --criterion",
+            err=True,
+        )
+        raise typer.Exit(2)
+    if entity_id is None or (criterion_id is None and not batch):
         typer.echo("error: --entity and --criterion are required", err=True)
         raise typer.Exit(2)
     try:
@@ -2706,8 +2851,8 @@ def run_assess(
     except ScopePackError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
-    criterion = _find_criterion(pack.rubric, criterion_id)
-    if criterion is None:
+    criterion = None if batch else _find_criterion(pack.rubric, criterion_id or "")
+    if criterion is None and not batch:
         typer.echo(f"error: unknown criterion {criterion_id}", err=True)
         raise typer.Exit(2)
     if n < 1:
@@ -2749,6 +2894,23 @@ def run_assess(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
         run_id = _open_run(engine, "assess")
+        if batch:
+            try:
+                failed = _run_assess_batch(
+                    engine, run_id, pack, entity_id, n, k, llm=llm, verify_llm=verify_llm,
+                    embedder=embedder, embedding_model=embedding_model, reranker=reranker,
+                    rerank_model=rerank_model, brief=brief,
+                )  # fmt: skip
+            except SQLAlchemyError:
+                raise
+            except BaseException as exc:
+                _close_run_aborting(engine, run_id, exc)
+                raise
+            _close_run(engine, run_id, FAILED if failed else FINISHED)
+            if failed:
+                raise typer.Exit(1)
+            return
+        assert criterion is not None
         try:
             outcome = _run_assess_unit(
                 engine,
@@ -3266,6 +3428,13 @@ def assess(
         bool,
         typer.Option("--staged", help="Step 7c: gate on the stored inventory (CV-07, opt-in)."),
     ] = False,
+    batch: Annotated[
+        bool,
+        typer.Option(
+            "--batch",
+            help="With --staged --entity: all criteria in one extractor call (size-capped).",
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
@@ -3279,6 +3448,7 @@ def assess(
         rerank_model,
         neighbours,
         staged,
+        batch,
     )
 
 

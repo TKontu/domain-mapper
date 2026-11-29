@@ -1,0 +1,241 @@
+"""CV-07 batched criteria: ``landscape assess --staged --batch --entity E``.
+
+Fake model clients only; SQLite under a temp dir; ``scopes/_example`` only.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.orm import Session
+
+from app import cli
+from core import assess_staged
+from core.assess import EVIDENCE_BEGIN, SILENT
+from core.runs import WorkUnit
+from tests.injection_cases import CASE_IDS, CASES
+from tests.test_assess_staged import (
+    ISO,
+    PACK,
+    RUBRIC,
+    TERMS,
+    FakeLLM,
+    _single_block,
+    brief,
+    invoke,
+    item,
+    offering,
+    store_brief,
+)
+from tests.test_cli_assess import assessments, engine, seed  # noqa: F401
+
+ISO_TEXT = "We deliver certified translation under ISO 17100 ourselves."
+TERMS_TEXT = "Our general terms and conditions are published here."
+VERDICT = {"status": "standard", "self_quotes": [0], "reason": "Own delivery."}
+
+
+def answer(cid: str, status: str, chunk: int, quote: str) -> dict[str, Any]:
+    return {
+        "criterion_id": cid,
+        "status": status,
+        "quotes": [{"chunk_id": chunk, "quote": quote}],
+        "rationale": "Stated.",
+    }
+
+
+def two_pages(db: sa.Engine, relation: str = "self_delivered") -> tuple[int, list[int]]:
+    eid, ids = seed(db, "acme", [ISO_TEXT, TERMS_TEXT])
+    store_brief(db, eid, [offering(ids[0], relation=relation)])
+    return eid, ids
+
+
+def rows(db: sa.Engine) -> dict[str, Any]:
+    return {r.criterion_id: r for r in assessments(db)}
+
+
+def test_two_gated_criteria_one_call(engine) -> None:  # noqa: F811
+    eid, ids = two_pages(engine)
+    llm = FakeLLM(
+        {
+            "answers": [
+                answer("iso17100", "standard", ids[0], "certified translation under ISO 17100"),
+                answer("public_terms", "standard", ids[1], "general terms and conditions"),
+            ]
+        }
+    )
+    ver = FakeLLM(VERDICT)
+    result = invoke(llm, ver, "--entity", str(eid), "--staged", "--batch")
+    assert result.exit_code == 0, result.output
+    assert llm.purposes == [assess_staged.BATCH_PURPOSE]
+    got = rows(engine)
+    assert set(got) == {"iso17100", "public_terms"}
+    assert all(r.pipeline == "staged" for r in got.values())
+    assert got["iso17100"].status == "standard" and got["public_terms"].status == "standard"
+    assert len(ver.prompts) == 2  # verifier runs per criterion
+    # rerun with unchanged inputs: zero model calls
+    again = invoke(llm, ver, "--entity", str(eid), "--staged", "--batch")
+    assert again.exit_code == 0, again.output
+    assert "skipped 2" in again.output
+    assert len(llm.prompts) == 1 and len(ver.prompts) == 2
+
+
+def test_gated_out_stored_with_reason_and_one_call(engine) -> None:  # noqa: F811
+    eid, ids = two_pages(engine, relation="mentioned_only")
+    llm = FakeLLM(
+        {"answers": [answer("public_terms", "standard", ids[1], "general terms and conditions")]}
+    )
+    result = invoke(llm, FakeLLM(VERDICT), "--entity", str(eid), "--staged", "--batch")
+    assert result.exit_code == 0, result.output
+    assert len(llm.prompts) == 1
+    assert "Criterion iso17100" not in llm.prompts[0]
+    got = rows(engine)
+    assert (got["iso17100"].status, got["iso17100"].abstain_reason) == (
+        SILENT,
+        "not_self_delivered",
+    )
+    assert got["public_terms"].status == "standard"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [],  # missing
+        "dup",
+        [{"criterion_id": "public_terms", "status": "nonsense", "quotes": [], "rationale": ""}],
+    ],
+)
+def test_missing_duplicate_or_bad_entry_falls_back(engine, bad: Any) -> None:  # noqa: F811
+    eid, ids = two_pages(engine)
+    iso = answer("iso17100", "standard", ids[0], "certified translation under ISO 17100")
+    terms = answer("public_terms", "standard", ids[1], "general terms and conditions")
+    entries = [iso, terms, terms] if bad == "dup" else [iso, *bad]
+    single = {k: v for k, v in terms.items() if k != "criterion_id"}
+    llm = FakeLLM({"answers": [*entries, answer("unknown_x", SILENT, ids[0], "x")]}, single)
+    result = invoke(llm, FakeLLM(VERDICT), "--entity", str(eid), "--staged", "--batch")
+    assert result.exit_code == 0, result.output
+    assert llm.purposes == [assess_staged.BATCH_PURPOSE, assess_staged.PURPOSE]
+    assert "Criterion: " + TERMS.question in llm.prompts[1]
+    got = rows(engine)
+    assert got["public_terms"].status == "standard"
+    assert got["iso17100"].status == "standard"
+
+
+def test_size_cap_splits_batches() -> None:
+    it = item(confidence="high", chunk_id=1)
+    units = [
+        assess_staged.BatchUnit(ISO, ((1, "certified translation under ISO 17100"),), (it,)),
+        assess_staged.BatchUnit(TERMS, ((2, "general terms and conditions"),)),
+    ]
+    llm = FakeLLM(
+        {"answers": [answer("iso17100", SILENT, 1, "x") | {"quotes": []}]},
+        {"answers": [answer("public_terms", SILENT, 2, "x") | {"quotes": []}]},
+    )
+    out = assess_staged.assess_staged_batch(
+        llm, FakeLLM(VERDICT), RUBRIC, units, brief(it), run_id=1, max_batch_chars=10
+    )
+    assert len(llm.prompts) == 2
+    assert llm.purposes == [assess_staged.BATCH_PURPOSE] * 2
+    assert set(out) == {"iso17100", "public_terms"}
+    assert all(o.abstain_reason == "not_addressed" for o in out.values())
+
+
+def test_batch_prompt_shape() -> None:
+    it = item()
+    units = [
+        (assess_staged.BatchUnit(ISO, ((1, "A."),), (it,)), [(1, "A.")]),
+        (assess_staged.BatchUnit(TERMS, ((2, "B."),)), [(2, "B.")]),
+    ]
+    prompt = assess_staged.build_batch_prompt(RUBRIC, units, brief(it))
+    _single_block(prompt)
+    start = prompt.index(EVIDENCE_BEGIN)
+    assert prompt.count("[context: entity profile") == 1
+    assert prompt.index("[context: entity profile") > start
+    assert prompt.index("[evidence for criterion iso17100]") > start
+    assert prompt.index("[evidence for criterion public_terms]") > start
+    assert prompt.index(f"Criterion iso17100: {ISO.question}") < start
+
+
+@pytest.mark.parametrize("page", [p for _, p in CASES], ids=CASE_IDS)
+def test_injection_stays_inside_untrusted_block(page: str) -> None:
+    hostile = dataclasses.replace(brief(), summary=page)
+    units = [
+        (assess_staged.BatchUnit(TERMS, ((1, page),)), [(1, page)]),
+        (assess_staged.BatchUnit(ISO, ((2, page),)), [(2, page)]),
+    ]
+    prompt = assess_staged.build_batch_prompt(RUBRIC, units, hostile)
+    _single_block(prompt)
+    start = prompt.index(EVIDENCE_BEGIN)
+    assert prompt.index("[context: entity profile") > start
+
+
+def test_without_batch_staged_prompt_and_hash_unchanged(engine) -> None:  # noqa: F811
+    eid, ids = seed(engine, "acme", [ISO_TEXT])
+    bid = store_brief(engine, eid, [offering(ids[0])])
+    llm = FakeLLM(
+        {
+            "status": "standard",
+            "quotes": [{"chunk_id": ids[0], "quote": "certified translation under ISO 17100"}],
+            "rationale": "Stated.",
+        }
+    )
+    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    result = invoke(llm, FakeLLM(VERDICT), *args)
+    assert result.exit_code == 0, result.output
+    from core.brief_store import current_briefs
+
+    b = next(iter(current_briefs(engine, [eid])))
+    gated = assess_staged.gate(ISO, b)
+    chunks = [(ids[0], ISO_TEXT)]
+    labels = cli.chunk_labels(engine, ids)
+    assert llm.prompts == [
+        assess_staged.build_staged_prompt(RUBRIC, ISO, chunks, b, gated.items, labels)
+    ]
+    fp = cli._chunk_fingerprints(engine, [eid])[eid]
+    payload = json.dumps(
+        [
+            PACK.scope.id,
+            ISO.canonical_json(),
+            6,
+            24,
+            None,
+            None,
+            fp,
+            ["staged", assess_staged.PROMPT_VERSION, bid, None, [i.id for i in gated.items]],
+        ]
+    )
+    with Session(engine) as session:
+        [unit] = session.scalars(sa.select(WorkUnit))
+    assert unit.input_hash == hashlib.sha256(payload.encode()).hexdigest()
+
+
+def test_batch_hash_differs_from_single(engine) -> None:  # noqa: F811
+    eid, ids = two_pages(engine)
+    from core.brief_store import current_briefs
+
+    b = next(iter(current_briefs(engine, [eid])))
+    single, _ = cli._assess_unit_hash(
+        engine, PACK, ISO, eid, 6, 24, None, None, staged=True, brief=b
+    )
+    batched, _ = cli._assess_unit_hash(
+        engine, PACK, ISO, eid, 6, 24, None, None, staged=True, brief=b, batch=True
+    )
+    assert single != batched
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--entity", "1", "--batch"),
+        ("--staged", "--batch"),
+        ("--entity", "1", "--staged", "--batch", "--criterion", "iso17100"),
+    ],
+)
+def test_invalid_batch_flags_exit_2(args: tuple[str, ...]) -> None:
+    result = invoke(FakeLLM({}), FakeLLM({}), *args)
+    assert result.exit_code == 2
+    assert "--batch needs --staged and --entity" in result.output
