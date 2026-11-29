@@ -308,6 +308,13 @@ UrlOpt = Annotated[
 ]
 
 
+class GateConfidence(StrEnum):
+    """``assess --staged --gate-confidence`` levels (CV-14); ``medium`` is today's gate."""
+
+    medium = "medium"
+    low = "low"
+
+
 class EntityScheme(StrEnum):
     """Scheme for entity homepage and priority-path URLs (CR-13).
 
@@ -2493,6 +2500,7 @@ def _assess_unit_hash(
     staged: bool = False,
     brief: Any = None,
     batch: bool = False,
+    gate_confidence: str = assess_staged.GATE_CONFIDENCE_DEFAULT,
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
     gated: Any = None
@@ -2506,7 +2514,7 @@ def _assess_unit_hash(
         gated = (
             assess_staged.GateResult(assess_staged.NO_PAGES)
             if not chunks
-            else assess_staged.gate(criterion, brief)
+            else assess_staged.gate(criterion, brief, confidence=gate_confidence)
         )
         parts.append(
             [
@@ -2519,6 +2527,8 @@ def _assess_unit_hash(
         )
     if batch:  # hash unchanged when the flag is off
         parts.append(["batch", assess_staged.BATCH_PROMPT_VERSION])
+    if staged and gate_confidence != assess_staged.GATE_CONFIDENCE_DEFAULT:  # CV-14
+        parts.append(["gate_confidence", gate_confidence])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
 
@@ -2582,6 +2592,7 @@ def _run_assess_unit(
     brief: Any = None,
     batch: bool = False,
     batched: Any = None,
+    gate_confidence: str = assess_staged.GATE_CONFIDENCE_DEFAULT,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2607,6 +2618,7 @@ def _run_assess_unit(
         digest, gated = _assess_unit_hash(
             engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
             neighbours=neighbours, staged=staged, brief=brief, batch=batch,
+            gate_confidence=gate_confidence,
         )  # fmt: skip
         yield key, digest
 
@@ -2739,6 +2751,7 @@ def _run_assess_batch(
     reranker: Any,
     rerank_model: str | None,
     brief: Any,
+    gate_confidence: str = assess_staged.GATE_CONFIDENCE_DEFAULT,
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -2755,7 +2768,7 @@ def _run_assess_batch(
     for criterion in criteria:
         digest, gated = _assess_unit_hash(
             engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
-            staged=True, brief=brief, batch=True,
+            staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
@@ -2790,6 +2803,7 @@ def _run_assess_batch(
                 verify_llm=verify_llm, embedder=embedder, embedding_model=embedding_model,
                 reranker=reranker, rerank_model=rerank_model, staged=True, brief=brief,
                 batch=True, batched=error if error is not None else results.get(criterion.id),
+                gate_confidence=gate_confidence,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -2823,6 +2837,7 @@ def run_assess(
     staged: bool = False,
     batch: bool = False,
     cloud: bool = False,
+    gate_confidence: str | None = None,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -2858,11 +2873,18 @@ def run_assess(
     units do not count.
     ``cloud`` (CV-10 eval runs) builds extractor and verifier on the cloud model instead of the
     local gateway; the unit hash does not include the backend (as for the model today).
+    ``gate_confidence`` (CV-14, ``medium``|``low``) needs ``--staged`` (exit 2 otherwise) and sets
+    the minimum accepted inventory confidence of the gate; ``medium`` is the default and leaves
+    the hash unchanged, ``low`` is added to the unit hash.
     """
     settings = _load(scope)
     if dry_run:
         _print_plan("assess", scope, None, None, settings)
         return
+    if gate_confidence is not None and not staged:
+        typer.echo("error: --gate-confidence needs --staged", err=True)
+        raise typer.Exit(2)
+    gate_level = gate_confidence or assess_staged.GATE_CONFIDENCE_DEFAULT
     if batch and (not staged or entity_id is None or criterion_id is not None):
         typer.echo(
             "error: --batch needs --staged and --entity and is not combined with --criterion",
@@ -2925,7 +2947,7 @@ def run_assess(
                 failed, adjudicated = _run_assess_batch(
                     engine, run_id, pack, entity_id, n, k, llm=llm, verify_llm=verify_llm,
                     embedder=embedder, embedding_model=embedding_model, reranker=reranker,
-                    rerank_model=rerank_model, brief=brief,
+                    rerank_model=rerank_model, brief=brief, gate_confidence=gate_level,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -2955,6 +2977,7 @@ def run_assess(
                 neighbours=neighbours,
                 staged=staged,
                 brief=brief,
+                gate_confidence=gate_level,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -3467,6 +3490,13 @@ def assess(
             "--cloud", help="Extractor and verifier on the cloud model (CV-10 eval runs)."
         ),
     ] = False,
+    gate_confidence: Annotated[
+        GateConfidence | None,
+        typer.Option(
+            "--gate-confidence",
+            help="With --staged: minimum accepted inventory confidence (default medium; CV-14).",
+        ),
+    ] = None,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
@@ -3482,6 +3512,7 @@ def assess(
         staged,
         batch,
         cloud,
+        None if gate_confidence is None else gate_confidence.value,
     )
 
 

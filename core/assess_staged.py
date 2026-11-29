@@ -60,6 +60,9 @@ NOT_ADDRESSED: Final = "not_addressed"
 VERIFIER_DOWNGRADE: Final = "verifier_downgrade"
 
 _ACCEPTED_CONFIDENCE: Final = ("medium", "high")
+# CV-14 (§8.7): the minimum accepted inventory confidence; ``medium`` is today's gate.
+GATE_CONFIDENCE_DEFAULT: Final = "medium"
+_GATE_ACCEPTED: Final = {"medium": _ACCEPTED_CONFIDENCE, "low": ("low", *_ACCEPTED_CONFIDENCE)}
 MAX_CONTEXT_SUMMARY: Final = 1500
 
 
@@ -90,8 +93,17 @@ def brief_abstain_reason(brief: CurrentBrief) -> str | None:
     return reason if isinstance(reason, str) and reason else None
 
 
-def gate(criterion: Criterion, brief: CurrentBrief) -> GateResult:
-    """§3.4.1 gate over the stored (verifier-lowered) inventory; never calls a model."""
+def gate(
+    criterion: Criterion, brief: CurrentBrief, *, confidence: str = GATE_CONFIDENCE_DEFAULT
+) -> GateResult:
+    """§3.4.1 gate over the stored (verifier-lowered) inventory; never calls a model.
+
+    ``confidence`` (CV-14) is the minimum accepted item confidence: ``medium`` (default) accepts
+    medium and high, ``low`` also accepts low. Any other value raises ``ValueError``.
+    """
+    if confidence not in _GATE_ACCEPTED:
+        raise ValueError(f"unknown gate confidence {confidence!r}")
+    levels = _GATE_ACCEPTED[confidence]
     if brief_abstain_reason(brief) == NOT_A_PROVIDER:
         return GateResult(NOT_A_PROVIDER)
     if not criterion.requires:
@@ -102,7 +114,7 @@ def gate(criterion: Criterion, brief: CurrentBrief) -> GateResult:
     delivered = [o for o in required if o.relation in criterion.delivery]
     if not delivered:
         return GateResult(NOT_SELF_DELIVERED)
-    accepted = tuple(o for o in delivered if o.confidence in _ACCEPTED_CONFIDENCE)
+    accepted = tuple(o for o in delivered if o.confidence in levels)
     if not accepted:
         return GateResult(WEAK_DELIVERY_EVIDENCE)
     return GateResult(None, accepted)
