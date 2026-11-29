@@ -116,6 +116,7 @@ from app.mosaic import (
     render_mosaic,
 )
 from core import understand as understand_mod
+from core import understand_mapreduce as mapreduce_mod
 from core.aggregate import TopicScore, score_topics
 from core.assess import SILENT, AssessError, extract_criterion
 from core.assessment_store import (
@@ -4052,8 +4053,14 @@ def _unit_done(engine: Engine, stage: str, key: str, input_hash: str) -> bool:
     return status == DONE
 
 
-def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: int) -> None:
+def run_understand(
+    scope: Path, entity_id: int | None, all_entities: bool, cap: int, path: str = "long"
+) -> None:
     """Steps 7a+7b, long path: one cloud call per entity over its digest (CV-05).
+
+    ``path="map-reduce"`` (CV-09, :mod:`core.understand_mapreduce`): one map call per uncached
+    page plus one reduce call; its own input hash, pre-flight via
+    :func:`core.understand_mapreduce.plan_cost`, briefs marked ``map_reduce``.
 
     ``--entity ID`` or ``--all`` (digests streamed one at a time). Each entity is one StageRunner
     unit of stage ``understand`` keyed by entity id with :func:`core.understand.cache_hash`
@@ -4098,8 +4105,11 @@ def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: 
             raise typer.Exit(2) from None
         model = llm.model
 
+        mr = path == "map-reduce"
+        hash_fn = mapreduce_mod.cache_hash if mr else understand_mod.cache_hash
+
         def pending(d: SiteDigest) -> str | None:
-            h = understand_mod.cache_hash(d.entity_id, d.sha256, offer_hash, model)
+            h = hash_fn(d.entity_id, d.sha256, offer_hash, model)
             if d.pages_included == 0 or _unit_done(
                 engine, understand_mod.STAGE, str(d.entity_id), h
             ):
@@ -4108,7 +4118,18 @@ def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: 
 
         projected = 0.0
         for d in digests():
-            if pending(d) is not None:
+            if pending(d) is not None and mr:
+                projected += mapreduce_mod.plan_cost(
+                    engine,
+                    d,
+                    offerings,
+                    offer_hash,
+                    model,
+                    rate_in=settings.cloud_cost_per_mtok_in,
+                    rate_out=settings.cloud_cost_per_mtok_out,
+                    max_tokens=DEFAULT_MAX_TOKENS,
+                )
+            elif pending(d) is not None:
                 projected += understand_mod.worst_case_cost(
                     understand_mod.build_prompt(d.text, offerings),
                     rate_in=settings.cloud_cost_per_mtok_in,
@@ -4133,7 +4154,7 @@ def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: 
                 current[str(d.entity_id)] = d
                 yield (
                     str(d.entity_id),
-                    understand_mod.cache_hash(d.entity_id, d.sha256, offer_hash, model),
+                    hash_fn(d.entity_id, d.sha256, offer_hash, model),
                 )
 
         def handler(key: str) -> None:
@@ -4142,8 +4163,16 @@ def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: 
                 typer.echo(f"entity {d.entity_id} no_pages")
                 return
             assert run_id is not None
-            u = understand_entity(engine, llm, run_id, d, offerings)
-            brief_id = store_understanding(engine, u, d.sha256, model=model, run_id=run_id)
+            if mr:
+                u = mapreduce_mod.understand_entity_mapreduce(
+                    engine, llm, run_id, d, offerings, offer_hash, model
+                ).understanding
+                brief_id = mapreduce_mod.store_understanding(
+                    engine, u, d.sha256, model=model, run_id=run_id
+                )
+            else:
+                u = understand_entity(engine, llm, run_id, d, offerings)
+                brief_id = store_understanding(engine, u, d.sha256, model=model, run_id=run_id)
             typer.echo(
                 f"entity {d.entity_id} brief {brief_id} items {len(u.items)}"
                 f" roles {','.join(u.roles)} site_kind {u.site_kind}"
@@ -4176,6 +4205,11 @@ def run_understand(scope: Path, entity_id: int | None, all_entities: bool, cap: 
         raise typer.Exit(1)
 
 
+class UnderstandPath(StrEnum):
+    long = "long"
+    map_reduce = "map-reduce"
+
+
 @app.command(
     name="understand",
     help=(
@@ -4194,9 +4228,16 @@ def understand(
     cap: Annotated[int, typer.Option("--cap", min=0, help="Digest character cap.")] = (
         DIGEST_DEFAULT_CAP
     ),
+    path: Annotated[
+        UnderstandPath,
+        typer.Option(
+            "--path",
+            help="long: one call per entity; map-reduce: one call per page plus one merge.",
+        ),
+    ] = UnderstandPath.long,
 ) -> None:
     """``--entity ID`` or ``--all``; writes entity_brief + offering rows."""
-    run_understand(scope, entity_id, all_entities, cap)
+    run_understand(scope, entity_id, all_entities, cap, path.value)
 
 
 def main() -> None:
