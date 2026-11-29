@@ -4571,7 +4571,9 @@ def _make_silent_audit_llm(settings: Settings, db: DbTarget) -> LLM:
     )
 
 
-def run_silent_audit(scope: Path, run: int, sample: int, seed: int) -> None:
+def run_silent_audit(
+    scope: Path, run: int, sample: int, seed: int, out: Path | None = None
+) -> None:
     """CV-13: seeded sample of staged gated-out cells of assess run ``run``; counts only.
 
     :func:`core.silent_audit.sample_cells` draws up to ``sample`` cells with
@@ -4582,7 +4584,9 @@ def run_silent_audit(scope: Path, run: int, sample: int, seed: int) -> None:
     before any call or run row. Then one run row of stage ``silent_audit`` and one call per cell
     (purpose ``silent_audit`` in the LLM call log). Prints ``sampled S yes Y no N ungrounded U
     errors E no_evidence X`` and one ``reason R ...`` line per abstain reason; no assessment row
-    changes and no page text is printed.
+    changes and no page text is printed. With ``out``, after the run closes FINISHED and the
+    lines are printed, writes one JSON record (assess run id, silent-audit run id, sample, seed,
+    counts) atomically (``<out>.tmp`` then rename); nothing is written on refusal or abort.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -4642,6 +4646,15 @@ def run_silent_audit(scope: Path, run: int, sample: int, seed: int) -> None:
     for reason in sorted(counts.by_reason):
         per = counts.by_reason[reason]
         typer.echo(f"reason {reason} " + " ".join(f"{k} {v}" for k, v in per.items()))
+    if out is not None:
+        record = {
+            "assess_run_id": run,
+            "silent_audit_run_id": run_id,
+            "sample": sample,
+            "seed": seed,
+            "counts": counts.to_dict(),
+        }
+        _write_atomic(out, json.dumps(record, indent=2) + "\n")
 
 
 @app.command(
@@ -4658,9 +4671,13 @@ def silent_audit(
     run: Annotated[int, typer.Option("--run", help="Assess run id.")],
     sample: Annotated[int, typer.Option("--sample", min=0, help="Sample size N.")] = 20,
     seed: Annotated[int, typer.Option("--seed", min=0, help="Sample seed.")] = 0,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Also write the counts as JSON here (after FINISHED)."),
+    ] = None,
 ) -> None:
-    """``--run ID --sample N --seed S``; counts only."""
-    run_silent_audit(scope, run, sample, seed)
+    """``--run ID --sample N --seed S [--out PATH]``; counts only."""
+    run_silent_audit(scope, run, sample, seed, out)
 
 
 def main() -> None:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -16,7 +18,7 @@ from app import cli
 from core import silent_audit
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.assessment_store import AssessmentRow
-from core.runs import Run
+from core.runs import FINISHED, Run
 from core.scope_pack import load_scope_pack
 from tests.injection_cases import CASES
 from tests.test_understand import EXAMPLE_SCOPE, FakeLLM, engine, seed  # noqa: F401
@@ -232,3 +234,48 @@ def test_cli_preflight_refuses_without_call(engine, monkeypatch) -> None:
 def test_cli_help_documented() -> None:
     result = CliRunner().invoke(cli.app, ["silent-audit", "--help"])
     assert result.exit_code == 0 and "--seed" in result.output
+
+
+def test_cli_out_writes_json_matching_printed_line(engine, tmp_path) -> None:
+    run_id, _, _ = _fixture(engine, cells=3)
+    out = tmp_path / "audit.json"
+    fake = FakeLLM({"found": False, "chunk_id": None, "quote": ""})
+    result = invoke(fake, "--run", str(run_id), "--sample", "2", "--seed", "5", "--out", str(out))
+    assert result.exit_code == 0, result.output
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert not Path(f"{out}.tmp").exists()
+    assert data["assess_run_id"] == run_id and data["sample"] == 2 and data["seed"] == 5
+    with Session(engine) as session:
+        audit_run = session.scalars(sa.select(Run).where(Run.stage == silent_audit.STAGE)).one()
+    assert data["silent_audit_run_id"] == audit_run.id
+    assert audit_run.status == FINISHED
+    c = data["counts"]
+    line = (
+        f"sampled {c['sampled']} yes {c['yes']} no {c['no']} ungrounded {c['ungrounded']}"
+        f" errors {c['errors']} no_evidence {c['no_evidence']}"
+    )
+    assert line in result.output and c["sampled"] == 2
+    for reason, per in c["by_reason"].items():
+        expected = f"reason {reason} " + " ".join(f"{k} {v}" for k, v in per.items())
+        assert expected in result.output
+    assert TEXT not in out.read_text(encoding="utf-8")
+
+
+def test_cli_out_not_written_on_refusal(engine, tmp_path, monkeypatch) -> None:
+    run_id, _, _ = _fixture(engine, cells=3)
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", "0.000001")
+    out = tmp_path / "audit.json"
+    fake = FakeLLM({"found": False, "chunk_id": None, "quote": ""})
+    result = invoke(fake, "--run", str(run_id), "--sample", "3", "--seed", "5", "--out", str(out))
+    assert result.exit_code == 2
+    assert not out.exists() and not Path(f"{out}.tmp").exists()
+
+
+def test_cli_out_not_written_on_abort(engine, tmp_path) -> None:
+    run_id, _, _ = _fixture(engine, cells=3)
+    out = tmp_path / "audit.json"
+    fake = FakeLLM({"found": False, "chunk_id": None, "quote": ""})
+    with mock.patch.object(silent_audit, "audit", side_effect=RuntimeError("boom")):
+        result = invoke(fake, "--run", str(run_id), "--sample", "2", "--seed", "5", "--out", str(out))
+    assert result.exit_code != 0
+    assert not out.exists() and not Path(f"{out}.tmp").exists()
