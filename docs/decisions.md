@@ -76,3 +76,27 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   (gitignored here, D-003). This repo carries no domain words, names or findings from it. M1
   outputs go to a gitignored directory; the run record here stays neutral.
 - **Carried in:** `HANDOFF.md` operator rulings, `todo.md` (M1 run row).
+
+## D-009 — Staged entity understanding before criterion assessment (2026-11-29, operator direction; drafted by a planning lane, owed to operator)
+
+- **Context:** the operator observed that per-criterion keyword retrieval plus extraction
+  over-claims: a page that contains a general word is read as proof that the entity delivers the
+  specific thing. Direction: reason top-down from long input, converge to what the entity actually
+  offers, then judge criteria. Design: `docs/reviews/convergence-design-236.md` (separate PR).
+- **Proposed ruling (option a):** stage 7 becomes 7a entity brief, 7b offering inventory (relation,
+  quotes, rule-based confidence, blind per-quote verifier) and 7c criterion assessment gated on the
+  inventory, with abstention reasons and source ceilings, as now written in `ARCHITECTURE.md`. It
+  is built behind a flag. Making it the default is a second decision, taken on the gold v2
+  comparison (design section 8); gold v2 labelling continues unchanged as the baseline.
+- **Options not taken:** (b) gate only, inventory from retrieved chunks, no long input; (c) keep
+  the flat chain and tighten the prompt and verifier per criterion, no schema change.
+- **Consequences:** optional pack keys `offerings` and criterion `requires` / `delivery` (a pack
+  without them is assessed as before); new append-only tables `entity_brief` and `offering`; new
+  columns `assessment.abstain_reason`, `assessment.entity_brief_id`, `evidence.offering_row_id`;
+  the verifier no longer sees the extractor's status; cloud spend for 7a/7b stays under
+  `DM_LLM_BUDGET_USD` with a cumulative pre-flight, and a local map-reduce path writes the same
+  records. Offering lists and their word traps are pack content (D-003); the engine holds none.
+- **Open for the operator:** choose (a), (b) or (c); set the adoption numbers in design
+  section 8.7; whether the operator also labels the small per-entity offering set (design 8.4).
+- **Carried in:** `ARCHITECTURE.md` (sections 1, 2, 3.2, 4 stage 7, 5, 6, 7); proposed backlog
+  items CV-01 to CV-13 in the design review, to be entered in `todo.md` by the planner.
