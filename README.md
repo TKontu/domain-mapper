@@ -103,6 +103,10 @@ accepts `--scope PATH --layer TEXT --limit N --dry-run`. With `--dry-run` it pri
 plan and settings (never the API key) and exits 0; without it, a stage exits 1 with "not
 implemented yet". A missing scope directory or an invalid `DM_*` setting exits 2.
 
+Embeddings and reranking default to HTTP services (`DM_EMBEDDING_URL`, `DM_RERANKER_URL`). To
+run them in-process on CPU instead, install the optional extra with `uv sync --extra embed` and
+set `DM_EMBED_BACKEND=local` (EQ-03 rank 3). The default install and the gate do not need it.
+
 ```bash
 uv run landscape discover --scope scopes/_example --layer home --limit 5 --dry-run
 ```

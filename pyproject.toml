@@ -12,6 +12,10 @@ dependencies = [
     "typer>=0.29.2",
 ]
 
+[project.optional-dependencies]
+# In-process CPU embedding/rerank models (EQ-03 rank 3, D-008); `uv sync --extra embed`.
+embed = ["sentence-transformers>=3"]
+
 [project.scripts]
 landscape = "app.cli:main"
 
