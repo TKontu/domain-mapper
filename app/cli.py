@@ -157,6 +157,7 @@ from core.eval_thresholds import (
     load_thresholds,
 )
 from core.evidence_audit import build_report, frames, load_sample, sample_current_ids
+from core.gold_adjudicate import adjudicate
 from core.gold_anchor import pick_anchor, read_anchor, write_anchor
 from core.gold_import import import_labels
 from core.gold_pages import write_gold_pages
@@ -3810,6 +3811,29 @@ def gold_import(
         f"imported {summary.imported} unanswered {summary.unanswered}"
         f" cant_judge {summary.cant_judge} to {out}"
     )
+
+
+@app.command(name="gold-adjudicate", help="Split two judges' answers into agreed/disputed.")
+def gold_adjudicate(
+    a: Annotated[Path, typer.Option("--a", help="Judge A answers.json.")],
+    b: Annotated[Path, typer.Option("--b", help="Judge B answers.json.")],
+    cells: Annotated[Path, typer.Option("--cells", help="GS-01 cells.jsonl (blind file).")],
+    out: Annotated[Path, typer.Option("--out", help="Output directory.")],
+    resolved: Annotated[
+        Path | None, typer.Option("--resolved", help="Adjudicator answers.json for disputes.")
+    ] = None,
+    force: Annotated[bool, typer.Option("--force", help="Overwrite existing outputs.")] = False,
+) -> None:
+    """Write <out>/agreed.json + disputed.jsonl; with --resolved also <out>/answers.json (GS-07)."""
+    try:
+        s = adjudicate(a, b, cells, out, resolved_path=resolved, force=force)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    line = f"agreed {s.agreed} disputed {s.disputed} unjudged {s.unjudged}"
+    if resolved is not None:
+        line += f" resolved {s.resolved} open {s.open}"
+    typer.echo(f"{line} to {out}")
 
 
 def run_snapshot_diff(entity_id: int, base_run_id: int | None, head_run_id: int | None) -> None:
