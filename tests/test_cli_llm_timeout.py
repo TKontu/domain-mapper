@@ -56,3 +56,17 @@ def test_verify_prefers_the_verifier_cap(
     with mock.patch.object(cli, "build_llm") as spy:
         cli._make_verify_llm(settings, "sqlite://")
     assert spy.call_args.kwargs["max_tokens"] == expected
+
+
+@pytest.mark.parametrize(
+    "seam", [cli._make_assess_llm, cli._make_verify_llm], ids=lambda f: f.__name__
+)
+def test_assess_seams_build_cloud_when_asked(seam: Callable[..., Any]) -> None:
+    """CV-10: ``assess --cloud`` builds extractor and verifier on the cloud backend, uncapped."""
+    settings = Settings(llm_timeout_s=900.0, local_max_tokens=512, verifier_model="fake-verifier")
+    with mock.patch.object(cli, "build_llm") as spy:
+        seam(settings, "sqlite://", cloud=True)
+    assert spy.call_args.args[1] == "cloud"
+    assert spy.call_args.kwargs["timeout"] == 900.0
+    assert spy.call_args.kwargs["budget_usd"] == settings.llm_budget_usd
+    assert "max_tokens" not in spy.call_args.kwargs
