@@ -33,6 +33,7 @@ from core.understand import (
     build_prompt,
     cache_hash,
     offering_hash,
+    response_schema,
     store_understanding,
     understand_entity,
 )
@@ -485,3 +486,66 @@ def test_cli_help_documents_cloud_verifier() -> None:
     result = CliRunner().invoke(cli.app, ["understand", "--help"], env={"COLUMNS": "200"})
     assert result.exit_code == 0
     assert "--cloud-verifier" in result.output
+
+
+# --- CV-10 checklist mode -----------------------------------------------------------------------
+
+
+
+def test_checklist_off_prompt_is_byte_identical_to_default() -> None:
+    # sha256 of the pre-CV-10 default prompt and schema (base d24ea8f), example pack
+    import hashlib
+
+    assert hashlib.sha256(build_prompt("x", OFFERINGS).encode()).hexdigest() == (
+        "e531b7bcc62f64417633b5109c2169bc6528e8c17d455f1f04c7e737a5a0448a"
+    )
+    schema_json = json.dumps(response_schema(OFFERINGS), sort_keys=True).encode()
+    assert hashlib.sha256(schema_json).hexdigest() == (
+        "f91647c1e25396b5c7bcc2f6a72fa8758af1d591a83e41d929f68292cbe44a3b"
+    )
+    assert build_prompt("x", OFFERINGS) == build_prompt("x", OFFERINGS, checklist=False)
+    assert "checklist" not in build_prompt("x", OFFERINGS)
+    assert "checklist" not in response_schema(OFFERINGS)["properties"]  # type: ignore[operator]
+    assert cache_hash(1, "d", "o", "m") == cache_hash(1, "d", "o", "m", checklist=False)
+
+
+def test_checklist_on_lists_every_offering_and_rekeys() -> None:
+    prompt = build_prompt("x", OFFERINGS, checklist=True)
+    tail = prompt[prompt.index("6. checklist") :]
+    for o in OFFERINGS:
+        assert f"- {o.id}" in tail
+    assert "present" in tail and "absent" in tail
+    schema = response_schema(OFFERINGS, checklist=True)
+    assert "checklist" in schema["required"]  # type: ignore[operator]
+    assert cache_hash(1, "d", "o", "m", checklist=True) != cache_hash(1, "d", "o", "m")
+
+
+def test_checklist_present_but_missing_from_inventory_is_counted(engine) -> None:
+    eid, ids = standard_site(engine)
+    parsed = response([])
+    parsed["checklist"] = [
+        {"offering_id": OID, "present": True, "chunk_id": ids["/"][0], "quote": HOME}
+    ]
+    d = build_digest(engine, eid)
+    fake = FakeLLM(parsed)
+    u = understand_entity(engine, fake, 1, d, OFFERINGS, checklist=True)
+    assert "6. checklist" in fake.prompts[0]
+    assert u.coverage["checklist_present"] == 1
+    assert u.coverage["checklist_not_in_inventory"] == [OID]
+
+
+def test_cli_checklist_flag_sends_checklist_prompt(engine) -> None:
+    eid, _ = standard_site(engine)
+    fake = FakeLLM(response([]))
+    result = invoke(fake, "--entity", str(eid), "--checklist")
+    assert result.exit_code == 0, result.output
+    assert "6. checklist" in fake.prompts[0]
+    rerun_default = invoke(fake, "--entity", str(eid))
+    assert "understood 1 skipped 0" in rerun_default.output  # different cache key
+
+
+def test_cli_checklist_refused_on_map_reduce(engine) -> None:
+    eid, _ = standard_site(engine)
+    fake = FakeLLM(response([]))
+    result = invoke(fake, "--entity", str(eid), "--checklist", "--path", "map-reduce")
+    assert result.exit_code == 2 and fake.prompts == []
