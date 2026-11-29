@@ -323,3 +323,34 @@ def test_failed_single_fallback_call_propagates() -> None:
         assess_staged.assess_staged_batch(
             both, FakeLLM(VERDICT), RUBRIC, units, brief(it), run_id=1
         )
+
+
+def test_batch_gate_confidence_low_passes_low_item_and_changes_hash(engine) -> None:  # noqa: F811
+    """CV-14 on the batch path: ``--gate-confidence low`` lets a low item through."""
+    eid, ids = seed(engine, "acme", [ISO_TEXT, TERMS_TEXT])
+    store_brief(engine, eid, [offering(ids[0], confidence="low")])
+    args = ("--entity", str(eid), "--staged", "--batch")
+    terms = answer("public_terms", "standard", ids[1], "general terms and conditions")
+    iso = answer("iso17100", "standard", ids[0], "certified translation under ISO 17100")
+    llm = FakeLLM({"answers": [terms]})
+    default = invoke(llm, FakeLLM(VERDICT), *args)
+    assert default.exit_code == 0, default.output
+    assert len(llm.prompts) == 1 and "Criterion iso17100" not in llm.prompts[0]
+    assert rows(engine)["iso17100"].abstain_reason == "weak_delivery_evidence"
+    explicit = invoke(llm, FakeLLM(VERDICT), *args, "--gate-confidence", "medium")
+    assert explicit.exit_code == 0, explicit.output
+    assert "skipped 2" in explicit.output  # default level: hash unchanged
+    assert len(llm.prompts) == 1
+    with Session(engine) as session:
+        before = {(u.unit_key, u.input_hash) for u in session.scalars(sa.select(WorkUnit))}
+    llm = FakeLLM({"answers": [iso, terms]})
+    relaxed = invoke(llm, FakeLLM(VERDICT), *args, "--gate-confidence", "low")
+    assert relaxed.exit_code == 0, relaxed.output
+    assert llm.purposes == [assess_staged.BATCH_PURPOSE]
+    assert "Criterion iso17100" in llm.prompts[0]
+    got = rows(engine)
+    assert got["iso17100"].status == "standard" and got["iso17100"].abstain_reason is None
+    with Session(engine) as session:
+        after = {(u.unit_key, u.input_hash) for u in session.scalars(sa.select(WorkUnit))}
+    iso_key = f"{eid}:iso17100"
+    assert {h for k, h in after if k == iso_key} > {h for k, h in before if k == iso_key}
