@@ -219,10 +219,18 @@ def test_assessment_links_to_brief_and_evidence_to_offering(engine):
     with Session(engine) as session, session.begin():
         off = session.scalars(sa.select(OfferingRow)).one()
         row = AssessmentRow(
-            entity_id=1, criterion_id="c", status="silent", rationale="r",
-            rubric_version="v", extractor_model="e", verifier_model="v",
-            route_kind="silent", run_id=run_id, pipeline="staged",
-            abstain_reason="not_in_inventory", entity_brief_id=brief_id,
+            entity_id=1,
+            criterion_id="c",
+            status="silent",
+            rationale="r",
+            rubric_version="v",
+            extractor_model="e",
+            verifier_model="v",
+            route_kind="silent",
+            run_id=run_id,
+            pipeline="staged",
+            abstain_reason="not_in_inventory",
+            entity_brief_id=brief_id,
         )
         session.add(row)
         session.flush()

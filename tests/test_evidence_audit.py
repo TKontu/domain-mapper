@@ -300,7 +300,10 @@ def test_report_counts_evidence_per_source_tier(engine) -> None:
         criterion_id="c1",
         extraction=Extraction(
             status="present",
-            quotes=(Quote(own, "q", True, "exact", (0, 1)), Quote(other, "q", True, "exact", (0, 1))),
+            quotes=(
+                Quote(own, "q", True, "exact", (0, 1)),
+                Quote(other, "q", True, "exact", (0, 1)),
+            ),
             rationale="x",
             checks_passed=True,
             failures=(),

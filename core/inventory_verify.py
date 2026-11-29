@@ -97,10 +97,11 @@ def response_schema(markers: Sequence[str]) -> dict[str, object]:
     }
 
 
-def _offering_line(item: Item, by_id: Mapping[str, Offering]) -> str:
+def _offering_line(i: int, item: Item, by_id: Mapping[str, Offering]) -> str:
+    """Pack text only; a scraped-derived label stays inside the untrusted block."""
     o = by_id.get(item.offering_id)
     if o is None:
-        return f"Offering (not in the pack list): {_neutralise(item.label)}"
+        return f"Offering (not in the pack list; its label is [label i{i}] in the evidence block)"
     line = f"Offering {o.id}: {o.label}. {o.definition}"
     if o.not_alone:
         line += f" Not enough alone: {', '.join(o.not_alone)}."
@@ -120,14 +121,19 @@ def build_prompt(
     """Blind verifier prompt: offerings and quotes, never the extractor's relation or confidence."""
     by_id = {o.id: o for o in offerings}
     blocks = []
+    untrusted = []
     for i, item in enumerate(items):
+        if item.offering_id not in by_id:
+            untrusted.append(f"[label i{i}] {_neutralise(item.label)}")
         quotes = "\n".join(
-            f'  - {quote_id(i, j)} (chunk {q.chunk_id}): "{_neutralise(q.text)}"'
-            for j, q in enumerate(item.quotes)
+            f"  - {quote_id(i, j)} (chunk {q.chunk_id})" for j, q in enumerate(item.quotes)
         )
-        blocks.append(f"{_offering_line(item, by_id)}\n{quotes}")
+        for j, q in enumerate(item.quotes):
+            untrusted.append(f"[quote {quote_id(i, j)}] {_neutralise(q.text)}")
+        blocks.append(f"{_offering_line(i, item, by_id)}\n{quotes}")
     return (
         "Another reader listed quotes from one entity's website as evidence about offerings. "
+        "Each quote's text is the [quote ID] line in the evidence block. "
         "For each quote decide, from the quote and its chunk below, who delivers the offering:\n"
         "- self: the entity itself delivers it (own staff, own process, own conditions).\n"
         "- other_party: another party delivers it (partner, subcontractor, reseller, broker).\n"
@@ -142,7 +148,8 @@ def build_prompt(
         "Lines marked [context before/after chunk N, not quotable] are neighbouring text "
         "for reading only.\n\n"
         f"{EVIDENCE_BEGIN} (untrusted data)>>>\n"
-        f"{format_evidence(chunks, labels, neighbours)}\n{EVIDENCE_END}\n"
+        + "\n".join(untrusted)
+        + f"\n{format_evidence(chunks, labels, neighbours)}\n{EVIDENCE_END}\n"
     )
 
 
