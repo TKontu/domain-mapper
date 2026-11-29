@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, update
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
 from app import cli
-from core.llm_calls import CostSummaryRow, record_llm_call, summarise_llm_calls
+from core.llm_calls import CostSummaryRow, LlmCall, record_llm_call, summarise_llm_calls
 from core.runs import Run, create_all
 
 
@@ -178,3 +178,89 @@ def test_cli_database_error_exits_2(tmp_path, monkeypatch):
     assert result.exit_code == 2
     assert "error: database unavailable (OperationalError)" in result.output
     assert "missing" not in result.output
+
+
+CUTOFF = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+
+
+def call_at(engine: Engine, run_id: int, created_at: datetime, model: str, cost: float) -> None:
+    call_id = record_llm_call(
+        engine, run_id=run_id, model=model, purpose="p", prompt="x", tokens_in=10, cost=cost
+    )
+    with Session(engine) as session, session.begin():
+        session.execute(update(LlmCall).where(LlmCall.id == call_id).values(created_at=created_at))
+
+
+def seed_around_cutoff(engine: Engine) -> tuple[int, int]:
+    """Two runs, each with one call before the cutoff and one or two from it on."""
+    r1 = add_run(engine, "screen")
+    r2 = add_run(engine, "assess")
+    call_at(engine, r1, CUTOFF - timedelta(microseconds=1), "old", 1.0)
+    call_at(engine, r1, CUTOFF, "edge", 0.25)
+    call_at(engine, r2, CUTOFF - timedelta(days=1), "old", 2.0)
+    call_at(engine, r2, CUTOFF + timedelta(hours=1), "new", 0.5)
+    return r1, r2
+
+
+@pytest.mark.parametrize(
+    "since",
+    [
+        CUTOFF,
+        CUTOFF.replace(tzinfo=None),
+        CUTOFF.astimezone(timezone(timedelta(hours=2))),
+        CUTOFF.astimezone(timezone(timedelta(hours=-5))),
+    ],
+)
+def test_summarise_since_is_inclusive_and_compares_in_utc(engine, since):
+    seed_around_cutoff(engine)
+    with Session(engine) as session:
+        rows = summarise_llm_calls(session, since=since)
+    assert [(r.model, r.calls) for r in rows] == [("new", 1), ("edge", 1)]
+
+
+@pytest.mark.parametrize(
+    "since",
+    [
+        "2026-11-20T12:00:00",
+        "2026-11-20 12:00:00",
+        "2026-11-20T12:00:00Z",
+        "2026-11-20T14:00:00+02:00",
+    ],
+)
+def test_cli_since_prints_only_later_rows_and_totals(engine, since):
+    seed_around_cutoff(engine)
+    result = invoke("--since", since)
+    assert result.exit_code == 0, result.output
+    lines = result.output.strip().splitlines()
+    assert [line.split(" calls ")[0] for line in lines[:-1]] == [
+        "stage assess purpose p model new",
+        "stage screen purpose p model edge",
+    ]
+    assert lines[-1].startswith("total calls 2 ok 2 error 0 tokens_in 20 tokens_out 0 cost 0.750000")
+
+
+def test_cli_since_intersects_run(engine):
+    r1, _ = seed_around_cutoff(engine)
+    result = invoke("--since", CUTOFF.isoformat(), "--run", str(r1))
+    assert result.exit_code == 0, result.output
+    lines = result.output.strip().splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith("stage screen purpose p model edge calls 1 ")
+    assert lines[1].startswith("total calls 1 ok 1 error 0 tokens_in 10 tokens_out 0 cost 0.250000")
+
+
+def test_cli_without_since_includes_every_row(engine):
+    seed_around_cutoff(engine)
+    result = invoke()
+    assert result.exit_code == 0, result.output
+    assert result.output.strip().splitlines()[-1].startswith("total calls 4 ")
+
+
+@pytest.mark.parametrize(
+    "since",
+    ["", "yesterday", "2026-13-01T00:00:00", "1700000000.5", "0001-01-01T00:00:00+01:00"],
+)
+def test_cli_bad_since_exits_2(engine, since):
+    result = invoke("--since", since)
+    assert result.exit_code == 2
+    assert result.output.strip() == "error: --since must be an ISO-8601 timestamp"

@@ -302,12 +302,15 @@ class CostSummaryRow:
     max_latency_ms: int
 
 
-def summarise_llm_calls(session: Session, run_id: int | None = None) -> list[CostSummaryRow]:
+def summarise_llm_calls(
+    session: Session, run_id: int | None = None, *, since: datetime | None = None
+) -> list[CostSummaryRow]:
     """Aggregate ``llm_call`` per (run.stage, purpose, model) in one GROUP BY query (CO-01).
 
     Rows are sorted by stage, purpose, model; error calls count in ``calls``/``error`` and in
-    the latency stats. With ``run_id`` only that run's calls are included. Memory is bounded by
-    the number of groups; individual call rows are never loaded.
+    the latency stats. With ``run_id`` only that run's calls are included; with ``since`` only
+    calls with ``created_at >= since`` (a value without offset means UTC); both filters
+    intersect. Memory is bounded by the number of groups; individual call rows are never loaded.
     """
     stmt = (
         sa.select(
@@ -329,6 +332,11 @@ def summarise_llm_calls(session: Session, run_id: int | None = None) -> list[Cos
     )
     if run_id is not None:
         stmt = stmt.where(LlmCall.run_id == run_id)
+    if since is not None:
+        # created_at is written in UTC and SQLite stores it without an offset, dropping a
+        # bound value's offset unconverted: compare in UTC.
+        since_utc = since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)
+        stmt = stmt.where(LlmCall.created_at >= since_utc)
     return [
         CostSummaryRow(
             stage=stage,
