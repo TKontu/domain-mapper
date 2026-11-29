@@ -117,6 +117,7 @@ from app.mosaic import (
 )
 from core import inventory_verify
 from core import understand as understand_mod
+from core import understand_mapreduce as mapreduce_mod
 from core.aggregate import TopicScore, score_topics
 from core.assess import SILENT, AssessError, extract_criterion
 from core.assessment_store import (
@@ -4054,9 +4055,18 @@ def _unit_done(engine: Engine, stage: str, key: str, input_hash: str) -> bool:
 
 
 def run_understand(
-    scope: Path, entity_id: int | None, all_entities: bool, cap: int, verify: bool = True
+    scope: Path,
+    entity_id: int | None,
+    all_entities: bool,
+    cap: int,
+    path: str = "long",
+    verify: bool = True,
 ) -> None:
     """Steps 7a+7b, long path: one cloud call per entity over its digest (CV-05).
+
+    ``path="map-reduce"`` (CV-09, :mod:`core.understand_mapreduce`): one map call per uncached
+    page plus one reduce call; its own input hash, pre-flight via
+    :func:`core.understand_mapreduce.plan_cost`, briefs marked ``map_reduce``.
 
     ``--entity ID`` or ``--all`` (digests streamed one at a time). Each entity is one StageRunner
     unit of stage ``understand`` keyed by entity id with :func:`core.understand.cache_hash`
@@ -4072,7 +4082,8 @@ def run_understand(
     verifier: one call per entity with a nonempty inventory on the local verifier model
     (``_make_verify_llm``, ``DM_VERIFIER_MODEL``). Its model joins the cache key and its worst
     case (:func:`core.inventory_verify.preflight_prompt`, priced at the cloud rates) joins the
-    pre-flight.
+    pre-flight. Long path only: with ``path="map-reduce"`` the verifier is not built or called
+    and ``verifier_json`` stays ``"[]"`` (residual, CV-06 follow-up).
     """
     if (entity_id is None) == (not all_entities):
         typer.echo("error: give --entity ID or --all", err=True)
@@ -4106,8 +4117,9 @@ def run_understand(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
         model = llm.model
+        mr = path == "map-reduce"
         verifier: LLM | None = None
-        if verify:
+        if verify and not mr:  # CV-06 verifier: long path only (map-reduce residual)
             try:
                 verifier = _make_verify_llm(settings, engine)
             except (ValueError, LlmError) as exc:
@@ -4115,13 +4127,15 @@ def run_understand(
                 raise typer.Exit(2) from None
         vmodel = verifier.model if verifier is not None else None
 
-        def key_hash(d: SiteDigest) -> str:
+        def hash_fn(d: SiteDigest) -> str:
+            if mr:
+                return mapreduce_mod.cache_hash(d.entity_id, d.sha256, offer_hash, model)
             return understand_mod.cache_hash(
                 d.entity_id, d.sha256, offer_hash, model, verifier_model=vmodel
             )
 
         def pending(d: SiteDigest) -> str | None:
-            h = key_hash(d)
+            h = hash_fn(d)
             if d.pages_included == 0 or _unit_done(
                 engine, understand_mod.STAGE, str(d.entity_id), h
             ):
@@ -4130,7 +4144,18 @@ def run_understand(
 
         projected = 0.0
         for d in digests():
-            if pending(d) is not None:
+            if pending(d) is not None and mr:
+                projected += mapreduce_mod.plan_cost(
+                    engine,
+                    d,
+                    offerings,
+                    offer_hash,
+                    model,
+                    rate_in=settings.cloud_cost_per_mtok_in,
+                    rate_out=settings.cloud_cost_per_mtok_out,
+                    max_tokens=DEFAULT_MAX_TOKENS,
+                )
+            elif pending(d) is not None:
                 projected += understand_mod.worst_case_cost(
                     understand_mod.build_prompt(d.text, offerings),
                     rate_in=settings.cloud_cost_per_mtok_in,
@@ -4160,7 +4185,7 @@ def run_understand(
             for d in digests():
                 current.clear()
                 current[str(d.entity_id)] = d
-                yield (str(d.entity_id), key_hash(d))
+                yield (str(d.entity_id), hash_fn(d))
 
         def handler(key: str) -> None:
             d = current[key]
@@ -4168,8 +4193,16 @@ def run_understand(
                 typer.echo(f"entity {d.entity_id} no_pages")
                 return
             assert run_id is not None
-            u = understand_entity(engine, llm, run_id, d, offerings, verifier=verifier)
-            brief_id = store_understanding(engine, u, d.sha256, model=model, run_id=run_id)
+            if mr:
+                u = mapreduce_mod.understand_entity_mapreduce(
+                    engine, llm, run_id, d, offerings, offer_hash, model
+                ).understanding
+                brief_id = mapreduce_mod.store_understanding(
+                    engine, u, d.sha256, model=model, run_id=run_id
+                )
+            else:
+                u = understand_entity(engine, llm, run_id, d, offerings, verifier=verifier)
+                brief_id = store_understanding(engine, u, d.sha256, model=model, run_id=run_id)
             typer.echo(
                 f"entity {d.entity_id} brief {brief_id} items {len(u.items)}"
                 f" roles {','.join(u.roles)} site_kind {u.site_kind}"
@@ -4202,6 +4235,11 @@ def run_understand(
         raise typer.Exit(1)
 
 
+class UnderstandPath(StrEnum):
+    long = "long"
+    map_reduce = "map-reduce"
+
+
 @app.command(
     name="understand",
     help=(
@@ -4209,7 +4247,8 @@ def run_understand(
         " entity brief and its offering inventory. Refuses before any call when cumulative"
         " spend plus planned calls would exceed DM_LLM_BUDGET_USD; unchanged entities are"
         " skipped with no call. --verify (default) adds one blind inventory verifier call"
-        " per entity on DM_VERIFIER_MODEL that may lower relations; --no-verify skips it."
+        " per entity on DM_VERIFIER_MODEL that may lower relations (long path only);"
+        " --no-verify skips it."
     ),
 )
 def understand(
@@ -4221,15 +4260,23 @@ def understand(
     cap: Annotated[int, typer.Option("--cap", min=0, help="Digest character cap.")] = (
         DIGEST_DEFAULT_CAP
     ),
+    path: Annotated[
+        UnderstandPath,
+        typer.Option(
+            "--path",
+            help="long: one call per entity; map-reduce: one call per page plus one merge.",
+        ),
+    ] = UnderstandPath.long,
     verify: Annotated[
         bool,
         typer.Option(
-            "--verify/--no-verify", help="Blind inventory verifier (CV-06) on DM_VERIFIER_MODEL."
+            "--verify/--no-verify",
+            help="Blind inventory verifier (CV-06) on DM_VERIFIER_MODEL; long path only.",
         ),
     ] = True,
 ) -> None:
     """``--entity ID`` or ``--all``; writes entity_brief + offering rows."""
-    run_understand(scope, entity_id, all_entities, cap, verify)
+    run_understand(scope, entity_id, all_entities, cap, path.value, verify)
 
 
 def main() -> None:
