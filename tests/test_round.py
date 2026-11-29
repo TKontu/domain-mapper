@@ -141,7 +141,12 @@ class RoundTests(unittest.TestCase):
                 path = self.gate_result(head, checks)
                 self.cli("reconcile-result", "R1", "--head", head, "--result", str(path), ok=False)
         self.cli(
-            "reconcile-result", "R1", "--head", "abc", "--result", str(self.gate_result("abc")),
+            "reconcile-result",
+            "R1",
+            "--head",
+            "abc",
+            "--result",
+            str(self.gate_result("abc")),
             ok=False,
         )
         other = self.gate_result("d" * 40)

@@ -42,6 +42,14 @@ class _BindRefused(ValueError):
     pass
 
 
+_ANCHOR = "anchor · "
+
+
+def _index_key(item: tuple[str, str]) -> tuple[bool, str]:
+    """Anchor cells (GS-06 ``anchor · `` title) first; otherwise by page id as before."""
+    return (not item[1].startswith(_ANCHOR), item[0])
+
+
 def _check_bind(host: str, allow_any_lan: bool) -> None:
     try:
         addr = ipaddress.ip_address(host)
@@ -135,7 +143,7 @@ def _make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
             if path == "/":
                 items = "".join(
                     f'<li><a href="/p/{escape(k)}">{escape(v)}</a></li>'
-                    for k, v in sorted(pages.items())
+                    for k, v in sorted(pages.items(), key=_index_key)
                 )
                 head = "<!doctype html><title>Review pages</title><h1>Review pages</h1>"
                 html = f"{head}<ul>{items}</ul>"

@@ -135,3 +135,18 @@ def test_unknown_anchor_id_refused(tmp_path: Path) -> None:
     pack = load_scope_pack(EXAMPLE)
     with pytest.raises(ValueError, match="not in cells"):
         write_gold_pages(pack, cp, tmp_path / "r", anchor=["c-ffffffffffffffff"])
+
+
+def test_review_index_lists_anchor_titles_first() -> None:
+    from app.review_server import _index_key
+
+    pages = {
+        "a1": "plain one",
+        "b2": "anchor · second",
+        "c3": "plain three",
+        "d4": "anchor · fourth",
+    }
+    order = [k for k, _ in sorted(pages.items(), key=_index_key)]
+    assert order == ["b2", "d4", "a1", "c3"]
+    plain = {"z": "z", "a": "a", "m": "m"}
+    assert [k for k, _ in sorted(plain.items(), key=_index_key)] == sorted(plain)
