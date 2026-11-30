@@ -142,7 +142,7 @@ from core.attribute_store import (
     record_attribute_value,
 )
 from core.boilerplate import strip_entity_boilerplate
-from core.brief_store import current_briefs
+from core.brief_store import EntityBriefRow, current_briefs
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.chunk_store import ChunkRow
 from core.config import Settings, load_settings
@@ -2879,6 +2879,74 @@ def _run_assess_batch(
     return failed, adjudicated
 
 
+ASSESS_ALL_PAGE = 500  # entity ids per briefs page in ``assess --all`` (CV-07-ALL)
+
+
+def _has_chunks(engine: Engine, entity_id: int) -> bool:
+    """Whether ``entity_id`` has any stored chunk (one indexed EXISTS query; CV-07-ALL)."""
+    stmt = select(
+        select(ChunkRow.id)
+        .join(SnapshotRow, ChunkRow.snapshot_id == SnapshotRow.id)
+        .where(SnapshotRow.entity_id == entity_id)
+        .exists()
+    )
+    with engine.connect() as conn:
+        return bool(conn.execute(stmt).scalar())
+
+
+def _iter_brief_pages(engine: Engine) -> Iterator[list[Any]]:
+    """Current briefs in entity-id order, one page of :data:`ASSESS_ALL_PAGE` entities at a time.
+
+    Each page is read through :func:`core.brief_store.current_briefs` and fully consumed before
+    it is yielded, so no read cursor stays open while the caller writes (CV-07-ALL).
+    """
+    last = 0
+    while True:
+        with Session(engine) as session:
+            ids = list(
+                session.scalars(
+                    select(EntityBriefRow.entity_id)
+                    .where(EntityBriefRow.entity_id > last)
+                    .distinct()
+                    .order_by(EntityBriefRow.entity_id)
+                    .limit(ASSESS_ALL_PAGE)
+                )
+            )
+        if not ids:
+            return
+        yield list(current_briefs(engine, ids))
+        last = ids[-1]
+
+
+def _run_assess_all(
+    engine: Engine, run_id: int, pack: ScopePack, n: int, k: int, limit: int | None, **kw: Any
+) -> tuple[int, int]:
+    """``assess --staged --batch --all``: :func:`_run_assess_batch` per entity with a current
+    brief, streamed in entity-id order inside one run (CV-07-ALL).
+
+    An entity with a brief but no stored chunk prints ``entity ID skipped no-chunks``; entities
+    without a brief are not visited. Per entity prints ``entity ID criteria N failed F
+    adjudicated A``, at the end ``entities N failed F adjudicated A``; ``limit`` caps the
+    entities processed. Returns the summed ``(failed, adjudicated)``.
+    """
+    criteria = sum(len(t.criteria) for t in pack.rubric.topics)
+    done = failed = adjudicated = 0
+    for page in _iter_brief_pages(engine):
+        for brief in page:
+            if limit is not None and done >= limit:
+                break
+            if not _has_chunks(engine, brief.entity_id):
+                typer.echo(f"entity {brief.entity_id} skipped no-chunks")
+                continue
+            f, a = _run_assess_batch(engine, run_id, pack, brief.entity_id, n, k, brief=brief, **kw)
+            done, failed, adjudicated = done + 1, failed + f, adjudicated + a
+            typer.echo(f"entity {brief.entity_id} criteria {criteria} failed {f} adjudicated {a}")
+        if limit is not None and done >= limit:
+            break
+    typer.echo(f"entities {done} failed {failed} adjudicated {adjudicated}")
+    return failed, adjudicated
+
+
 def run_assess(
     scope: Path,
     entity_id: int | None,
@@ -2900,6 +2968,8 @@ def run_assess(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     quote_vote: int = 1,
+    all_entities: bool = False,
+    limit: int | None = None,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -2954,6 +3024,10 @@ def run_assess(
     ``quote_vote`` N (CV-10 r288; same lifecycle) needs ``--staged`` without ``--batch`` when
     N != 1: N extractor samples, majority status (ties lower; :func:`core.assess_staged.vote`).
     Each adds its version to the unit hash only when set.
+    ``all_entities`` (CV-07-ALL) needs ``--staged --batch`` without ``--entity`` or
+    ``--criterion`` (exit 2, no run row) and runs :func:`_run_assess_all` in one run: exit 1
+    after every entity when any unit failed (run ``failed``) or any outcome is adjudicated (run
+    ``finished``). ``limit`` (>= 1) needs ``--all`` and caps the entities processed.
     """
     settings = _load(scope)
     if dry_run:
@@ -2987,13 +3061,22 @@ def run_assess(
         typer.echo("error: --quote-vote needs --staged, no --batch and N >= 1", err=True)
         raise typer.Exit(2)
     gate_level = gate_confidence or assess_staged.GATE_CONFIDENCE_DEFAULT
-    if batch and (not staged or entity_id is None or criterion_id is not None):
+    if all_entities and (entity_id is not None or criterion_id is not None):
+        typer.echo("error: --all is not combined with --entity or --criterion", err=True)
+        raise typer.Exit(2)
+    if all_entities and not (staged and batch):
+        typer.echo("error: --all needs --staged and --batch", err=True)
+        raise typer.Exit(2)
+    if limit is not None and (not all_entities or limit < 1):
+        typer.echo("error: --limit needs --all and N >= 1", err=True)
+        raise typer.Exit(2)
+    if batch and not all_entities and (not staged or entity_id is None or criterion_id is not None):
         typer.echo(
             "error: --batch needs --staged and --entity and is not combined with --criterion",
             err=True,
         )
         raise typer.Exit(2)
-    if entity_id is None or (criterion_id is None and not batch):
+    if not all_entities and (entity_id is None or (criterion_id is None and not batch)):
         typer.echo("error: --entity and --criterion are required", err=True)
         raise typer.Exit(2)
     try:
@@ -3025,7 +3108,11 @@ def run_assess(
     run_id: int | None = None
     brief: Any = None
     try:
-        if staged and _chunk_fingerprints(engine, [entity_id]).get(entity_id):
+        if (
+            staged
+            and entity_id is not None
+            and _chunk_fingerprints(engine, [entity_id]).get(entity_id)
+        ):
             brief = next(iter(current_briefs(engine, [entity_id])), None)
             if brief is None:
                 typer.echo(
@@ -3044,6 +3131,26 @@ def run_assess(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
         run_id = _open_run(engine, "assess")
+        if all_entities:
+            try:
+                failed, adjudicated = _run_assess_all(
+                    engine, run_id, pack, n, k, limit, llm=llm, verify_llm=verify_llm,
+                    embedder=embedder, embedding_model=embedding_model, reranker=reranker,
+                    rerank_model=rerank_model, gate_confidence=gate_level,
+                    calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
+                    calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
+                    subject_match=subject_match, conjunct_cap=conjunct_cap,
+                )  # fmt: skip
+            except SQLAlchemyError:
+                raise
+            except BaseException as exc:
+                _close_run_aborting(engine, run_id, exc)
+                raise
+            _close_run(engine, run_id, FAILED if failed else FINISHED)
+            if failed or adjudicated:
+                raise typer.Exit(1)
+            return
+        assert entity_id is not None
         if batch:
             try:
                 failed, adjudicated = _run_assess_batch(
@@ -3659,6 +3766,16 @@ def assess(
             help="With --staged, no --batch: N extractor samples, majority status (CV-10).",
         ),
     ] = 1,
+    all_entities: Annotated[
+        bool,
+        typer.Option(
+            "--all",
+            help="With --staged --batch: every entity with chunks and a brief, one at a time.",
+        ),
+    ] = False,
+    limit: Annotated[
+        int | None, typer.Option("--limit", help="With --all: at most N entities.")
+    ] = None,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
@@ -3682,6 +3799,8 @@ def assess(
         subject_match,
         conjunct_cap,
         quote_vote,
+        all_entities,
+        limit,
     )
 
 
