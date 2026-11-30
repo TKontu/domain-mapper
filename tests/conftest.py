@@ -28,3 +28,20 @@ def _restore_root_logger() -> Iterator[None]:
     for handler in handlers:
         root.addHandler(handler)
     root.setLevel(level)
+
+
+@pytest.fixture(autouse=True)
+def _cloud_spend_ledger(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Give every test an empty CL-01 ledger and drop pending cloud spend afterwards.
+
+    Cloud builds refuse without ``DM_CLOUD_SPEND_LEDGER``; CLI tests read it from the
+    environment. Pending spend is discarded so the atexit flush never writes for a test.
+    """
+    from adapters.llm import _RECORDER
+
+    ledger = tmp_path_factory.mktemp("ledger") / "cloud-spend.jsonl"
+    mp = pytest.MonkeyPatch()
+    mp.setenv("DM_CLOUD_SPEND_LEDGER", str(ledger))
+    yield
+    mp.undo()
+    _RECORDER.discard()

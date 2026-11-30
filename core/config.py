@@ -28,6 +28,8 @@ EMBED_BACKENDS = ("http", "local")
 DEFAULT_EMBED_BACKEND = "http"
 DEFAULT_CLOUD_LLM_MODEL = "cloud-model"
 DEFAULT_LLM_BUDGET_USD = 0.0
+# Cumulative cloud spend cap across all runs, read from the CL-01 ledger.
+DEFAULT_CLOUD_CUMULATIVE_CAP_USD = 25.0
 # Cloud output-token cap (CV-10); matches adapters.llm.DEFAULT_MAX_TOKENS.
 DEFAULT_CLOUD_MAX_TOKENS = 1024
 # Token cost rates in USD per million tokens; 0.0 keeps spend untracked.
@@ -64,6 +66,10 @@ class Settings:
     verifier_max_tokens: int | None = None
     cloud_max_tokens: int = DEFAULT_CLOUD_MAX_TOKENS
     database_url: str = field(default=DEFAULT_DATABASE_URL, repr=False)
+    # CL-01: cumulative cloud-spend ledger (JSON Lines); unset refuses every cloud build.
+    cloud_spend_ledger: str | None = None
+    cloud_cumulative_cap_usd: float = DEFAULT_CLOUD_CUMULATIVE_CAP_USD
+    cloud_run_estimate_usd: float | None = None
 
 
 def load_settings(env_file: str | Path = DEFAULT_ENV_FILE) -> Settings:
@@ -133,11 +139,31 @@ def load_settings(env_file: str | Path = DEFAULT_ENV_FILE) -> Settings:
             "CLOUD_MAX_TOKENS", raw("CLOUD_MAX_TOKENS"), DEFAULT_CLOUD_MAX_TOKENS
         ),
         database_url=_text(raw("DATABASE_URL"), DEFAULT_DATABASE_URL),
+        cloud_spend_ledger=_optional_text(raw("CLOUD_SPEND_LEDGER")),
+        cloud_cumulative_cap_usd=_parse_float(
+            "CLOUD_CUMULATIVE_CAP_USD",
+            raw("CLOUD_CUMULATIVE_CAP_USD"),
+            DEFAULT_CLOUD_CUMULATIVE_CAP_USD,
+        ),
+        cloud_run_estimate_usd=_parse_optional_float(
+            "CLOUD_RUN_ESTIMATE_USD", raw("CLOUD_RUN_ESTIMATE_USD")
+        ),
     )
 
 
 def _text(value: str | None, default: str) -> str:
     return default if value is None or not value.strip() else value
+
+
+def _optional_text(value: str | None) -> str | None:
+    return None if value is None or not value.strip() else value.strip()
+
+
+def _parse_optional_float(name: str, value: str | None) -> float | None:
+    """Return ``None`` when unset, else a finite number >= 0."""
+    if value is None or not value.strip():
+        return None
+    return _parse_float(name, value, 0.0)
 
 
 def _parse_choice(name: str, value: str | None, choices: tuple[str, ...]) -> str:

@@ -104,6 +104,7 @@ from adapters.llm import (
     LlmError,
     Transport,
     build_llm,
+    read_ledger_total,
 )
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
@@ -4501,6 +4502,49 @@ def cost_report(
     ``--since`` excludes earlier rows, e.g. those a copied database inherited.
     """
     run_cost_report(run_id, since)
+
+
+@app.command(name="cloud-spend", help="Print cumulative cloud spend from the CL-01 ledger.")
+def cloud_spend(
+    output_format: Annotated[
+        str, typer.Option("--format", help="Output format: text or json.")
+    ] = "text",
+) -> None:
+    """Print ledger total, cap, headroom and entry count; read-only (CL-01).
+
+    Exits 2 when ``DM_CLOUD_SPEND_LEDGER`` is unset, the format is unknown, or a ledger line is
+    malformed (the message names the line number).
+    """
+    if output_format not in ("text", "json"):
+        typer.echo("error: --format must be text or json", err=True)
+        raise typer.Exit(2)
+    try:
+        settings = load_settings()
+        ledger = settings.cloud_spend_ledger
+        if ledger is None:
+            raise ValueError("DM_CLOUD_SPEND_LEDGER is not set")
+        summary = read_ledger_total(ledger)
+    except ValueError as exc:  # includes CloudSpendRefused
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    cap = settings.cloud_cumulative_cap_usd
+    headroom = cap - summary.total_usd
+    if output_format == "json":
+        typer.echo(
+            json.dumps(
+                {
+                    "total_usd": round(summary.total_usd, 6),
+                    "cap_usd": cap,
+                    "headroom_usd": round(headroom, 6),
+                    "entries": summary.entries,
+                }
+            )
+        )
+        return
+    typer.echo(
+        f"total {summary.total_usd:.4f} USD cap {cap:.4f} USD"
+        f" headroom {headroom:.4f} USD entries {summary.entries}"
+    )
 
 
 def _gold_pick_transport() -> Transport | None:

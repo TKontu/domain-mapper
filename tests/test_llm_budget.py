@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Iterator, Mapping
 from typing import Any
 
@@ -175,6 +176,7 @@ def test_cloud_uses_its_own_rate_pair_not_the_local_one(engine: Engine) -> None:
     transport = FakeTransport(anthropic_response(1_000_000, 500_000))
     settings = Settings(
         cloud_api_key="test-key",
+        cloud_spend_ledger=os.devnull,
         local_cost_per_mtok_in=9.0,
         local_cost_per_mtok_out=9.0,
         cloud_cost_per_mtok_in=3.0,
@@ -212,7 +214,10 @@ def test_cloud_budget_refuses_the_second_call_per_run(engine: Engine) -> None:  
     # 1M in / 1M out at 3.0/1.0 USD per million is 4.0 USD, over a 2.0 USD cloud run budget.
     transport = FakeTransport(anthropic_response(1_000_000, 1_000_000))
     settings = Settings(
-        cloud_api_key="test-key", cloud_cost_per_mtok_in=3.0, cloud_cost_per_mtok_out=1.0
+        cloud_api_key="test-key",
+        cloud_cost_per_mtok_in=3.0,
+        cloud_cost_per_mtok_out=1.0,
+        cloud_spend_ledger=os.devnull,
     )
 
     llm = build_llm(settings, "cloud", db=engine, transport=transport, budget_usd=2.0)
