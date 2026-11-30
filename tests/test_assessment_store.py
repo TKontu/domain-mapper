@@ -19,6 +19,7 @@ from core.assessment_store import (
     record_assessment,
 )
 from core.entity_store import Entity
+from core.migrate import migrate_additive
 from core.runs import Run, create_all
 from core.verify import Route
 
@@ -440,3 +441,38 @@ def test_source_tier_and_page_kind_are_enum_checked(engine, column: str) -> None
                 assessment_id=aid, chunk_id=1, quote="q", grounded=True, **{column: "bogus"}
             )
         )
+
+
+@pytest.mark.parametrize(
+    ("label", "stored"), [("high", "high"), ("medium", "medium"), (None, None)]
+)
+def test_route_confidence_label_is_stored(engine, label, stored) -> None:
+    """CV-07-RC: the route's confidence label is kept; the float column stays NULL."""
+    eid, rid = add_entity(engine), add_run(engine)
+    record(engine, eid, rid, extraction(), Route(kind="accept", confidence=label, reason="ok"))
+    (row,), _ = assert_rows(engine)
+    assert row.route_confidence == stored
+    assert row.confidence is None
+    (current,) = current_assessments(engine)
+    assert current.route_confidence == stored
+
+
+def test_old_schema_gains_route_confidence_via_migrate_additive(tmp_path) -> None:
+    """CV-07-RC: a DB created before the column opens and gets it from migrate_additive."""
+    engine = sa.create_engine(f"sqlite:///{tmp_path}/old.sqlite")
+    try:
+        create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(sa.text("ALTER TABLE assessment DROP COLUMN route_confidence"))
+        before = {c["name"] for c in sa.inspect(engine).get_columns("assessment")}
+        assert "route_confidence" not in before
+        plan = migrate_additive(engine)
+        assert any("route_confidence" in s for s in plan.statements)
+        after = {c["name"] for c in sa.inspect(engine).get_columns("assessment")}
+        assert "route_confidence" in after
+        eid, rid = add_entity(engine), add_run(engine)
+        record(engine, eid, rid, extraction(), Route(kind="accept", confidence="high", reason="ok"))
+        (row,), _ = assert_rows(engine)
+        assert row.route_confidence == "high"
+    finally:
+        engine.dispose()
