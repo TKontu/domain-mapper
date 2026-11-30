@@ -650,6 +650,14 @@ def test_vote_tie_order_is_deterministic_for_unvalued() -> None:
     assert assess_staged.vote(RUBRIC, [ext("na"), ext("red_flag")]) == 0
 
 
+def test_vote_tie_between_unvalued_statuses_follows_scale_order() -> None:
+    # two distinct unvalued non-silent statuses: the one earlier in status_scale wins either way
+    extra = RUBRIC.status_scale[0].model_copy(update={"id": "deferred", "value": None})
+    rubric = RUBRIC.model_copy(update={"status_scale": [*RUBRIC.status_scale, extra]})
+    assert assess_staged.vote(rubric, [ext("na"), ext("deferred")]) == 0
+    assert assess_staged.vote(rubric, [ext("deferred"), ext("na")]) == 1
+
+
 def test_quote_vote_must_be_positive() -> None:
     with pytest.raises(ValueError):
         _run(FakeLLM(_ext_json("weak")), FakeLLM(_ver_json("weak")), ISO, quote_vote=0)
