@@ -85,6 +85,12 @@ class MalformedPackTest(unittest.TestCase):
                 self.assert_fails("rubric.yaml", "partial_cap must be a valued non-silent status")
                 shutil.copy(EXAMPLE / "rubric.yaml", self.dir / "rubric.yaml")
 
+    def test_subject_gate_false_loads(self) -> None:
+        self.edit("rubric.yaml", "        requires: [certified_translation]\n",
+                  "        requires: [certified_translation]\n        subject_gate: false\n")  # fmt: skip
+        crits = [c for t in load_scope_pack(self.dir).rubric.topics for c in t.criteria]
+        self.assertIn(False, [c.subject_gate for c in crits])
+
     def test_unknown_segment_in_applies_to(self) -> None:
         self.edit("rubric.yaml", "applies_to: [agency]", "applies_to: [nobody]")
         self.assert_fails("rubric.yaml", "nobody")
