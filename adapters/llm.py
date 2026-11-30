@@ -25,19 +25,23 @@ Screen and Assess stage rows (Phase 1), which will build it with
 
 from __future__ import annotations
 
+import atexit
 import copy
 import json
 import math
+import os
+import sys
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from http.client import responses as _HTTP_REASONS
 from typing import Any, Final, Literal, Protocol, cast
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, make_url
 from sqlalchemy.orm import Session
 
 from core.config import Settings
@@ -89,6 +93,13 @@ class LlmSchemaError(LlmError):
 
 class LlmBudgetExceeded(LlmError):
     """The run's accumulated LLM cost reached its budget; no further call was made."""
+
+
+class CloudSpendRefused(LlmError, ValueError):
+    """A cloud LLM was refused before any call by the cumulative spend guard (CL-01).
+
+    Also a ``ValueError`` so every CLI "unbuildable backend" path maps it to exit 2.
+    """
 
 
 @dataclass(frozen=True)
@@ -479,6 +490,7 @@ class AnthropicLLM(_BaseHttpLLM):
         max_tokens: int = DEFAULT_MAX_TOKENS,
         cost_per_mtok_in: float = 0.0,
         cost_per_mtok_out: float = 0.0,
+        on_cost: Callable[[float, int], None] | None = None,
     ) -> None:
         super().__init__(
             model,
@@ -488,6 +500,8 @@ class AnthropicLLM(_BaseHttpLLM):
             cost_per_mtok_in=cost_per_mtok_in,
             cost_per_mtok_out=cost_per_mtok_out,
         )
+        # CL-01: called with (cost, run_id) for every call the provider answered (billed).
+        self._on_cost = on_cost
         self._base_url = _require_text(base_url, "base_url").rstrip("/")
         self._api_key = _require_text(api_key, "api_key")
         self._max_tokens = _require_positive_int(max_tokens, "max_tokens")
@@ -542,6 +556,8 @@ class AnthropicLLM(_BaseHttpLLM):
             usage.tokens_in = tokens_in
             usage.tokens_out = tokens_out
             usage.cost = cost
+            if self._on_cost is not None:
+                self._on_cost(cost, run_id)
 
             # A refusal carries no usable answer; fail before reading content (tokens and
             # cost above are still logged).
@@ -660,6 +676,8 @@ def build_llm(
     ``temperature`` (CV-10-DT, 0.0..1.0) is local-only: the cloud model rejects sampling
     parameters (HTTP 400), so a cloud backend with a temperature raises ``ValueError``.
     With ``budget_usd`` the adapter is wrapped in :class:`BudgetedLLM` (one budget per run).
+    A cloud backend first passes the CL-01 cumulative guard (:class:`CloudSpendRefused`, before
+    any call) and records its spend for one ledger line per process.
     """
     inner = _build_inner(
         settings,
@@ -670,8 +688,206 @@ def build_llm(
         anthropic_base_url=anthropic_base_url,
         max_tokens=max_tokens,
         temperature=temperature,
+        budget_usd=budget_usd,
     )
     return inner if budget_usd is None else BudgetedLLM(inner, budget_usd)
+
+
+# --- CL-01: cumulative cloud-spend ledger -------------------------------------------------
+
+LEDGER_KINDS: Final = frozenset({"run", "baseline"})
+
+
+@dataclass(frozen=True)
+class LedgerSummary:
+    """Sum of ``cost_usd`` over every ledger line, and the number of lines."""
+
+    total_usd: float
+    entries: int
+
+
+def read_ledger_total(path: str | os.PathLike[str]) -> LedgerSummary:
+    """Stream the JSON Lines ledger and sum ``cost_usd`` (a missing file is empty).
+
+    Fails closed: a line that is not a JSON object with a finite ``cost_usd`` >= 0 and a known
+    ``kind`` (``run`` when absent, or ``baseline``) raises :class:`CloudSpendRefused` naming
+    its line number. Production callers: :func:`build_llm` (cloud) and ``landscape cloud-spend``.
+    """
+    total = 0.0
+    entries = 0
+    try:
+        handle = open(path, encoding="utf-8")  # noqa: SIM115 - closed by the with below
+    except FileNotFoundError:
+        return LedgerSummary(0.0, 0)
+    except OSError as exc:
+        raise CloudSpendRefused(f"cloud spend ledger unreadable: {exc.strerror}") from None
+    with handle:
+        for number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                entry = None
+            cost = entry.get("cost_usd") if isinstance(entry, dict) else None
+            kind = entry.get("kind", "run") if isinstance(entry, dict) else None
+            if (
+                isinstance(cost, bool)
+                or not isinstance(cost, int | float)
+                or not math.isfinite(cost)
+                or cost < 0
+                or kind not in LEDGER_KINDS
+            ):
+                raise CloudSpendRefused(
+                    f"cloud spend ledger {os.fspath(path)} line {number} is malformed"
+                    " (needs a JSON object with cost_usd >= 0 and kind run|baseline)"
+                )
+            total += float(cost)
+            entries += 1
+    return LedgerSummary(total, entries)
+
+
+def append_ledger_entry(path: str | os.PathLike[str], entry: Mapping[str, object]) -> None:
+    """Append ``entry`` as one JSON line: ``O_APPEND``, a single ``write``, then ``fsync``.
+
+    ``ts`` (UTC ISO-8601) and ``kind`` (``run``) are added when missing. Safe for concurrent
+    appenders on a local filesystem: each line is one ``write`` on an append-mode descriptor.
+    """
+    record = dict(entry)
+    record.setdefault("ts", datetime.now(UTC).isoformat())
+    record.setdefault("kind", "run")
+    data = (json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        written = os.write(fd, data)
+        if written != len(data):
+            raise OSError(f"short ledger write ({written} of {len(data)} bytes)")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _public_db_url(url: str) -> str:
+    """Render a database URL without username or password; unparsable URLs become ``?``."""
+    try:
+        parsed = make_url(url)
+    except Exception:  # noqa: BLE001 - never echo an unparsable URL
+        return "?"
+    # ``URL.set`` ignores ``None``; ``_replace`` drops the credentials for real.
+    return parsed._replace(username=None, password=None).render_as_string(hide_password=True)
+
+
+def _db_url_of(db: DbTarget) -> str:
+    bind = db.get_bind() if isinstance(db, Session) else db
+    if isinstance(bind, Engine):
+        return _public_db_url(bind.url.render_as_string(hide_password=False))
+    return "?"
+
+
+@dataclass
+class _PendingSpend:
+    models: list[str] = field(default_factory=list)
+    run_ids: list[int] = field(default_factory=list)
+    dbs: list[str] = field(default_factory=list)
+    calls: int = 0
+    cost: float = 0.0
+
+
+class _CloudSpendRecorder:
+    """Process-wide accumulator: one ledger line per process and ledger path (CL-01)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: dict[str, _PendingSpend] = {}
+        self._registered = False
+
+    def open(self, ledger: str, model: str, db: str) -> Callable[[float, int], None]:
+        with self._lock:
+            self._note(ledger, model, db)
+            if not self._registered:
+                atexit.register(self._flush_at_exit)
+                self._registered = True
+
+        def on_cost(cost: float, run_id: int) -> None:
+            with self._lock:
+                entry = self._note(ledger, model, db)
+                entry.calls += 1
+                entry.cost += cost
+                if run_id not in entry.run_ids:
+                    entry.run_ids.append(run_id)
+
+        return on_cost
+
+    def _note(self, ledger: str, model: str, db: str) -> _PendingSpend:
+        pending = self._pending.setdefault(ledger, _PendingSpend())
+        if model not in pending.models:
+            pending.models.append(model)
+        if db not in pending.dbs:
+            pending.dbs.append(db)
+        return pending
+
+    def in_process_cost(self, ledger: str) -> float:
+        with self._lock:
+            pending = self._pending.get(ledger)
+            return 0.0 if pending is None else pending.cost
+
+    def flush(self) -> None:
+        with self._lock:
+            pending, self._pending = self._pending, {}
+        for ledger, spend in pending.items():
+            append_ledger_entry(
+                ledger,
+                {
+                    "kind": "run",
+                    "run_id": spend.run_ids[0] if len(spend.run_ids) == 1 else None,
+                    "run_ids": spend.run_ids,
+                    "model": ",".join(spend.models),
+                    "calls": spend.calls,
+                    "cost_usd": spend.cost,
+                    "db": ",".join(spend.dbs),
+                },
+            )
+
+    def discard(self) -> None:
+        with self._lock:
+            self._pending = {}
+
+    def _flush_at_exit(self) -> None:
+        try:
+            self.flush()
+        except OSError as exc:  # never mask the process's own exit status
+            print(f"error: cloud spend ledger append failed: {exc.strerror}", file=sys.stderr)
+
+
+_RECORDER: Final = _CloudSpendRecorder()
+
+
+def _flush_cloud_spend() -> None:
+    """Append this process's pending cloud spend to its ledger(s) now; idempotent.
+
+    Also runs at interpreter exit (``atexit``), so a CLI run writes exactly one line.
+    """
+    _RECORDER.flush()
+
+
+def _guard_cloud_spend(settings: Settings, budget_usd: float | None) -> str:
+    """Refuse a cloud build unless ledger total + estimate <= cap; return the ledger path."""
+    ledger = settings.cloud_spend_ledger
+    if ledger is None or not ledger.strip():
+        raise CloudSpendRefused(
+            "cloud LLM backend needs DM_CLOUD_SPEND_LEDGER (cumulative spend ledger path)"
+        )
+    estimate = settings.cloud_run_estimate_usd
+    if estimate is None:
+        estimate = budget_usd or 0.0
+    total = read_ledger_total(ledger).total_usd + _RECORDER.in_process_cost(ledger)
+    cap = settings.cloud_cumulative_cap_usd
+    if total + estimate > cap:
+        raise CloudSpendRefused(
+            f"cumulative cloud spend {total:.4f} USD + run estimate {estimate:.4f} USD"
+            f" exceeds cap {cap:.4f} USD (DM_CLOUD_CUMULATIVE_CAP_USD)"
+        )
+    return ledger
 
 
 def _build_inner(
@@ -684,6 +900,7 @@ def _build_inner(
     anthropic_base_url: str,
     max_tokens: int | None = None,
     temperature: float | None = None,
+    budget_usd: float | None = None,
 ) -> LLM:
     name = backend.strip().lower()
     if name in _LOCAL_BACKENDS:
@@ -707,6 +924,7 @@ def _build_inner(
         key = settings.cloud_api_key
         if key is None or not key.strip():
             raise ValueError("cloud LLM backend needs DM_CLOUD_LLM_API_KEY")
+        ledger = _guard_cloud_spend(settings, budget_usd)  # CL-01: before any call
         return AnthropicLLM(
             anthropic_base_url,
             settings.cloud_llm_model,
@@ -717,6 +935,7 @@ def _build_inner(
             cost_per_mtok_in=settings.cloud_cost_per_mtok_in,
             cost_per_mtok_out=settings.cloud_cost_per_mtok_out,
             max_tokens=settings.cloud_max_tokens,
+            on_cost=_RECORDER.open(ledger, settings.cloud_llm_model, _db_url_of(db)),
         )
     allowed = ", ".join(sorted(_LOCAL_BACKENDS | _CLOUD_BACKENDS))
     raise ValueError(f"unknown LLM backend {backend!r}; expected one of {allowed}")

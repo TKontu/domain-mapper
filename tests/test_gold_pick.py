@@ -265,12 +265,13 @@ class FakeTransport:
 
 
 @pytest.fixture
-def cloud_env(monkeypatch):
+def cloud_env(monkeypatch, tmp_path):
     monkeypatch.setenv("DM_CLOUD_LLM_API_KEY", "test-key")
     monkeypatch.setenv("DM_CLOUD_LLM_MODEL", "cloud-test")
     monkeypatch.setenv("DM_LLM_BUDGET_USD", "25")
     monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_IN", "3")
     monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_OUT", "15")
+    monkeypatch.setenv("DM_CLOUD_SPEND_LEDGER", str(tmp_path / "cloud-spend.jsonl"))
 
 
 def use_transport(monkeypatch, transport) -> None:
