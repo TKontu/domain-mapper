@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -58,7 +59,7 @@ def test_build_llm_local_passes_temperature(temperature: float | None) -> None:
 
 @pytest.mark.parametrize("backend", ["cloud", "anthropic", "claude"])
 def test_build_llm_cloud_rejects_temperature(backend: str) -> None:
-    settings = Settings(cloud_api_key="fake-key")
+    settings = Settings(cloud_api_key="fake-key", cloud_spend_ledger=os.devnull)
     with pytest.raises(ValueError, match="local-only"):
         build_llm(settings, backend, db="sqlite://", temperature=0.0)
     payload = build_llm(settings, backend, db="sqlite://")._payload("p", None)  # type: ignore[attr-defined]
