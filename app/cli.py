@@ -4447,8 +4447,8 @@ def run_understand(
     verifier: one call per entity with a nonempty inventory on the local verifier model
     (``_make_verify_llm``, ``DM_VERIFIER_MODEL``). Its model joins the cache key and its worst
     case (:func:`core.inventory_verify.preflight_prompt`, priced at the cloud rates) joins the
-    pre-flight. Long path only: with ``path="map-reduce"`` the verifier is not built or called
-    and ``verifier_json`` stays ``"[]"`` (residual, CV-06 follow-up).
+    pre-flight. Both paths: on ``path="map-reduce"`` it runs on the reduced inventory exactly as
+    on the long path and joins the map-reduce cache key and pre-flight the same way.
     ``cloud_verifier`` (``--cloud-verifier``, CV-10) builds that verifier on the cloud model
     instead; its model joins the cache key the same way. No effect when no verifier is built.
     ``checklist`` (``--checklist``, CV-10, off by default) adds the per-offering present/absent
@@ -4492,7 +4492,7 @@ def run_understand(
         model = llm.model
         mr = path == "map-reduce"
         verifier: LLM | None = None
-        if verify and not mr:  # CV-06 verifier: long path only (map-reduce residual)
+        if verify:  # CV-06 verifier, both paths
             try:
                 verifier = _make_verify_llm(settings, engine, cloud=cloud_verifier)
             except (ValueError, LlmError) as exc:
@@ -4502,7 +4502,9 @@ def run_understand(
 
         def hash_fn(d: SiteDigest) -> str:
             if mr:
-                return mapreduce_mod.cache_hash(d.entity_id, d.sha256, offer_hash, model)
+                return mapreduce_mod.cache_hash(
+                    d.entity_id, d.sha256, offer_hash, model, verifier_model=vmodel
+                )
             return understand_mod.cache_hash(
                 d.entity_id, d.sha256, offer_hash, model, verifier_model=vmodel, checklist=checklist
             )
@@ -4535,13 +4537,13 @@ def run_understand(
                     rate_out=settings.cloud_cost_per_mtok_out,
                     max_tokens=settings.cloud_max_tokens,
                 )
-                if verifier is not None:
-                    projected += understand_mod.worst_case_cost(
-                        inventory_verify.preflight_prompt(d.text, offerings),
-                        rate_in=settings.cloud_cost_per_mtok_in,
-                        rate_out=settings.cloud_cost_per_mtok_out,
-                        max_tokens=settings.cloud_max_tokens,
-                    )
+            if pending(d) is not None and verifier is not None:
+                projected += understand_mod.worst_case_cost(
+                    inventory_verify.preflight_prompt(d.text, offerings),
+                    rate_in=settings.cloud_cost_per_mtok_in,
+                    rate_out=settings.cloud_cost_per_mtok_out,
+                    max_tokens=settings.cloud_max_tokens,
+                )
         spent = prior_cloud_spend(engine, model)
         if spent + projected > settings.llm_budget_usd:
             typer.echo(
@@ -4568,7 +4570,7 @@ def run_understand(
             assert run_id is not None
             if mr:
                 u = mapreduce_mod.understand_entity_mapreduce(
-                    engine, llm, run_id, d, offerings, offer_hash, model
+                    engine, llm, run_id, d, offerings, offer_hash, model, verifier=verifier
                 ).understanding
                 brief_id = mapreduce_mod.store_understanding(
                     engine, u, d.sha256, model=model, run_id=run_id
@@ -4629,7 +4631,7 @@ class UnderstandPath(StrEnum):
         " entity brief and its offering inventory. Refuses before any call when cumulative"
         " spend plus planned calls would exceed DM_LLM_BUDGET_USD; unchanged entities are"
         " skipped with no call. --verify (default) adds one blind inventory verifier call"
-        " per entity on DM_VERIFIER_MODEL that may lower relations (long path only);"
+        " per entity on DM_VERIFIER_MODEL that may lower relations (both paths);"
         " --no-verify skips it. --cloud-verifier runs that verifier on the cloud model."
     ),
 )
@@ -4655,7 +4657,7 @@ def understand(
             "--verify/--no-verify",
             help=(
                 "Blind inventory verifier (CV-06) on DM_VERIFIER_MODEL (or the cloud model with"
-                " --cloud-verifier); long path only."
+                " --cloud-verifier); both paths."
             ),
         ),
     ] = True,
@@ -4665,7 +4667,7 @@ def understand(
             "--cloud-verifier",
             help=(
                 "Inventory verifier on the cloud model (DM_CLOUD_LLM_MODEL); no effect with"
-                " --no-verify or --path map-reduce."
+                " --no-verify."
             ),
         ),
     ] = False,

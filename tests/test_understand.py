@@ -472,7 +472,7 @@ def test_cli_cloud_verifier_uses_cloud_model_and_rekeys(engine) -> None:
 
 
 @pytest.mark.parametrize(
-    "extra", [["--no-verify"], ["--path", "map-reduce"]], ids=["no-verify", "map-reduce"]
+    "extra", [["--no-verify"], ["--no-verify", "--path", "map-reduce"]], ids=["no-verify", "mr"]
 )
 def test_cli_cloud_verifier_builds_nothing_without_verifier(engine, extra: list[str]) -> None:
     # an entity without pages: the verifier is built (or not) before any entity is processed

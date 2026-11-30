@@ -46,6 +46,7 @@ import sqlalchemy as sa
 from sqlalchemy import Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
+from core import inventory_verify
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.brief_store import RELATIONS, BriefInput, OfferingInput, record_entity_brief
 from core.digest import SiteDigest
@@ -168,11 +169,24 @@ def page_note_key(entity_id: int, page: Page, offer_hash: str, model: str) -> st
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def cache_hash(entity_id: int, digest_sha256: str, offer_hash: str, model: str) -> str:
-    """StageRunner input hash for the map-reduce path; differs from the long path's."""
-    payload = json.dumps(
-        [PATH, entity_id, digest_sha256, offer_hash, MAP_PROMPT_VERSION, PROMPT_VERSION, model]
-    )
+def cache_hash(
+    entity_id: int,
+    digest_sha256: str,
+    offer_hash: str,
+    model: str,
+    *,
+    verifier_model: str | None = None,
+) -> str:
+    """StageRunner input hash for the map-reduce path; differs from the long path's.
+
+    With ``verifier_model`` (CV-06) the verifier model and prompt version join the key, as on
+    the long path; without it the key is unchanged, so ``--no-verify`` caches stay valid."""
+    parts: list[object] = [
+        PATH, entity_id, digest_sha256, offer_hash, MAP_PROMPT_VERSION, PROMPT_VERSION, model
+    ]  # fmt: skip
+    if verifier_model is not None:
+        parts += [verifier_model, inventory_verify.PROMPT_VERSION]
+    payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -353,8 +367,14 @@ def understand_entity_mapreduce(
     offerings: Sequence[Offering],
     offer_hash: str,
     model: str,
+    *,
+    verifier: LLM | None = None,
 ) -> MapReduceResult:
-    """Map each uncached page to notes (one call each), reduce once, decide by the long rules."""
+    """Map each uncached page to notes (one call each), reduce once, decide by the long rules.
+
+    With ``verifier`` the reduced inventory goes through the CV-06 blind verifier exactly as on
+    the long path (:func:`core.understand.understand_entity`); a ``VerifyError`` raises
+    :class:`UnderstandError`."""
     pages = split_pages(digest)
     keys = [page_note_key(digest.entity_id, p, offer_hash, model) for p in pages]
     cached = _cached_notes(engine, keys)
@@ -387,7 +407,7 @@ def understand_entity_mapreduce(
             cached[k] = json.dumps(note, sort_keys=True)
         notes.append((p.number, note))
     reducer = _ReduceLLM(llm, build_reduce_prompt(notes, offerings), response_schema(offerings))
-    u = understand_entity(engine, reducer, run_id, digest, offerings)
+    u = understand_entity(engine, reducer, run_id, digest, offerings, verifier=verifier)
     u = replace(
         u,
         items=tuple(replace(i, confidence=_cap(i.confidence)) for i in u.items),
@@ -426,7 +446,7 @@ def store_understanding(
             relation=i.relation,
             confidence=_cap(i.confidence),
             markers_json=json.dumps([_quote_json(q) for q in i.quotes]),
-            verifier_json="[]",
+            verifier_json=json.dumps(inventory_verify.verdicts_json(i)),
         )
         for i in u.items
     ]
