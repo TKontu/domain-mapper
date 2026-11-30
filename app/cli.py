@@ -72,6 +72,7 @@ import csv
 import dataclasses
 import functools
 import hashlib
+import heapq
 import json
 import os
 import time
@@ -3563,6 +3564,49 @@ def _run_attribute_unit(
     return None if summary.skipped else outcome
 
 
+def run_attributes_candidates(scope: Path, attribute_id: str, limit: int, k: int) -> None:
+    """AT-13: print in-scope entities ranked by best BM25 chunk score for one attribute.
+
+    Read-only (no LLM, no run row, no writes). Entities stream via :func:`iter_entities` keyset
+    pages (``ATTRIBUTE_EXTRACT_PAGE``); per entity :func:`search_chunks` retrieves up to ``k``
+    hits for :func:`attribute_query` (the attributes-extract retrieval path) and the best hit is
+    kept in a min-heap bounded at ``limit``. Entities with no hit are omitted. Prints ``entity E
+    score X chunk C`` (score desc, ties by entity id asc) then ``entities K``. Exit 2 on an
+    unknown attribute, ``--limit < 1`` or ``--k < 1``.
+    """
+    settings = _load(scope)
+    if limit < 1:
+        typer.echo("error: --limit must be at least 1", err=True)
+        raise typer.Exit(2)
+    if k < 1:
+        typer.echo("error: --k must be at least 1", err=True)
+        raise typer.Exit(2)
+    pack = _load_pack_or_exit(scope)
+    attribute = next((a for a in pack.attributes.attributes if a.id == attribute_id), None)
+    if attribute is None:
+        typer.echo(f"error: unknown attribute {attribute_id!r}", err=True)
+        raise typer.Exit(2)
+    query = attribute_query(attribute)
+    engine = _open_engine(settings)
+    # heap key (score, -entity_id): the root is the worst kept (lowest score, highest id)
+    heap: list[tuple[float, int, int]] = []
+    for entity in iter_entities(
+        engine, pack.scope.id, status=STATUS_IN_SCOPE, batch=ATTRIBUTE_EXTRACT_PAGE
+    ):
+        hits = search_chunks(engine, query, limit=k, entity_id=entity.id)
+        if not hits:
+            continue
+        item = (hits[0].score, -entity.id, hits[0].chunk_id)
+        if len(heap) < limit:
+            heapq.heappush(heap, item)
+        elif item > heap[0]:
+            heapq.heapreplace(heap, item)
+    ranked = sorted(heap, reverse=True)
+    for score, neg_id, chunk_id in ranked:
+        typer.echo(f"entity {-neg_id} score {score:.4f} chunk {chunk_id}")
+    typer.echo(f"entities {len(ranked)}")
+
+
 def run_attributes_extract(
     scope: Path,
     entity_id: int | None,
@@ -4139,6 +4183,20 @@ def attributes_extract(
         skip_existing=skip_existing,
         cloud=cloud,
     )
+
+
+@app.command(
+    name="attributes-candidates",
+    help="Rank in-scope entities by best BM25 chunk score for one attribute (read-only).",
+)
+def attributes_candidates(
+    scope: ScopeOpt,
+    attribute: Annotated[str, typer.Option("--attribute", help="Pack attribute id.")],
+    limit: Annotated[int, typer.Option("--limit", help="Max entities printed.")] = 20,
+    k: Annotated[int, typer.Option("--k", help="BM25 hits retrieved per entity.")] = 24,
+) -> None:
+    """Print entities likely to state ``--attribute``; no LLM, no run row, no writes."""
+    run_attributes_candidates(scope, attribute, limit, k)
 
 
 @app.command(name="scores", help="Print per-topic score and coverage for one entity.")
