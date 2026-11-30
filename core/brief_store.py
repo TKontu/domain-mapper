@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Final
+from typing import Final, get_args
 
 import sqlalchemy as sa
 from sqlalchemy import Dialect, Engine
@@ -27,17 +27,11 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from sqlalchemy.types import TypeDecorator
 
 from core.runs import Base
+from core.scope_pack import Relation
 
 PATHS: Final[tuple[str, ...]] = ("long", "map_reduce")
-RELATIONS: Final[tuple[str, ...]] = (
-    "self_delivered",
-    "subcontracted",
-    "resold",
-    "brokered",
-    "mentioned_only",
-    "planned_or_past",
-    "unclear",
-)
+# Single source: the pack schema Relation literal (ARCHITECTURE.md glossary "Offering").
+RELATIONS: Final[tuple[str, ...]] = get_args(Relation)
 
 _IN_CHUNK: Final = 500
 
