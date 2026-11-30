@@ -118,6 +118,9 @@ class AssessmentRow(Base):
     verifier_model: Mapped[str] = mapped_column(sa.String(128))
     decided_by: Mapped[str] = mapped_column(sa.String(16), default=DECIDED_BY_AUTO)
     route_kind: Mapped[str] = mapped_column(sa.String(16))
+    # CV-07-RC: the route's confidence label (``high``/``medium``); NULL when the route had none.
+    # Separate from the float ``confidence`` above, which stays reserved for later stages.
+    route_confidence: Mapped[str | None] = mapped_column(sa.String(16))
     # CV-04 (D-009): why a silent row abstained (design §6.1); NULL for rows that did not.
     abstain_reason: Mapped[str | None] = mapped_column(sa.String(64))
     # CV-04: ``flat`` (today's chain) or ``staged``; nullable so older rows stay valid.
@@ -200,7 +203,8 @@ def record_assessment(
 ) -> int:
     """Append one assessment and one evidence row per quote in one transaction; return its id.
 
-    ``confidence`` stays NULL and ``decided_by`` is ``auto``: an accept route already records
+    ``confidence`` stays NULL (the route's label goes to ``route_confidence``, CV-07-RC) and
+    ``decided_by`` is ``auto``: an accept route already records
     the extractor/verifier provenance, while cloud adjudication and human review are later
     stages. Any database error rolls the whole write back, so no assessment is stored without
     its evidence. ``retrieved_chunk_ids`` (EQ-03) are the chunks retrieval handed the extractor,
@@ -223,6 +227,7 @@ def record_assessment(
             verifier_model=verifier_model,
             decided_by=DECIDED_BY_AUTO,
             route_kind=route.kind,
+            route_confidence=route.confidence,
             pipeline=pipeline,
             abstain_reason=abstain_reason,
             entity_brief_id=entity_brief_id,
@@ -280,6 +285,7 @@ class CurrentAssessment:
     run_id: int
     created_at: datetime
     evidence: tuple[CurrentEvidence, ...]
+    route_confidence: str | None = None
 
 
 def current_assessments(
@@ -385,6 +391,7 @@ def _iter_current(
                     run_id=row.run_id,
                     created_at=row.created_at,
                     evidence=tuple(evidence.get(row.id, ())),
+                    route_confidence=row.route_confidence,
                 )
 
 
