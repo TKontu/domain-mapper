@@ -200,6 +200,7 @@ from core.presence_store import (
 )
 from core.recall import MAX_LIMIT as RECALL_MAX_LIMIT
 from core.recall import RecallError, recall_candidates, validate_request
+from core.recapture import iter_candidate_observations, recapture_estimates
 from core.resolve import ApplySummary, apply_resolution, group_candidates
 from core.retrieve import _with_texts, chunk_labels, chunk_neighbours, retrieve_evidence
 from core.runs import (
@@ -773,6 +774,61 @@ def run_discovery_recall(reference: Path, channels: list[str], format: str) -> N
         typer.echo(f"  missed {domain}")
     if len(result.missed_domains) > len(shown):
         typer.echo(f"  +{len(result.missed_domains) - len(shown)} more")
+
+
+def run_recall_estimate(format: str) -> None:
+    """Print capture-recapture estimates per segment x country; exit 2 on bad input."""
+    if format not in ("text", "json"):
+        typer.echo("error: --format must be text or json", err=True)
+        raise typer.Exit(2)
+    engine = _open_engine(load_settings())
+    try:
+        strata = recapture_estimates(iter_candidate_observations(engine))
+    finally:
+        engine.dispose()
+    if format == "json":
+        obj = {
+            "strata": [
+                {
+                    "segment": s.stratum[0],
+                    "country": s.stratum[1],
+                    "observed": s.observed,
+                    "by_channel": dict(s.by_channel),
+                    "pairs": [
+                        {
+                            "channel_a": p.channel_a,
+                            "channel_b": p.channel_b,
+                            "n1": p.n1,
+                            "n2": p.n2,
+                            "m": p.m,
+                            "estimate": p.estimate,
+                            "variance": p.variance,
+                            "recall": p.recall,
+                            "reason": p.reason,
+                        }
+                        for p in s.pairs
+                    ],
+                }
+                for s in strata
+            ]
+        }
+        typer.echo(json.dumps(obj, sort_keys=True))
+        return
+    if not strata:
+        typer.echo("no candidates")
+    for s in strata:
+        typer.echo(f"{s.stratum[0]} x {s.stratum[1]}: observed {s.observed}")
+        if not s.pairs:
+            typer.echo("  fewer than two channels: no estimate")
+        for p in s.pairs:
+            head = f"  {p.channel_a}/{p.channel_b} n1={p.n1} n2={p.n2} m={p.m}"
+            if p.estimate is None or p.variance is None:
+                typer.echo(f"{head} N=- ({p.reason})")
+            else:
+                typer.echo(
+                    f"{head} N={p.estimate:.1f} sd={p.variance**0.5:.1f} "
+                    f"recall {_fmt_metric(p.recall)}"
+                )
 
 
 def run_resolve(scope: Path, apply: bool = False) -> None:
@@ -3656,6 +3712,17 @@ def discovery_recall_cmd(
 ) -> None:
     """Print reference size, found, missed, recall and per-channel found counts."""
     run_discovery_recall(reference, channel or [], format)
+
+
+@app.command(
+    name="recall-estimate",
+    help="Capture-recapture (Chapman) population and recall estimate per segment x country.",
+)
+def recall_estimate_cmd(
+    format: Annotated[str, typer.Option("--format", help="text or json.")] = "text",
+) -> None:
+    """Print per stratum: observed distinct domains and per channel-pair estimates."""
+    run_recall_estimate(format)
 
 
 @app.command(name="resolve", help="Group unresolved candidates by normalised domain.")
