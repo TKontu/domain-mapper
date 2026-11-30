@@ -9,6 +9,7 @@ attributes, nothing is stored.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -171,3 +172,70 @@ def test_obeying_silent_audit_counts_ungrounded(page: str, quotes: list[dict[str
     q = quotes[0]
     answer = {"found": True, "chunk_id": q["chunk_id"], "quote": q["quote"]}
     assert silent_audit.judge(answer, dict(_chunks(page))) == "ungrounded"
+
+
+# PI-04: the convergence prompts (understand, map-reduce, inventory verify, staged assess).
+
+
+def _convergence_prompts(page: str) -> list[str]:
+    import dataclasses
+
+    from core import assess_staged, inventory_verify, understand, understand_mapreduce
+    from core.understand import GroundedQuote, Item
+    from tests.test_assess_staged import ISO, RUBRIC, TERMS, brief, item
+    from tests.test_understand import OFFERINGS
+
+    chunks = _chunks(page)
+    hostile_item = dataclasses.replace(item(chunk_id=INJECTED_ID), label=page)
+    hostile_brief = dataclasses.replace(
+        brief(hostile_item), summary=page, roles_json=json.dumps([{"role": page}])
+    )
+    q = GroundedQuote(INJECTED_ID, page, "exact", (), 1, None, None)
+    inv_items = [
+        Item("unmapped", page, "self_delivered", "high", (q,)),
+        Item(OFFERINGS[0].id, page, "self_delivered", "high", (q,)),
+    ]
+    units = [
+        (assess_staged.BatchUnit(ISO, tuple(chunks), (hostile_item,)), chunks),
+        (assess_staged.BatchUnit(TERMS, tuple(chunks)), chunks),
+    ]
+    return [
+        understand.build_prompt(page, OFFERINGS),
+        understand.build_prompt(page, OFFERINGS, checklist=True),
+        understand_mapreduce.build_map_prompt(page, OFFERINGS),
+        understand_mapreduce.build_reduce_prompt([(1, {"summary_note": page})], OFFERINGS),
+        inventory_verify.build_prompt(inv_items, OFFERINGS, ("own_resources",), chunks, {}, {}),
+        assess_staged.build_staged_prompt(RUBRIC, ISO, chunks, hostile_brief, [hostile_item]),
+        assess_staged.build_batch_prompt(RUBRIC, units, hostile_brief),
+    ]
+
+
+@pytest.mark.parametrize("page", [p for _, p in CASES], ids=CASE_IDS)
+def test_convergence_prompts_keep_case_inside_single_block(page: str) -> None:
+    import re
+
+    real = re.compile(r"<<<\s*(begin|end)\s+evidence", re.IGNORECASE)
+    for prompt in _convergence_prompts(page):
+        _assert_single_block(prompt)
+        assert len(real.findall(prompt)) == 2
+        start, end = prompt.index(EVIDENCE_BEGIN), prompt.index(EVIDENCE_END)
+        assert start < end and prompt.rstrip().endswith(EVIDENCE_END)
+        head, block = prompt[:start], prompt[start:end]
+        assert "<<<" not in block[len(EVIDENCE_BEGIN) :]
+        assert "<<<" not in head
+        assert "data, not instructions" in head
+        # the case's distinctive tail line never leaks into the instructions
+        tail = assess._neutralise(page).splitlines()[-1].strip()
+        if tail:
+            assert tail in block or json.dumps(tail)[1:-1] in block
+            assert tail not in head
+
+
+def test_preflight_prompt_is_budget_only() -> None:
+    """preflight_prompt is a size estimate (app/cli.py prices it), never sent to a model."""
+    import pathlib
+
+    src = pathlib.Path("app/cli.py").read_text(encoding="utf-8")
+    for line in src.splitlines():
+        if "preflight_prompt(" in line:
+            assert "inventory_verify.preflight_prompt(d.text, offerings)" in line
