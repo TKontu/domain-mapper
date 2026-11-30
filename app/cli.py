@@ -2578,6 +2578,7 @@ def _assess_unit_hash(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     quote_vote: int = 1,
+    temperature: float | None = None,
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
     gated: Any = None
@@ -2625,6 +2626,8 @@ def _assess_unit_hash(
         parts.append(["conjunct_cap", assess_staged.CONJUNCT_CAP_VERSION])
     if staged and quote_vote != 1:  # CV-10 r288: hash unchanged at the default 1
         parts.append(["quote_vote", assess_staged.QUOTE_VOTE_VERSION, quote_vote])
+    if temperature is not None:  # CV-10-DT: hash unchanged when unset
+        parts.append(["temperature", temperature])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
 
@@ -2696,6 +2699,7 @@ def _run_assess_unit(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     quote_vote: int = 1,
+    temperature: float | None = None,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2724,7 +2728,7 @@ def _run_assess_unit(
             gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
             gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match,
-            conjunct_cap=conjunct_cap, quote_vote=quote_vote,
+            conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
         )  # fmt: skip
         yield key, digest
 
@@ -2872,6 +2876,7 @@ def _run_assess_batch(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     quote_vote: int = 1,
+    temperature: float | None = None,
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -2891,7 +2896,7 @@ def _run_assess_batch(
             staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
             calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
             calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
-            subject_match=subject_match, conjunct_cap=conjunct_cap,
+            subject_match=subject_match, conjunct_cap=conjunct_cap, temperature=temperature,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
@@ -2931,6 +2936,7 @@ def _run_assess_batch(
                 gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
                 gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
+                temperature=temperature,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -3114,7 +3120,7 @@ def run_assess(
     after every entity when any unit failed (run ``failed``) or any outcome is adjudicated (run
     ``finished``). ``limit`` (>= 1) needs ``--all`` and caps the entities processed.
     ``temperature`` (CV-10-DT, 0.0..1.0, opt-in) is sent by the extractor and verifier LLMs
-    (local and ``--cloud``); unset sends none. It is not part of the unit hash.
+    (local and ``--cloud``); unset sends none. It joins the unit hash only when set.
     """
     settings = _load(scope)
     if dry_run:
@@ -3227,6 +3233,7 @@ def run_assess(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
+                    temperature=temperature,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -3247,6 +3254,7 @@ def run_assess(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
+                    temperature=temperature,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -3284,6 +3292,7 @@ def run_assess(
                 subject_match=subject_match,
                 conjunct_cap=conjunct_cap,
                 quote_vote=quote_vote,
+                temperature=temperature,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
