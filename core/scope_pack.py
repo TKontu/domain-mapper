@@ -162,6 +162,9 @@ class Criterion(_Model):
     # parts or several types to cover). The status id it is capped at when the criterion verifier
     # reports only part of it evidenced. Unset: no cap and the canonical JSON is unchanged.
     partial_cap: str | None = None
+    # CV-10-SG (cv10-subject-optout): False exempts this criterion from the --subject-match gate
+    # (no SUBJECT_NOT_DIRECT silencing). Default True leaves the canonical JSON unchanged.
+    subject_gate: bool = True
 
     def canonical_json(self) -> str:
         """Canonical JSON for unit hashes; ``requires``/``delivery`` are left out at defaults so
@@ -173,6 +176,8 @@ class Criterion(_Model):
             data.pop("delivery")
         if self.partial_cap is None:
             data.pop("partial_cap")
+        if self.subject_gate:
+            data.pop("subject_gate")
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
 

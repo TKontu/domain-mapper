@@ -596,9 +596,11 @@ def _finish(
     """Criterion verifier and :func:`staged_route` after a validated extraction.
 
     ``subject`` (``--subject-match``): ``adjacent``/``none`` on a non-silent extraction is
-    stored silent with :data:`SUBJECT_NOT_DIRECT`, without the verifier call.
+    stored silent with :data:`SUBJECT_NOT_DIRECT`, without the verifier call, unless the
+    criterion sets ``subject_gate: false``.
     """
-    if subject is not None and subject != "direct" and extraction.status != SILENT:
+    gated = subject is not None and subject != "direct" and criterion.subject_gate
+    if gated and extraction.status != SILENT:
         note = f"Best quote subject is {subject}, not direct (extractor: {extraction.status})."
         stored, routed, why = _silent(extraction, SUBJECT_NOT_DIRECT, note)
         return StagedOutcome(stored, routed, why, None, tuple(used))
