@@ -115,6 +115,19 @@ def test_apply_ceiling_caps_and_keeps_reason() -> None:
     assert "gate ceiling red_flag" in capped.route.reason
 
 
+def test_apply_ceiling_keeps_subject_not_direct() -> None:
+    ceiling = assess_staged.Ceiling("not_in_inventory", "red_flag")
+    out = assess_staged.gated_outcome("x")
+    subject = out.__class__(
+        out.extraction.__class__(SILENT, (), "r", True, ()),
+        out.route.__class__("abstain", "high", "subject"),
+        assess_staged.SUBJECT_NOT_DIRECT, None, (),
+    )  # fmt: skip
+    kept = assess_staged.apply_ceiling(RUBRIC, subject, ceiling)
+    assert kept == subject
+    assert kept.abstain_reason == assess_staged.SUBJECT_NOT_DIRECT
+
+
 def test_cli_gate_ceiling_needs_staged(engine) -> None:  # noqa: F811
     eid, _ = seed(engine, "acme", ["Text."])
     result = invoke(

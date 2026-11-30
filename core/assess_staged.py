@@ -202,7 +202,13 @@ def gate_ceiling(
 
 
 def apply_ceiling(rubric: Rubric, outcome: StagedOutcome, ceiling: Ceiling) -> StagedOutcome:
-    """Cap the stored status at ``ceiling.status`` and keep the gate reason on the outcome."""
+    """Cap the stored status at ``ceiling.status`` and keep the gate reason on the outcome.
+
+    An outcome ``--subject-match`` already stored silent with :data:`SUBJECT_NOT_DIRECT` is
+    returned unchanged, keeping that reason.
+    """
+    if outcome.abstain_reason == SUBJECT_NOT_DIRECT:
+        return outcome
     order = _value_order(rubric)
     status = outcome.extraction.status
     extraction, route = outcome.extraction, outcome.route
