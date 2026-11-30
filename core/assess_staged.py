@@ -184,6 +184,19 @@ DISCIPLINE: Final = (
     "is stated, never for weak or missing evidence.\n"
 )
 
+CALIBRATE_WEAK: Final = (
+    "Calibration: a plain claim the entity makes about itself, on its own pages, that it offers "
+    "or performs what the criterion asks about is evidence for the lowest status above "
+    f"'{SILENT}', not for '{SILENT}'. A mention, a partner's or customer's activity, a different "
+    f"standard or programme and a general or marketing word stay '{SILENT}'.\n"
+)
+"""Opt-in (``assess --staged --calibrate-weak``, CV-10); appended after DISCIPLINE only then."""
+CALIBRATE_WEAK_VERSION: Final = "cv10-cw-v1"
+
+
+def _discipline(calibrate_weak: bool) -> str:
+    return DISCIPLINE + CALIBRATE_WEAK if calibrate_weak else DISCIPLINE
+
 
 def _status_lines(rubric: Rubric, criterion: Criterion) -> list[str]:
     labels = {s.id: s.label for s in rubric.status_scale}
@@ -204,6 +217,8 @@ def build_staged_prompt(
     brief: CurrentBrief | None,
     items: Sequence[CurrentOffering],
     headings: Headings | None = None,
+    *,
+    calibrate_weak: bool = False,
 ) -> str:
     context = context_block(brief, items)
     evidence = format_evidence(chunks, headings)
@@ -211,7 +226,7 @@ def build_staged_prompt(
     return (
         f"Criterion: {criterion.question}\n"
         f"Statuses:\n" + "\n".join(_status_lines(rubric, criterion)) + "\n\n"
-        f"{DISCIPLINE}"
+        f"{_discipline(calibrate_weak)}"
         "Give verbatim quotes copied exactly from the evidence chunks, each with the id of the "
         "chunk it comes from, and a short rationale. If the evidence does not address the "
         f"question, answer '{SILENT}' with no quotes.\n"
@@ -329,6 +344,7 @@ def assess_staged(
     run_id: int,
     max_chars: int = 12000,
     headings: Headings | None = None,
+    calibrate_weak: bool = False,
 ) -> StagedOutcome:
     """Steps 2-4 and the criterion verifier for a passed gate. ``LlmError`` propagates."""
     if max_chars < 1:
@@ -339,7 +355,9 @@ def assess_staged(
         return StagedOutcome(stored, routed, reason, None, ())
     used = _pack_logged(chunks, max_chars, PURPOSE, headings)
     result = llm.complete(
-        build_staged_prompt(rubric, criterion, used, brief, items, headings),
+        build_staged_prompt(
+            rubric, criterion, used, brief, items, headings, calibrate_weak=calibrate_weak
+        ),
         purpose=PURPOSE,
         run_id=run_id,
         json_schema=extraction_schema(rubric, [cid for cid, _ in used]),
@@ -417,6 +435,8 @@ def build_batch_prompt(
     packed: Sequence[tuple[BatchUnit, Sequence[tuple[int, str]]]],
     brief: CurrentBrief | None,
     headings: Headings | None = None,
+    *,
+    calibrate_weak: bool = False,
 ) -> str:
     """One prompt for several criteria: one context block, then per criterion its evidence."""
     union: list[CurrentOffering] = []
@@ -437,7 +457,7 @@ def build_batch_prompt(
     return (
         "Assess each criterion below separately, using only the evidence section for that "
         "criterion.\n\n" + "\n\n".join(head) + "\n\n"
-        f"{DISCIPLINE}"
+        f"{_discipline(calibrate_weak)}"
         "Answer with one entry per criterion in 'answers', each with its criterion_id, status, "
         "quotes and rationale. Give verbatim quotes copied exactly from that criterion's "
         "evidence chunks, each with the id of the chunk it comes from, and a short rationale. If "
@@ -502,6 +522,7 @@ def assess_staged_batch(
     max_chars: int = 12000,
     max_batch_chars: int = MAX_BATCH_EVIDENCE_CHARS,
     headings: Headings | None = None,
+    calibrate_weak: bool = False,
 ) -> dict[str, StagedOutcome]:
     """Step 7c for several gated-in criteria with one extractor call per batch.
 
@@ -520,6 +541,7 @@ def assess_staged_batch(
             out[unit.criterion.id] = assess_staged(
                 llm, verify_llm, rubric, unit.criterion, unit.chunks, brief, unit.items,
                 run_id=run_id, max_chars=max_chars, headings=headings,
+                calibrate_weak=calibrate_weak,
             )  # fmt: skip
             continue
         used = _pack_logged(unit.chunks, max_chars, PURPOSE, headings)
@@ -528,7 +550,7 @@ def assess_staged_batch(
         ids = [u.criterion.id for u, _ in group]
         try:
             result = llm.complete(
-                build_batch_prompt(rubric, group, brief, headings),
+                build_batch_prompt(rubric, group, brief, headings, calibrate_weak=calibrate_weak),
                 purpose=BATCH_PURPOSE,
                 run_id=run_id,
                 json_schema=batch_schema(rubric, group),
@@ -552,6 +574,7 @@ def assess_staged_batch(
                 out[c.id] = assess_staged(
                     llm, verify_llm, rubric, c, unit.chunks, brief, unit.items,
                     run_id=run_id, max_chars=max_chars, headings=headings,
+                    calibrate_weak=calibrate_weak,
                 )  # fmt: skip
                 continue
             out[c.id] = _finish(
