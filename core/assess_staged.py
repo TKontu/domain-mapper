@@ -619,9 +619,10 @@ def _finish(
 
 BATCH_PURPOSE: Final = "assess_extract_staged_batch"
 BATCH_PROMPT_VERSION: Final = "cv07b-v1"
-# Evidence characters (packed chunk text plus headers) per batch call. A batch whose criteria's
-# packed evidence would exceed it is split into several calls; a single criterion above it is
-# sent alone. Never drops a criterion.
+# Characters per batch call: each criterion's head (question and status lines), its evidence
+# section header and its packed evidence (chunk text plus headers). A batch whose criteria would
+# exceed it is split into several calls; a single criterion above it is sent alone. Never drops a
+# criterion. The shared context block is not counted.
 MAX_BATCH_EVIDENCE_CHARS: Final = 24000
 
 
@@ -634,21 +635,54 @@ class BatchUnit:
     items: tuple[CurrentOffering, ...] = ()
 
 
+def _criterion_head(rubric: Rubric, criterion: Criterion) -> str:
+    """The per-criterion head of a batch prompt: question and status lines."""
+    return f"Criterion {criterion.id}: {criterion.question}\nStatuses:\n" + "\n".join(
+        _status_lines(rubric, criterion)
+    )
+
+
+def _evidence_section(
+    criterion: Criterion, used: Sequence[tuple[int, str]], headings: Headings | None
+) -> str:
+    """The per-criterion evidence section of a batch prompt, with its header."""
+    return f"[evidence for criterion {criterion.id}]\n{format_evidence(used, headings)}"
+
+
 def _evidence_cost(used: Sequence[tuple[int, str]], headings: Headings | None) -> int:
     return len(format_evidence(used, headings))
+
+
+def _unit_cost(
+    unit: BatchUnit,
+    used: Sequence[tuple[int, str]],
+    headings: Headings | None,
+    rubric: Rubric | None,
+) -> int:
+    """Batch characters of one criterion: evidence only without a rubric, else head + section."""
+    if rubric is None:
+        return _evidence_cost(used, headings)
+    c = unit.criterion
+    return len(_criterion_head(rubric, c)) + len(_evidence_section(c, used, headings))
 
 
 def plan_batches(
     packed: Sequence[tuple[BatchUnit, list[tuple[int, str]]]],
     cap: int,
     headings: Headings | None = None,
+    *,
+    rubric: Rubric | None = None,
 ) -> list[list[tuple[BatchUnit, list[tuple[int, str]]]]]:
-    """Greedy split in input order so each batch's evidence stays within ``cap`` characters."""
+    """Greedy split in input order so each batch stays within ``cap`` characters.
+
+    With ``rubric`` each criterion costs its head, section header and evidence (the strings
+    ``build_batch_prompt`` emits); without it, its formatted evidence only.
+    """
     batches: list[list[tuple[BatchUnit, list[tuple[int, str]]]]] = []
     current: list[tuple[BatchUnit, list[tuple[int, str]]]] = []
     size = 0
     for entry in packed:
-        cost = _evidence_cost(entry[1], headings)
+        cost = _unit_cost(entry[0], entry[1], headings, rubric)
         if current and size + cost > cap:
             batches.append(current)
             current, size = [], 0
@@ -678,10 +712,8 @@ def build_batch_prompt(
     sections: list[str] = []
     for unit, used in packed:
         c = unit.criterion
-        head.append(
-            f"Criterion {c.id}: {c.question}\nStatuses:\n" + "\n".join(_status_lines(rubric, c))
-        )
-        sections.append(f"[evidence for criterion {c.id}]\n{format_evidence(used, headings)}")
+        head.append(_criterion_head(rubric, c))
+        sections.append(_evidence_section(c, used, headings))
     context = context_block(brief, union)
     body = "\n\n".join([context, *sections] if context else sections)
     return (
@@ -787,8 +819,9 @@ def assess_staged_batch(
     skip = set(calibrate_weak_skip) if calibrate_weak else set()
     kept = [e for e in packed if e[0].criterion.id not in skip]
     skipped = [e for e in packed if e[0].criterion.id in skip]
-    groups = [(g, calibrate_weak) for g in plan_batches(kept, max_batch_chars, headings)]
-    groups += [(g, False) for g in plan_batches(skipped, max_batch_chars, headings)]
+    cap = max_batch_chars
+    groups = [(g, calibrate_weak) for g in plan_batches(kept, cap, headings, rubric=rubric)]
+    groups += [(g, False) for g in plan_batches(skipped, cap, headings, rubric=rubric)]
     for group, group_calibrate in groups:
         ids = [u.criterion.id for u, _ in group]
         try:
