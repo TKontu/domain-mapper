@@ -305,6 +305,44 @@ SUBJECT_MATCH_VERSION: Final = "cv10-sm-v1"
 SUBJECT_VALUES: Final = ("direct", "adjacent", "none")
 
 
+CONJUNCT_CAP_VERSION: Final = "cv10-cc-v1"
+"""Opt-in (``assess --staged --conjunct-cap``, CV-10 r288): a criterion with ``partial_cap``
+whose verifier reports ``coverage: partial`` is capped at ``partial_cap``."""
+QUOTE_VOTE_VERSION: Final = "cv10-qv-v1"
+"""Opt-in (``assess --staged --quote-vote N``, CV-10 r288): N extractor samples, majority status."""
+
+
+def vote(rubric: Rubric, extractions: Sequence[Extraction]) -> int:
+    """Index of the first sample with the majority status; a tie goes to the lower status."""
+    if not extractions:
+        raise ValueError("vote needs at least one extraction")
+    order = _value_order(rubric)
+    counts: dict[str, int] = {}
+    for e in extractions:
+        counts[e.status] = counts.get(e.status, 0) + 1
+    best = max(counts, key=lambda st: (counts[st], -order.get(st, float("-inf"))))
+    return next(i for i, e in enumerate(extractions) if e.status == best)
+
+
+def conjunct_capped(
+    rubric: Rubric,
+    criterion: Criterion,
+    extraction: Extraction,
+    route: Route,
+    verdict: CriterionVerdict | None,
+) -> tuple[Extraction, Route]:
+    """``--conjunct-cap``: cap an accepted status at ``criterion.partial_cap`` on partial
+    coverage; anything else is returned unchanged."""
+    cap = criterion.partial_cap
+    if cap is None or verdict is None or verdict.coverage != "partial" or route.kind != "accept":
+        return extraction, route
+    order = _value_order(rubric)
+    if order.get(extraction.status, 0.0) <= order.get(cap, 0.0):
+        return extraction, route
+    note = f"{route.reason}; conjunct cap {cap} (verifier: partial coverage)"
+    return replace(extraction, status=cap), Route(route.kind, "medium", note)
+
+
 def _discipline(calibrate_weak: bool, subject_match: bool = False) -> str:
     text = DISCIPLINE + CALIBRATE_WEAK if calibrate_weak else DISCIPLINE
     return text + SUBJECT_MATCH if subject_match else text
@@ -484,35 +522,45 @@ def assess_staged(
     calibrate_weak: bool = False,
     calibrate_weak_skip: Collection[str] = (),
     subject_match: bool = False,
+    conjunct_cap: bool = False,
+    quote_vote: int = 1,
 ) -> StagedOutcome:
-    """Steps 2-4 and the criterion verifier for a passed gate. ``LlmError`` propagates."""
+    """Steps 2-4 and the criterion verifier for a passed gate. ``LlmError`` propagates.
+
+    ``quote_vote`` N > 1 (CV-10 r288) samples the extractor N times and keeps the majority
+    status with that sample's quotes (:func:`vote`); 1 is today's single call. ``conjunct_cap``
+    applies :func:`conjunct_capped` after routing.
+    """
     if max_chars < 1:
         raise ValueError("max_chars must be >= 1")
+    if quote_vote < 1:
+        raise ValueError("quote_vote must be >= 1")
     if not chunks:
         extraction = Extraction(SILENT, (), "No evidence chunks.", True, ())
         stored, routed, reason = staged_route(rubric, criterion, extraction, None, items)
         return StagedOutcome(stored, routed, reason, None, ())
     used = _pack_logged(chunks, max_chars, PURPOSE, headings)
-    result = llm.complete(
-        build_staged_prompt(
-            rubric,
-            criterion,
-            used,
-            brief,
-            items,
-            headings,
-            calibrate_weak=calibrate_weak and criterion.id not in calibrate_weak_skip,
-            subject_match=subject_match,
-        ),
-        purpose=PURPOSE,
-        run_id=run_id,
-        json_schema=_schema(rubric, [cid for cid, _ in used], subject_match),
+    prompt = build_staged_prompt(
+        rubric,
+        criterion,
+        used,
+        brief,
+        items,
+        headings,
+        calibrate_weak=calibrate_weak and criterion.id not in calibrate_weak_skip,
+        subject_match=subject_match,
     )
-    subject = parse_subject(result.parsed) if subject_match else None
-    extraction = _validate(result.parsed, rubric, criterion, dict(used))
+    schema = _schema(rubric, [cid for cid, _ in used], subject_match)
+    samples: list[tuple[Extraction, str | None]] = []
+    for _ in range(quote_vote):
+        result = llm.complete(prompt, purpose=PURPOSE, run_id=run_id, json_schema=schema)
+        subject = parse_subject(result.parsed) if subject_match else None
+        samples.append((_validate(result.parsed, rubric, criterion, dict(used)), subject))
+    extraction, subject = samples[vote(rubric, [e for e, _ in samples])]
     return _finish(
-        verify_llm, rubric, criterion, extraction, used, items, run_id, headings, subject
-    )
+        verify_llm, rubric, criterion, extraction, used, items, run_id, headings, subject,
+        conjunct_cap=conjunct_cap,
+    )  # fmt: skip
 
 
 def _schema(rubric: Rubric, chunk_ids: Sequence[int], subject_match: bool) -> dict[str, object]:
@@ -530,6 +578,8 @@ def _finish(
     run_id: int,
     headings: Headings | None,
     subject: str | None = None,
+    *,
+    conjunct_cap: bool = False,
 ) -> StagedOutcome:
     """Criterion verifier and :func:`staged_route` after a validated extraction.
 
@@ -541,11 +591,15 @@ def _finish(
         stored, routed, why = _silent(extraction, SUBJECT_NOT_DIRECT, note)
         return StagedOutcome(stored, routed, why, None, tuple(used))
     verdict = None
+    coverage = conjunct_cap and criterion.partial_cap is not None
     if extraction.status != SILENT and extraction.checks_passed:
         verdict = verify_criterion(
-            verify_llm, rubric, criterion, used, extraction.quotes, run_id=run_id, headings=headings
-        )
+            verify_llm, rubric, criterion, used, extraction.quotes, run_id=run_id,
+            headings=headings, coverage=coverage,
+        )  # fmt: skip
     stored, routed, reason = staged_route(rubric, criterion, extraction, verdict, items)
+    if coverage:
+        stored, routed = conjunct_capped(rubric, criterion, stored, routed, verdict)
     return StagedOutcome(stored, routed, reason, verdict, tuple(used))
 
 
@@ -691,6 +745,7 @@ def assess_staged_batch(
     calibrate_weak: bool = False,
     calibrate_weak_skip: Collection[str] = (),
     subject_match: bool = False,
+    conjunct_cap: bool = False,
 ) -> dict[str, StagedOutcome]:
     """Step 7c for several gated-in criteria with one extractor call per batch.
 
@@ -712,7 +767,7 @@ def assess_staged_batch(
                 llm, verify_llm, rubric, unit.criterion, unit.chunks, brief, unit.items,
                 run_id=run_id, max_chars=max_chars, headings=headings,
                 calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
-                subject_match=subject_match,
+                subject_match=subject_match, conjunct_cap=conjunct_cap,
             )  # fmt: skip
             continue
         used = _pack_logged(unit.chunks, max_chars, PURPOSE, headings)
@@ -760,10 +815,11 @@ def assess_staged_batch(
                     llm, verify_llm, rubric, c, unit.chunks, brief, unit.items,
                     run_id=run_id, max_chars=max_chars, headings=headings,
                     calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
-                    subject_match=subject_match,
+                    subject_match=subject_match, conjunct_cap=conjunct_cap,
                 )  # fmt: skip
                 continue
             out[c.id] = _finish(
-                verify_llm, rubric, c, extraction, used, unit.items, run_id, headings, subject
-            )
+                verify_llm, rubric, c, extraction, used, unit.items, run_id, headings, subject,
+                conjunct_cap=conjunct_cap,
+            )  # fmt: skip
     return out

@@ -2504,6 +2504,8 @@ def _assess_unit_hash(
     calibrate_weak_skip: tuple[str, ...] = (),
     gate_ceiling: bool = False,
     subject_match: bool = False,
+    conjunct_cap: bool = False,
+    quote_vote: int = 1,
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
     gated: Any = None
@@ -2547,6 +2549,10 @@ def _assess_unit_hash(
             gated = assess_staged.GateResult(None, ceiling.items, ceiling)
     if staged and subject_match:  # CV-10 Proposal 2: hash unchanged when the flag is off
         parts.append(["subject_match", assess_staged.SUBJECT_MATCH_VERSION])
+    if staged and conjunct_cap:  # CV-10 r288: hash unchanged when the flag is off
+        parts.append(["conjunct_cap", assess_staged.CONJUNCT_CAP_VERSION])
+    if staged and quote_vote != 1:  # CV-10 r288: hash unchanged at the default 1
+        parts.append(["quote_vote", assess_staged.QUOTE_VOTE_VERSION, quote_vote])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
 
@@ -2616,6 +2622,8 @@ def _run_assess_unit(
     calibrate_weak_skip: tuple[str, ...] = (),
     gate_ceiling: bool = False,
     subject_match: bool = False,
+    conjunct_cap: bool = False,
+    quote_vote: int = 1,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2644,6 +2652,7 @@ def _run_assess_unit(
             gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
             gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match,
+            conjunct_cap=conjunct_cap, quote_vote=quote_vote,
         )  # fmt: skip
         yield key, digest
 
@@ -2679,6 +2688,8 @@ def _run_assess_unit(
                 calibrate_weak=calibrate_weak,
                 calibrate_weak_skip=calibrate_weak_skip,
                 subject_match=subject_match,
+                conjunct_cap=conjunct_cap,
+                quote_vote=quote_vote,
             )
         if gated.ceiling is not None:  # CV-10 --gate-ceiling: cap and keep the gate reason
             result = assess_staged.apply_ceiling(pack.rubric, result, gated.ceiling)
@@ -2787,6 +2798,8 @@ def _run_assess_batch(
     calibrate_weak_skip: tuple[str, ...] = (),
     gate_ceiling: bool = False,
     subject_match: bool = False,
+    conjunct_cap: bool = False,
+    quote_vote: int = 1,
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -2806,7 +2819,7 @@ def _run_assess_batch(
             staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
             calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
             calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
-            subject_match=subject_match,
+            subject_match=subject_match, conjunct_cap=conjunct_cap,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
@@ -2828,6 +2841,7 @@ def _run_assess_batch(
                 llm, verify_llm, pack.rubric, units, brief, run_id=run_id,
                 headings=chunk_labels(engine, all_ids), calibrate_weak=calibrate_weak,
                 calibrate_weak_skip=calibrate_weak_skip, subject_match=subject_match,
+                conjunct_cap=conjunct_cap,
             )  # fmt: skip
     except _AssessUnitFailed as exc:
         error = exc
@@ -2844,7 +2858,7 @@ def _run_assess_batch(
                 batch=True, batched=error if error is not None else results.get(criterion.id),
                 gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
                 gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
-            gate_ceiling=gate_ceiling, subject_match=subject_match,
+            gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -2884,6 +2898,8 @@ def run_assess(
     calibrate_weak_skip: tuple[str, ...] = (),
     gate_ceiling: bool = False,
     subject_match: bool = False,
+    conjunct_cap: bool = False,
+    quote_vote: int = 1,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -2932,7 +2948,12 @@ def run_assess(
     and the stored status is capped, keeping the gate reason. ``subject_match`` (CV-10 Proposal 2,
     opt-in; same lifecycle) needs ``--staged`` and is not combined with ``--calibrate-weak``
     (exit 2): the extractor returns ``subject_match`` and ``adjacent``/``none`` is stored silent
-    (``subject_not_direct``). Each adds its version to the unit hash only when set.
+    (``subject_not_direct``). ``conjunct_cap`` (CV-10 r288, opt-in; same lifecycle) needs
+    ``--staged``: for a criterion with ``partial_cap`` the verifier also reports coverage and a
+    ``partial`` answer caps the status (:func:`core.assess_staged.conjunct_capped`).
+    ``quote_vote`` N (CV-10 r288; same lifecycle) needs ``--staged`` without ``--batch`` when
+    N != 1: N extractor samples, majority status (ties lower; :func:`core.assess_staged.vote`).
+    Each adds its version to the unit hash only when set.
     """
     settings = _load(scope)
     if dry_run:
@@ -2958,6 +2979,12 @@ def run_assess(
         raise typer.Exit(2)
     if subject_match and calibrate_weak:
         typer.echo("error: --subject-match is not combined with --calibrate-weak", err=True)
+        raise typer.Exit(2)
+    if conjunct_cap and not staged:
+        typer.echo("error: --conjunct-cap needs --staged", err=True)
+        raise typer.Exit(2)
+    if quote_vote < 1 or (quote_vote != 1 and (not staged or batch)):
+        typer.echo("error: --quote-vote needs --staged, no --batch and N >= 1", err=True)
         raise typer.Exit(2)
     gate_level = gate_confidence or assess_staged.GATE_CONFIDENCE_DEFAULT
     if batch and (not staged or entity_id is None or criterion_id is not None):
@@ -3025,7 +3052,7 @@ def run_assess(
                     rerank_model=rerank_model, brief=brief, gate_confidence=gate_level,
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
-                    subject_match=subject_match,
+                    subject_match=subject_match, conjunct_cap=conjunct_cap,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -3061,6 +3088,8 @@ def run_assess(
                 calibrate_weak_skip=calibrate_weak_skip,
                 gate_ceiling=gate_ceiling,
                 subject_match=subject_match,
+                conjunct_cap=conjunct_cap,
+                quote_vote=quote_vote,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -3616,6 +3645,20 @@ def assess(
             help="With --staged: adjacent or no subject match is stored silent (CV-10).",
         ),
     ] = False,
+    conjunct_cap: Annotated[
+        bool,
+        typer.Option(
+            "--conjunct-cap",
+            help="With --staged: partial coverage of a partial_cap criterion caps it (CV-10).",
+        ),
+    ] = False,
+    quote_vote: Annotated[
+        int,
+        typer.Option(
+            "--quote-vote",
+            help="With --staged, no --batch: N extractor samples, majority status (CV-10).",
+        ),
+    ] = 1,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
@@ -3637,6 +3680,8 @@ def assess(
         tuple(c.strip() for c in (calibrate_weak_skip or "").split(",") if c.strip()),
         gate_ceiling,
         subject_match,
+        conjunct_cap,
+        quote_vote,
     )
 
 
