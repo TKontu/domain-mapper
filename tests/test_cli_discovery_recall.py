@@ -95,3 +95,17 @@ class DiscoveryRecallCliTest(unittest.TestCase):
         res = self.invoke("--reference", self.ref("alpha.example\nhttp://[bad\n"))
         self.assertEqual(res.exit_code, 2)
         self.assertIn("line 2", res.output)
+
+    def test_stream_db_error_exits_2(self) -> None:
+        path = self.ref("alpha.example\n")
+        boom = sa.exc.OperationalError("SELECT", {}, Exception("gone"))
+        with mock.patch("app.cli.iter_candidate_urls", side_effect=boom):
+            res = self.invoke("--reference", path)
+        self.assertEqual(res.exit_code, 2)
+        self.assertEqual(res.stderr, "error: database unavailable (OperationalError)\n")
+        self.assertNotIn("Traceback", res.output)
+
+    def test_bad_format_exits_2(self) -> None:
+        res = self.invoke("--reference", self.ref("alpha.example\n"), "--format", "csv")
+        self.assertEqual(res.exit_code, 2)
+        self.assertIn("--format must be text or json", res.stderr)
