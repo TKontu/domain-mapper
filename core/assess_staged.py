@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from typing import Final, Literal
 
@@ -94,13 +94,40 @@ def brief_abstain_reason(brief: CurrentBrief) -> str | None:
     return reason if isinstance(reason, str) and reason else None
 
 
+OWN_SERVICE_MARKERS: Final = frozenset({"own_resources", "dedicated_section"})
+"""Stored quote markers that state an own service (``--gate-own-service``, CV-10)."""
+
+
+def own_service_marked(item: CurrentOffering) -> bool:
+    """True when a stored quote of ``item`` carries an own-service marker (pre-verifier).
+
+    ``inventory_verify.apply_verdicts`` lowers relation/confidence but stores the item's original
+    quotes, so ``markers_json`` holds the extractor's markers, not only verifier-confirmed ones.
+    """
+    try:
+        quotes = json.loads(item.markers_json)
+    except ValueError:
+        return False
+    for q in quotes if isinstance(quotes, list) else []:
+        markers = q.get("markers") if isinstance(q, dict) else None
+        if isinstance(markers, list) and any(m in OWN_SERVICE_MARKERS for m in markers):
+            return True
+    return False
+
+
 def gate(
-    criterion: Criterion, brief: CurrentBrief, *, confidence: str = GATE_CONFIDENCE_DEFAULT
+    criterion: Criterion,
+    brief: CurrentBrief,
+    *,
+    confidence: str = GATE_CONFIDENCE_DEFAULT,
+    own_service: bool = False,
 ) -> GateResult:
     """§3.4.1 gate over the stored (verifier-lowered) inventory; never calls a model.
 
     ``confidence`` (CV-14) is the minimum accepted item confidence: only ``medium`` (default,
     accepts medium and high); any other value, including the removed ``low``, raises ``ValueError``.
+    ``own_service`` (CV-10, opt-in): a required offering that would cause ``not_self_delivered`` or
+    ``weak_delivery_evidence`` is accepted when :func:`own_service_marked`; stored data only.
     """
     if confidence not in _GATE_ACCEPTED:
         raise ValueError(f"unknown gate confidence {confidence!r}")
@@ -113,6 +140,14 @@ def gate(
     if not required:
         return GateResult(NOT_IN_INVENTORY)
     delivered = [o for o in required if o.relation in criterion.delivery]
+    if own_service:
+        accepted = tuple(
+            o
+            for o in required
+            if (o in delivered and o.confidence in levels) or own_service_marked(o)
+        )
+        if accepted:
+            return GateResult(None, accepted)
     if not delivered:
         return GateResult(NOT_SELF_DELIVERED)
     accepted = tuple(o for o in delivered if o.confidence in levels)
@@ -345,6 +380,7 @@ def assess_staged(
     max_chars: int = 12000,
     headings: Headings | None = None,
     calibrate_weak: bool = False,
+    calibrate_weak_skip: Collection[str] = (),
 ) -> StagedOutcome:
     """Steps 2-4 and the criterion verifier for a passed gate. ``LlmError`` propagates."""
     if max_chars < 1:
@@ -356,7 +392,13 @@ def assess_staged(
     used = _pack_logged(chunks, max_chars, PURPOSE, headings)
     result = llm.complete(
         build_staged_prompt(
-            rubric, criterion, used, brief, items, headings, calibrate_weak=calibrate_weak
+            rubric,
+            criterion,
+            used,
+            brief,
+            items,
+            headings,
+            calibrate_weak=calibrate_weak and criterion.id not in calibrate_weak_skip,
         ),
         purpose=PURPOSE,
         run_id=run_id,
@@ -523,6 +565,7 @@ def assess_staged_batch(
     max_batch_chars: int = MAX_BATCH_EVIDENCE_CHARS,
     headings: Headings | None = None,
     calibrate_weak: bool = False,
+    calibrate_weak_skip: Collection[str] = (),
 ) -> dict[str, StagedOutcome]:
     """Step 7c for several gated-in criteria with one extractor call per batch.
 
@@ -531,6 +574,8 @@ def assess_staged_batch(
     :func:`assess_staged` call for that criterion. Verifier and routing run per criterion.
     An ``LlmError`` from a batch call sends every criterion of that batch to the same
     single-call fallback; an ``LlmError`` from a single call propagates.
+    Criteria in ``calibrate_weak_skip`` (CV-10) are batched apart from the others, without
+    :data:`CALIBRATE_WEAK`; empty leaves batching unchanged.
     """
     if max_batch_chars < 1:
         raise ValueError("max_batch_chars must be >= 1")
@@ -541,16 +586,21 @@ def assess_staged_batch(
             out[unit.criterion.id] = assess_staged(
                 llm, verify_llm, rubric, unit.criterion, unit.chunks, brief, unit.items,
                 run_id=run_id, max_chars=max_chars, headings=headings,
-                calibrate_weak=calibrate_weak,
+                calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
             )  # fmt: skip
             continue
         used = _pack_logged(unit.chunks, max_chars, PURPOSE, headings)
         packed.append((unit, used))
-    for group in plan_batches(packed, max_batch_chars, headings):
+    skip = set(calibrate_weak_skip) if calibrate_weak else set()
+    kept = [e for e in packed if e[0].criterion.id not in skip]
+    skipped = [e for e in packed if e[0].criterion.id in skip]
+    groups = [(g, calibrate_weak) for g in plan_batches(kept, max_batch_chars, headings)]
+    groups += [(g, False) for g in plan_batches(skipped, max_batch_chars, headings)]
+    for group, group_calibrate in groups:
         ids = [u.criterion.id for u, _ in group]
         try:
             result = llm.complete(
-                build_batch_prompt(rubric, group, brief, headings, calibrate_weak=calibrate_weak),
+                build_batch_prompt(rubric, group, brief, headings, calibrate_weak=group_calibrate),
                 purpose=BATCH_PURPOSE,
                 run_id=run_id,
                 json_schema=batch_schema(rubric, group),
@@ -574,7 +624,7 @@ def assess_staged_batch(
                 out[c.id] = assess_staged(
                     llm, verify_llm, rubric, c, unit.chunks, brief, unit.items,
                     run_id=run_id, max_chars=max_chars, headings=headings,
-                    calibrate_weak=calibrate_weak,
+                    calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
                 )  # fmt: skip
                 continue
             out[c.id] = _finish(

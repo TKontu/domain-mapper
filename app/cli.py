@@ -2500,6 +2500,8 @@ def _assess_unit_hash(
     batch: bool = False,
     gate_confidence: str = assess_staged.GATE_CONFIDENCE_DEFAULT,
     calibrate_weak: bool = False,
+    gate_own_service: bool = False,
+    calibrate_weak_skip: tuple[str, ...] = (),
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
     gated: Any = None
@@ -2513,7 +2515,9 @@ def _assess_unit_hash(
         gated = (
             assess_staged.GateResult(assess_staged.NO_PAGES)
             if not chunks
-            else assess_staged.gate(criterion, brief, confidence=gate_confidence)
+            else assess_staged.gate(
+                criterion, brief, confidence=gate_confidence, own_service=gate_own_service
+            )
         )
         parts.append(
             [
@@ -2530,6 +2534,10 @@ def _assess_unit_hash(
         parts.append(["gate_confidence", gate_confidence])
     if staged and calibrate_weak:  # CV-10: hash unchanged when the flag is off
         parts.append(["calibrate_weak", assess_staged.CALIBRATE_WEAK_VERSION])
+    if staged and calibrate_weak and calibrate_weak_skip:  # CV-10: only when set
+        parts.append(["calibrate_weak_skip", sorted(calibrate_weak_skip)])
+    if staged and gate_own_service:  # CV-10: hash unchanged when the flag is off
+        parts.append(["gate_own_service", "cv10-gos-v1"])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
 
@@ -2595,6 +2603,8 @@ def _run_assess_unit(
     batched: Any = None,
     gate_confidence: str = assess_staged.GATE_CONFIDENCE_DEFAULT,
     calibrate_weak: bool = False,
+    gate_own_service: bool = False,
+    calibrate_weak_skip: tuple[str, ...] = (),
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2621,6 +2631,7 @@ def _run_assess_unit(
             engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
             neighbours=neighbours, staged=staged, brief=brief, batch=batch,
             gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
+            gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
         )  # fmt: skip
         yield key, digest
 
@@ -2654,6 +2665,7 @@ def _run_assess_unit(
                 run_id=run_id,
                 headings=chunk_labels(engine, [cid for cid, _ in chunks]),
                 calibrate_weak=calibrate_weak,
+                calibrate_weak_skip=calibrate_weak_skip,
             )
         assessment_id = record_assessment(
             engine,
@@ -2756,6 +2768,8 @@ def _run_assess_batch(
     brief: Any,
     gate_confidence: str = assess_staged.GATE_CONFIDENCE_DEFAULT,
     calibrate_weak: bool = False,
+    gate_own_service: bool = False,
+    calibrate_weak_skip: tuple[str, ...] = (),
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -2773,7 +2787,8 @@ def _run_assess_batch(
         digest, gated = _assess_unit_hash(
             engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
             staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
-            calibrate_weak=calibrate_weak,
+            calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
+            calibrate_weak_skip=calibrate_weak_skip,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
@@ -2794,6 +2809,7 @@ def _run_assess_batch(
             results = assess_staged.assess_staged_batch(
                 llm, verify_llm, pack.rubric, units, brief, run_id=run_id,
                 headings=chunk_labels(engine, all_ids), calibrate_weak=calibrate_weak,
+                calibrate_weak_skip=calibrate_weak_skip,
             )  # fmt: skip
     except _AssessUnitFailed as exc:
         error = exc
@@ -2809,6 +2825,7 @@ def _run_assess_batch(
                 reranker=reranker, rerank_model=rerank_model, staged=True, brief=brief,
                 batch=True, batched=error if error is not None else results.get(criterion.id),
                 gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
+                gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -2844,6 +2861,8 @@ def run_assess(
     cloud: bool = False,
     gate_confidence: str | None = None,
     calibrate_weak: bool = False,
+    gate_own_service: bool = False,
+    calibrate_weak_skip: tuple[str, ...] = (),
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -2884,6 +2903,9 @@ def run_assess(
     ``calibrate_weak`` (CV-10, opt-in) needs ``--staged`` (exit 2 otherwise) and appends
     :data:`core.assess_staged.CALIBRATE_WEAK` to the extractor prompt (single and batch) and
     :data:`core.assess_staged.CALIBRATE_WEAK_VERSION` to the unit hash; off leaves both unchanged.
+    ``calibrate_weak_skip`` (CV-10) needs ``--calibrate-weak`` (exit 2 otherwise): those criteria
+    get no CALIBRATE_WEAK text; the hash covers the list only when set. ``gate_own_service``
+    (CV-10) needs ``--staged``: the gate accepts own-service-marked offerings (stored markers).
     """
     settings = _load(scope)
     if dry_run:
@@ -2894,6 +2916,12 @@ def run_assess(
         raise typer.Exit(2)
     if calibrate_weak and not staged:
         typer.echo("error: --calibrate-weak needs --staged", err=True)
+        raise typer.Exit(2)
+    if calibrate_weak_skip and not calibrate_weak:
+        typer.echo("error: --calibrate-weak-skip needs --calibrate-weak", err=True)
+        raise typer.Exit(2)
+    if gate_own_service and not staged:
+        typer.echo("error: --gate-own-service needs --staged", err=True)
         raise typer.Exit(2)
     gate_level = gate_confidence or assess_staged.GATE_CONFIDENCE_DEFAULT
     if batch and (not staged or entity_id is None or criterion_id is not None):
@@ -2959,7 +2987,8 @@ def run_assess(
                     engine, run_id, pack, entity_id, n, k, llm=llm, verify_llm=verify_llm,
                     embedder=embedder, embedding_model=embedding_model, reranker=reranker,
                     rerank_model=rerank_model, brief=brief, gate_confidence=gate_level,
-                    calibrate_weak=calibrate_weak,
+                    calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
+                    calibrate_weak_skip=calibrate_weak_skip,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -2991,6 +3020,8 @@ def run_assess(
                 brief=brief,
                 gate_confidence=gate_level,
                 calibrate_weak=calibrate_weak,
+                gate_own_service=gate_own_service,
+                calibrate_weak_skip=calibrate_weak_skip,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -3517,6 +3548,20 @@ def assess(
             help="With --staged: a plain self-claim on own pages is weak, not silent (CV-10).",
         ),
     ] = False,
+    calibrate_weak_skip: Annotated[
+        str | None,
+        typer.Option(
+            "--calibrate-weak-skip",
+            help="With --calibrate-weak: comma-separated criterion ids without it (CV-10).",
+        ),
+    ] = None,
+    gate_own_service: Annotated[
+        bool,
+        typer.Option(
+            "--gate-own-service",
+            help="With --staged: gate accepts offerings with own-service markers (CV-10).",
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
@@ -3534,6 +3579,8 @@ def assess(
         cloud,
         None if gate_confidence is None else gate_confidence.value,
         calibrate_weak,
+        gate_own_service,
+        tuple(c.strip() for c in (calibrate_weak_skip or "").split(",") if c.strip()),
     )
 
 
