@@ -665,8 +665,8 @@ def test_neighbours_flag_shows_context_to_extractor_and_verifier(engine) -> None
 
 @pytest.mark.parametrize(
     ("flag", "temperature"),
-    [([], None), (["--cloud"], None), (["--temperature", "0"], 0.0), (["--cloud", "--temperature", "0"], 0.0)],
-    ids=["local", "cloud", "local-t0", "cloud-t0"],
+    [([], None), (["--cloud"], None), (["--temperature", "0"], 0.0)],
+    ids=["local", "cloud", "local-t0"],
 )
 def test_cloud_flag_selects_the_backend_of_both_seams(
     engine, flag: list[str], temperature: float | None

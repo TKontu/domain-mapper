@@ -2492,7 +2492,7 @@ def _make_assess_llm(
 ) -> LLM:
     """Build the assess extractor; ``cloud`` (``assess --cloud``, CV-10) uses the cloud model.
 
-    ``temperature`` (``assess --temperature``, CV-10-DT) is sent when set; ``None`` sends none.
+    ``temperature`` (``assess --temperature``, CV-10-DT, local-only) is sent when set.
     """
     if cloud:
         return _make_cloud_llm(settings, db, temperature=temperature)
@@ -2508,7 +2508,10 @@ def _make_assess_llm(
 
 
 def _make_cloud_llm(settings: Settings, db: DbTarget, *, temperature: float | None = None) -> LLM:
-    """Cloud model (``DM_CLOUD_LLM_MODEL``) for ``assess --cloud``; output cap is the adapter's."""
+    """Cloud model (``DM_CLOUD_LLM_MODEL``) for ``assess --cloud``; output cap is the adapter's.
+
+    Temperature is local-only (CV-10-DT r322); ``build_llm`` refuses it for the cloud backend.
+    """
     return build_llm(
         settings,
         "cloud",
@@ -3122,6 +3125,12 @@ def run_assess(
     ``temperature`` (CV-10-DT, 0.0..1.0, opt-in) is sent by the extractor and verifier LLMs
     (local and ``--cloud``); unset sends none. It joins the unit hash only when set.
     """
+    if cloud and temperature is not None:  # CV-10-DT r322: cloud model returns HTTP 400
+        typer.echo(
+            "error: --temperature is local-only; the cloud model rejects sampling parameters",
+            err=True,
+        )
+        raise typer.Exit(2)
     settings = _load(scope)
     if dry_run:
         _print_plan("assess", scope, None, None, settings)
@@ -3895,7 +3904,7 @@ def assess(
             "--temperature",
             min=0.0,
             max=1.0,
-            help="Sampling temperature 0.0-1.0 for extractor and verifier (CV-10-DT).",
+            help="Sampling temperature 0.0-1.0 for extractor and verifier; local only (CV-10-DT).",
         ),
     ] = None,
 ) -> None:
