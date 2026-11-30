@@ -16,7 +16,9 @@ Section-level fingerprints (EQ-04; ported from the operator's TKontu/raappa
 keeping the group's lowest chunk id. Keys unique to a page, or repeated only in other groups, stay.
 
 Memory bound: one entity's page ids and URL prefixes plus, per distinct (path prefix, heading path,
-chunk text) key, a 32-byte digest, the first chunk id and the set of page ids it occurs on; chunk
+chunk text) key, a 32-byte digest and three integers (lowest chunk id, last page id seen,
+distinct page count). The first pass streams chunks ordered by (page id, chunk id), so a key's
+chunks on one page arrive together and a page is counted once without holding a set; chunk
 texts are streamed in two passes and never held. Deletes run in batches of
 :data:`DELETE_BATCH_SIZE` ids.
 
@@ -89,7 +91,7 @@ def _stream(session: Session, page_ids: list[int]) -> Iterator[tuple[int, int, b
     stmt = (
         sa.select(ChunkRow.id, ChunkRow.snapshot_id, ChunkRow.text, ChunkRow.heading_path)
         .where(ChunkRow.snapshot_id.in_(page_ids))
-        .order_by(ChunkRow.id)
+        .order_by(ChunkRow.snapshot_id, ChunkRow.id)
         .execution_options(yield_per=STREAM_BATCH_SIZE)
     )
     for chunk_id, snapshot_id, text, heading_path in session.execute(stmt):
@@ -136,24 +138,35 @@ def strip_entity_boilerplate(
         group_size: dict[str, int] = {}
         for prefix in prefix_of.values():
             group_size[prefix] = group_size.get(prefix, 0) + 1
-        seen: dict[tuple[bytes, str], tuple[int, set[int]]] = {}
+        # Per key: (lowest chunk id, last page id seen, distinct page count). _stream groups
+        # chunks by page, so a page differing from the last one seen is a new page for the key.
+        seen: dict[tuple[bytes, str], tuple[int, int, int]] = {}
         for chunk_id, snapshot_id, digest in _stream(session, page_ids):
-            entry = seen.setdefault((digest, prefix_of[snapshot_id]), (chunk_id, set()))
-            entry[1].add(snapshot_id)
+            key = (digest, prefix_of[snapshot_id])
+            prev = seen.get(key)
+            if prev is None:
+                seen[key] = (chunk_id, snapshot_id, 1)
+            else:
+                low, last, count = prev
+                seen[key] = (
+                    min(low, chunk_id),
+                    snapshot_id,
+                    count + (snapshot_id != last),
+                )
         # Entity-wide: groups are disjoint, so page counts add up across prefixes.
         totals: dict[bytes, tuple[int, int]] = {}
-        for (digest, _), (first, on) in seen.items():
+        for (digest, _), (first, _last, on) in seen.items():
             low, count = totals.get(digest, (first, 0))
-            totals[digest] = (min(low, first), count + len(on))
+            totals[digest] = (min(low, first), count + on)
         threshold = min_share * len(page_ids)
         keep = {d: first for d, (first, count) in totals.items() if count >= threshold}
         del totals
         section_keep = {
             key: first
-            for key, (first, on) in seen.items()
+            for key, (first, _last, on) in seen.items()
             if key[0] not in keep
             and group_size[key[1]] >= max(min_pages, 1)
-            and len(on) >= max(section_floor, min_share * group_size[key[1]])
+            and on >= max(section_floor, min_share * group_size[key[1]])
         }
         del seen
         if not keep and not section_keep:

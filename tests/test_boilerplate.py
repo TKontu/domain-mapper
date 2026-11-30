@@ -242,3 +242,45 @@ def test_section_repeat_not_applied_across_groups(engine: Engine) -> None:
         add_page(engine, 1, f"https://e1.test/p{i}", [f"page {i}"])
     assert strip_entity_boilerplate(engine, 1) == 3
     assert docs[1] in dict(texts(engine))
+
+
+def add_chunk(engine: Engine, snapshot_id: int, text: str) -> int:
+    """Append one chunk to an existing snapshot; return its id."""
+    with Session(engine) as session, session.begin():
+        seq = session.scalar(sa.select(sa.func.count()).where(ChunkRow.snapshot_id == snapshot_id))
+        row = ChunkRow(
+            snapshot_id=snapshot_id,
+            seq=int(seq or 0),
+            text=text,
+            heading_path=[],
+            char_start=0,
+            char_end=1,
+        )
+        session.add(row)
+        session.flush()
+        return row.id
+
+
+def snapshot_of(engine: Engine, chunk_id: int) -> int:
+    with Session(engine) as session:
+        return session.get_one(ChunkRow, chunk_id).snapshot_id
+
+
+def test_repeat_on_one_page_counts_once_and_lowest_id_kept_across_snapshots(
+    engine: Engine,
+) -> None:
+    # Five pages; the footer's lowest chunk id lives on the highest snapshot id.
+    snaps = [
+        snapshot_of(engine, add_page(engine, 1, f"https://e1.test/p{i}", [f"b{i}"])[0])
+        for i in range(5)
+    ]
+    low = add_chunk(engine, snaps[4], FOOTER)
+    for s in snaps[:3]:
+        add_chunk(engine, s, FOOTER)
+    # "menu" repeats three times on one page only: one page of five, below the 0.5 share.
+    menu = [add_chunk(engine, snaps[0], "menu") for _ in range(3)]
+    assert strip_entity_boilerplate(engine, 1) == 3
+    left = {i for i, t in texts(engine)}
+    assert low in left
+    assert set(menu) <= left
+    assert sum(1 for _, t in texts(engine) if t == FOOTER) == 1
