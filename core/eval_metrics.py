@@ -22,6 +22,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 OVERALL = "__overall__"
+NA_STATUS = "na"
 
 
 @dataclass(frozen=True)
@@ -67,8 +68,11 @@ class _Counts:
             return
         human_silent = human == silent_status
         if auto == silent_status:
-            self.miss += not human_silent
-            self.both_silent += human_silent
+            # Ruling 2026-11-30 (cv10-na): a reference ``na`` is no positive claim, so an
+            # auto ``silent`` against it is a correct abstention, not a miss.
+            abstains = human_silent or human == NA_STATUS
+            self.miss += not abstains
+            self.both_silent += abstains
         else:
             va, vh = values.get(auto), values.get(human)
             higher = va is not None and vh is not None and va > vh
@@ -112,8 +116,9 @@ def compute_metrics(
 
     With ``values`` (status id -> status_scale value; silent/na map to ``None``) the CV-02
     fields are filled: ``over_claim_rate`` = auto non-silent and (human silent or
-    value(auto) > value(human)) over n; ``miss_rate`` = auto silent and human non-silent over
-    n; ``correct_abstention_share`` = both silent / auto silent (``None`` if no auto silent).
+    value(auto) > value(human)) over n; ``miss_rate`` = auto silent and human a positive
+    status (neither silent nor ``na``) over n; ``correct_abstention_share`` = auto silent with
+    human silent or ``na`` / auto silent (``None`` if no auto silent).
     A comparison involving a ``None`` value is not an over-claim. Without ``values`` the
     fields stay ``None``.
 

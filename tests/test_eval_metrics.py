@@ -121,3 +121,12 @@ def test_abstention_empty_group_is_none():
     assert row.over_claim_rate is None
     assert row.miss_rate is None
     assert row.correct_abstention_share is None
+
+
+def test_reference_na_with_auto_silent_is_correct_abstention():
+    # Ruling 2026-11-30 (cv10-na): reference na + auto silent is a correct abstention, not a
+    # miss; auto silent vs a positive reference status is still a miss.
+    pairs = [("c1", "silent", "na"), ("c1", "silent", "weak"), ("c1", "silent", "silent")]
+    row = _by_id(compute_metrics(pairs, values=VALUES))["c1"]
+    assert row.miss_rate == pytest.approx(1 / 3)
+    assert row.correct_abstention_share == pytest.approx(2 / 3)
