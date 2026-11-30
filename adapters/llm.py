@@ -479,7 +479,6 @@ class AnthropicLLM(_BaseHttpLLM):
         max_tokens: int = DEFAULT_MAX_TOKENS,
         cost_per_mtok_in: float = 0.0,
         cost_per_mtok_out: float = 0.0,
-        temperature: float | None = None,
     ) -> None:
         super().__init__(
             model,
@@ -492,8 +491,6 @@ class AnthropicLLM(_BaseHttpLLM):
         self._base_url = _require_text(base_url, "base_url").rstrip("/")
         self._api_key = _require_text(api_key, "api_key")
         self._max_tokens = _require_positive_int(max_tokens, "max_tokens")
-        # CV-10-DT: optional sampling temperature; omitted from the payload when unset.
-        self._temperature = _optional_temperature(temperature)
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -513,8 +510,6 @@ class AnthropicLLM(_BaseHttpLLM):
             "max_tokens": self._max_tokens,
             "messages": [{"role": "user", "content": prompt}],
         }
-        if self._temperature is not None:
-            payload["temperature"] = self._temperature
         if json_schema is not None:
             payload["tools"] = [
                 {
@@ -662,7 +657,8 @@ def build_llm(
     ``settings.cloud_llm_model`` and refuse to build without a key.
     ``max_tokens`` caps local output; cloud output is capped by ``settings.cloud_max_tokens``
     (``DM_CLOUD_MAX_TOKENS``, default 1024).
-    ``temperature`` (CV-10-DT, 0.0..1.0) is sent by either adapter; ``None`` sends none.
+    ``temperature`` (CV-10-DT, 0.0..1.0) is local-only: the cloud model rejects sampling
+    parameters (HTTP 400), so a cloud backend with a temperature raises ``ValueError``.
     With ``budget_usd`` the adapter is wrapped in :class:`BudgetedLLM` (one budget per run).
     """
     inner = _build_inner(
@@ -704,6 +700,10 @@ def _build_inner(
             temperature=temperature,
         )
     if name in _CLOUD_BACKENDS:
+        if temperature is not None:  # CV-10-DT r322: cloud model returns HTTP 400
+            raise ValueError(
+                "temperature is local-only; the cloud model rejects sampling parameters"
+            )
         key = settings.cloud_api_key
         if key is None or not key.strip():
             raise ValueError("cloud LLM backend needs DM_CLOUD_LLM_API_KEY")
@@ -717,7 +717,6 @@ def _build_inner(
             cost_per_mtok_in=settings.cloud_cost_per_mtok_in,
             cost_per_mtok_out=settings.cloud_cost_per_mtok_out,
             max_tokens=settings.cloud_max_tokens,
-            temperature=temperature,
         )
     allowed = ", ".join(sorted(_LOCAL_BACKENDS | _CLOUD_BACKENDS))
     raise ValueError(f"unknown LLM backend {backend!r}; expected one of {allowed}")
