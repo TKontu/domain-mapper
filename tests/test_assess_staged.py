@@ -540,3 +540,118 @@ def test_cli_gate_confidence_needs_staged(engine) -> None:  # noqa: F811
     assert result.exit_code == 2
     assert "--gate-confidence needs --staged" in result.output
     assert assessments(engine) == []
+
+
+# --- CV-10 round 288: --conjunct-cap and --quote-vote ------------------------------------------
+
+CONJ = ISO.model_copy(update={"partial_cap": "weak"})
+
+
+def _ext_json(status: str, quote: str = "q") -> dict[str, object]:
+    return {"status": status, "quotes": [{"chunk_id": 1, "quote": quote}], "rationale": "r"}
+
+
+def _ver_json(status: str, coverage: str | None = None) -> dict[str, object]:
+    out: dict[str, object] = {"status": status, "self_quotes": [0], "reason": "ok"}
+    if coverage is not None:
+        out["coverage"] = coverage
+    return out
+
+
+def _run(extractor: FakeLLM, verifier: FakeLLM, criterion: Criterion, **kw: Any) -> Any:
+    return assess_staged.assess_staged(
+        extractor,  # type: ignore[arg-type]
+        verifier,  # type: ignore[arg-type]
+        RUBRIC,
+        criterion,
+        [(1, "q q q")],
+        brief(item()),
+        [item()],
+        run_id=1,
+        **kw,
+    )
+
+
+def test_partial_cap_must_be_a_scale_status() -> None:
+    assert CONJ.partial_cap == "weak"
+    assert "partial_cap" not in ISO.canonical_json()  # unset: hash unchanged
+
+
+def test_conjunct_cap_caps_partial_coverage_at_weak() -> None:
+    ver = FakeLLM(_ver_json("standard", "partial"))
+    out = _run(FakeLLM(_ext_json("standard")), ver, CONJ, conjunct_cap=True)
+    assert out.extraction.status == "weak"
+    assert "partial" in out.route.reason
+    assert out.verdict.coverage == "partial"
+
+
+def test_conjunct_cap_full_coverage_untouched() -> None:
+    out = _run(
+        FakeLLM(_ext_json("standard")),
+        FakeLLM(_ver_json("standard", "full")),
+        CONJ,
+        conjunct_cap=True,
+    )
+    assert out.extraction.status == "standard"
+
+
+def test_conjunct_cap_off_leaves_status_and_verifier_schema() -> None:
+    ver = FakeLLM(_ver_json("standard"))
+    out = _run(FakeLLM(_ext_json("standard")), ver, CONJ)
+    assert out.extraction.status == "standard"
+    assert "coverage" not in ver.prompts[0]
+
+
+def test_conjunct_cap_ignores_criterion_without_marker() -> None:
+    ver = FakeLLM(_ver_json("standard"))
+    out = _run(FakeLLM(_ext_json("standard")), ver, ISO, conjunct_cap=True)
+    assert out.extraction.status == "standard"
+    assert "coverage" not in ver.prompts[0]
+
+
+def test_conjunct_cap_needs_coverage_field() -> None:
+    with pytest.raises(assess.AssessError):
+        _run(FakeLLM(_ext_json("standard")), FakeLLM(_ver_json("standard")), CONJ,
+             conjunct_cap=True)  # fmt: skip
+
+
+def test_quote_vote_majority_lower() -> None:
+    ext = FakeLLM(_ext_json("standard", "q"), _ext_json("weak", "q q"), _ext_json("weak", "q q"))
+    out = _run(ext, FakeLLM(_ver_json("weak")), ISO, quote_vote=3)
+    assert len(ext.prompts) == 3
+    assert out.extraction.status == "weak"
+    assert out.extraction.quotes[0].text == "q q"
+
+
+def test_quote_vote_tie_goes_lower() -> None:
+    ext = FakeLLM(_ext_json("strong"), _ext_json("standard"), _ext_json("weak"))
+    out = _run(ext, FakeLLM(_ver_json("weak")), ISO, quote_vote=3)
+    assert out.extraction.status == "weak"
+
+
+def test_quote_vote_one_equals_default() -> None:
+    a = _run(FakeLLM(_ext_json("standard")), FakeLLM(_ver_json("standard")), ISO)
+    ext = FakeLLM(_ext_json("standard"))
+    b = _run(ext, FakeLLM(_ver_json("standard")), ISO, quote_vote=1)
+    assert a == b and len(ext.prompts) == 1
+
+
+def test_vote_picks_majority_status() -> None:
+    votes = [ext("standard"), ext("weak"), ext("weak")]
+    assert assess_staged.vote(RUBRIC, votes) == 1
+    assert assess_staged.vote(RUBRIC, [ext("strong"), ext(SILENT)]) == 1
+
+
+def test_quote_vote_must_be_positive() -> None:
+    with pytest.raises(ValueError):
+        _run(FakeLLM(_ext_json("weak")), FakeLLM(_ver_json("weak")), ISO, quote_vote=0)
+
+
+def test_cli_rejects_new_flags_without_staged(engine) -> None:  # noqa: F811
+    llm, ver = FakeLLM({}), FakeLLM({})
+    for flag in (["--conjunct-cap"], ["--quote-vote", "3"]):
+        result = invoke(llm, ver, "--entity", "1", "--criterion", "iso17100", *flag)
+        assert result.exit_code == 2, result.output
+        assert "needs --staged" in result.output
+    result = invoke(llm, ver, "--entity", "1", "--staged", "--batch", "--quote-vote", "3")
+    assert result.exit_code == 2 and "--quote-vote" in result.output

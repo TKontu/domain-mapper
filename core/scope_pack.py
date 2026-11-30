@@ -158,6 +158,10 @@ class Criterion(_Model):
     # D-009: offering ids that gate this criterion, and the relations accepted for them.
     requires: list[str] = Field(default_factory=list)
     delivery: list[Relation] = Field(default_factory=lambda: list(_DEFAULT_DELIVERY))
+    # CV-10 r288 (--conjunct-cap): marks a conjunctive or breadth-type criterion (several required
+    # parts or several types to cover). The status id it is capped at when the criterion verifier
+    # reports only part of it evidenced. Unset: no cap and the canonical JSON is unchanged.
+    partial_cap: str | None = None
 
     def canonical_json(self) -> str:
         """Canonical JSON for unit hashes; ``requires``/``delivery`` are left out at defaults so
@@ -167,6 +171,8 @@ class Criterion(_Model):
             data.pop("requires")
         if self.delivery == _DEFAULT_DELIVERY:
             data.pop("delivery")
+        if self.partial_cap is None:
+            data.pop("partial_cap")
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
 
@@ -341,6 +347,8 @@ def _check(pack: ScopePack) -> None:
             _known(c.applies_to, segments, "rubric.yaml", f"{where}.applies_to")
             _known(c.statuses, statuses, "rubric.yaml", f"{where}.statuses")
             _known(c.requires, offerings, "rubric.yaml", f"{where}.requires")
+            if c.partial_cap is not None:
+                _known([c.partial_cap], statuses, "rubric.yaml", f"{where}.partial_cap")
     _unique((e.id for e in pack.vocabulary.entries), "vocabulary.yaml", "entry")
     for e in pack.vocabulary.entries:
         _known(e.segments, segments, "vocabulary.yaml", f"entries.{e.id}.segments")
