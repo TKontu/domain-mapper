@@ -2502,6 +2502,8 @@ def _assess_unit_hash(
     calibrate_weak: bool = False,
     gate_own_service: bool = False,
     calibrate_weak_skip: tuple[str, ...] = (),
+    gate_ceiling: bool = False,
+    subject_match: bool = False,
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
     gated: Any = None
@@ -2538,6 +2540,13 @@ def _assess_unit_hash(
         parts.append(["calibrate_weak_skip", sorted(calibrate_weak_skip)])
     if staged and gate_own_service:  # CV-10: hash unchanged when the flag is off
         parts.append(["gate_own_service", "cv10-gos-v1"])
+    if staged and gate_ceiling:  # CV-10 Proposal 1: hash unchanged when the flag is off
+        parts.append(["gate_ceiling", assess_staged.GATE_CEILING_VERSION])
+        ceiling = assess_staged.gate_ceiling(pack.rubric, criterion, brief, gated)
+        if ceiling is not None:  # run the extractor; the cap is applied after routing
+            gated = assess_staged.GateResult(None, ceiling.items, ceiling)
+    if staged and subject_match:  # CV-10 Proposal 2: hash unchanged when the flag is off
+        parts.append(["subject_match", assess_staged.SUBJECT_MATCH_VERSION])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
 
@@ -2605,6 +2614,8 @@ def _run_assess_unit(
     calibrate_weak: bool = False,
     gate_own_service: bool = False,
     calibrate_weak_skip: tuple[str, ...] = (),
+    gate_ceiling: bool = False,
+    subject_match: bool = False,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2632,6 +2643,7 @@ def _run_assess_unit(
             neighbours=neighbours, staged=staged, brief=brief, batch=batch,
             gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
             gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
+            gate_ceiling=gate_ceiling, subject_match=subject_match,
         )  # fmt: skip
         yield key, digest
 
@@ -2666,7 +2678,10 @@ def _run_assess_unit(
                 headings=chunk_labels(engine, [cid for cid, _ in chunks]),
                 calibrate_weak=calibrate_weak,
                 calibrate_weak_skip=calibrate_weak_skip,
+                subject_match=subject_match,
             )
+        if gated.ceiling is not None:  # CV-10 --gate-ceiling: cap and keep the gate reason
+            result = assess_staged.apply_ceiling(pack.rubric, result, gated.ceiling)
         assessment_id = record_assessment(
             engine,
             entity_id=entity_id,
@@ -2770,6 +2785,8 @@ def _run_assess_batch(
     calibrate_weak: bool = False,
     gate_own_service: bool = False,
     calibrate_weak_skip: tuple[str, ...] = (),
+    gate_ceiling: bool = False,
+    subject_match: bool = False,
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -2788,7 +2805,8 @@ def _run_assess_batch(
             engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
             staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
             calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
-            calibrate_weak_skip=calibrate_weak_skip,
+            calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
+            subject_match=subject_match,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
@@ -2809,7 +2827,7 @@ def _run_assess_batch(
             results = assess_staged.assess_staged_batch(
                 llm, verify_llm, pack.rubric, units, brief, run_id=run_id,
                 headings=chunk_labels(engine, all_ids), calibrate_weak=calibrate_weak,
-                calibrate_weak_skip=calibrate_weak_skip,
+                calibrate_weak_skip=calibrate_weak_skip, subject_match=subject_match,
             )  # fmt: skip
     except _AssessUnitFailed as exc:
         error = exc
@@ -2826,6 +2844,7 @@ def _run_assess_batch(
                 batch=True, batched=error if error is not None else results.get(criterion.id),
                 gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
                 gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
+            gate_ceiling=gate_ceiling, subject_match=subject_match,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -2863,6 +2882,8 @@ def run_assess(
     calibrate_weak: bool = False,
     gate_own_service: bool = False,
     calibrate_weak_skip: tuple[str, ...] = (),
+    gate_ceiling: bool = False,
+    subject_match: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -2906,6 +2927,12 @@ def run_assess(
     ``calibrate_weak_skip`` (CV-10) needs ``--calibrate-weak`` (exit 2 otherwise): those criteria
     get no CALIBRATE_WEAK text; the hash covers the list only when set. ``gate_own_service``
     (CV-10) needs ``--staged``: the gate accepts own-service-marked offerings (stored markers).
+    ``gate_ceiling`` (CV-10 Proposal 1, opt-in; removed or made default at CV-11) needs
+    ``--staged``: a soft gate failure (:func:`core.assess_staged.gate_ceiling`) runs the extractor
+    and the stored status is capped, keeping the gate reason. ``subject_match`` (CV-10 Proposal 2,
+    opt-in; same lifecycle) needs ``--staged`` and is not combined with ``--calibrate-weak``
+    (exit 2): the extractor returns ``subject_match`` and ``adjacent``/``none`` is stored silent
+    (``subject_not_direct``). Each adds its version to the unit hash only when set.
     """
     settings = _load(scope)
     if dry_run:
@@ -2922,6 +2949,15 @@ def run_assess(
         raise typer.Exit(2)
     if gate_own_service and not staged:
         typer.echo("error: --gate-own-service needs --staged", err=True)
+        raise typer.Exit(2)
+    if gate_ceiling and not staged:
+        typer.echo("error: --gate-ceiling needs --staged", err=True)
+        raise typer.Exit(2)
+    if subject_match and not staged:
+        typer.echo("error: --subject-match needs --staged", err=True)
+        raise typer.Exit(2)
+    if subject_match and calibrate_weak:
+        typer.echo("error: --subject-match is not combined with --calibrate-weak", err=True)
         raise typer.Exit(2)
     gate_level = gate_confidence or assess_staged.GATE_CONFIDENCE_DEFAULT
     if batch and (not staged or entity_id is None or criterion_id is not None):
@@ -2988,7 +3024,8 @@ def run_assess(
                     embedder=embedder, embedding_model=embedding_model, reranker=reranker,
                     rerank_model=rerank_model, brief=brief, gate_confidence=gate_level,
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
-                    calibrate_weak_skip=calibrate_weak_skip,
+                    calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
+                    subject_match=subject_match,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -3022,6 +3059,8 @@ def run_assess(
                 calibrate_weak=calibrate_weak,
                 gate_own_service=gate_own_service,
                 calibrate_weak_skip=calibrate_weak_skip,
+                gate_ceiling=gate_ceiling,
+                subject_match=subject_match,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -3562,6 +3601,21 @@ def assess(
             help="With --staged: gate accepts offerings with own-service markers (CV-10).",
         ),
     ] = False,
+    gate_ceiling: Annotated[
+        bool,
+        typer.Option(
+            "--gate-ceiling",
+            help="With --staged: a soft gate failure caps the status instead of abstaining "
+            "(CV-10).",
+        ),
+    ] = False,
+    subject_match: Annotated[
+        bool,
+        typer.Option(
+            "--subject-match",
+            help="With --staged: adjacent or no subject match is stored silent (CV-10).",
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
@@ -3581,6 +3635,8 @@ def assess(
         calibrate_weak,
         gate_own_service,
         tuple(c.strip() for c in (calibrate_weak_skip or "").split(",") if c.strip()),
+        gate_ceiling,
+        subject_match,
     )
 
 

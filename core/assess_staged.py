@@ -58,6 +58,7 @@ NOT_SELF_DELIVERED: Final = "not_self_delivered"
 WEAK_DELIVERY_EVIDENCE: Final = "weak_delivery_evidence"
 NOT_ADDRESSED: Final = "not_addressed"
 VERIFIER_DOWNGRADE: Final = "verifier_downgrade"
+SUBJECT_NOT_DIRECT: Final = "subject_not_direct"
 
 _ACCEPTED_CONFIDENCE: Final = ("medium", "high")
 # CV-14 (§8.7): the minimum accepted inventory confidence; ``medium`` is today's gate.
@@ -68,11 +69,25 @@ MAX_CONTEXT_SUMMARY: Final = 1500
 
 
 @dataclass(frozen=True)
+class Ceiling:
+    """``--gate-ceiling`` (CV-10): a soft gate failure runs the extractor, capped at ``status``."""
+
+    reason: str
+    status: str
+    items: tuple[CurrentOffering, ...] = ()
+
+
+@dataclass(frozen=True)
 class GateResult:
-    """``reason`` is ``None`` when the gate passed; ``items`` are the gated inventory items."""
+    """``reason`` is ``None`` when the gate passed; ``items`` are the gated inventory items.
+
+    ``ceiling`` is set only under ``--gate-ceiling`` (:func:`gate_ceiling`) for a soft failure
+    that runs the extractor anyway; ``None`` otherwise.
+    """
 
     reason: str | None
     items: tuple[CurrentOffering, ...] = ()
+    ceiling: Ceiling | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +171,48 @@ def gate(
     return GateResult(None, accepted)
 
 
+GATE_CEILING_VERSION: Final = "cv10-gc-v1"
+SOFT_GATE_REASONS: Final = frozenset({NOT_IN_INVENTORY, NOT_SELF_DELIVERED, WEAK_DELIVERY_EVIDENCE})
+# ``not_self_delivered`` is soft only when every required item has one of these relations; a
+# relation naming another party (or ``planned_or_past``) keeps the hard abstention.
+SOFT_RELATIONS: Final = frozenset({"mentioned_only", "unclear"})
+
+
+def gate_ceiling(
+    rubric: Rubric, criterion: Criterion, brief: CurrentBrief, gated: GateResult
+) -> Ceiling | None:
+    """``--gate-ceiling`` (CV-10, report cv10-recall-283 §5 Proposal 1); stored data only.
+
+    For a soft gate failure returns the cap: the lowest non-silent status when no required
+    offering is listed (``not_in_inventory``), one below top when it is listed but lowered
+    (``not_self_delivered`` with relations only in :data:`SOFT_RELATIONS`, or
+    ``weak_delivery_evidence``); the required items go to the prompt context. ``None`` keeps the
+    hard abstention (gate passed, ``not_a_provider``, ``no_pages``, other-party relations).
+    """
+    if gated.reason not in SOFT_GATE_REASONS:
+        return None
+    if gated.reason == NOT_IN_INVENTORY:
+        return Ceiling(gated.reason, _lowest(rubric))
+    required = tuple(o for o in brief.offerings if o.offering_id in criterion.requires)
+    if gated.reason == NOT_SELF_DELIVERED and any(
+        o.relation not in SOFT_RELATIONS for o in required
+    ):
+        return None
+    return Ceiling(gated.reason, _below_top(rubric), required)
+
+
+def apply_ceiling(rubric: Rubric, outcome: StagedOutcome, ceiling: Ceiling) -> StagedOutcome:
+    """Cap the stored status at ``ceiling.status`` and keep the gate reason on the outcome."""
+    order = _value_order(rubric)
+    status = outcome.extraction.status
+    extraction, route = outcome.extraction, outcome.route
+    if status != SILENT and order.get(status, 0.0) > order.get(ceiling.status, 0.0):
+        extraction = replace(extraction, status=ceiling.status)
+        note = f"gate ceiling {ceiling.status} ({ceiling.reason})"
+        route = replace(route, reason=f"{route.reason}; {note}" if route.reason else note)
+    return replace(outcome, extraction=extraction, route=route, abstain_reason=ceiling.reason)
+
+
 def item_chunk_ids(items: Sequence[CurrentOffering]) -> list[int]:
     """Chunk ids the items' quotes cite (``markers_json``), first-seen order, no duplicates."""
     out: list[int] = []
@@ -229,8 +286,41 @@ CALIBRATE_WEAK: Final = (
 CALIBRATE_WEAK_VERSION: Final = "cv10-cw-v1"
 
 
-def _discipline(calibrate_weak: bool) -> str:
-    return DISCIPLINE + CALIBRATE_WEAK if calibrate_weak else DISCIPLINE
+SUBJECT_MATCH: Final = (
+    "Subject: for your best quote, set subject_match to 'direct' when it is the entity's own "
+    "statement about the thing the criterion asks, 'adjacent' when it is about a neighbouring "
+    "activity or only a general capability, and 'none' when no quote addresses the criterion. "
+    "A direct statement that meets a status definition as written gets that status even when it "
+    "is worded generally: the rules above govern who delivers and which subject, not how "
+    "detailed the statement is.\n"
+)
+"""Opt-in (``assess --staged --subject-match``, CV-10 Proposal 2); appended after DISCIPLINE."""
+SUBJECT_MATCH_VERSION: Final = "cv10-sm-v1"
+SUBJECT_VALUES: Final = ("direct", "adjacent", "none")
+
+
+def _discipline(calibrate_weak: bool, subject_match: bool = False) -> str:
+    text = DISCIPLINE + CALIBRATE_WEAK if calibrate_weak else DISCIPLINE
+    return text + SUBJECT_MATCH if subject_match else text
+
+
+def subject_schema(schema: dict[str, object]) -> dict[str, object]:
+    """``schema`` with the required ``subject_match`` field (``--subject-match`` only)."""
+    props = dict(schema["properties"])  # type: ignore[call-overload]
+    props["subject_match"] = {"type": "string", "enum": list(SUBJECT_VALUES)}
+    return {
+        **schema,
+        "properties": props,
+        "required": [*schema["required"], "subject_match"],  # type: ignore[misc]
+    }
+
+
+def parse_subject(parsed: object) -> str:
+    """The ``subject_match`` value of an extractor answer; ``AssessError`` when absent/invalid."""
+    value = parsed.get("subject_match") if isinstance(parsed, dict) else None
+    if not isinstance(value, str) or value not in SUBJECT_VALUES:
+        raise AssessError("assess output: subject_match missing or not direct/adjacent/none")
+    return value
 
 
 def _status_lines(rubric: Rubric, criterion: Criterion) -> list[str]:
@@ -254,6 +344,7 @@ def build_staged_prompt(
     headings: Headings | None = None,
     *,
     calibrate_weak: bool = False,
+    subject_match: bool = False,
 ) -> str:
     context = context_block(brief, items)
     evidence = format_evidence(chunks, headings)
@@ -261,7 +352,7 @@ def build_staged_prompt(
     return (
         f"Criterion: {criterion.question}\n"
         f"Statuses:\n" + "\n".join(_status_lines(rubric, criterion)) + "\n\n"
-        f"{_discipline(calibrate_weak)}"
+        f"{_discipline(calibrate_weak, subject_match)}"
         "Give verbatim quotes copied exactly from the evidence chunks, each with the id of the "
         "chunk it comes from, and a short rationale. If the evidence does not address the "
         f"question, answer '{SILENT}' with no quotes.\n"
@@ -287,6 +378,11 @@ def _value_order(rubric: Rubric) -> dict[str, float]:
 def top_status(rubric: Rubric) -> str | None:
     valued = [s for s in rubric.status_scale if s.value is not None]
     return max(valued, key=lambda s: s.value or 0.0).id if valued else None
+
+
+def _lowest(rubric: Rubric) -> str:
+    valued = [s for s in rubric.status_scale if s.value is not None]
+    return min(valued, key=lambda s: s.value or 0.0).id if valued else SILENT
 
 
 def _below_top(rubric: Rubric) -> str:
@@ -381,6 +477,7 @@ def assess_staged(
     headings: Headings | None = None,
     calibrate_weak: bool = False,
     calibrate_weak_skip: Collection[str] = (),
+    subject_match: bool = False,
 ) -> StagedOutcome:
     """Steps 2-4 and the criterion verifier for a passed gate. ``LlmError`` propagates."""
     if max_chars < 1:
@@ -399,13 +496,22 @@ def assess_staged(
             items,
             headings,
             calibrate_weak=calibrate_weak and criterion.id not in calibrate_weak_skip,
+            subject_match=subject_match,
         ),
         purpose=PURPOSE,
         run_id=run_id,
-        json_schema=extraction_schema(rubric, [cid for cid, _ in used]),
+        json_schema=_schema(rubric, [cid for cid, _ in used], subject_match),
     )
+    subject = parse_subject(result.parsed) if subject_match else None
     extraction = _validate(result.parsed, rubric, criterion, dict(used))
-    return _finish(verify_llm, rubric, criterion, extraction, used, items, run_id, headings)
+    return _finish(
+        verify_llm, rubric, criterion, extraction, used, items, run_id, headings, subject
+    )
+
+
+def _schema(rubric: Rubric, chunk_ids: Sequence[int], subject_match: bool) -> dict[str, object]:
+    schema = extraction_schema(rubric, chunk_ids)
+    return subject_schema(schema) if subject_match else schema
 
 
 def _finish(
@@ -417,8 +523,17 @@ def _finish(
     items: Sequence[CurrentOffering],
     run_id: int,
     headings: Headings | None,
+    subject: str | None = None,
 ) -> StagedOutcome:
-    """Criterion verifier and :func:`staged_route` after a validated extraction."""
+    """Criterion verifier and :func:`staged_route` after a validated extraction.
+
+    ``subject`` (``--subject-match``): ``adjacent``/``none`` on a non-silent extraction is
+    stored silent with :data:`SUBJECT_NOT_DIRECT`, without the verifier call.
+    """
+    if subject is not None and subject != "direct" and extraction.status != SILENT:
+        note = f"Best quote subject is {subject}, not direct (extractor: {extraction.status})."
+        stored, routed, why = _silent(extraction, SUBJECT_NOT_DIRECT, note)
+        return StagedOutcome(stored, routed, why, None, tuple(used))
     verdict = None
     if extraction.status != SILENT and extraction.checks_passed:
         verdict = verify_criterion(
@@ -479,6 +594,7 @@ def build_batch_prompt(
     headings: Headings | None = None,
     *,
     calibrate_weak: bool = False,
+    subject_match: bool = False,
 ) -> str:
     """One prompt for several criteria: one context block, then per criterion its evidence."""
     union: list[CurrentOffering] = []
@@ -499,7 +615,7 @@ def build_batch_prompt(
     return (
         "Assess each criterion below separately, using only the evidence section for that "
         "criterion.\n\n" + "\n\n".join(head) + "\n\n"
-        f"{_discipline(calibrate_weak)}"
+        f"{_discipline(calibrate_weak, subject_match)}"
         "Answer with one entry per criterion in 'answers', each with its criterion_id, status, "
         "quotes and rationale. Give verbatim quotes copied exactly from that criterion's "
         "evidence chunks, each with the id of the chunk it comes from, and a short rationale. If "
@@ -513,11 +629,13 @@ def build_batch_prompt(
 
 
 def batch_schema(
-    rubric: Rubric, packed: Sequence[tuple[BatchUnit, Sequence[tuple[int, str]]]]
+    rubric: Rubric,
+    packed: Sequence[tuple[BatchUnit, Sequence[tuple[int, str]]]],
+    subject_match: bool = False,
 ) -> dict[str, object]:
     ids = [u.criterion.id for u, _ in packed]
     chunk_ids = sorted({cid for _, used in packed for cid, _ in used})
-    entry = extraction_schema(rubric, chunk_ids)
+    entry = _schema(rubric, chunk_ids, subject_match)
     props = dict(entry["properties"])  # type: ignore[call-overload]
     entry = {
         **entry,
@@ -566,6 +684,7 @@ def assess_staged_batch(
     headings: Headings | None = None,
     calibrate_weak: bool = False,
     calibrate_weak_skip: Collection[str] = (),
+    subject_match: bool = False,
 ) -> dict[str, StagedOutcome]:
     """Step 7c for several gated-in criteria with one extractor call per batch.
 
@@ -587,6 +706,7 @@ def assess_staged_batch(
                 llm, verify_llm, rubric, unit.criterion, unit.chunks, brief, unit.items,
                 run_id=run_id, max_chars=max_chars, headings=headings,
                 calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
+                subject_match=subject_match,
             )  # fmt: skip
             continue
         used = _pack_logged(unit.chunks, max_chars, PURPOSE, headings)
@@ -600,10 +720,17 @@ def assess_staged_batch(
         ids = [u.criterion.id for u, _ in group]
         try:
             result = llm.complete(
-                build_batch_prompt(rubric, group, brief, headings, calibrate_weak=group_calibrate),
+                build_batch_prompt(
+                    rubric,
+                    group,
+                    brief,
+                    headings,
+                    calibrate_weak=group_calibrate,
+                    subject_match=subject_match,
+                ),  # fmt: skip
                 purpose=BATCH_PURPOSE,
                 run_id=run_id,
-                json_schema=batch_schema(rubric, group),
+                json_schema=batch_schema(rubric, group, subject_match),
             )
         except LlmError as exc:
             _log.info("%s: batch call failed for %s: %s", BATCH_PURPOSE, ", ".join(ids), exc)
@@ -614,8 +741,10 @@ def assess_staged_batch(
             c = unit.criterion
             entry = answers.get(c.id)
             extraction = None
+            subject = None
             if entry is not None:
                 try:
+                    subject = parse_subject(entry) if subject_match else None
                     extraction = _validate(entry, rubric, c, dict(used))
                 except AssessError as exc:
                     _log.info("%s: criterion %s unparseable: %s", BATCH_PURPOSE, c.id, exc)
@@ -625,9 +754,10 @@ def assess_staged_batch(
                     llm, verify_llm, rubric, c, unit.chunks, brief, unit.items,
                     run_id=run_id, max_chars=max_chars, headings=headings,
                     calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
+                    subject_match=subject_match,
                 )  # fmt: skip
                 continue
             out[c.id] = _finish(
-                verify_llm, rubric, c, extraction, used, unit.items, run_id, headings
+                verify_llm, rubric, c, extraction, used, unit.items, run_id, headings, subject
             )
     return out
