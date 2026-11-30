@@ -364,3 +364,13 @@ def test_batch_gate_confidence_medium_keeps_hash_and_low_is_rejected(engine) -> 
     with Session(engine) as session:
         after = {(u.unit_key, u.input_hash) for u in session.scalars(sa.select(WorkUnit))}
     assert after == before
+
+
+def test_temperature_joins_the_unit_hash_only_when_set(engine) -> None:  # noqa: F811
+    """CV-10-DT: temperature 0 changes the hash; unset keeps it identical."""
+    eid, _ = two_pages(engine)
+    base, _ = cli._assess_unit_hash(engine, PACK, ISO, eid, 6, 24, None, None)
+    unset, _ = cli._assess_unit_hash(engine, PACK, ISO, eid, 6, 24, None, None, temperature=None)
+    zero, _ = cli._assess_unit_hash(engine, PACK, ISO, eid, 6, 24, None, None, temperature=0.0)
+    assert base == unset
+    assert zero != base

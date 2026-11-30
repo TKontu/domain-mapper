@@ -2487,10 +2487,15 @@ def run_export(
     typer.echo(f"exported {count} assessments to {out}")
 
 
-def _make_assess_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -> LLM:
-    """Build the assess extractor; ``cloud`` (``assess --cloud``, CV-10) uses the cloud model."""
+def _make_assess_llm(
+    settings: Settings, db: DbTarget, *, cloud: bool = False, temperature: float | None = None
+) -> LLM:
+    """Build the assess extractor; ``cloud`` (``assess --cloud``, CV-10) uses the cloud model.
+
+    ``temperature`` (``assess --temperature``, CV-10-DT) is sent when set; ``None`` sends none.
+    """
     if cloud:
-        return _make_cloud_llm(settings, db)
+        return _make_cloud_llm(settings, db, temperature=temperature)
     return build_llm(
         settings,
         "local",
@@ -2498,10 +2503,11 @@ def _make_assess_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
         max_tokens=settings.local_max_tokens,
+        temperature=temperature,
     )
 
 
-def _make_cloud_llm(settings: Settings, db: DbTarget) -> LLM:
+def _make_cloud_llm(settings: Settings, db: DbTarget, *, temperature: float | None = None) -> LLM:
     """Cloud model (``DM_CLOUD_LLM_MODEL``) for ``assess --cloud``; output cap is the adapter's."""
     return build_llm(
         settings,
@@ -2509,13 +2515,16 @@ def _make_cloud_llm(settings: Settings, db: DbTarget) -> LLM:
         db=db,
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
+        temperature=temperature,
     )
 
 
-def _make_verify_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -> LLM:
+def _make_verify_llm(
+    settings: Settings, db: DbTarget, *, cloud: bool = False, temperature: float | None = None
+) -> LLM:
     """Build the local verifier from ``settings.verifier_model`` (§6 routing); the test seam."""
     if cloud:  # CV-10: same cloud model as the extractor (residual: not a different family)
-        return _make_cloud_llm(settings, db)
+        return _make_cloud_llm(settings, db, temperature=temperature)
     verifier_settings = dataclasses.replace(settings, local_model=settings.verifier_model)
     return build_llm(
         verifier_settings,
@@ -2528,6 +2537,7 @@ def _make_verify_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -
             if settings.verifier_max_tokens is not None
             else settings.local_max_tokens
         ),
+        temperature=temperature,
     )
 
 
@@ -2568,6 +2578,7 @@ def _assess_unit_hash(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     quote_vote: int = 1,
+    temperature: float | None = None,
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
     gated: Any = None
@@ -2615,6 +2626,8 @@ def _assess_unit_hash(
         parts.append(["conjunct_cap", assess_staged.CONJUNCT_CAP_VERSION])
     if staged and quote_vote != 1:  # CV-10 r288: hash unchanged at the default 1
         parts.append(["quote_vote", assess_staged.QUOTE_VOTE_VERSION, quote_vote])
+    if temperature is not None:  # CV-10-DT: hash unchanged when unset
+        parts.append(["temperature", temperature])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
 
@@ -2686,6 +2699,7 @@ def _run_assess_unit(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     quote_vote: int = 1,
+    temperature: float | None = None,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2714,7 +2728,7 @@ def _run_assess_unit(
             gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
             gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match,
-            conjunct_cap=conjunct_cap, quote_vote=quote_vote,
+            conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
         )  # fmt: skip
         yield key, digest
 
@@ -2862,6 +2876,7 @@ def _run_assess_batch(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     quote_vote: int = 1,
+    temperature: float | None = None,
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -2881,7 +2896,7 @@ def _run_assess_batch(
             staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
             calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
             calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
-            subject_match=subject_match, conjunct_cap=conjunct_cap,
+            subject_match=subject_match, conjunct_cap=conjunct_cap, temperature=temperature,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
@@ -2921,6 +2936,7 @@ def _run_assess_batch(
                 gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
                 gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
+                temperature=temperature,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -3044,6 +3060,7 @@ def run_assess(
     quote_vote: int = 1,
     all_entities: bool = False,
     limit: int | None = None,
+    temperature: float | None = None,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -3102,6 +3119,8 @@ def run_assess(
     ``--criterion`` (exit 2, no run row) and runs :func:`_run_assess_all` in one run: exit 1
     after every entity when any unit failed (run ``failed``) or any outcome is adjudicated (run
     ``finished``). ``limit`` (>= 1) needs ``--all`` and caps the entities processed.
+    ``temperature`` (CV-10-DT, 0.0..1.0, opt-in) is sent by the extractor and verifier LLMs
+    (local and ``--cloud``); unset sends none. It joins the unit hash only when set.
     """
     settings = _load(scope)
     if dry_run:
@@ -3195,8 +3214,8 @@ def run_assess(
                 )
                 raise typer.Exit(2)
         try:
-            llm = _make_assess_llm(settings, engine, cloud=cloud)
-            verify_llm = _make_verify_llm(settings, engine, cloud=cloud)
+            llm = _make_assess_llm(settings, engine, cloud=cloud, temperature=temperature)
+            verify_llm = _make_verify_llm(settings, engine, cloud=cloud, temperature=temperature)
             embedder = (
                 _make_embedder(settings, embedding_model) if embedding_model is not None else None
             )
@@ -3214,6 +3233,7 @@ def run_assess(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
+                    temperature=temperature,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -3234,6 +3254,7 @@ def run_assess(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
+                    temperature=temperature,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -3271,6 +3292,7 @@ def run_assess(
                 subject_match=subject_match,
                 conjunct_cap=conjunct_cap,
                 quote_vote=quote_vote,
+                temperature=temperature,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -3867,6 +3889,15 @@ def assess(
     limit: Annotated[
         int | None, typer.Option("--limit", help="With --all: at most N entities.")
     ] = None,
+    temperature: Annotated[
+        float | None,
+        typer.Option(
+            "--temperature",
+            min=0.0,
+            max=1.0,
+            help="Sampling temperature 0.0-1.0 for extractor and verifier (CV-10-DT).",
+        ),
+    ] = None,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
@@ -3892,6 +3923,7 @@ def assess(
         quote_vote,
         all_entities,
         limit,
+        temperature,
     )
 
 

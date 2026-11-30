@@ -162,6 +162,15 @@ def _require_positive_int(value: int, name: str) -> int:
     return value
 
 
+def _optional_temperature(value: float | None) -> float | None:
+    """CV-10-DT: ``None`` (provider default) or a finite float in 0.0..1.0."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+        raise ValueError("temperature must be a number between 0.0 and 1.0")
+    return float(value)
+
+
 def _reason_for(status: int) -> str:
     return _HTTP_REASONS.get(status, "error")
 
@@ -338,6 +347,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         cost_per_mtok_in: float = 0.0,
         cost_per_mtok_out: float = 0.0,
         max_tokens: int | None = None,
+        temperature: float | None = None,
     ) -> None:
         super().__init__(
             model,
@@ -356,6 +366,8 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         self._max_tokens = (
             None if max_tokens is None else _require_positive_int(max_tokens, "max_tokens")
         )
+        # CV-10-DT: optional sampling temperature; omitted from the payload when unset.
+        self._temperature = _optional_temperature(temperature)
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -371,6 +383,8 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         }
         if self._max_tokens is not None:
             payload["max_tokens"] = self._max_tokens
+        if self._temperature is not None:
+            payload["temperature"] = self._temperature
         if json_schema is not None:
             if self._schema_mode == "guided_json":
                 payload["guided_json"] = dict(json_schema)
@@ -465,6 +479,7 @@ class AnthropicLLM(_BaseHttpLLM):
         max_tokens: int = DEFAULT_MAX_TOKENS,
         cost_per_mtok_in: float = 0.0,
         cost_per_mtok_out: float = 0.0,
+        temperature: float | None = None,
     ) -> None:
         super().__init__(
             model,
@@ -477,6 +492,8 @@ class AnthropicLLM(_BaseHttpLLM):
         self._base_url = _require_text(base_url, "base_url").rstrip("/")
         self._api_key = _require_text(api_key, "api_key")
         self._max_tokens = _require_positive_int(max_tokens, "max_tokens")
+        # CV-10-DT: optional sampling temperature; omitted from the payload when unset.
+        self._temperature = _optional_temperature(temperature)
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -496,6 +513,8 @@ class AnthropicLLM(_BaseHttpLLM):
             "max_tokens": self._max_tokens,
             "messages": [{"role": "user", "content": prompt}],
         }
+        if self._temperature is not None:
+            payload["temperature"] = self._temperature
         if json_schema is not None:
             payload["tools"] = [
                 {
@@ -633,6 +652,7 @@ def build_llm(
     anthropic_base_url: str = DEFAULT_ANTHROPIC_BASE_URL,
     budget_usd: float | None = None,
     max_tokens: int | None = None,
+    temperature: float | None = None,
 ) -> LLM:
     """Build the adapter named by ``backend`` from :class:`core.config.Settings`.
 
@@ -642,6 +662,7 @@ def build_llm(
     ``settings.cloud_llm_model`` and refuse to build without a key.
     ``max_tokens`` caps local output; cloud output is capped by ``settings.cloud_max_tokens``
     (``DM_CLOUD_MAX_TOKENS``, default 1024).
+    ``temperature`` (CV-10-DT, 0.0..1.0) is sent by either adapter; ``None`` sends none.
     With ``budget_usd`` the adapter is wrapped in :class:`BudgetedLLM` (one budget per run).
     """
     inner = _build_inner(
@@ -652,6 +673,7 @@ def build_llm(
         timeout=timeout,
         anthropic_base_url=anthropic_base_url,
         max_tokens=max_tokens,
+        temperature=temperature,
     )
     return inner if budget_usd is None else BudgetedLLM(inner, budget_usd)
 
@@ -665,6 +687,7 @@ def _build_inner(
     timeout: float,
     anthropic_base_url: str,
     max_tokens: int | None = None,
+    temperature: float | None = None,
 ) -> LLM:
     name = backend.strip().lower()
     if name in _LOCAL_BACKENDS:
@@ -678,6 +701,7 @@ def _build_inner(
             cost_per_mtok_in=settings.local_cost_per_mtok_in,
             cost_per_mtok_out=settings.local_cost_per_mtok_out,
             max_tokens=max_tokens,
+            temperature=temperature,
         )
     if name in _CLOUD_BACKENDS:
         key = settings.cloud_api_key
@@ -693,6 +717,7 @@ def _build_inner(
             cost_per_mtok_in=settings.cloud_cost_per_mtok_in,
             cost_per_mtok_out=settings.cloud_cost_per_mtok_out,
             max_tokens=settings.cloud_max_tokens,
+            temperature=temperature,
         )
     allowed = ", ".join(sorted(_LOCAL_BACKENDS | _CLOUD_BACKENDS))
     raise ValueError(f"unknown LLM backend {backend!r}; expected one of {allowed}")

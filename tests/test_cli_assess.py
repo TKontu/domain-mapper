@@ -276,7 +276,7 @@ def test_verifier_built_from_verifier_model(engine, monkeypatch) -> None:
     built: list[tuple[str, str]] = []
     verifier = FakeLLM(AGREE)
 
-    def fake_build(settings, backend, *, db, budget_usd=None, timeout=None, max_tokens=None):  # type: ignore[no-untyped-def]
+    def fake_build(settings, backend, *, db, budget_usd=None, timeout=None, max_tokens=None, temperature=None):  # type: ignore[no-untyped-def]
         built.append((backend, settings.local_model))
         return verifier
 
@@ -663,8 +663,14 @@ def test_neighbours_flag_shows_context_to_extractor_and_verifier(engine) -> None
         assert "must not be quoted or cited" in prompt
 
 
-@pytest.mark.parametrize("flag", [[], ["--cloud"]], ids=["local", "cloud"])
-def test_cloud_flag_selects_the_backend_of_both_seams(engine, flag: list[str]) -> None:
+@pytest.mark.parametrize(
+    ("flag", "temperature"),
+    [([], None), (["--cloud"], None), (["--temperature", "0"], 0.0), (["--cloud", "--temperature", "0"], 0.0)],
+    ids=["local", "cloud", "local-t0", "cloud-t0"],
+)
+def test_cloud_flag_selects_the_backend_of_both_seams(
+    engine, flag: list[str], temperature: float | None
+) -> None:
     """CV-10: ``--cloud`` builds extractor and verifier with ``cloud=True``; default stays local."""
     eid, ids = seed(engine, "acme", ["Our general terms and conditions are published here."])
     with (
@@ -676,5 +682,7 @@ def test_cloud_flag_selects_the_backend_of_both_seams(engine, flag: list[str]) -
             ["assess", "--scope", EXAMPLE_SCOPE, "--entity", str(eid), "--criterion", CRIT, *flag],
         )
     assert result.exit_code == 0, result.output
-    assert a.call_args.kwargs == {"cloud": bool(flag)}
-    assert v.call_args.kwargs == {"cloud": bool(flag)}
+    # CV-10-DT: --temperature reaches both seams; unset passes None (no payload change).
+    expected = {"cloud": "--cloud" in flag, "temperature": temperature}
+    assert a.call_args.kwargs == expected
+    assert v.call_args.kwargs == expected
