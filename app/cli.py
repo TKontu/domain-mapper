@@ -3541,8 +3541,12 @@ def run_attributes_extract(
     all_entities: bool = False,
     limit: int | None = None,
     skip_existing: bool = False,
+    cloud: bool = False,
 ) -> None:
     """Extract attribute values inside one ``attributes_extract`` run (AT-07, AT-08, AT-09).
+
+    ``cloud`` (``--cloud``) builds the extractor on the cloud model via
+    ``_make_assess_llm(cloud=True)`` in both modes; ``--dry-run`` names the route, no call.
 
     Single mode (AT-07, ``--entity E --attribute A``): unchanged output and behaviour.
     ``--all`` (AT-08, no ``--entity``): every ``in_scope`` entity of the scope, every pack
@@ -3580,6 +3584,8 @@ def run_attributes_extract(
         raise typer.Exit(2)
     if dry_run:
         _print_plan("attributes-extract", scope, None, None, settings)
+        if cloud:
+            typer.echo(f"llm route: cloud ({settings.cloud_llm_model})")
         return
     if all_entities and entity_id is not None:
         typer.echo("error: --all cannot be combined with --entity", err=True)
@@ -3608,7 +3614,7 @@ def run_attributes_extract(
     run_id: int | None = None
     try:
         try:
-            llm = _make_assess_llm(settings, engine)
+            llm = _make_assess_llm(settings, engine, cloud=cloud)
         except (ValueError, LlmError) as exc:  # unbuildable backend: bad setup, exit 2
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -4074,6 +4080,10 @@ def attributes_extract(
             ),
         ),
     ] = False,
+    cloud: Annotated[
+        bool,
+        typer.Option("--cloud", help="Extractor on the cloud model (DM_CLOUD_LLM_MODEL)."),
+    ] = False,
 ) -> None:
     """Retrieve BM25 evidence and extract typed values; ``--all`` batches over in-scope entities."""
     run_attributes_extract(
@@ -4085,6 +4095,7 @@ def attributes_extract(
         all_entities=all_entities,
         limit=limit,
         skip_existing=skip_existing,
+        cloud=cloud,
     )
 
 
