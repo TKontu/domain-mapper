@@ -4426,6 +4426,7 @@ def run_understand(
     path: str = "long",
     verify: bool = True,
     cloud_verifier: bool = False,
+    checklist: bool = False,
 ) -> None:
     """Steps 7a+7b, long path: one cloud call per entity over its digest (CV-05).
 
@@ -4451,9 +4452,15 @@ def run_understand(
     and ``verifier_json`` stays ``"[]"`` (residual, CV-06 follow-up).
     ``cloud_verifier`` (``--cloud-verifier``, CV-10) builds that verifier on the cloud model
     instead; its model joins the cache key the same way. No effect when no verifier is built.
+    ``checklist`` (``--checklist``, CV-10, off by default) adds the per-offering present/absent
+    step (:func:`core.understand.build_prompt`); it joins the cache key and the stored prompt
+    version. Long path only: with ``path="map-reduce"`` it exits 2.
     """
     if (entity_id is None) == (not all_entities):
         typer.echo("error: give --entity ID or --all", err=True)
+        raise typer.Exit(2)
+    if checklist and path == "map-reduce":
+        typer.echo("error: --checklist is long path only", err=True)
         raise typer.Exit(2)
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -4498,7 +4505,7 @@ def run_understand(
             if mr:
                 return mapreduce_mod.cache_hash(d.entity_id, d.sha256, offer_hash, model)
             return understand_mod.cache_hash(
-                d.entity_id, d.sha256, offer_hash, model, verifier_model=vmodel
+                d.entity_id, d.sha256, offer_hash, model, verifier_model=vmodel, checklist=checklist
             )
 
         def pending(d: SiteDigest) -> str | None:
@@ -4524,7 +4531,7 @@ def run_understand(
                 )
             elif pending(d) is not None:
                 projected += understand_mod.worst_case_cost(
-                    understand_mod.build_prompt(d.text, offerings),
+                    understand_mod.build_prompt(d.text, offerings, checklist=checklist),
                     rate_in=settings.cloud_cost_per_mtok_in,
                     rate_out=settings.cloud_cost_per_mtok_out,
                     max_tokens=DEFAULT_MAX_TOKENS,
@@ -4568,8 +4575,17 @@ def run_understand(
                     engine, u, d.sha256, model=model, run_id=run_id
                 )
             else:
-                u = understand_entity(engine, llm, run_id, d, offerings, verifier=verifier)
-                brief_id = store_understanding(engine, u, d.sha256, model=model, run_id=run_id)
+                u = understand_entity(
+                    engine, llm, run_id, d, offerings, verifier=verifier, checklist=checklist
+                )
+                version = (
+                    understand_mod.CHECKLIST_PROMPT_VERSION
+                    if checklist
+                    else understand_mod.PROMPT_VERSION
+                )
+                brief_id = store_understanding(
+                    engine, u, d.sha256, model=model, run_id=run_id, prompt_version=version
+                )
             typer.echo(
                 f"entity {d.entity_id} brief {brief_id} items {len(u.items)}"
                 f" roles {','.join(u.roles)} site_kind {u.site_kind}"
@@ -4654,9 +4670,21 @@ def understand(
             ),
         ),
     ] = False,
+    checklist: Annotated[
+        bool,
+        typer.Option(
+            "--checklist",
+            help=(
+                "CV-10 opt-in: the prompt also asks present/absent with a quote for every pack"
+                " offering; long path only. Off by default."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """``--entity ID`` or ``--all``; writes entity_brief + offering rows."""
-    run_understand(scope, entity_id, all_entities, cap, path.value, verify, cloud_verifier)
+    run_understand(
+        scope, entity_id, all_entities, cap, path.value, verify, cloud_verifier, checklist
+    )
 
 
 def _make_silent_audit_llm(settings: Settings, db: DbTarget) -> LLM:
