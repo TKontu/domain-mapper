@@ -2487,10 +2487,15 @@ def run_export(
     typer.echo(f"exported {count} assessments to {out}")
 
 
-def _make_assess_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -> LLM:
-    """Build the assess extractor; ``cloud`` (``assess --cloud``, CV-10) uses the cloud model."""
+def _make_assess_llm(
+    settings: Settings, db: DbTarget, *, cloud: bool = False, temperature: float | None = None
+) -> LLM:
+    """Build the assess extractor; ``cloud`` (``assess --cloud``, CV-10) uses the cloud model.
+
+    ``temperature`` (``assess --temperature``, CV-10-DT) is sent when set; ``None`` sends none.
+    """
     if cloud:
-        return _make_cloud_llm(settings, db)
+        return _make_cloud_llm(settings, db, temperature=temperature)
     return build_llm(
         settings,
         "local",
@@ -2498,10 +2503,11 @@ def _make_assess_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
         max_tokens=settings.local_max_tokens,
+        temperature=temperature,
     )
 
 
-def _make_cloud_llm(settings: Settings, db: DbTarget) -> LLM:
+def _make_cloud_llm(settings: Settings, db: DbTarget, *, temperature: float | None = None) -> LLM:
     """Cloud model (``DM_CLOUD_LLM_MODEL``) for ``assess --cloud``; output cap is the adapter's."""
     return build_llm(
         settings,
@@ -2509,13 +2515,16 @@ def _make_cloud_llm(settings: Settings, db: DbTarget) -> LLM:
         db=db,
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
+        temperature=temperature,
     )
 
 
-def _make_verify_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -> LLM:
+def _make_verify_llm(
+    settings: Settings, db: DbTarget, *, cloud: bool = False, temperature: float | None = None
+) -> LLM:
     """Build the local verifier from ``settings.verifier_model`` (§6 routing); the test seam."""
     if cloud:  # CV-10: same cloud model as the extractor (residual: not a different family)
-        return _make_cloud_llm(settings, db)
+        return _make_cloud_llm(settings, db, temperature=temperature)
     verifier_settings = dataclasses.replace(settings, local_model=settings.verifier_model)
     return build_llm(
         verifier_settings,
@@ -2528,6 +2537,7 @@ def _make_verify_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -
             if settings.verifier_max_tokens is not None
             else settings.local_max_tokens
         ),
+        temperature=temperature,
     )
 
 
@@ -3044,6 +3054,7 @@ def run_assess(
     quote_vote: int = 1,
     all_entities: bool = False,
     limit: int | None = None,
+    temperature: float | None = None,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -3102,6 +3113,8 @@ def run_assess(
     ``--criterion`` (exit 2, no run row) and runs :func:`_run_assess_all` in one run: exit 1
     after every entity when any unit failed (run ``failed``) or any outcome is adjudicated (run
     ``finished``). ``limit`` (>= 1) needs ``--all`` and caps the entities processed.
+    ``temperature`` (CV-10-DT, 0.0..1.0, opt-in) is sent by the extractor and verifier LLMs
+    (local and ``--cloud``); unset sends none. It is not part of the unit hash.
     """
     settings = _load(scope)
     if dry_run:
@@ -3195,8 +3208,8 @@ def run_assess(
                 )
                 raise typer.Exit(2)
         try:
-            llm = _make_assess_llm(settings, engine, cloud=cloud)
-            verify_llm = _make_verify_llm(settings, engine, cloud=cloud)
+            llm = _make_assess_llm(settings, engine, cloud=cloud, temperature=temperature)
+            verify_llm = _make_verify_llm(settings, engine, cloud=cloud, temperature=temperature)
             embedder = (
                 _make_embedder(settings, embedding_model) if embedding_model is not None else None
             )
@@ -3867,6 +3880,15 @@ def assess(
     limit: Annotated[
         int | None, typer.Option("--limit", help="With --all: at most N entities.")
     ] = None,
+    temperature: Annotated[
+        float | None,
+        typer.Option(
+            "--temperature",
+            min=0.0,
+            max=1.0,
+            help="Sampling temperature 0.0-1.0 for extractor and verifier (CV-10-DT).",
+        ),
+    ] = None,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
@@ -3892,6 +3914,7 @@ def assess(
         quote_vote,
         all_entities,
         limit,
+        temperature,
     )
 
 
