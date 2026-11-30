@@ -75,6 +75,7 @@ def test_all_streams_entities_with_briefs_one_run(engine) -> None:  # noqa: F811
     assert f"entity {no_chunks} skipped no-chunks" in result.output
     assert f"entity {no_brief} " not in result.output
     assert "entities 2 failed 0 adjudicated 0" in result.output
+    assert result.output.rstrip().endswith("entities without brief 1")
     assert llm.purposes == [assess_staged.BATCH_PURPOSE] * 2
     assert {(r.entity_id, r.criterion_id) for r in assessments(engine)} == {
         (e, c) for e in (ea, eb) for c in ("iso17100", "public_terms")
@@ -144,3 +145,10 @@ def test_invalid_all_flags_exit_2_no_run(engine, args: tuple[str, ...]) -> None:
     assert "No such option" not in result.output
     assert "error: " in result.output and "--all" in result.output
     assert runs(engine) == []
+
+
+def test_all_no_brief_line_absent_when_every_entity_has_brief(engine) -> None:  # noqa: F811
+    (_, ia), (_, ib) = pages(engine, "alpha"), pages(engine, "beta")
+    result = invoke(FakeLLM(good(ia), good(ib)), FakeLLM(VERDICT), "--staged", "--batch", "--all")
+    assert result.exit_code == 0, result.output
+    assert "without brief" not in result.output

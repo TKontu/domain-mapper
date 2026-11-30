@@ -2925,7 +2925,8 @@ def _run_assess_all(
     brief, streamed in entity-id order inside one run (CV-07-ALL).
 
     An entity with a brief but no stored chunk prints ``entity ID skipped no-chunks``; entities
-    without a brief are not visited. Per entity prints ``entity ID criteria N failed F
+    without a brief are not visited, but their count prints last as ``entities without brief N``
+    (omitted when N is 0). Per entity prints ``entity ID criteria N failed F
     adjudicated A``, at the end ``entities N failed F adjudicated A``; ``limit`` caps the
     entities processed. Returns the summed ``(failed, adjudicated)``.
     """
@@ -2944,7 +2945,18 @@ def _run_assess_all(
         if limit is not None and done >= limit:
             break
     typer.echo(f"entities {done} failed {failed} adjudicated {adjudicated}")
+    no_brief = _count_entities_without_brief(engine)
+    if no_brief:
+        typer.echo(f"entities without brief {no_brief}")
     return failed, adjudicated
+
+
+def _count_entities_without_brief(engine: Engine) -> int:
+    """Entities with no ``entity_brief`` row (one COUNT query; CV-07-ALL residual)."""
+    has_brief = select(EntityBriefRow.entity_id).where(EntityBriefRow.entity_id == Entity.id)
+    stmt = select(func.count()).select_from(Entity).where(~has_brief.exists())
+    with engine.connect() as conn:
+        return int(conn.execute(stmt).scalar_one())
 
 
 def run_assess(
