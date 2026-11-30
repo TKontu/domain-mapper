@@ -299,11 +299,12 @@ def test_cli_no_verify_makes_no_verifier_call(engine) -> None:
 def test_cli_budget_preflight_counts_verifier(engine, monkeypatch) -> None:
     eid, ids = standard_site(engine)
     d = build_digest(engine, eid)
+    from core.config import DEFAULT_CLOUD_MAX_TOKENS
     from core.gold_pick import worst_case_cost
     from core.understand import build_prompt
 
     extractor = worst_case_cost(
-        build_prompt(d.text, OFFERINGS), rate_in=3, rate_out=15, max_tokens=cli.DEFAULT_MAX_TOKENS
+        build_prompt(d.text, OFFERINGS), rate_in=3, rate_out=15, max_tokens=DEFAULT_CLOUD_MAX_TOKENS
     )
     # enough for the extractor alone, not for extractor + verifier
     monkeypatch.setenv("DM_LLM_BUDGET_USD", f"{extractor * 1.01:.8f}")

@@ -191,6 +191,22 @@ class OpenAITests(LlmAdapterTestCase):
         )
         self.assertEqual(json.loads(transport.calls[0].body)["max_tokens"], 512)
 
+    def test_length_finish_reason_on_structured_call_raises_schema_error(self) -> None:
+        body = openai_payload('{"status": "in"')
+        body["choices"][0]["finish_reason"] = "length"
+        with self.assertRaisesRegex(LlmSchemaError, "length"):
+            self.openai(FakeTransport(json_response(body)), max_tokens=64).complete(
+                PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA
+            )
+
+    def test_length_finish_reason_without_schema_returns_text(self) -> None:
+        body = openai_payload("partial")
+        body["choices"][0]["finish_reason"] = "length"
+        result = self.openai(FakeTransport(json_response(body))).complete(
+            PROMPT, purpose="profile", run_id=self.run_id
+        )
+        self.assertEqual(result.text, "partial")
+
     def test_build_llm_passes_max_tokens_to_local_backend(self) -> None:
         transport = FakeTransport(json_response(openai_payload("hi")))
         llm = build_llm(
@@ -458,6 +474,40 @@ class AnthropicTests(LlmAdapterTestCase):
         with self.assertRaisesRegex(LlmError, "refus"):
             llm.complete(PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA)
 
+    def test_max_tokens_stop_reason_on_structured_call_raises_schema_error(self) -> None:
+        body = anthropic_payload(
+            [{"type": "tool_use", "id": "t1", "name": "emit_result", "input": {"status": "in"}}],
+            tokens_out=1024,
+        )
+        body["stop_reason"] = "max_tokens"
+        transport = FakeTransport(json_response(body))
+        with self.assertRaisesRegex(LlmSchemaError, "max_tokens.*2048"):
+            self.anthropic(transport, max_tokens=2048).complete(
+                PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA
+            )
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].status, ERROR)
+        self.assertEqual(rows[0].tokens_out, 1024)
+
+    def test_max_tokens_stop_reason_without_schema_returns_text(self) -> None:
+        body = anthropic_payload([{"type": "text", "text": "partial"}])
+        body["stop_reason"] = "max_tokens"
+        result = self.anthropic(FakeTransport(json_response(body))).complete(
+            PROMPT, purpose="profile", run_id=self.run_id
+        )
+        self.assertEqual(result.text, "partial")
+
+    def test_end_turn_structured_answer_is_unaffected(self) -> None:
+        body = anthropic_payload(
+            [{"type": "tool_use", "id": "t1", "name": "emit_result", "input": {"status": "in"}}]
+        )
+        body["stop_reason"] = "tool_use"
+        result = self.anthropic(FakeTransport(json_response(body))).complete(
+            PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA
+        )
+        self.assertEqual(result.parsed, {"status": "in"})
+
     def test_schema_without_a_tool_use_block_raises_typed_error(self) -> None:
         transport = FakeTransport(
             json_response(anthropic_payload([{"type": "text", "text": "no tool"}]))
@@ -615,6 +665,29 @@ class FactoryTests(LlmAdapterTestCase):
         llm.complete(PROMPT, purpose="profile", run_id=self.run_id)
         self.assertEqual(transport.calls[0].url, "https://api.anthropic.com/v1/messages")
         self.assertEqual(transport.calls[0].headers["x-api-key"], "sk-cloud")
+
+    def test_cloud_backend_uses_cloud_max_tokens_setting(self) -> None:
+        transport = FakeTransport(
+            json_response(anthropic_payload([{"type": "text", "text": "hi"}]))
+        )
+        llm = build_llm(
+            self.settings(cloud_api_key="sk-cloud", cloud_max_tokens=4096),
+            "cloud",
+            db=self.engine,
+            transport=transport,
+        )
+        llm.complete(PROMPT, purpose="profile", run_id=self.run_id)
+        self.assertEqual(json.loads(transport.calls[0].body)["max_tokens"], 4096)
+
+    def test_cloud_backend_default_cap_is_unchanged(self) -> None:
+        transport = FakeTransport(
+            json_response(anthropic_payload([{"type": "text", "text": "hi"}]))
+        )
+        llm = build_llm(
+            self.settings(cloud_api_key="sk-cloud"), "cloud", db=self.engine, transport=transport
+        )
+        llm.complete(PROMPT, purpose="profile", run_id=self.run_id)
+        self.assertEqual(json.loads(transport.calls[0].body)["max_tokens"], 1024)
 
     def test_anthropic_backend_alias(self) -> None:
         llm = build_llm(
