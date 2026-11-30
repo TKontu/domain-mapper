@@ -259,13 +259,13 @@ def invoke(fake: object, *args: str) -> Any:
 def test_cli_map_reduce_stores_and_rerun_makes_no_call(engine) -> None:
     eid, ids = standard_site(engine)
     fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
-    first = invoke(fake, "--entity", str(eid), "--path", "map-reduce")
+    first = invoke(fake, "--entity", str(eid), "--path", "map-reduce", "--no-verify")
     assert first.exit_code == 0, first.output
     assert "understood 1 skipped 0" in first.output
     assert (len(fake.map_prompts), len(fake.reduce_prompts)) == (3, 1)
     [b] = briefs(engine)
     assert b.path == "map_reduce"
-    second = invoke(fake, "--entity", str(eid), "--path", "map-reduce")
+    second = invoke(fake, "--entity", str(eid), "--path", "map-reduce", "--no-verify")
     assert second.exit_code == 0 and "understood 0 skipped 1" in second.output
     assert (len(fake.map_prompts), len(fake.reduce_prompts)) == (3, 1)
 
@@ -274,7 +274,7 @@ def test_cli_map_reduce_budget_preflight_refuses(engine, monkeypatch) -> None:
     eid, _ = standard_site(engine)
     monkeypatch.setenv("DM_LLM_BUDGET_USD", "0.0001")
     fake = MRFake(response([]))
-    result = invoke(fake, "--entity", str(eid), "--path", "map-reduce")
+    result = invoke(fake, "--entity", str(eid), "--path", "map-reduce", "--no-verify")
     assert result.exit_code == 2 and "budget" in result.output
     assert fake.map_prompts == [] and briefs(engine) == []
 
@@ -301,17 +301,136 @@ def test_cli_help_lists_path() -> None:
     assert "--path" in result.output and "map-reduce" in result.output
 
 
-def test_cli_map_reduce_does_not_build_verifier(engine) -> None:
-    """CV-06 verifier is long path only: map-reduce never builds or calls it."""
-    eid, ids = standard_site(engine)
-    fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
+class MRVerifier(MRFake):
+    """Verifier fake: every quote id in the prompt gets ``verdict``."""
+
+    model = "fake-verifier"
+
+    def __init__(self, verdict: str = "mention") -> None:
+        super().__init__(None)
+        self.verdict = verdict
+        self.prompts: list[str] = []
+
+    def complete(self, prompt: str, **kw: Any) -> LlmResult:  # type: ignore[override]
+        self.prompts.append(prompt)
+        ids = [line.split()[1] for line in prompt.splitlines() if line.startswith("  - i")]
+        self.reduce = {
+            "quotes": [
+                {"quote_id": q, "verdict": self.verdict, "markers": [], "reason": "r"} for q in ids
+            ]
+        }
+        return MRFake.complete(self, "reduce", **kw)
+
+
+def invoke_v(fake: object, verifier: object, *args: str) -> Any:
     with (
         mock.patch.object(cli, "_make_understand_llm", return_value=fake),
-        mock.patch.object(cli, "_make_verify_llm") as make_verify,
+        mock.patch.object(cli, "_make_verify_llm", return_value=verifier) as seam,
     ):
         result = CliRunner().invoke(
-            cli.app,
-            ["understand", "--scope", str(EXAMPLE_SCOPE), "--entity", str(eid), "--path", "map-reduce"],
+            cli.app, ["understand", "--scope", str(EXAMPLE_SCOPE), "--path", "map-reduce", *args]
         )
+    return result, seam
+
+
+def _stage_hashes(engine) -> set[str]:
+    from core.runs import WorkUnit
+    from core.understand import STAGE
+
+    with Session(engine) as session:
+        return set(session.scalars(sa.select(WorkUnit.input_hash).where(WorkUnit.stage == STAGE)))
+
+
+def test_cli_map_reduce_verifies_and_lowers_relation(engine) -> None:
+    eid, ids = standard_site(engine)
+    fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
+    v = MRVerifier("mention")
+    result, seam = invoke_v(fake, v, "--entity", str(eid))
     assert result.exit_code == 0, result.output
-    make_verify.assert_not_called()
+    assert seam.call_args.kwargs == {"cloud": False}
+    assert len(v.prompts) == 1
+    (row,) = offerings(engine, eid)
+    assert row.relation == "mentioned_only" and row.confidence == "low"
+    assert [s["verdict"] for s in json.loads(row.verifier_json)] == ["mention"]
+    again, _ = invoke_v(fake, v, "--entity", str(eid))
+    assert again.exit_code == 0 and "skipped 1" in again.output and len(v.prompts) == 1
+
+
+def test_cli_map_reduce_cloud_verifier_flag(engine) -> None:
+    eid, ids = standard_site(engine)
+    fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
+    result, seam = invoke_v(fake, MRVerifier("self"), "--entity", str(eid), "--cloud-verifier")
+    assert result.exit_code == 0, result.output
+    assert seam.call_args.kwargs == {"cloud": True}
+
+
+def test_cli_map_reduce_no_inventory_no_verifier_call(engine) -> None:
+    eid, _ = standard_site(engine)
+    v = MRVerifier()
+    result, _ = invoke_v(MRFake(response([])), v, "--entity", str(eid))
+    assert result.exit_code == 0, result.output
+    assert v.prompts == []
+
+
+def test_cli_map_reduce_no_verify_keeps_hash_and_builds_nothing(engine) -> None:
+    eid, ids = standard_site(engine)
+    fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
+    result, seam = invoke_v(fake, MRVerifier(), "--entity", str(eid), "--no-verify")
+    assert result.exit_code == 0, result.output
+    seam.assert_not_called()
+    d = build_digest(engine, eid)
+    # the pre-CV-06 key: positional args only, unchanged from main
+    assert _stage_hashes(engine) == {mr.cache_hash(eid, d.sha256, OHASH, "fake-cloud")}
+    assert offerings(engine, eid)[0].verifier_json == "[]"
+
+
+def test_cache_hash_verifier_model_rekeys() -> None:
+    base = mr.cache_hash(1, "s", OHASH, "m")
+    assert mr.cache_hash(1, "s", OHASH, "m", verifier_model=None) == base
+    a = mr.cache_hash(1, "s", OHASH, "m", verifier_model="v1")
+    b = mr.cache_hash(1, "s", OHASH, "m", verifier_model="v2")
+    assert len({base, a, b}) == 3
+
+
+def test_cli_map_reduce_verify_hash_differs(engine) -> None:
+    eid, ids = standard_site(engine)
+    fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
+    invoke_v(fake, MRVerifier("self"), "--entity", str(eid))
+    d = build_digest(engine, eid)
+    assert _stage_hashes(engine) == {
+        mr.cache_hash(eid, d.sha256, OHASH, "fake-cloud", verifier_model="fake-verifier")
+    }
+
+
+def test_cli_map_reduce_preflight_counts_verifier(engine, monkeypatch) -> None:
+    from core import inventory_verify as iv
+    from core.config import DEFAULT_CLOUD_MAX_TOKENS
+
+    eid, ids = standard_site(engine)
+    d = build_digest(engine, eid)
+    kw = {"rate_in": 3.0, "rate_out": 15.0, "max_tokens": DEFAULT_CLOUD_MAX_TOKENS}
+    plan = mr.plan_cost(engine, d, OFFERINGS, OHASH, "fake-cloud", **kw)
+    verifier = mr.worst_case_cost(iv.preflight_prompt(d.text, OFFERINGS), **kw)
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", f"{plan + verifier / 2:.8f}")
+    fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
+    v = MRVerifier()
+    refused, _ = invoke_v(fake, v, "--entity", str(eid))
+    assert refused.exit_code == 2 and "budget" in refused.output
+    assert fake.map_prompts == [] and v.prompts == []
+    ok, _ = invoke_v(fake, v, "--entity", str(eid), "--no-verify")
+    assert ok.exit_code == 0, ok.output
+
+
+def test_cli_map_reduce_verify_error_fails_entity(engine) -> None:
+    eid, ids = standard_site(engine)
+    fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
+
+    class BadV(MRVerifier):
+        def complete(self, prompt: str, **kw: Any) -> LlmResult:  # type: ignore[override]
+            self.prompts.append(prompt)
+            self.reduce = "not an object"
+            return MRFake.complete(self, "reduce", **kw)
+
+    result, _ = invoke_v(fake, BadV(), "--entity", str(eid))
+    assert "failed 1" in result.output, result.output
+    assert briefs(engine) == []
