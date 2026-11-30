@@ -208,6 +208,25 @@ def test_budget_refuses_the_second_call_now_that_cost_is_known(engine: Engine) -
     assert len(call_rows(engine)) == 1
 
 
+def test_cloud_budget_refuses_the_second_call_per_run(engine: Engine) -> None:  # CO-03
+    # 1M in / 1M out at 3.0/1.0 USD per million is 4.0 USD, over a 2.0 USD cloud run budget.
+    transport = FakeTransport(anthropic_response(1_000_000, 1_000_000))
+    settings = Settings(
+        cloud_api_key="test-key", cloud_cost_per_mtok_in=3.0, cloud_cost_per_mtok_out=1.0
+    )
+
+    llm = build_llm(settings, "cloud", db=engine, transport=transport, budget_usd=2.0)
+    assert isinstance(llm, BudgetedLLM)
+    assert isinstance(llm.inner, AnthropicLLM)
+    assert llm.complete(PROMPT, purpose="screen", run_id=1).cost == pytest.approx(4.0)
+
+    with pytest.raises(LlmBudgetExceeded):
+        llm.complete(PROMPT, purpose="screen", run_id=1)
+
+    assert len(transport.calls) == 1
+    assert len(call_rows(engine)) == 1
+
+
 def test_concurrent_calls_sum_spent_exactly() -> None:  # LM-04
     import threading
     import time
