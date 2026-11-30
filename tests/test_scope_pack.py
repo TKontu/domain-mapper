@@ -77,6 +77,14 @@ class MalformedPackTest(unittest.TestCase):
         self.assertIn(file, str(ctx.exception))
         self.assertIn(fragment, str(ctx.exception))
 
+    def test_partial_cap_must_be_valued_non_silent(self) -> None:
+        for cap in ("silent", "na"):
+            with self.subTest(cap=cap):
+                self.edit("rubric.yaml", "        requires: [certified_translation]\n",
+                          f"        requires: [certified_translation]\n        partial_cap: {cap}\n")  # fmt: skip
+                self.assert_fails("rubric.yaml", "partial_cap must be a valued non-silent status")
+                shutil.copy(EXAMPLE / "rubric.yaml", self.dir / "rubric.yaml")
+
     def test_unknown_segment_in_applies_to(self) -> None:
         self.edit("rubric.yaml", "applies_to: [agency]", "applies_to: [nobody]")
         self.assert_fails("rubric.yaml", "nobody")

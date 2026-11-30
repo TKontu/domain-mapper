@@ -313,14 +313,24 @@ QUOTE_VOTE_VERSION: Final = "cv10-qv-v1"
 
 
 def vote(rubric: Rubric, extractions: Sequence[Extraction]) -> int:
-    """Index of the first sample with the majority status; a tie goes to the lower status."""
+    """Index of the first sample with the majority status; a tie goes to the lower status.
+
+    Rank: ``silent`` lowest, then an unvalued non-silent status, then the valued scale, so a
+    tie never depends on sample order."""
     if not extractions:
         raise ValueError("vote needs at least one extraction")
-    order = _value_order(rubric)
+    values = {s.id: s.value for s in rubric.status_scale}
+
+    def rank(st: str) -> tuple[int, float]:
+        value = values.get(st)
+        if st == SILENT:
+            return (0, 0.0)
+        return (1, 0.0) if value is None else (2, value)
+
     counts: dict[str, int] = {}
     for e in extractions:
         counts[e.status] = counts.get(e.status, 0) + 1
-    best = max(counts, key=lambda st: (counts[st], -order.get(st, float("-inf"))))
+    best = min(counts, key=lambda st: (-counts[st], rank(st)))
     return next(i for i, e in enumerate(extractions) if e.status == best)
 
 

@@ -340,6 +340,7 @@ def _check(pack: ScopePack) -> None:
     offerings = {o.id for o in rubric.offerings}
     segments = {s.id for s in scope.segments}
     statuses = {s.id for s in rubric.status_scale}
+    valued = {s.id: s.value for s in rubric.status_scale}
     for topic in rubric.topics:
         _known(topic.segments, segments, "rubric.yaml", f"topics.{topic.id}.segments")
         for c in topic.criteria:
@@ -349,6 +350,11 @@ def _check(pack: ScopePack) -> None:
             _known(c.requires, offerings, "rubric.yaml", f"{where}.requires")
             if c.partial_cap is not None:
                 _known([c.partial_cap], statuses, "rubric.yaml", f"{where}.partial_cap")
+                if c.partial_cap == "silent" or valued.get(c.partial_cap) is None:
+                    raise ScopePackError(
+                        "rubric.yaml",
+                        f"{where}.partial_cap must be a valued non-silent status: {c.partial_cap}",
+                    )
     _unique((e.id for e in pack.vocabulary.entries), "vocabulary.yaml", "entry")
     for e in pack.vocabulary.entries:
         _known(e.segments, segments, "vocabulary.yaml", f"entries.{e.id}.segments")
