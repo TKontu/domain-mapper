@@ -642,6 +642,14 @@ def test_vote_picks_majority_status() -> None:
     assert assess_staged.vote(RUBRIC, [ext("strong"), ext(SILENT)]) == 1
 
 
+def test_vote_tie_order_is_deterministic_for_unvalued() -> None:
+    # silent below an unvalued non-silent status, which is below every valued one
+    assert assess_staged.vote(RUBRIC, [ext("na"), ext(SILENT)]) == 1
+    assert assess_staged.vote(RUBRIC, [ext(SILENT), ext("na")]) == 0
+    assert assess_staged.vote(RUBRIC, [ext("red_flag"), ext("na")]) == 1
+    assert assess_staged.vote(RUBRIC, [ext("na"), ext("red_flag")]) == 0
+
+
 def test_quote_vote_must_be_positive() -> None:
     with pytest.raises(ValueError):
         _run(FakeLLM(_ext_json("weak")), FakeLLM(_ver_json("weak")), ISO, quote_vote=0)
