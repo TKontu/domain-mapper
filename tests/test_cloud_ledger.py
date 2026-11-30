@@ -1,4 +1,4 @@
-"""Tests for the cumulative cloud-spend ledger and cap guard (CL-01); fake transport, no network."""
+"""Tests for the cumulative cloud-spend ledger and cap guard (CS-01); fake transport, no network."""
 
 from __future__ import annotations
 

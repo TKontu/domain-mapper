@@ -365,7 +365,7 @@ def test_cli_help_lists_cloud() -> None:
     assert "--cloud" in result.output
 
 
-def test_cli_cloud_refused_by_spend_guard_exits_2(engine, monkeypatch, tmp_path) -> None:  # CL-01
+def test_cli_cloud_refused_by_spend_guard_exits_2(engine, monkeypatch, tmp_path) -> None:  # CS-01
     ledger = tmp_path / "cloud-spend.jsonl"
     ledger.write_text('{"kind": "baseline", "cost_usd": 29.33}\n')
     monkeypatch.setenv("DM_CLOUD_LLM_API_KEY", "test-key")

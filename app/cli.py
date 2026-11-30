@@ -4504,13 +4504,13 @@ def cost_report(
     run_cost_report(run_id, since)
 
 
-@app.command(name="cloud-spend", help="Print cumulative cloud spend from the CL-01 ledger.")
+@app.command(name="cloud-spend", help="Print cumulative cloud spend from the CS-01 ledger.")
 def cloud_spend(
     output_format: Annotated[
         str, typer.Option("--format", help="Output format: text or json.")
     ] = "text",
 ) -> None:
-    """Print ledger total, cap, headroom and entry count; read-only (CL-01).
+    """Print ledger total, cap, headroom and entry count; read-only (CS-01).
 
     Exits 2 when ``DM_CLOUD_SPEND_LEDGER`` is unset, the format is unknown, or a ledger line is
     malformed (the message names the line number).
