@@ -750,6 +750,9 @@ def run_discovery_recall(reference: Path, channels: list[str], format: str) -> N
     engine = _open_engine(load_settings())
     try:
         result = discovery_recall(domains, iter_candidate_urls(engine, channels=tuple(channels)))
+    except SQLAlchemyError as exc:  # URL never echoed
+        typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
+        raise typer.Exit(2) from None
     finally:
         engine.dispose()
     if format == "json":
@@ -784,6 +787,9 @@ def run_recall_estimate(format: str) -> None:
     engine = _open_engine(load_settings())
     try:
         strata = recapture_estimates(iter_candidate_observations(engine))
+    except SQLAlchemyError as exc:  # URL never echoed
+        typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
+        raise typer.Exit(2) from None
     finally:
         engine.dispose()
     if format == "json":

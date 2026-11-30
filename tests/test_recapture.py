@@ -150,3 +150,22 @@ class RecallEstimateCliTest(unittest.TestCase):
     def test_bad_format(self) -> None:
         res = self.runner.invoke(app, ["recall-estimate", "--format", "csv"])
         self.assertEqual(res.exit_code, 2)
+        self.assertIn("--format must be text or json", res.stderr)
+
+    def test_stream_db_error_exits_2(self) -> None:
+        boom = sa.exc.OperationalError("SELECT", {}, Exception("gone"))
+        with mock.patch("app.cli.iter_candidate_observations", side_effect=boom):
+            res = self.runner.invoke(app, ["recall-estimate"])
+        self.assertEqual(res.exit_code, 2)
+        self.assertEqual(res.stderr, "error: database unavailable (OperationalError)\n")
+        self.assertNotIn("Traceback", res.output)
+
+    def test_missing_table_exits_2(self) -> None:
+        engine = sa.create_engine(os.environ["DM_DATABASE_URL"])
+        with engine.begin() as conn:
+            conn.execute(sa.text("DROP TABLE candidate"))
+        engine.dispose()
+        with mock.patch("app.cli.create_all"):
+            res = self.runner.invoke(app, ["recall-estimate"])
+        self.assertEqual(res.exit_code, 2)
+        self.assertEqual(res.stderr, "error: database unavailable (OperationalError)\n")
