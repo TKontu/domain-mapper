@@ -62,10 +62,11 @@ def _value_schema(attribute: Attribute) -> dict[str, object]:
     if kind == "float":
         return {"type": ["number", "null"]}
     if kind == "enum":
-        schema: dict[str, object] = {"type": ["string", "null"]}
-        if attribute.values:
-            schema["enum"] = [*attribute.values, None]
-        return schema
+        if not attribute.values:
+            return {"type": ["string", "null"]}
+        # Cloud-safe nullable enum: the strict tool grammar rejects ``null`` inside a
+        # string-typed ``enum`` with a type array (AT-06), so null is a separate branch.
+        return {"anyOf": [{"type": "string", "enum": list(attribute.values)}, {"type": "null"}]}
     if kind == "bool":
         return {"type": ["boolean", "null"]}
     if kind == "date":
