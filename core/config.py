@@ -28,6 +28,8 @@ EMBED_BACKENDS = ("http", "local")
 DEFAULT_EMBED_BACKEND = "http"
 DEFAULT_CLOUD_LLM_MODEL = "cloud-model"
 DEFAULT_LLM_BUDGET_USD = 0.0
+# Cloud output-token cap (CV-10); matches adapters.llm.DEFAULT_MAX_TOKENS.
+DEFAULT_CLOUD_MAX_TOKENS = 1024
 # Token cost rates in USD per million tokens; 0.0 keeps spend untracked.
 DEFAULT_COST_PER_MTOK = 0.0
 DEFAULT_MAX_CRAWL_CONCURRENCY = 2
@@ -60,6 +62,7 @@ class Settings:
     llm_timeout_s: float = DEFAULT_LLM_TIMEOUT_S
     local_max_tokens: int | None = None
     verifier_max_tokens: int | None = None
+    cloud_max_tokens: int = DEFAULT_CLOUD_MAX_TOKENS
     database_url: str = field(default=DEFAULT_DATABASE_URL, repr=False)
 
 
@@ -125,6 +128,9 @@ def load_settings(env_file: str | Path = DEFAULT_ENV_FILE) -> Settings:
         local_max_tokens=_parse_optional_positive_int("LOCAL_MAX_TOKENS", raw("LOCAL_MAX_TOKENS")),
         verifier_max_tokens=_parse_optional_positive_int(
             "VERIFIER_MAX_TOKENS", raw("VERIFIER_MAX_TOKENS")
+        ),
+        cloud_max_tokens=_parse_int(
+            "CLOUD_MAX_TOKENS", raw("CLOUD_MAX_TOKENS"), DEFAULT_CLOUD_MAX_TOKENS
         ),
         database_url=_text(raw("DATABASE_URL"), DEFAULT_DATABASE_URL),
     )

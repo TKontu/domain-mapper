@@ -406,6 +406,13 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
             usage.tokens_out = tokens_out
             usage.cost = cost
 
+            # A structured answer cut at the output cap is incomplete (trailing fields lost);
+            # fail typed rather than parse a partial object (tokens and cost above are logged).
+            if json_schema is not None and self._finish_reason(payload) == "length":
+                raise LlmSchemaError(
+                    f"structured answer truncated (finish_reason length; max_tokens "
+                    f"{self._max_tokens})"
+                )
             text = self._text(payload)
             parsed = (
                 _parse_structured(text, source="model output") if json_schema is not None else None
@@ -418,6 +425,13 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
                 cost=cost,
                 cache_hit=False,
             )
+
+    @staticmethod
+    def _finish_reason(payload: Mapping[str, Any]) -> object:
+        choices = payload.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+            return choices[0].get("finish_reason")
+        return None
 
     @staticmethod
     def _text(payload: Mapping[str, Any]) -> str:
@@ -519,6 +533,13 @@ class AnthropicLLM(_BaseHttpLLM):
             # cost above are still logged).
             if payload.get("stop_reason") == "refusal":
                 raise LlmError("model refused the request (stop_reason refusal)")
+            # A structured answer cut at the output cap drops trailing schema fields; the
+            # tool input may still parse, so fail typed instead of returning a partial object.
+            if json_schema is not None and payload.get("stop_reason") == "max_tokens":
+                raise LlmSchemaError(
+                    f"structured answer truncated at max_tokens {self._max_tokens}"
+                    " (stop_reason max_tokens); raise DM_CLOUD_MAX_TOKENS"
+                )
             blocks = payload.get("content")
             if not isinstance(blocks, list):
                 raise LlmError("response has no content blocks")
@@ -619,7 +640,8 @@ def build_llm(
     ``settings.llm_gateway_url`` with ``settings.local_model``.
     ``cloud``/``anthropic``/``claude`` select Anthropic with
     ``settings.cloud_llm_model`` and refuse to build without a key.
-    ``max_tokens`` caps local output (ignored for cloud, which keeps its own default).
+    ``max_tokens`` caps local output; cloud output is capped by ``settings.cloud_max_tokens``
+    (``DM_CLOUD_MAX_TOKENS``, default 1024).
     With ``budget_usd`` the adapter is wrapped in :class:`BudgetedLLM` (one budget per run).
     """
     inner = _build_inner(
@@ -670,6 +692,7 @@ def _build_inner(
             timeout=timeout,
             cost_per_mtok_in=settings.cloud_cost_per_mtok_in,
             cost_per_mtok_out=settings.cloud_cost_per_mtok_out,
+            max_tokens=settings.cloud_max_tokens,
         )
     allowed = ", ".join(sorted(_LOCAL_BACKENDS | _CLOUD_BACKENDS))
     raise ValueError(f"unknown LLM backend {backend!r}; expected one of {allowed}")

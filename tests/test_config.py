@@ -334,5 +334,22 @@ class MaxTokensTests(SettingsTestCase):
             del os.environ[var]
 
 
+class CloudMaxTokensTests(SettingsTestCase):
+    """CV-10: DM_CLOUD_MAX_TOKENS raises the cloud output cap; default stays 1024."""
+
+    def test_unset_is_the_adapter_default(self) -> None:
+        self.assertEqual(load_settings(self.absent_env_file()).cloud_max_tokens, 1024)
+
+    def test_value_comes_from_the_environment(self) -> None:
+        os.environ["DM_CLOUD_MAX_TOKENS"] = "4096"
+        self.assertEqual(load_settings(self.absent_env_file()).cloud_max_tokens, 4096)
+
+    def test_invalid_values_name_the_variable(self) -> None:
+        for value in ("abc", "0", "-3"):
+            os.environ["DM_CLOUD_MAX_TOKENS"] = value
+            with self.assertRaisesRegex(ValueError, "DM_CLOUD_MAX_TOKENS"):
+                load_settings(self.absent_env_file())
+
+
 if __name__ == "__main__":
     unittest.main()

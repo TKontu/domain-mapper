@@ -98,7 +98,6 @@ from adapters.firecrawl import FirecrawlFetcher
 from adapters.html_parser import HtmlParser
 from adapters.http_transport import get_robots, make_post_transport
 from adapters.llm import (
-    DEFAULT_MAX_TOKENS,
     LLM,
     DbTarget,
     LlmBudgetExceeded,
@@ -4126,7 +4125,7 @@ def run_gold_pick(
                 budget_usd=settings.llm_budget_usd,
                 rate_in=settings.cloud_cost_per_mtok_in,
                 rate_out=settings.cloud_cost_per_mtok_out,
-                max_tokens=DEFAULT_MAX_TOKENS,
+                max_tokens=settings.cloud_max_tokens,
             )
             run_id = _open_run(engine, GOLD_PICK_STAGE)
             holder["run"] = run_id
@@ -4520,21 +4519,21 @@ def run_understand(
                     model,
                     rate_in=settings.cloud_cost_per_mtok_in,
                     rate_out=settings.cloud_cost_per_mtok_out,
-                    max_tokens=DEFAULT_MAX_TOKENS,
+                    max_tokens=settings.cloud_max_tokens,
                 )
             elif pending(d) is not None:
                 projected += understand_mod.worst_case_cost(
                     understand_mod.build_prompt(d.text, offerings),
                     rate_in=settings.cloud_cost_per_mtok_in,
                     rate_out=settings.cloud_cost_per_mtok_out,
-                    max_tokens=DEFAULT_MAX_TOKENS,
+                    max_tokens=settings.cloud_max_tokens,
                 )
                 if verifier is not None:
                     projected += understand_mod.worst_case_cost(
                         inventory_verify.preflight_prompt(d.text, offerings),
                         rate_in=settings.cloud_cost_per_mtok_in,
                         rate_out=settings.cloud_cost_per_mtok_out,
-                        max_tokens=DEFAULT_MAX_TOKENS,
+                        max_tokens=settings.cloud_max_tokens,
                     )
         spent = prior_cloud_spend(engine, model)
         if spent + projected > settings.llm_budget_usd:
@@ -4715,7 +4714,7 @@ def run_silent_audit(
                 silent_audit_mod.build_prompt(crit, chunks),
                 rate_in=settings.cloud_cost_per_mtok_in,
                 rate_out=settings.cloud_cost_per_mtok_out,
-                max_tokens=DEFAULT_MAX_TOKENS,
+                max_tokens=settings.cloud_max_tokens,
             )
             for _, crit, chunks in items
             if crit is not None and chunks
