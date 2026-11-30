@@ -8,7 +8,6 @@ import shutil
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 from unittest import mock
 
 import pytest
@@ -21,11 +20,11 @@ from app import cli
 from core.assessment_store import EvidenceRow
 from core.attribute_extract import attribute_query
 from core.attribute_store import AttributeValueRow, record_attribute_value
-from core.scope_pack import Attribute
 from core.chunk_store import ChunkRow, store_chunks
 from core.chunking import Chunk
 from core.entity_store import Entity
 from core.runs import FAILED, FINISHED, Run, create_all
+from core.scope_pack import Attribute
 from core.snapshot_store import SnapshotRow
 
 EXAMPLE_SCOPE = str(Path(__file__).resolve().parent.parent / "scopes" / "_example")
@@ -966,3 +965,45 @@ def test_changed_query_terms_reexecutes_unit(engine, tmp_path) -> None:  # AT-12
     result, _ = invoke_batch(edited, scope, *args)
     assert result.exit_code == 0, result.output
     assert len(edited.prompts) == 1
+
+
+# AT-07 --cloud: extractor on the cloud model (flag plumbing only, fake LLM)
+
+
+def test_cloud_single_builds_extractor_with_cloud_true(engine) -> None:
+    entity_id, ids = seed(engine, "acme", [TEXT])
+    fake = FakeLLM({"value": 42, "quotes": [{"chunk_id": ids[0], "quote": "headcount of 42"}]})
+    result, make = invoke(fake, "--entity", str(entity_id), "--attribute", ATTR, "--cloud")
+    assert result.exit_code == 0, result.output
+    assert make.call_args.kwargs == {"cloud": True}
+    assert len(values(engine)) == 1
+
+
+def test_default_single_builds_extractor_with_cloud_false(engine) -> None:
+    entity_id, ids = seed(engine, "acme", [TEXT])
+    fake = FakeLLM({"value": 42, "quotes": [{"chunk_id": ids[0], "quote": "headcount of 42"}]})
+    result, make = invoke(fake, "--entity", str(entity_id), "--attribute", ATTR)
+    assert result.exit_code == 0, result.output
+    assert make.call_args.kwargs == {"cloud": False}
+
+
+def test_cloud_all_builds_extractor_with_cloud_true(engine, tmp_path) -> None:
+    scope = batch_scope(tmp_path, TWO_ATTRS)
+    seed_status(engine, "acme", [BATCH_TEXT], "in_scope")
+    fake = GroundingFake(value=42)
+    result, make = invoke_batch(fake, scope, "--all", "--cloud")
+    assert result.exit_code == 0, result.output
+    assert make.call_args.kwargs == {"cloud": True}
+    assert len(values(engine)) == 2
+
+
+def test_cloud_dry_run_makes_no_llm_and_names_cloud_route(engine) -> None:
+    with mock.patch.object(cli, "_make_cloud_llm") as cloud_make:
+        result, make = invoke(
+            FakeLLM(), "--entity", "1", "--attribute", ATTR, "--dry-run", "--cloud"
+        )
+    assert result.exit_code == 0, result.output
+    assert "llm route: cloud" in result.output
+    assert runs(engine) == []
+    make.assert_not_called()
+    cloud_make.assert_not_called()
