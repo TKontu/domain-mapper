@@ -2499,6 +2499,7 @@ def _assess_unit_hash(
     brief: Any = None,
     batch: bool = False,
     gate_confidence: str = assess_staged.GATE_CONFIDENCE_DEFAULT,
+    calibrate_weak: bool = False,
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
     gated: Any = None
@@ -2527,6 +2528,8 @@ def _assess_unit_hash(
         parts.append(["batch", assess_staged.BATCH_PROMPT_VERSION])
     if staged and gate_confidence != assess_staged.GATE_CONFIDENCE_DEFAULT:  # CV-14
         parts.append(["gate_confidence", gate_confidence])
+    if staged and calibrate_weak:  # CV-10: hash unchanged when the flag is off
+        parts.append(["calibrate_weak", assess_staged.CALIBRATE_WEAK_VERSION])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
 
@@ -2591,6 +2594,7 @@ def _run_assess_unit(
     batch: bool = False,
     batched: Any = None,
     gate_confidence: str = assess_staged.GATE_CONFIDENCE_DEFAULT,
+    calibrate_weak: bool = False,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2616,7 +2620,7 @@ def _run_assess_unit(
         digest, gated = _assess_unit_hash(
             engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
             neighbours=neighbours, staged=staged, brief=brief, batch=batch,
-            gate_confidence=gate_confidence,
+            gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
         )  # fmt: skip
         yield key, digest
 
@@ -2649,6 +2653,7 @@ def _run_assess_unit(
                 gated.items,
                 run_id=run_id,
                 headings=chunk_labels(engine, [cid for cid, _ in chunks]),
+                calibrate_weak=calibrate_weak,
             )
         assessment_id = record_assessment(
             engine,
@@ -2750,6 +2755,7 @@ def _run_assess_batch(
     rerank_model: str | None,
     brief: Any,
     gate_confidence: str = assess_staged.GATE_CONFIDENCE_DEFAULT,
+    calibrate_weak: bool = False,
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -2767,6 +2773,7 @@ def _run_assess_batch(
         digest, gated = _assess_unit_hash(
             engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
             staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
+            calibrate_weak=calibrate_weak,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
@@ -2786,7 +2793,7 @@ def _run_assess_batch(
             all_ids = [cid for u in units for cid, _ in u.chunks]
             results = assess_staged.assess_staged_batch(
                 llm, verify_llm, pack.rubric, units, brief, run_id=run_id,
-                headings=chunk_labels(engine, all_ids),
+                headings=chunk_labels(engine, all_ids), calibrate_weak=calibrate_weak,
             )  # fmt: skip
     except _AssessUnitFailed as exc:
         error = exc
@@ -2801,7 +2808,7 @@ def _run_assess_batch(
                 verify_llm=verify_llm, embedder=embedder, embedding_model=embedding_model,
                 reranker=reranker, rerank_model=rerank_model, staged=True, brief=brief,
                 batch=True, batched=error if error is not None else results.get(criterion.id),
-                gate_confidence=gate_confidence,
+                gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -2836,6 +2843,7 @@ def run_assess(
     batch: bool = False,
     cloud: bool = False,
     gate_confidence: str | None = None,
+    calibrate_weak: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -2873,6 +2881,9 @@ def run_assess(
     local gateway; the unit hash does not include the backend (as for the model today).
     ``gate_confidence`` (CV-14, ``medium`` only; ``low`` was removed after the §8.7 rerun) needs
     ``--staged`` (exit 2 otherwise); ``medium`` is the default and leaves the hash unchanged.
+    ``calibrate_weak`` (CV-10, opt-in) needs ``--staged`` (exit 2 otherwise) and appends
+    :data:`core.assess_staged.CALIBRATE_WEAK` to the extractor prompt (single and batch) and
+    :data:`core.assess_staged.CALIBRATE_WEAK_VERSION` to the unit hash; off leaves both unchanged.
     """
     settings = _load(scope)
     if dry_run:
@@ -2880,6 +2891,9 @@ def run_assess(
         return
     if gate_confidence is not None and not staged:
         typer.echo("error: --gate-confidence needs --staged", err=True)
+        raise typer.Exit(2)
+    if calibrate_weak and not staged:
+        typer.echo("error: --calibrate-weak needs --staged", err=True)
         raise typer.Exit(2)
     gate_level = gate_confidence or assess_staged.GATE_CONFIDENCE_DEFAULT
     if batch and (not staged or entity_id is None or criterion_id is not None):
@@ -2945,6 +2959,7 @@ def run_assess(
                     engine, run_id, pack, entity_id, n, k, llm=llm, verify_llm=verify_llm,
                     embedder=embedder, embedding_model=embedding_model, reranker=reranker,
                     rerank_model=rerank_model, brief=brief, gate_confidence=gate_level,
+                    calibrate_weak=calibrate_weak,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -2975,6 +2990,7 @@ def run_assess(
                 staged=staged,
                 brief=brief,
                 gate_confidence=gate_level,
+                calibrate_weak=calibrate_weak,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -3494,6 +3510,13 @@ def assess(
             help="With --staged: minimum accepted inventory confidence (default medium; CV-14).",
         ),
     ] = None,
+    calibrate_weak: Annotated[
+        bool,
+        typer.Option(
+            "--calibrate-weak",
+            help="With --staged: a plain self-claim on own pages is weak, not silent (CV-10).",
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
@@ -3510,6 +3533,7 @@ def assess(
         batch,
         cloud,
         None if gate_confidence is None else gate_confidence.value,
+        calibrate_weak,
     )
 
 
