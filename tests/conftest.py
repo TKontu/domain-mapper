@@ -32,7 +32,7 @@ def _restore_root_logger() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def _cloud_spend_ledger(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    """Give every test an empty CL-01 ledger and drop pending cloud spend afterwards.
+    """Give every test an empty CS-01 ledger and drop pending cloud spend afterwards.
 
     Cloud builds refuse without ``DM_CLOUD_SPEND_LEDGER``; CLI tests read it from the
     environment. Pending spend is discarded so the atexit flush never writes for a test.

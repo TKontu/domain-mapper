@@ -96,7 +96,7 @@ class LlmBudgetExceeded(LlmError):
 
 
 class CloudSpendRefused(LlmError, ValueError):
-    """A cloud LLM was refused before any call by the cumulative spend guard (CL-01).
+    """A cloud LLM was refused before any call by the cumulative spend guard (CS-01).
 
     Also a ``ValueError`` so every CLI "unbuildable backend" path maps it to exit 2.
     """
@@ -500,7 +500,7 @@ class AnthropicLLM(_BaseHttpLLM):
             cost_per_mtok_in=cost_per_mtok_in,
             cost_per_mtok_out=cost_per_mtok_out,
         )
-        # CL-01: called with (cost, run_id) for every call the provider answered (billed).
+        # CS-01: called with (cost, run_id) for every call the provider answered (billed).
         self._on_cost = on_cost
         self._base_url = _require_text(base_url, "base_url").rstrip("/")
         self._api_key = _require_text(api_key, "api_key")
@@ -676,7 +676,7 @@ def build_llm(
     ``temperature`` (CV-10-DT, 0.0..1.0) is local-only: the cloud model rejects sampling
     parameters (HTTP 400), so a cloud backend with a temperature raises ``ValueError``.
     With ``budget_usd`` the adapter is wrapped in :class:`BudgetedLLM` (one budget per run).
-    A cloud backend first passes the CL-01 cumulative guard (:class:`CloudSpendRefused`, before
+    A cloud backend first passes the CS-01 cumulative guard (:class:`CloudSpendRefused`, before
     any call) and records its spend for one ledger line per process.
     """
     inner = _build_inner(
@@ -693,7 +693,7 @@ def build_llm(
     return inner if budget_usd is None else BudgetedLLM(inner, budget_usd)
 
 
-# --- CL-01: cumulative cloud-spend ledger -------------------------------------------------
+# --- CS-01: cumulative cloud-spend ledger -------------------------------------------------
 
 LEDGER_KINDS: Final = frozenset({"run", "baseline"})
 
@@ -794,7 +794,7 @@ class _PendingSpend:
 
 
 class _CloudSpendRecorder:
-    """Process-wide accumulator: one ledger line per process and ledger path (CL-01)."""
+    """Process-wide accumulator: one ledger line per process and ledger path (CS-01)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -924,7 +924,7 @@ def _build_inner(
         key = settings.cloud_api_key
         if key is None or not key.strip():
             raise ValueError("cloud LLM backend needs DM_CLOUD_LLM_API_KEY")
-        ledger = _guard_cloud_spend(settings, budget_usd)  # CL-01: before any call
+        ledger = _guard_cloud_spend(settings, budget_usd)  # CS-01: before any call
         return AnthropicLLM(
             anthropic_base_url,
             settings.cloud_llm_model,

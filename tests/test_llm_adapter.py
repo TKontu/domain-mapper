@@ -582,7 +582,7 @@ class FactoryTests(LlmAdapterTestCase):
             "llm_gateway_url": "http://gateway:8000/v1",
             "local_model": "local-small",
             "cloud_llm_model": "cloud-large",
-            "cloud_spend_ledger": os.devnull,  # CL-01 guard: empty ledger, never flushed
+            "cloud_spend_ledger": os.devnull,  # CS-01 guard: empty ledger, never flushed
         }
         values.update(kwargs)
         return Settings(**values)

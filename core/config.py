@@ -28,7 +28,7 @@ EMBED_BACKENDS = ("http", "local")
 DEFAULT_EMBED_BACKEND = "http"
 DEFAULT_CLOUD_LLM_MODEL = "cloud-model"
 DEFAULT_LLM_BUDGET_USD = 0.0
-# Cumulative cloud spend cap across all runs, read from the CL-01 ledger.
+# Cumulative cloud spend cap across all runs, read from the CS-01 ledger.
 DEFAULT_CLOUD_CUMULATIVE_CAP_USD = 25.0
 # Cloud output-token cap (CV-10); matches adapters.llm.DEFAULT_MAX_TOKENS.
 DEFAULT_CLOUD_MAX_TOKENS = 1024
@@ -66,7 +66,7 @@ class Settings:
     verifier_max_tokens: int | None = None
     cloud_max_tokens: int = DEFAULT_CLOUD_MAX_TOKENS
     database_url: str = field(default=DEFAULT_DATABASE_URL, repr=False)
-    # CL-01: cumulative cloud-spend ledger (JSON Lines); unset refuses every cloud build.
+    # CS-01: cumulative cloud-spend ledger (JSON Lines); unset refuses every cloud build.
     cloud_spend_ledger: str | None = None
     cloud_cumulative_cap_usd: float = DEFAULT_CLOUD_CUMULATIVE_CAP_USD
     cloud_run_estimate_usd: float | None = None
