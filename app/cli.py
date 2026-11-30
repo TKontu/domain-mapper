@@ -4341,8 +4341,13 @@ def web_search(
     typer.echo(f"saved {saved} candidates")
 
 
-def _make_recall_llm(settings: Settings, db: DbTarget) -> LLM:
-    """Build the model used for LLM recall (DS-03); the test seam for a fake adapter."""
+def _make_recall_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -> LLM:
+    """Build the model used for LLM recall (DS-03); the test seam for a fake adapter.
+
+    ``cloud`` routes to :func:`_make_cloud_llm` (same budget cap and ``llm_call`` logging).
+    """
+    if cloud:
+        return _make_cloud_llm(settings, db)
     return build_llm(
         settings,
         "local",
@@ -4353,7 +4358,9 @@ def _make_recall_llm(settings: Settings, db: DbTarget) -> LLM:
     )
 
 
-def run_recall(scope: Path, segment: str, country: str, limit: int, save: bool) -> None:
+def run_recall(
+    scope: Path, segment: str, country: str, limit: int, save: bool, cloud: bool = False
+) -> None:
     """One ``recall`` LLM call; print ``name\turl`` lines; with ``save`` store candidate rows.
 
     Exits 2 on bad input/setup before any LLM call, 1 on invalid model output or a failed call
@@ -4372,7 +4379,7 @@ def run_recall(scope: Path, segment: str, country: str, limit: int, save: bool) 
     saved: int | None = None
     try:
         try:
-            llm = _make_recall_llm(settings, engine)
+            llm = _make_recall_llm(settings, engine, cloud=cloud)
         except (ValueError, LlmError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -4406,12 +4413,15 @@ def recall(
     save: Annotated[
         bool, typer.Option("--save", help="Persist results as candidate rows.")
     ] = False,
+    cloud: Annotated[
+        bool, typer.Option("--cloud", help="Use the cloud model (DM_CLOUD_LLM_MODEL).")
+    ] = False,
 ) -> None:
     """Print one ``name\turl`` line per recalled candidate (DS-03)."""
     if not 1 <= limit <= RECALL_MAX_LIMIT:
         typer.echo(f"error: --limit must be between 1 and {RECALL_MAX_LIMIT}", err=True)
         raise typer.Exit(2)
-    run_recall(scope, segment, country, limit, save)
+    run_recall(scope, segment, country, limit, save, cloud)
 
 
 def _cost_line(row: CostSummaryRow) -> str:
