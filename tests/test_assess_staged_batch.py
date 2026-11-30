@@ -169,6 +169,23 @@ def test_size_cap_splits_batches() -> None:
     assert all(o.abstain_reason == "not_addressed" for o in out.values())
 
 
+def test_size_cap_counts_criterion_heads_when_rubric_given() -> None:
+    packed = [
+        (assess_staged.BatchUnit(ISO, ((1, "A."),)), [(1, "A.")]),
+        (assess_staged.BatchUnit(TERMS, ((2, "B."),)), [(2, "B.")]),
+    ]
+    evidence = sum(len(assess_staged.format_evidence(used)) for _, used in packed)
+    cap = evidence + 1  # evidence alone fits; the criterion heads push it over
+    assert len(assess_staged.plan_batches(packed, cap)) == 1
+    batches = assess_staged.plan_batches(packed, cap, rubric=RUBRIC)
+    assert [[u.criterion.id for u, _ in b] for b in batches] == [["iso17100"], ["public_terms"]]
+    prompt = assess_staged.build_batch_prompt(RUBRIC, packed, None)
+    for unit, used in packed:
+        cost = assess_staged._unit_cost(unit, used, None, RUBRIC)
+        assert cost > len(assess_staged.format_evidence(used))
+        assert assess_staged._criterion_head(RUBRIC, unit.criterion) in prompt
+
+
 def test_batch_prompt_shape() -> None:
     it = item()
     units = [
