@@ -162,7 +162,7 @@ from core.discovery_recall import (
 )
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
 from core.entity_store import STATUS_UNSCREENED, Entity, EntityRef, iter_entities
-from core.eval_metrics import OVERALL, compute_metrics
+from core.eval_metrics import OVERALL, CriterionMetrics, compute_metrics
 from core.eval_thresholds import (
     UNGATED,
     GateReportError,
@@ -1373,43 +1373,20 @@ def run_eval(
         raise typer.Exit(2)
     valued = [s for s in pack.rubric.status_scale if s.value is not None]
     top_status = max(valued, key=lambda s: s.value or 0).id if valued else ""
-    by_domain: dict[str, dict[str, str]] = {}
-    try:
-        for label in load_gold_set(path, statuses):
-            by_domain.setdefault(label.primary_domain, {})[label.criterion_id] = label.status
-    except FileNotFoundError:
-        typer.echo(f"error: gold file not found: {path}", err=True)
-        raise typer.Exit(2) from None
-    except (GoldSetError, OSError, UnicodeDecodeError) as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(2) from None
+    by_domain = _load_gold_by_domain(path, statuses)
     total = sum(len(v) for v in by_domain.values())
-    human: dict[tuple[int, str], str] = {}
-    auto: dict[tuple[int, str], CurrentAssessment] = {}
-    other: dict[tuple[int, str], CurrentAssessment] = {}
     engine = _open_engine(settings)
-
-    def collect(version: str | None, into: dict[tuple[int, str], CurrentAssessment]) -> None:
-        entity_ids = sorted({key[0] for key in human})
-        for row in iter_current_assessments(engine, entity_ids=entity_ids, rubric_version=version):
-            key = (row.entity_id, row.criterion_id)
-            if key in human:
-                prev = into.get(key)
-                if prev is None or (row.created_at, row.id) > (prev.created_at, prev.id):
-                    into[key] = row
-
+    versions = [rubric_version]
+    if compare_rubric_version is not None:
+        versions.append(compare_rubric_version)
     try:
-        for ref in iter_entities(engine, pack.scope.id):
-            for criterion_id, status in by_domain.get(ref.primary_domain, {}).items():
-                human[(ref.id, criterion_id)] = status
-        if human:
-            collect(rubric_version, auto)
-            if compare_rubric_version is not None:
-                collect(compare_rubric_version, other)
+        human, found = _collect_gold_pairs(engine, pack.scope.id, by_domain, versions)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
     finally:
         engine.dispose()
+    auto = found[0]
+    other = found[1] if compare_rubric_version is not None else {}
     typer.echo(f"unmatched {total - len(auto)}")
     pairs = ((key[1], row.status, human[key]) for key, row in auto.items())
     kwargs = {"top_status": top_status} if top_status else {}
@@ -1441,6 +1418,137 @@ def run_eval(
             _write_atomic(gate_out, json.dumps(gate_report(results), indent=2) + "\n")
         if not ok:
             raise typer.Exit(1)
+
+
+def _load_gold_by_domain(path: Path, statuses: set[str]) -> dict[str, dict[str, str]]:
+    """Load gold labels as ``{primary_domain: {criterion_id: status}}``; errors exit 2."""
+    by_domain: dict[str, dict[str, str]] = {}
+    try:
+        for label in load_gold_set(path, statuses):
+            by_domain.setdefault(label.primary_domain, {})[label.criterion_id] = label.status
+    except FileNotFoundError:
+        typer.echo(f"error: gold file not found: {path}", err=True)
+        raise typer.Exit(2) from None
+    except (GoldSetError, OSError, UnicodeDecodeError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    return by_domain
+
+
+def _collect_gold_pairs(
+    engine: Engine,
+    scope_id: str,
+    by_domain: dict[str, dict[str, str]],
+    versions: list[str | None],
+) -> tuple[dict[tuple[int, str], str], list[dict[tuple[int, str], CurrentAssessment]]]:
+    """Pair gold labels with current assessments in ``engine`` (EV-02, shared with BO-01).
+
+    Returns ``human`` ((entity id, criterion) -> gold status) and one dict per ``versions``
+    entry holding the newest current assessment per gold pair. ``SQLAlchemyError`` propagates.
+    """
+    human: dict[tuple[int, str], str] = {}
+    found: list[dict[tuple[int, str], CurrentAssessment]] = [{} for _ in versions]
+    for ref in iter_entities(engine, scope_id):
+        for criterion_id, status in by_domain.get(ref.primary_domain, {}).items():
+            human[(ref.id, criterion_id)] = status
+    if not human:
+        return human, found
+    entity_ids = sorted({key[0] for key in human})
+    for version, into in zip(versions, found, strict=True):
+        for row in iter_current_assessments(engine, entity_ids=entity_ids, rubric_version=version):
+            key = (row.entity_id, row.criterion_id)
+            if key in human:
+                prev = into.get(key)
+                if prev is None or (row.created_at, row.id) > (prev.created_at, prev.id):
+                    into[key] = row
+    return human, found
+
+
+def _parse_variants(variants: list[str]) -> list[tuple[str, str]]:
+    """Parse ``NAME=DATABASE_URL`` options; fewer than two, malformed or duplicate exit 2."""
+    parsed: list[tuple[str, str]] = []
+    for text in variants:
+        name, sep, url = text.partition("=")
+        name = name.strip()
+        if not sep or not name or not url or any(c.isspace() for c in name):
+            typer.echo("error: --variant must be NAME=DATABASE_URL", err=True)
+            raise typer.Exit(2)
+        if any(name == n for n, _ in parsed):
+            typer.echo(f"error: duplicate --variant name: {name}", err=True)
+            raise typer.Exit(2)
+        parsed.append((name, url))
+    if len(parsed) < 2:
+        typer.echo("error: bakeoff needs at least two --variant options", err=True)
+        raise typer.Exit(2)
+    return parsed
+
+
+def run_bakeoff(
+    scope: Path, gold: Path | None, rubric_version: str | None, variants: list[str]
+) -> None:
+    """Score each variant run database against one gold set and print comparable lines (BO-01).
+
+    Each ``NAME=DATABASE_URL`` is a pre-run database (one configuration: model pair, chunk size,
+    top-n, reranker). Prints ``variant NAME n N unmatched U accuracy A kappa K silent_rate S
+    false_strong_rate F cost_usd C calls L`` (overall EV-01 metrics; cost and calls summed over
+    that database's ``llm_call`` rows), ordered by accuracy descending (None last, ties by name),
+    then ``common n M`` (gold pairs matched in every variant) and ``common NAME accuracy A kappa
+    K`` per variant over only those pairs. Variant parsing errors exit 2 before any database
+    read; a database error exits 2 (URL never echoed). Variants run sequentially; each engine is
+    disposed before the next; memory is bounded by the gold labels per variant.
+    """
+    parsed = _parse_variants(variants)
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    path = gold if gold is not None else scope / "gold" / "labels.jsonl"
+    statuses = {s.id for s in pack.rubric.status_scale}
+    valued = [s for s in pack.rubric.status_scale if s.value is not None]
+    top_status = max(valued, key=lambda s: s.value or 0).id if valued else ""
+    by_domain = _load_gold_by_domain(path, statuses)
+    total = sum(len(v) for v in by_domain.values())
+    # Gold pairs keyed by (primary_domain, criterion) so entity ids may differ across databases.
+    results: list[tuple[str, dict[tuple[str, str], tuple[str, str]], float, int]] = []
+    for name, url in parsed:
+        engine = _open_engine(dataclasses.replace(settings, database_url=url))
+        try:
+            human, found = _collect_gold_pairs(engine, pack.scope.id, by_domain, [rubric_version])
+            domains = {ref.id: ref.primary_domain for ref in iter_entities(engine, pack.scope.id)}
+            with Session(engine) as session:
+                rows = summarise_llm_calls(session)
+        except SQLAlchemyError as exc:
+            _exit_database_unavailable(engine, None, exc)
+        finally:
+            engine.dispose()
+        matched = {
+            (domains[key[0]], key[1]): (row.status, human[key]) for key, row in found[0].items()
+        }
+        results.append((name, matched, sum(r.cost for r in rows), sum(r.calls for r in rows)))
+
+    def overall(pairs: dict[tuple[str, str], tuple[str, str]]) -> CriterionMetrics:
+        items = ((key[1], auto, gold_status) for key, (auto, gold_status) in pairs.items())
+        if top_status:
+            metrics = compute_metrics(items, silent_status=SILENT, top_status=top_status)
+        else:
+            metrics = compute_metrics(items, silent_status=SILENT)
+        return next(m for m in metrics if m.criterion_id == OVERALL)
+
+    scored = [
+        (name, matched, cost, calls, overall(matched)) for name, matched, cost, calls in results
+    ]
+    scored.sort(key=lambda r: (r[4].accuracy is None, -(r[4].accuracy or 0.0), r[0]))
+    for name, matched, cost, calls, m in scored:
+        typer.echo(
+            f"variant {name} n {m.n} unmatched {total - len(matched)}"
+            f" accuracy {_fmt_metric(m.accuracy)} kappa {_fmt_metric(m.kappa)}"
+            f" silent_rate {_fmt_metric(m.silent_rate)}"
+            f" false_strong_rate {_fmt_metric(m.false_strong_rate)}"
+            f" cost_usd {cost:.6f} calls {calls}"
+        )
+    common = set.intersection(*(set(r[1]) for r in scored))
+    typer.echo(f"common n {len(common)}")
+    for name, matched, _cost, _calls, _m in scored:
+        c = overall({key: matched[key] for key in common})
+        typer.echo(f"common {name} accuracy {_fmt_metric(c.accuracy)} kappa {_fmt_metric(c.kappa)}")
 
 
 def _print_paired(
@@ -4081,6 +4189,24 @@ def eval_(
     run_eval(
         scope, rubric_version, gold, gate, thresholds, gate_out, abstention, compare_rubric_version
     )
+
+
+@app.command(name="bakeoff", help="Compare variant run databases on one gold set (BO-01).")
+def bakeoff(
+    scope: ScopeOpt,
+    variant: Annotated[
+        list[str],
+        typer.Option("--variant", help="NAME=DATABASE_URL of one variant run; repeat (>= 2)."),
+    ],
+    gold: Annotated[
+        Path | None, typer.Option("--gold", help="Gold JSONL; default <scope>/gold/labels.jsonl.")
+    ] = None,
+    rubric_version: Annotated[
+        str | None, typer.Option("--rubric-version", help="Rubric version.")
+    ] = None,
+) -> None:
+    """Print one comparable metric/cost line per variant plus common-pair accuracy."""
+    run_bakeoff(scope, gold, rubric_version, variant)
 
 
 @app.command(name="attribute-set", help="Record one manual attribute value for an entity.")
