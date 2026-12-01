@@ -200,6 +200,7 @@ from core.presence_store import (
     presences_many,
     record_presence,
 )
+from core.publish import PublishError, build_bundle
 from core.recall import MAX_LIMIT as RECALL_MAX_LIMIT
 from core.recall import RecallError, recall_candidates, validate_request
 from core.recapture import iter_candidate_observations, recapture_estimates
@@ -3786,8 +3787,8 @@ def _register(stage: str) -> None:
 
 
 for _stage in STAGES:
-    # resolve, screen, index and assess have their own bodies below
-    if _stage not in ("resolve", "screen", "index", "assess"):
+    # resolve, screen, index, assess and publish have their own bodies below
+    if _stage not in ("resolve", "screen", "index", "assess", "publish"):
         _register(_stage)
 
 
@@ -4300,6 +4301,51 @@ def export(
 ) -> None:
     """Write one JSON Lines object or CSV row per current assessment to ``--out``."""
     run_export(scope, format, out, entity_id, criterion, rubric_version, gate_report_file)
+
+
+def run_publish(
+    scope: Path, export_path: Path, gate_path: Path, out: Path, hide_experimental: bool
+) -> None:
+    """EV-05: write a publish bundle from a labelled export (:func:`core.publish.build_bundle`).
+
+    Exit 2 when the scope pack is invalid or declares no ``purpose`` (ARCHITECTURE §9); exit 1
+    for a missing/unreadable/empty gate report or a bad export. Offline; written atomically.
+    """
+    if not scope.is_dir():
+        typer.echo(f"error: scope directory not found: {scope}", err=True)
+        raise typer.Exit(2)
+    pack = _load_pack_or_exit(scope)
+    purpose = pack.scope.purpose
+    if not purpose:
+        typer.echo(f"error: scope pack {scope} declares no purpose; refusing to publish", err=True)
+        raise typer.Exit(2)
+    try:
+        bundle = build_bundle(
+            export_path, gate_path, purpose=purpose, hide_experimental=hide_experimental
+        )
+    except PublishError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from None
+    _write_atomic(out, json.dumps(bundle, ensure_ascii=False, indent=2) + "\n")
+    typer.echo(f"published {len(bundle['rows'])} rows to {out}")
+
+
+@app.command(name="publish", help="Apply the release gate to a labelled export (EV-05).")
+def publish(
+    scope: ScopeOpt,
+    export_file: Annotated[
+        Path, typer.Option("--export", help="JSON Lines from export --gate-report.")
+    ],
+    gate_report_file: Annotated[
+        Path, typer.Option("--gate-report", help="Gate report JSON from eval --gate-out.")
+    ],
+    out: Annotated[Path, typer.Option("--out", help="Publish bundle JSON path.")],
+    hide_experimental: Annotated[
+        bool, typer.Option("--hide-experimental", help="Drop experimental rows.")
+    ] = False,
+) -> None:
+    """Keep release rows, mark or drop experimental rows, drop ungated rows."""
+    run_publish(scope, export_file, gate_report_file, out, hide_experimental)
 
 
 @app.command(name="validate", help="Validate a scope pack and print a summary.")

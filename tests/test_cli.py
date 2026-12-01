@@ -97,7 +97,7 @@ class CliTest(unittest.TestCase):
         self.assertIn("DM_MAX_CRAWL_CONCURRENCY", result.output)
 
     def test_non_dry_run_not_implemented(self) -> None:
-        result = self.invoke("publish", "--scope", EXAMPLE_SCOPE)
+        result = self.invoke("synthesize", "--scope", EXAMPLE_SCOPE)
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("not implemented yet", result.output)
 
