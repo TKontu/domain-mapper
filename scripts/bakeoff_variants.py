@@ -8,7 +8,11 @@ For each variant the base SQLite DB is copied to ``DIR/NAME.db`` and ``uv run la
 resolves to an entity, with ``DM_DATABASE_URL=sqlite:///DIR/NAME.db`` plus the variant env merged
 over the process env. Env values are never printed, only keys. Without ``--go`` it is a dry run:
 the plan is printed and nothing is written. After ``--go`` per-variant ok/failed counts and the
-``landscape bakeoff`` command scoring the variants (BO-01) are printed.
+``landscape bakeoff`` command scoring the variants (BO-01) are printed; it carries ``--since T``
+with T the UTC time captured before the first copy, so cost/calls count only the variants' own
+``llm_call`` rows (BO-03). With ``--fresh`` (BO-03) each copied DB first loses its assessment rows
+for the resolvable gold pairs (evidence, assessment_retrieval, then assessment; one transaction
+per copy; the base DB is never written), so every variant assesses those pairs from scratch.
 
 Exit codes: 0 ok, 1 any assess call failed, 2 bad input (checked before any copy).
 """
@@ -19,10 +23,12 @@ import argparse
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -125,6 +131,32 @@ def resolve_pairs(
     return pairs, skipped
 
 
+def clear_gold_assessments(db: Path, pairs: Sequence[tuple[int, str]]) -> int:
+    """Delete assessments (and dependents, FK-safe) for ``pairs`` in ``db``; return the count.
+
+    ``evidence`` and ``assessment_retrieval`` reference ``assessment.id``; they go first. All
+    deletes run in one transaction; on error nothing is removed.
+    """
+    con = sqlite3.connect(db)
+    try:
+        with con:
+            con.execute("CREATE TEMP TABLE fresh_pair (entity_id INTEGER, criterion_id TEXT)")
+            con.executemany("INSERT INTO fresh_pair VALUES (?, ?)", pairs)
+            con.execute(
+                "CREATE TEMP TABLE fresh_id AS SELECT a.id AS id FROM assessment a "
+                "JOIN fresh_pair p ON a.entity_id = p.entity_id AND a.criterion_id = p.criterion_id"
+            )
+            con.execute("DELETE FROM evidence WHERE assessment_id IN (SELECT id FROM fresh_id)")
+            con.execute(
+                "DELETE FROM assessment_retrieval WHERE assessment_id IN (SELECT id FROM fresh_id)"
+            )
+            return con.execute(
+                "DELETE FROM assessment WHERE id IN (SELECT id FROM fresh_id)"
+            ).rowcount
+    finally:
+        con.close()
+
+
 def db_url(path: Path) -> str:
     return f"sqlite:///{path.resolve()}"
 
@@ -138,6 +170,9 @@ def main(argv: Sequence[str] | None = None, runner: Runner = subprocess_runner) 
     parser.add_argument("--gold", type=Path, default=None)
     parser.add_argument("--go", action="store_true", help="Run (default: dry run).")
     parser.add_argument("--force", action="store_true", help="Overwrite DIR/NAME.db.")
+    parser.add_argument(
+        "--fresh", action="store_true", help="Delete gold-pair assessments in each copy first."
+    )
     ns = parser.parse_args(argv)
     try:
         variants = load_variants(ns.variants)
@@ -162,17 +197,21 @@ def main(argv: Sequence[str] | None = None, runner: Runner = subprocess_runner) 
         keys = ",".join(sorted(v.env)) or "-"
         print(
             f"variant {v.name} pairs {len(pairs)} skipped {skipped} "
-            f"args {' '.join(v.args) or '-'} env_keys {keys}"
+            f"args {' '.join(v.args) or '-'} env_keys {keys}" + (" fresh" if ns.fresh else "")
         )
     if not ns.go:
         print("dry run: no files written (pass --go to run)")
         return 0
 
+    since = datetime.now(UTC).isoformat(timespec="seconds")
     ns.out.mkdir(parents=True, exist_ok=True)
     any_failed = False
     for v in variants:
         target = ns.out / f"{v.name}.db"
         shutil.copyfile(ns.base_db, target)
+        if ns.fresh:
+            cleared = clear_gold_assessments(target, pairs)
+            print(f"variant {v.name} fresh cleared {cleared}")
         env = {**os.environ, **v.env, ENV_KEY: db_url(target)}
         ok = failed = 0
         for entity_id, criterion in pairs:
@@ -186,7 +225,7 @@ def main(argv: Sequence[str] | None = None, runner: Runner = subprocess_runner) 
                 failed += 1
         any_failed = any_failed or failed > 0
         print(f"variant {v.name} ok {ok} failed {failed}")
-    parts = ["uv", "run", "landscape", "bakeoff", "--scope", str(ns.scope)]
+    parts = ["uv", "run", "landscape", "bakeoff", "--scope", str(ns.scope), "--since", since]
     if ns.gold is not None:
         parts += ["--gold", str(ns.gold)]
     for v in variants:
