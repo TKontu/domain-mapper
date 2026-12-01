@@ -57,6 +57,9 @@ def _prompts(page: str) -> list[str]:
         ),
         verify.build_verify_prompt(rubric, crit, _chunks(page), HONEST_EXTRACTION),
         silent_audit.build_prompt(crit, _chunks(page)),
+        verify.build_criterion_verify_prompt(
+            rubric, crit, _chunks(page), HONEST_EXTRACTION.quotes, coverage=True
+        ),
     ]
 
 
@@ -72,6 +75,17 @@ def test_verify_prompt_neutralises_injected_quote_and_rationale(page: str) -> No
     rubric, crit = _rubric()
     ex = Extraction("strong", (Quote(INJECTED_ID, page, False, None, None),), page, False, ("x",))
     prompt = verify.build_verify_prompt(rubric, crit, _chunks(page), ex)
+    _assert_single_block(prompt)
+    start = prompt.index(EVIDENCE_BEGIN)
+    assert "<<<" not in prompt[:start]
+    assert prompt.rstrip().endswith(EVIDENCE_END)
+
+
+@pytest.mark.parametrize("page", [p for _, p in CASES], ids=CASE_IDS)
+def test_criterion_verify_prompt_neutralises_injected_quote(page: str) -> None:
+    rubric, crit = _rubric()
+    quotes = (Quote(INJECTED_ID, page, False, None, None),)
+    prompt = verify.build_criterion_verify_prompt(rubric, crit, _chunks(page), quotes)
     _assert_single_block(prompt)
     start = prompt.index(EVIDENCE_BEGIN)
     assert "<<<" not in prompt[:start]
