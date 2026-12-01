@@ -41,7 +41,7 @@ def test_first_run_one_done_unit_then_rerun_skips(engine) -> None:
     llm = FakeLLM(_grounded(ids))
     again = invoke(llm, "--entity", str(eid), "--criterion", CRIT)
     assert again.exit_code == 0, again.output
-    assert again.output.splitlines() == ["skipped 1"]
+    assert again.output.splitlines() == ["skipped 1 unchanged"]
     assert llm.prompts == []
     assert len(assessments(engine)) == 1
     assert runs(engine) == [("assess", FINISHED), ("assess", FINISHED)]

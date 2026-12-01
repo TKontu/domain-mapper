@@ -80,7 +80,7 @@ def test_setting_version_reruns_assess_once_then_skips(engine, monkeypatch) -> N
     eid, ids = seed(engine, "acme", [TEXT])
     args = ("--entity", str(eid), "--criterion", CRIT)
     assert invoke(FakeLLM(_grounded(ids)), *args).exit_code == 0
-    assert invoke(FakeLLM(_grounded(ids)), *args).output.splitlines() == ["skipped 1"]
+    assert invoke(FakeLLM(_grounded(ids)), *args).output.splitlines() == ["skipped 1 unchanged"]
 
     _patch_version(monkeypatch, "2")
     llm = FakeLLM(_grounded(ids))
@@ -91,5 +91,5 @@ def test_setting_version_reruns_assess_once_then_skips(engine, monkeypatch) -> N
 
     llm = FakeLLM(_grounded(ids))
     again = invoke(llm, *args)
-    assert again.output.splitlines() == ["skipped 1"]
+    assert again.output.splitlines() == ["skipped 1 unchanged"]
     assert llm.prompts == []
