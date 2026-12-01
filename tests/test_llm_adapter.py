@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import math
+import os
 import unittest
 from dataclasses import dataclass
 from typing import Any
@@ -581,6 +582,7 @@ class FactoryTests(LlmAdapterTestCase):
             "llm_gateway_url": "http://gateway:8000/v1",
             "local_model": "local-small",
             "cloud_llm_model": "cloud-large",
+            "cloud_spend_ledger": os.devnull,  # CS-01 guard: empty ledger, never flushed
         }
         values.update(kwargs)
         return Settings(**values)

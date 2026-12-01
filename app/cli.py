@@ -72,6 +72,7 @@ import csv
 import dataclasses
 import functools
 import hashlib
+import heapq
 import json
 import os
 import time
@@ -104,6 +105,7 @@ from adapters.llm import (
     LlmError,
     Transport,
     build_llm,
+    read_ledger_total,
 )
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
@@ -2487,10 +2489,15 @@ def run_export(
     typer.echo(f"exported {count} assessments to {out}")
 
 
-def _make_assess_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -> LLM:
-    """Build the assess extractor; ``cloud`` (``assess --cloud``, CV-10) uses the cloud model."""
+def _make_assess_llm(
+    settings: Settings, db: DbTarget, *, cloud: bool = False, temperature: float | None = None
+) -> LLM:
+    """Build the assess extractor; ``cloud`` (``assess --cloud``, CV-10) uses the cloud model.
+
+    ``temperature`` (``assess --temperature``, CV-10-DT, local-only) is sent when set.
+    """
     if cloud:
-        return _make_cloud_llm(settings, db)
+        return _make_cloud_llm(settings, db, temperature=temperature)
     return build_llm(
         settings,
         "local",
@@ -2498,24 +2505,31 @@ def _make_assess_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
         max_tokens=settings.local_max_tokens,
+        temperature=temperature,
     )
 
 
-def _make_cloud_llm(settings: Settings, db: DbTarget) -> LLM:
-    """Cloud model (``DM_CLOUD_LLM_MODEL``) for ``assess --cloud``; output cap is the adapter's."""
+def _make_cloud_llm(settings: Settings, db: DbTarget, *, temperature: float | None = None) -> LLM:
+    """Cloud model (``DM_CLOUD_LLM_MODEL``) for ``assess --cloud``; output cap is the adapter's.
+
+    Temperature is local-only (CV-10-DT r322); ``build_llm`` refuses it for the cloud backend.
+    """
     return build_llm(
         settings,
         "cloud",
         db=db,
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
+        temperature=temperature,
     )
 
 
-def _make_verify_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -> LLM:
+def _make_verify_llm(
+    settings: Settings, db: DbTarget, *, cloud: bool = False, temperature: float | None = None
+) -> LLM:
     """Build the local verifier from ``settings.verifier_model`` (§6 routing); the test seam."""
     if cloud:  # CV-10: same cloud model as the extractor (residual: not a different family)
-        return _make_cloud_llm(settings, db)
+        return _make_cloud_llm(settings, db, temperature=temperature)
     verifier_settings = dataclasses.replace(settings, local_model=settings.verifier_model)
     return build_llm(
         verifier_settings,
@@ -2528,6 +2542,7 @@ def _make_verify_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -
             if settings.verifier_max_tokens is not None
             else settings.local_max_tokens
         ),
+        temperature=temperature,
     )
 
 
@@ -2568,6 +2583,7 @@ def _assess_unit_hash(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     quote_vote: int = 1,
+    temperature: float | None = None,
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
     gated: Any = None
@@ -2615,6 +2631,8 @@ def _assess_unit_hash(
         parts.append(["conjunct_cap", assess_staged.CONJUNCT_CAP_VERSION])
     if staged and quote_vote != 1:  # CV-10 r288: hash unchanged at the default 1
         parts.append(["quote_vote", assess_staged.QUOTE_VOTE_VERSION, quote_vote])
+    if temperature is not None:  # CV-10-DT: hash unchanged when unset
+        parts.append(["temperature", temperature])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
 
@@ -2686,6 +2704,7 @@ def _run_assess_unit(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     quote_vote: int = 1,
+    temperature: float | None = None,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2714,7 +2733,7 @@ def _run_assess_unit(
             gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
             gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match,
-            conjunct_cap=conjunct_cap, quote_vote=quote_vote,
+            conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
         )  # fmt: skip
         yield key, digest
 
@@ -2862,6 +2881,7 @@ def _run_assess_batch(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     quote_vote: int = 1,
+    temperature: float | None = None,
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -2881,7 +2901,7 @@ def _run_assess_batch(
             staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
             calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
             calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
-            subject_match=subject_match, conjunct_cap=conjunct_cap,
+            subject_match=subject_match, conjunct_cap=conjunct_cap, temperature=temperature,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
@@ -2921,6 +2941,7 @@ def _run_assess_batch(
                 gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
                 gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
+                temperature=temperature,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -3044,6 +3065,7 @@ def run_assess(
     quote_vote: int = 1,
     all_entities: bool = False,
     limit: int | None = None,
+    temperature: float | None = None,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -3102,7 +3124,15 @@ def run_assess(
     ``--criterion`` (exit 2, no run row) and runs :func:`_run_assess_all` in one run: exit 1
     after every entity when any unit failed (run ``failed``) or any outcome is adjudicated (run
     ``finished``). ``limit`` (>= 1) needs ``--all`` and caps the entities processed.
+    ``temperature`` (CV-10-DT, 0.0..1.0, opt-in) is sent by the extractor and verifier LLMs
+    (local and ``--cloud``); unset sends none. It joins the unit hash only when set.
     """
+    if cloud and temperature is not None:  # CV-10-DT r322: cloud model returns HTTP 400
+        typer.echo(
+            "error: --temperature is local-only; the cloud model rejects sampling parameters",
+            err=True,
+        )
+        raise typer.Exit(2)
     settings = _load(scope)
     if dry_run:
         _print_plan("assess", scope, None, None, settings)
@@ -3195,8 +3225,8 @@ def run_assess(
                 )
                 raise typer.Exit(2)
         try:
-            llm = _make_assess_llm(settings, engine, cloud=cloud)
-            verify_llm = _make_verify_llm(settings, engine, cloud=cloud)
+            llm = _make_assess_llm(settings, engine, cloud=cloud, temperature=temperature)
+            verify_llm = _make_verify_llm(settings, engine, cloud=cloud, temperature=temperature)
             embedder = (
                 _make_embedder(settings, embedding_model) if embedding_model is not None else None
             )
@@ -3214,6 +3244,7 @@ def run_assess(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
+                    temperature=temperature,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -3234,6 +3265,7 @@ def run_assess(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
+                    temperature=temperature,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -3271,6 +3303,7 @@ def run_assess(
                 subject_match=subject_match,
                 conjunct_cap=conjunct_cap,
                 quote_vote=quote_vote,
+                temperature=temperature,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -3531,6 +3564,49 @@ def _run_attribute_unit(
     return None if summary.skipped else outcome
 
 
+def run_attributes_candidates(scope: Path, attribute_id: str, limit: int, k: int) -> None:
+    """AT-13: print in-scope entities ranked by best BM25 chunk score for one attribute.
+
+    Read-only (no LLM, no run row, no writes). Entities stream via :func:`iter_entities` keyset
+    pages (``ATTRIBUTE_EXTRACT_PAGE``); per entity :func:`search_chunks` retrieves up to ``k``
+    hits for :func:`attribute_query` (the attributes-extract retrieval path) and the best hit is
+    kept in a min-heap bounded at ``limit``. Entities with no hit are omitted. Prints ``entity E
+    score X chunk C`` (score desc, ties by entity id asc) then ``entities K``. Exit 2 on an
+    unknown attribute, ``--limit < 1`` or ``--k < 1``.
+    """
+    settings = _load(scope)
+    if limit < 1:
+        typer.echo("error: --limit must be at least 1", err=True)
+        raise typer.Exit(2)
+    if k < 1:
+        typer.echo("error: --k must be at least 1", err=True)
+        raise typer.Exit(2)
+    pack = _load_pack_or_exit(scope)
+    attribute = next((a for a in pack.attributes.attributes if a.id == attribute_id), None)
+    if attribute is None:
+        typer.echo(f"error: unknown attribute {attribute_id!r}", err=True)
+        raise typer.Exit(2)
+    query = attribute_query(attribute)
+    engine = _open_engine(settings)
+    # heap key (score, -entity_id): the root is the worst kept (lowest score, highest id)
+    heap: list[tuple[float, int, int]] = []
+    for entity in iter_entities(
+        engine, pack.scope.id, status=STATUS_IN_SCOPE, batch=ATTRIBUTE_EXTRACT_PAGE
+    ):
+        hits = search_chunks(engine, query, limit=k, entity_id=entity.id)
+        if not hits:
+            continue
+        item = (hits[0].score, -entity.id, hits[0].chunk_id)
+        if len(heap) < limit:
+            heapq.heappush(heap, item)
+        elif item > heap[0]:
+            heapq.heapreplace(heap, item)
+    ranked = sorted(heap, reverse=True)
+    for score, neg_id, chunk_id in ranked:
+        typer.echo(f"entity {-neg_id} score {score:.4f} chunk {chunk_id}")
+    typer.echo(f"entities {len(ranked)}")
+
+
 def run_attributes_extract(
     scope: Path,
     entity_id: int | None,
@@ -3541,8 +3617,12 @@ def run_attributes_extract(
     all_entities: bool = False,
     limit: int | None = None,
     skip_existing: bool = False,
+    cloud: bool = False,
 ) -> None:
     """Extract attribute values inside one ``attributes_extract`` run (AT-07, AT-08, AT-09).
+
+    ``cloud`` (``--cloud``) builds the extractor on the cloud model via
+    ``_make_assess_llm(cloud=True)`` in both modes; ``--dry-run`` names the route, no call.
 
     Single mode (AT-07, ``--entity E --attribute A``): unchanged output and behaviour.
     ``--all`` (AT-08, no ``--entity``): every ``in_scope`` entity of the scope, every pack
@@ -3580,6 +3660,8 @@ def run_attributes_extract(
         raise typer.Exit(2)
     if dry_run:
         _print_plan("attributes-extract", scope, None, None, settings)
+        if cloud:
+            typer.echo(f"llm route: cloud ({settings.cloud_llm_model})")
         return
     if all_entities and entity_id is not None:
         typer.echo("error: --all cannot be combined with --entity", err=True)
@@ -3608,7 +3690,7 @@ def run_attributes_extract(
     run_id: int | None = None
     try:
         try:
-            llm = _make_assess_llm(settings, engine)
+            llm = _make_assess_llm(settings, engine, cloud=cloud)
         except (ValueError, LlmError) as exc:  # unbuildable backend: bad setup, exit 2
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -3861,6 +3943,15 @@ def assess(
     limit: Annotated[
         int | None, typer.Option("--limit", help="With --all: at most N entities.")
     ] = None,
+    temperature: Annotated[
+        float | None,
+        typer.Option(
+            "--temperature",
+            min=0.0,
+            max=1.0,
+            help="Sampling temperature 0.0-1.0 for extractor and verifier; local only (CV-10-DT).",
+        ),
+    ] = None,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
@@ -3886,6 +3977,7 @@ def assess(
         quote_vote,
         all_entities,
         limit,
+        temperature,
     )
 
 
@@ -4074,6 +4166,10 @@ def attributes_extract(
             ),
         ),
     ] = False,
+    cloud: Annotated[
+        bool,
+        typer.Option("--cloud", help="Extractor on the cloud model (DM_CLOUD_LLM_MODEL)."),
+    ] = False,
 ) -> None:
     """Retrieve BM25 evidence and extract typed values; ``--all`` batches over in-scope entities."""
     run_attributes_extract(
@@ -4085,7 +4181,22 @@ def attributes_extract(
         all_entities=all_entities,
         limit=limit,
         skip_existing=skip_existing,
+        cloud=cloud,
     )
+
+
+@app.command(
+    name="attributes-candidates",
+    help="Rank in-scope entities by best BM25 chunk score for one attribute (read-only).",
+)
+def attributes_candidates(
+    scope: ScopeOpt,
+    attribute: Annotated[str, typer.Option("--attribute", help="Pack attribute id.")],
+    limit: Annotated[int, typer.Option("--limit", help="Max entities printed.")] = 20,
+    k: Annotated[int, typer.Option("--k", help="BM25 hits retrieved per entity.")] = 24,
+) -> None:
+    """Print entities likely to state ``--attribute``; no LLM, no run row, no writes."""
+    run_attributes_candidates(scope, attribute, limit, k)
 
 
 @app.command(name="scores", help="Print per-topic score and coverage for one entity.")
@@ -4289,8 +4400,13 @@ def web_search(
     typer.echo(f"saved {saved} candidates")
 
 
-def _make_recall_llm(settings: Settings, db: DbTarget) -> LLM:
-    """Build the model used for LLM recall (DS-03); the test seam for a fake adapter."""
+def _make_recall_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -> LLM:
+    """Build the model used for LLM recall (DS-03); the test seam for a fake adapter.
+
+    ``cloud`` routes to :func:`_make_cloud_llm` (same budget cap and ``llm_call`` logging).
+    """
+    if cloud:
+        return _make_cloud_llm(settings, db)
     return build_llm(
         settings,
         "local",
@@ -4301,7 +4417,9 @@ def _make_recall_llm(settings: Settings, db: DbTarget) -> LLM:
     )
 
 
-def run_recall(scope: Path, segment: str, country: str, limit: int, save: bool) -> None:
+def run_recall(
+    scope: Path, segment: str, country: str, limit: int, save: bool, cloud: bool = False
+) -> None:
     """One ``recall`` LLM call; print ``name\turl`` lines; with ``save`` store candidate rows.
 
     Exits 2 on bad input/setup before any LLM call, 1 on invalid model output or a failed call
@@ -4320,7 +4438,7 @@ def run_recall(scope: Path, segment: str, country: str, limit: int, save: bool) 
     saved: int | None = None
     try:
         try:
-            llm = _make_recall_llm(settings, engine)
+            llm = _make_recall_llm(settings, engine, cloud=cloud)
         except (ValueError, LlmError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -4354,12 +4472,15 @@ def recall(
     save: Annotated[
         bool, typer.Option("--save", help="Persist results as candidate rows.")
     ] = False,
+    cloud: Annotated[
+        bool, typer.Option("--cloud", help="Use the cloud model (DM_CLOUD_LLM_MODEL).")
+    ] = False,
 ) -> None:
     """Print one ``name\turl`` line per recalled candidate (DS-03)."""
     if not 1 <= limit <= RECALL_MAX_LIMIT:
         typer.echo(f"error: --limit must be between 1 and {RECALL_MAX_LIMIT}", err=True)
         raise typer.Exit(2)
-    run_recall(scope, segment, country, limit, save)
+    run_recall(scope, segment, country, limit, save, cloud)
 
 
 def _cost_line(row: CostSummaryRow) -> str:
@@ -4439,6 +4560,49 @@ def cost_report(
     ``--since`` excludes earlier rows, e.g. those a copied database inherited.
     """
     run_cost_report(run_id, since)
+
+
+@app.command(name="cloud-spend", help="Print cumulative cloud spend from the CS-01 ledger.")
+def cloud_spend(
+    output_format: Annotated[
+        str, typer.Option("--format", help="Output format: text or json.")
+    ] = "text",
+) -> None:
+    """Print ledger total, cap, headroom and entry count; read-only (CS-01).
+
+    Exits 2 when ``DM_CLOUD_SPEND_LEDGER`` is unset, the format is unknown, or a ledger line is
+    malformed (the message names the line number).
+    """
+    if output_format not in ("text", "json"):
+        typer.echo("error: --format must be text or json", err=True)
+        raise typer.Exit(2)
+    try:
+        settings = load_settings()
+        ledger = settings.cloud_spend_ledger
+        if ledger is None:
+            raise ValueError("DM_CLOUD_SPEND_LEDGER is not set")
+        summary = read_ledger_total(ledger)
+    except ValueError as exc:  # includes CloudSpendRefused
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    cap = settings.cloud_cumulative_cap_usd
+    headroom = cap - summary.total_usd
+    if output_format == "json":
+        typer.echo(
+            json.dumps(
+                {
+                    "total_usd": round(summary.total_usd, 6),
+                    "cap_usd": cap,
+                    "headroom_usd": round(headroom, 6),
+                    "entries": summary.entries,
+                }
+            )
+        )
+        return
+    typer.echo(
+        f"total {summary.total_usd:.4f} USD cap {cap:.4f} USD"
+        f" headroom {headroom:.4f} USD entries {summary.entries}"
+    )
 
 
 def _gold_pick_transport() -> Transport | None:

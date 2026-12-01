@@ -168,7 +168,7 @@ def engine(db_url: str):
 
 
 def use_llm(monkeypatch, llm: FakeLLM) -> None:
-    monkeypatch.setattr(cli, "_make_recall_llm", lambda settings, db: llm)
+    monkeypatch.setattr(cli, "_make_recall_llm", lambda settings, db, cloud=False: llm)
 
 
 def invoke(*args: str):
@@ -326,3 +326,55 @@ def test_limit_counts_deduplicated_rows(pack) -> None:
     )
     rows = recall_candidates(llm, pack, segment="agency", country="XA", limit=2, run_id=1)
     assert [r.url for r in rows] == ["https://example.org/", "https://b.example/"]
+
+
+# --- --cloud (round 324/A1) -------------------------------------------------
+
+
+def test_cli_cloud_flag_builds_cloud_backend(engine, monkeypatch) -> None:
+    llm = FakeLLM(proposals(("Acme", "https://acme.example/")))
+    backends: list[str] = []
+
+    def fake_build(settings, backend, **kwargs):
+        backends.append(backend)
+        return llm
+
+    monkeypatch.setattr(cli, "build_llm", fake_build)
+    result = invoke("--segment", "agency", "--country", "XA", "--cloud")
+    assert result.exit_code == 0, result.output
+    assert backends == ["cloud"]
+
+
+def test_cli_default_builds_local_backend(engine, monkeypatch) -> None:
+    llm = FakeLLM(proposals(("Acme", "https://acme.example/")))
+    backends: list[str] = []
+
+    def fake_build(settings, backend, **kwargs):
+        backends.append(backend)
+        return llm
+
+    monkeypatch.setattr(cli, "build_llm", fake_build)
+    result = invoke("--segment", "agency", "--country", "XA")
+    assert result.exit_code == 0, result.output
+    assert backends == ["local"]
+
+
+def test_cli_help_lists_cloud() -> None:
+    result = CliRunner().invoke(cli.app, ["recall", "--help"], env={"COLUMNS": "200"})
+    assert result.exit_code == 0
+    assert "--cloud" in result.output
+
+
+def test_cli_cloud_refused_by_spend_guard_exits_2(engine, monkeypatch, tmp_path) -> None:  # CS-01
+    ledger = tmp_path / "cloud-spend.jsonl"
+    ledger.write_text('{"kind": "baseline", "cost_usd": 29.33}\n')
+    monkeypatch.setenv("DM_CLOUD_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("DM_CLOUD_SPEND_LEDGER", str(ledger))
+    result = invoke("--segment", "agency", "--country", "XA", "--cloud")
+    assert result.exit_code == 2, result.output
+    assert "exceeds cap" in result.output
+    assert runs(engine) == []
+    monkeypatch.delenv("DM_CLOUD_SPEND_LEDGER")
+    result = invoke("--segment", "agency", "--country", "XA", "--cloud")
+    assert result.exit_code == 2, result.output
+    assert "DM_CLOUD_SPEND_LEDGER" in result.output

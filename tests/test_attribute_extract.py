@@ -101,7 +101,6 @@ def _counts(engine) -> tuple[int, int]:
     [
         (INT_ATTR, ["integer", "null"]),
         (FLOAT_ATTR, ["number", "null"]),
-        (ENUM_ATTR, ["string", "null"]),
         (BOOL_ATTR, ["boolean", "null"]),
         (DATE_ATTR, ["string", "null"]),
     ],
@@ -114,16 +113,29 @@ def test_schema_types_are_nullable(attribute: Attribute, expected_type: list[str
     assert schema["required"] == ["value", "quotes"]
 
 
-def test_enum_schema_is_limited_to_values_plus_null() -> None:
-    props: Any = attribute_schema(ENUM_ATTR, [11])["properties"]
-    assert props["value"]["enum"] == ["per_word", "per_page", None]
+def test_enum_schema_is_cloud_safe_nullable_enum() -> None:
+    # Strict tool grammar rejects null inside a string enum with a type array (AT-06).
+    value: Any = attribute_schema(ENUM_ATTR, [11])["properties"]["value"]
+    assert value == {
+        "anyOf": [{"type": "string", "enum": ["per_word", "per_page"]}, {"type": "null"}]
+    }
+    for option in value["anyOf"]:
+        assert None not in option.get("enum", [])
+        assert not isinstance(option["type"], list)
+
+
+def test_enum_schema_survives_strict_normalisation_unchanged() -> None:
+    from adapters.llm import _strict_schema
+
+    schema = attribute_schema(ENUM_ATTR, [11])
+    assert _strict_schema(schema)["properties"]["value"] == schema["properties"]["value"]
 
 
 def test_enum_without_values_accepts_any_string() -> None:
     props: Any = attribute_schema(Attribute(id="model", label="Model", type="enum"), [11])[
         "properties"
     ]
-    assert "enum" not in props["value"]
+    assert props["value"] == {"type": ["string", "null"]}
 
 
 # (b) prompt
@@ -306,4 +318,24 @@ def test_store_rejects_invalid_value_without_writes(engine) -> None:
     with Session(engine) as session:
         with pytest.raises(ValueError):
             store_attribute_extraction(session, 7, ENUM_ATTR, extraction)
+    assert _counts(engine) == (0, 0)
+
+
+def test_store_writes_allowed_enum_value(engine) -> None:
+    chunks = [(11, "We charge per page for every job.")]
+    quotes = [{"chunk_id": 11, "quote": "We charge per page"}]
+    ex = _run(_out(value="per_page", quotes=quotes), chunks=chunks, attribute=ENUM_ATTR)
+    assert ex.checks_passed
+    with Session(engine) as session, session.begin():
+        value_id = store_attribute_extraction(session, 7, ENUM_ATTR, ex)
+    with Session(engine) as session:
+        value = session.get(AttributeValueRow, value_id)
+        assert value is not None and value.value_json == "per_page"
+    assert _counts(engine) == (1, 1)
+
+
+def test_enum_null_value_stores_nothing(engine) -> None:
+    ex = _run(_out(value=None, quotes=[]), attribute=ENUM_ATTR)
+    with Session(engine) as session:
+        assert store_attribute_extraction(session, 7, ENUM_ATTR, ex) is None
     assert _counts(engine) == (0, 0)

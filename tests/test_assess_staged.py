@@ -671,3 +671,32 @@ def test_cli_rejects_new_flags_without_staged(engine) -> None:  # noqa: F811
         assert "needs --staged" in result.output
     result = invoke(llm, ver, "--entity", "1", "--staged", "--batch", "--quote-vote", "3")
     assert result.exit_code == 2 and "--quote-vote" in result.output
+
+
+# --- CV-10-SG: per-criterion subject-gate opt-out ------------------------------------------------
+
+UNGATED = ISO.model_copy(update={"subject_gate": False})
+SG_EXT = {
+    "status": "strong",
+    "quotes": [{"chunk_id": 1, "quote": "q q q"}],
+    "rationale": "r",
+    "subject_match": "adjacent",
+}
+SG_VER = {"status": "strong", "self_quotes": [0], "reason": "ok"}
+
+
+def test_subject_gate_default_true_and_canonical_json_unchanged() -> None:
+    assert ISO.subject_gate is True
+    assert "subject_gate" not in ISO.canonical_json()
+    assert '"subject_gate":false' in UNGATED.canonical_json()
+
+
+@pytest.mark.parametrize(("criterion", "reason", "verifier_calls"), [
+    (ISO, "subject_not_direct", 0),
+    (UNGATED, None, 1),
+])  # fmt: skip
+def test_subject_gate_opt_out_reaches_verifier(criterion, reason, verifier_calls) -> None:
+    ver = FakeLLM(SG_VER)
+    out = _run(FakeLLM(SG_EXT), ver, criterion, subject_match=True)
+    assert out.abstain_reason == reason
+    assert len(ver.prompts) == verifier_calls
