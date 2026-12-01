@@ -135,6 +135,7 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   on the frozen r277 briefs: pass if miss ≤ 0.162 in every repeat and over-claim no worse than
   the round-315 per-repeat values (docs/reviews/cv10-overclaim-287.md §4).
 - **Carried in:** `docs/items/CV-10-SG.md`, `todo.md` CV-10 row.
+
 ## D-012 — Amendment to D-009: miss rule judged on the mean of repeats (2026-12-01, operator via loop manager; drafted by planner, owed to operator)
 
 - **Ruling:** design section 8.7 rule 2 (miss rate) is judged on the mean of the 3 repeats of a
