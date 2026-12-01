@@ -12,7 +12,8 @@ the plan is printed and nothing is written. After ``--go`` per-variant ok/failed
 with T the UTC time captured before the first copy, so cost/calls count only the variants' own
 ``llm_call`` rows (BO-03). With ``--fresh`` (BO-03) each copied DB first loses its assessment rows
 for the resolvable gold pairs (evidence, assessment_retrieval, then assessment; one transaction
-per copy; the base DB is never written), so every variant assesses those pairs from scratch.
+per copy; the base DB is never written) and their ``assess`` work_unit skip-state (BO-04), so
+every variant assesses those pairs from scratch.
 
 Exit codes: 0 ok, 1 any assess call failed, 2 bad input (checked before any copy).
 """
@@ -134,6 +135,9 @@ def resolve_pairs(
 def clear_gold_assessments(db: Path, pairs: Sequence[tuple[int, str]]) -> int:
     """Delete assessments (and dependents, FK-safe) for ``pairs`` in ``db``; return the count.
 
+    The pairs' ``assess`` work_unit rows (unit key ``<entity_id>:<criterion_id>``) are deleted
+    too (BO-04), so no variant skips a cleared pair as already done for the same input hash.
+
     ``evidence`` and ``assessment_retrieval`` reference ``assessment.id``; they go first. All
     deletes run in one transaction; on error nothing is removed.
     """
@@ -145,6 +149,12 @@ def clear_gold_assessments(db: Path, pairs: Sequence[tuple[int, str]]) -> int:
             con.execute(
                 "CREATE TEMP TABLE fresh_id AS SELECT a.id AS id FROM assessment a "
                 "JOIN fresh_pair p ON a.entity_id = p.entity_id AND a.criterion_id = p.criterion_id"
+            )
+            # BO-04: drop the pairs' ``assess`` skip-state too; otherwise a variant whose unit
+            # hash matches the base run (e.g. default --n/--k) skips and writes no assessment.
+            con.execute(
+                "DELETE FROM work_unit WHERE stage = 'assess' AND unit_key IN "
+                "(SELECT CAST(entity_id AS TEXT) || ':' || criterion_id FROM fresh_pair)"
             )
             con.execute("DELETE FROM evidence WHERE assessment_id IN (SELECT id FROM fresh_id)")
             con.execute(

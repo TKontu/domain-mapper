@@ -3468,7 +3468,7 @@ def run_assess(
         engine.dispose()
 
     if outcome is None:
-        typer.echo("skipped 1")
+        typer.echo("skipped 1 unchanged")  # BO-04: done for the same input hash
         return
     chunks, extraction, routed, assessment_id, subject = outcome
     checks = "pass" if extraction.checks_passed else "fail"
