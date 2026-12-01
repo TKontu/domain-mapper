@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Final
 
 from adapters.llm import LLM
 from core.grounding import (
@@ -34,6 +35,7 @@ from core.grounding import (
 from core.scope_pack import Criterion, Rubric
 
 PURPOSE = "assess_extract"
+PROMPT_VERSION: Final = "v1"  # PV-01: bump on any prompt-template change
 NA = "na"
 SILENT = "silent"
 MAX_RATIONALE_CHARS = 1000
