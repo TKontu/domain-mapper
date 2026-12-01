@@ -13,3 +13,4 @@ Status and dependencies live in the canonical backlog, not duplicated here.
 - Non-goals: decisions.md, ARCHITECTURE.md, prompts, live calls, private pack edits.
 - Connections / scale: field read only by the existing `--subject-match` path; no new public symbol
   beyond the model field.
+- Evidence: live attempt round 345 (docs/runs/SG-345.md): real `assess --staged --subject-match --cloud` on a scratch `_example` copy, two seeds; extractor returned silent for both criteria, gate not exercised — not seen (0.0213 USD).
