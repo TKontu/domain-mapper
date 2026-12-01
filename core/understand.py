@@ -376,7 +376,9 @@ def understand_entity(
     """One model call over ``digest``; parse, ground, and decide confidence by rule.
 
     With ``verifier`` one more call (:func:`core.inventory_verify.verify_inventory`) checks all
-    inventory quotes blind; a bad verifier answer raises :class:`UnderstandError`."""
+    inventory quotes blind; an unparseable verifier answer is retried once with the same inputs
+    (the extractor call is never repeated), and a second bad answer raises
+    :class:`UnderstandError`."""
     prompt = build_prompt(digest.text, offerings, checklist=checklist)
     result = llm.complete(
         prompt,
@@ -463,8 +465,14 @@ def understand_entity(
             verdicts = inventory_verify.verify_inventory(
                 engine, verifier, run_id, items, offerings, MARKERS
             )
-        except inventory_verify.VerifyError as exc:
-            raise UnderstandError(str(exc)) from None
+        except inventory_verify.VerifyError:
+            # CV-06: retry an unparseable verifier answer once; never repeat the extractor call
+            try:
+                verdicts = inventory_verify.verify_inventory(
+                    engine, verifier, run_id, items, offerings, MARKERS
+                )
+            except inventory_verify.VerifyError as exc:
+                raise UnderstandError(str(exc)) from None
         items = inventory_verify.apply_verdicts(items, verdicts, _confidence)
     coverage: dict[str, object] = {
         "pages_read": digest.pages_included,
