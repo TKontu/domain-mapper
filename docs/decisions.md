@@ -123,3 +123,13 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   local HTTP service (option a) possible. An opt-in live check runs only with the extra installed.
   Implementing the extra and adapters is a normal backlog item under EQ-03 rank 3.
 - **Carried in:** `docs/items/EQ-03.md` rank 3, `todo.md` EQ-03 row.
+
+## D-012 — Amendment to D-009: miss rule judged on the mean of repeats (2026-12-01, operator via loop manager; drafted by planner, owed to operator)
+
+- **Ruling:** design section 8.7 rule 2 (miss rate) is judged on the mean of the 3 repeats of a
+  configuration, not on every repeat. Rules 1 (over-claim and false-strong guards) and 3 (κ) are
+  unchanged and still hold in every repeat.
+- **Consequences:** a configuration whose repeat-to-repeat miss varies can still qualify when its mean
+  meets the bar. An adoption candidate is a record, not a switch: making the staged chain the
+  default remains a second operator decision under D-009(a) (CV-11).
+- **Carried in:** `docs/runs/CV-10.md` (round 329 section), `todo.md` CV-10 row.
