@@ -85,7 +85,7 @@ def test_refuses_when_total_plus_estimate_exceeds_cap(engine: Engine, tmp_path: 
     ledger = tmp_path / "ledger.jsonl"
     append_ledger_entry(ledger, {"kind": "baseline", "cost_usd": 20.0})
     transport = FakeTransport(1, 1)
-    with pytest.raises(CloudSpendRefused, match="cap"):
+    with pytest.raises(CloudSpendRefused, match="cap.*DM_CLOUD_TOTAL_BUDGET_USD"):
         build_llm(
             settings(ledger, cloud_cumulative_cap_usd=25.0),
             "cloud",
@@ -179,6 +179,7 @@ def test_concurrent_appends_keep_lines_intact(tmp_path: Path) -> None:
 
 def test_settings_read_ledger_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("DM_CLOUD_SPEND_LEDGER", str(tmp_path / "l.jsonl"))
+    monkeypatch.delenv("DM_CLOUD_TOTAL_BUDGET_USD", raising=False)
     monkeypatch.setenv("DM_CLOUD_CUMULATIVE_CAP_USD", "30")
     monkeypatch.setenv("DM_CLOUD_RUN_ESTIMATE_USD", "2.5")
     s = load_settings(tmp_path / "missing.env")
@@ -192,6 +193,40 @@ def test_settings_read_ledger_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert s.cloud_run_estimate_usd is None
 
 
+@pytest.fixture
+def no_cap_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    monkeypatch.delenv("DM_CLOUD_TOTAL_BUDGET_USD", raising=False)
+    monkeypatch.delenv("DM_CLOUD_CUMULATIVE_CAP_USD", raising=False)
+    return monkeypatch
+
+
+def test_total_budget_sets_cap(no_cap_env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    no_cap_env.setenv("DM_CLOUD_TOTAL_BUDGET_USD", "50")
+    assert load_settings(tmp_path / "missing.env").cloud_cumulative_cap_usd == 50.0
+
+
+def test_total_budget_wins_over_legacy(no_cap_env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    no_cap_env.setenv("DM_CLOUD_TOTAL_BUDGET_USD", "50")
+    no_cap_env.setenv("DM_CLOUD_CUMULATIVE_CAP_USD", "30")
+    assert load_settings(tmp_path / "missing.env").cloud_cumulative_cap_usd == 50.0
+
+
+def test_legacy_cap_alone_still_works(no_cap_env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    no_cap_env.setenv("DM_CLOUD_CUMULATIVE_CAP_USD", "30")
+    assert load_settings(tmp_path / "missing.env").cloud_cumulative_cap_usd == 30.0
+
+
+def test_no_cap_env_defaults_to_25(no_cap_env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    assert load_settings(tmp_path / "missing.env").cloud_cumulative_cap_usd == 25.0
+
+
+def test_malformed_total_budget_raises(no_cap_env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    no_cap_env.setenv("DM_CLOUD_TOTAL_BUDGET_USD", "lots")
+    no_cap_env.setenv("DM_CLOUD_CUMULATIVE_CAP_USD", "30")
+    with pytest.raises(ValueError, match="DM_CLOUD_TOTAL_BUDGET_USD"):
+        load_settings(tmp_path / "missing.env")
+
+
 def _cli(args: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> object:
     monkeypatch.chdir(tmp_path)
     return CliRunner().invoke(cli.app, ["cloud-spend", *args])
@@ -203,6 +238,7 @@ def test_cloud_spend_text_and_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     append_ledger_entry(ledger, {"kind": "run", "cost_usd": 1.5})
     monkeypatch.setenv("DM_CLOUD_SPEND_LEDGER", str(ledger))
     monkeypatch.delenv("DM_CLOUD_CUMULATIVE_CAP_USD", raising=False)
+    monkeypatch.delenv("DM_CLOUD_TOTAL_BUDGET_USD", raising=False)
     result = _cli([], monkeypatch, tmp_path)
     assert result.exit_code == 0, result.output  # type: ignore[attr-defined]
     out = result.output  # type: ignore[attr-defined]
