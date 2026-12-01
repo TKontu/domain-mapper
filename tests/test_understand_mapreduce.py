@@ -434,3 +434,81 @@ def test_cli_map_reduce_verify_error_fails_entity(engine) -> None:
     result, _ = invoke_v(fake, BadV(), "--entity", str(eid))
     assert "failed 1" in result.output, result.output
     assert briefs(engine) == []
+
+
+# --- CV-09-KV: map notes validated before caching; invalid cached notes re-mapped ---
+
+
+class BadNote(MRFake):
+    """Every map call returns ``bad``."""
+
+    def __init__(self, bad: object) -> None:
+        super().__init__(response([]))
+        self.bad = bad
+
+    def complete(self, prompt: str, **kw: Any) -> LlmResult:  # type: ignore[override]
+        if prompt.startswith("Read one page"):
+            return LlmResult(
+                text="{}", parsed=self.bad, tokens_in=1, tokens_out=1, cost=0.0, cache_hit=False
+            )
+        return super().complete(prompt, **kw)
+
+
+def _note_rows(engine) -> list[tuple[str, str]]:
+    with Session(engine) as session:
+        return [
+            (k, v)
+            for k, v in session.execute(
+                sa.select(mr.PageNoteRow.note_key, mr.PageNoteRow.notes_json)
+            ).all()
+        ]
+
+
+def _missing_key() -> dict[str, Any]:
+    n = note()
+    del n["roles"]
+    return n
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param(_missing_key(), id="missing-key"),
+        pytest.param({**note(), "extra": 1}, id="extra-key"),
+        pytest.param({**note(), "page_kind": "nonsense"}, id="bad-page-kind"),
+        pytest.param({**note(), "summary_note": 3}, id="summary-not-string"),
+        pytest.param({**note(), "candidates": {}}, id="candidates-not-list"),
+    ],
+)
+def test_invalid_fresh_note_raises_and_writes_no_row(engine, bad: dict[str, Any]) -> None:
+    eid, _ = standard_site(engine)
+    with pytest.raises(mr.UnderstandError, match=r"page 1\b"):
+        run_mr(engine, eid, None, BadNote(bad))
+    assert _note_rows(engine) == []
+
+
+@pytest.mark.parametrize(
+    "stale",
+    [pytest.param("{not json", id="invalid-json"), pytest.param('{"roles": []}', id="missing")],
+)
+def test_invalid_cached_note_is_remapped_and_replaced(engine, stale: str) -> None:
+    eid, _ = standard_site(engine)
+    d = build_digest(engine, eid)
+    pages = mr.split_pages(d)
+    key = mr.page_note_key(eid, pages[0], OHASH, MRFake.model)
+    with Session(engine) as session, session.begin():
+        session.add(mr.PageNoteRow(note_key=key, entity_id=eid, notes_json=stale, run_id=None))
+    fake = MRFake(response([]))
+    res = run_mr(engine, eid, None, fake)
+    assert res.map_calls == 3 and res.cached_pages == 0
+    rows = [v for k, v in _note_rows(engine) if k == key]
+    assert len(rows) == 1 and json.loads(rows[0]) == note()
+
+
+def test_valid_cached_note_served_from_cache(engine) -> None:
+    eid, _ = standard_site(engine)
+    fake = MRFake(response([]))
+    run_mr(engine, eid, None, fake)
+    res = run_mr(engine, eid, None, fake)
+    assert res.map_calls == 0 and res.cached_pages == 3
+    assert len(_note_rows(engine)) == 3
