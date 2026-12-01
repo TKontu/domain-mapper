@@ -133,3 +133,18 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   meets the bar. An adoption candidate is a record, not a switch: making the staged chain the
   default remains a second operator decision under D-009(a) (CV-11).
 - **Carried in:** `docs/runs/CV-10.md` (round 329 section), `todo.md` CV-10 row.
+
+## D-013 — CV-11 — staged chain becomes the default (2026-12-01, drafted by planner, owed to operator)
+
+- **Context:** D-009(a) built the staged chain behind `--staged` and made the default a second
+  decision on the gold v2 comparison. Under the D-012 mean rule the round 319 configuration meets
+  §8.7 rules 1-3 on silver (docs/runs/CV-10.md "Round 329"); evidence table, exact configuration
+  and rollback in `docs/items/CV-11.md`. Silver is LLM-built and its anchor κ is below 0.7.
+- **Options:** (a) adopt: `assess` defaults to staged with `--gate-ceiling --subject-match
+  --conjunct-cap --quote-vote 3`, the `--staged` opt-in is removed, `--no-staged` restores the flat
+  chain; whether `--cloud` also becomes the default is part of this choice. (b) keep the flag:
+  the staged chain stays opt-in until the silver anchor check (κ ≥ 0.7) or a confirming run.
+  (c) close: keep the flat chain and drop the CV-10 flags.
+- **Depends on:** D-011 (per-criterion subject-gate opt-out, PR #629).
+- **Ruling:** owed to the operator.
+- **Carried in:** `docs/items/CV-11.md`, `todo.md` CV-11 row.
