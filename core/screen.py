@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Final
 
 from adapters.llm import LLM
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
@@ -20,6 +21,7 @@ BORDERLINE_LOW = 0.35
 BORDERLINE_HIGH = 0.65
 MAX_REASON_CHARS = 500
 PURPOSE = "screen"
+PROMPT_VERSION: Final = "v1"  # PV-02: bump on any prompt-template change
 
 
 class ScreenError(ValueError):

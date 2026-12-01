@@ -46,13 +46,21 @@ def _export(path: Path) -> Path:
 
 
 def _run(tmp_path: Path, *extra: str, scope: Path = EXAMPLE, report: Path | None = None):
-    rep = report if report is not None else _report(tmp_path / "gate.json", {"a": "release", "b": "experimental"})
+    rep = (
+        report
+        if report is not None
+        else _report(tmp_path / "gate.json", {"a": "release", "b": "experimental"})
+    )
     args = [
         "publish",
-        "--scope", str(scope),
-        "--export", str(_export(tmp_path / "export.jsonl")),
-        "--gate-report", str(rep),
-        "--out", str(tmp_path / "bundle.json"),
+        "--scope",
+        str(scope),
+        "--export",
+        str(_export(tmp_path / "export.jsonl")),
+        "--gate-report",
+        str(rep),
+        "--out",
+        str(tmp_path / "bundle.json"),
         *extra,
     ]
     return runner.invoke(app, args)

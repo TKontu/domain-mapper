@@ -188,6 +188,7 @@ class CriterionVerdict:
     coverage: str | None = None
 
 
+PROMPT_VERSION: Final = "v1"  # PV-02: bump on any change to either verify prompt template
 COVERAGE: Final = ("full", "partial")
 COVERAGE_INSTRUCTION: Final = (
     "The criterion has several required parts or asks for coverage of several types. In "

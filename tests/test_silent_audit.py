@@ -276,6 +276,8 @@ def test_cli_out_not_written_on_abort(engine, tmp_path) -> None:
     out = tmp_path / "audit.json"
     fake = FakeLLM({"found": False, "chunk_id": None, "quote": ""})
     with mock.patch.object(silent_audit, "audit", side_effect=RuntimeError("boom")):
-        result = invoke(fake, "--run", str(run_id), "--sample", "2", "--seed", "5", "--out", str(out))
+        result = invoke(
+            fake, "--run", str(run_id), "--sample", "2", "--seed", "5", "--out", str(out)
+        )
     assert result.exit_code != 0
     assert not out.exists() and not Path(f"{out}.tmp").exists()

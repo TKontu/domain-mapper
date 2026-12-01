@@ -491,7 +491,6 @@ def test_cli_help_documents_cloud_verifier() -> None:
 # --- CV-10 checklist mode -----------------------------------------------------------------------
 
 
-
 def test_checklist_off_prompt_is_byte_identical_to_default() -> None:
     # sha256 of the pre-CV-10 default prompt and schema (base d24ea8f), example pack
     import hashlib

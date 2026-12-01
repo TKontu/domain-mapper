@@ -281,7 +281,9 @@ def test_top_status_needs_high_item() -> None:
 
 
 def test_top_status_without_gated_items_is_kept() -> None:
-    stored, routed, _ = assess_staged.staged_route(RUBRIC, ISO, ext("strong"), verdict("strong"), [])
+    stored, routed, _ = assess_staged.staged_route(
+        RUBRIC, ISO, ext("strong"), verdict("strong"), []
+    )
     assert (stored.status, routed.confidence) == ("strong", "high")
 
 
@@ -497,9 +499,7 @@ def test_cli_flat_path_prompt_and_hash_unchanged(engine) -> None:  # noqa: F811
 
 def test_gate_confidence_default_is_medium_and_low_is_rejected() -> None:
     low = item(confidence="low")
-    assert assess_staged.gate(ISO, brief(low)) == assess_staged.GateResult(
-        "weak_delivery_evidence"
-    )
+    assert assess_staged.gate(ISO, brief(low)) == assess_staged.GateResult("weak_delivery_evidence")
     assert assess_staged.gate(ISO, brief(low), confidence="medium").reason == (
         "weak_delivery_evidence"
     )
