@@ -6,6 +6,7 @@ import pytest
 
 from adapters.parser import ParsedDocument, ParsedPage
 from core.chunking import Chunk, chunk_document
+from core.content_cleaner import removed_spans
 
 
 def make_document(markdown: str, pages: tuple[ParsedPage, ...] = ()) -> ParsedDocument:
@@ -242,3 +243,27 @@ def test_long_sections_are_not_merged() -> None:
     chunks = list(chunk_document(document, max_tokens=50, min_tokens=10, overlap_tokens=5))
 
     assert [chunk.text for chunk in chunks] == [body_a, body_b]
+
+
+_LINKS = " ".join(f"[Item {n}](/p{n})" for n in range(1, 9))
+_BODY = "\n".join(" ".join(f"word{line}x{n}" for n in range(12)) for line in range(4))
+
+
+def test_heading_inside_removed_preamble_does_not_set_heading_path() -> None:
+    markdown = f"{_LINKS}\n\n# Menu\n\n{_LINKS}\n\n{_BODY}\n"
+    menu_at = markdown.index("# Menu")
+    assert any(start <= menu_at < end for start, end in removed_spans(markdown))
+
+    chunks = list(chunk_document(make_document(markdown)))
+
+    assert chunks
+    assert all("Menu" not in chunk.heading_path for chunk in chunks)
+
+
+def test_heading_outside_removed_preamble_still_sets_heading_path() -> None:
+    markdown = f"{_LINKS}\n\n# Menu\n\n{_LINKS}\n\n{_BODY}\n\n# Details\n\n{_BODY}\n"
+
+    chunks = list(chunk_document(make_document(markdown), min_tokens=10, overlap_tokens=5))
+
+    assert any(chunk.heading_path == ("Details",) for chunk in chunks)
+    assert all("Menu" not in chunk.heading_path for chunk in chunks)
