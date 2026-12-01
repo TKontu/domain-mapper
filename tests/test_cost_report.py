@@ -236,7 +236,9 @@ def test_cli_since_prints_only_later_rows_and_totals(engine, since):
         "stage assess purpose p model new",
         "stage screen purpose p model edge",
     ]
-    assert lines[-1].startswith("total calls 2 ok 2 error 0 tokens_in 20 tokens_out 0 cost 0.750000")
+    assert lines[-1].startswith(
+        "total calls 2 ok 2 error 0 tokens_in 20 tokens_out 0 cost 0.750000"
+    )
 
 
 def test_cli_since_intersects_run(engine):

@@ -119,9 +119,11 @@ from app.mosaic import (
 from core import assess as assess_mod
 from core import assess_staged, inventory_verify
 from core import attribute_extract as attribute_extract_mod
+from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
 from core import understand as understand_mod
 from core import understand_mapreduce as mapreduce_mod
+from core import verify as verify_mod
 from core.aggregate import TopicScore, score_topics
 from core.assess import SILENT, AssessError, extract_criterion
 from core.assessment_store import (
@@ -1058,7 +1060,7 @@ def run_screen(
                     if not text.strip():
                         window.append((entity, None))
                         continue
-                    digest = hashlib.sha256(f"{pack.scope.id}\0{text}".encode()).hexdigest()
+                    digest = _screen_unit_digest(pack.scope.id, text)
                     getter: Callable[[], ScreenResult]
                     if pool is None:
                         getter = functools.partial(call, entity, text)
@@ -2641,8 +2643,18 @@ def _assess_unit_hash(
         parts.append(["temperature", temperature])
     if assess_mod.PROMPT_VERSION != "v1":  # PV-01: hash unchanged at the initial version
         parts.append(["prompt_version", assess_mod.PROMPT_VERSION])
+    if verify_mod.PROMPT_VERSION != "v1":  # PV-02: hash unchanged at the initial version
+        parts.append(["verify_prompt_version", verify_mod.PROMPT_VERSION])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
+
+
+def _screen_unit_digest(scope_id: str, text: str) -> str:
+    """Screen skip-state digest; joins ``screen.PROMPT_VERSION`` only when != "v1" (PV-02)."""
+    key = f"{scope_id}\0{text}"
+    if screen_mod.PROMPT_VERSION != "v1":
+        key += f"\0{screen_mod.PROMPT_VERSION}"
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 def _assess_retrieve(
