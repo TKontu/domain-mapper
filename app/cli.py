@@ -240,6 +240,7 @@ from core.screen_store import (
     load_entity_text,
     record_screen_result,
 )
+from core.silent_breakdown import CAUSES, Breakdown, silent_breakdown
 from core.snapshot_diff import SnapshotDiffError, diff_entity_runs, stale_assessments
 from core.snapshot_store import SnapshotRow
 from core.source_catalogue import SeedSummary, Source, seed_sources
@@ -1500,6 +1501,7 @@ def run_bakeoff(
     rubric_version: str | None,
     variants: list[str],
     since: str | None = None,
+    why_silent: bool = False,
 ) -> None:
     """Score each variant run database against one gold set and print comparable lines (BO-01).
 
@@ -1512,7 +1514,11 @@ def run_bakeoff(
     read; a database error exits 2 (URL never echoed). Variants run sequentially; each engine is
     disposed before the next; memory is bounded by the gold labels per variant. With ``since``
     (BO-03) cost and calls sum only ``llm_call`` rows with ``created_at >= since`` so rows
-    inherited from a copied base database are excluded; metrics are unaffected.
+    inherited from a copied base database are excluded; metrics are unaffected. Each variant line
+    has ``miss_rate`` after ``silent_rate`` (BO-05: auto silent, gold positive, over n). With
+    ``why_silent`` (BO-05) it then prints ``silent NAME n S miss M abstain A`` and one
+    ``silent NAME cause C miss M abstain A`` per :data:`core.silent_breakdown.CAUSES`, read from
+    the silent gold pairs' own assessment rows only.
     """
     parsed = _parse_variants(variants)
     since_at = _parse_since(since)
@@ -1522,8 +1528,10 @@ def run_bakeoff(
     statuses = {s.id for s in pack.rubric.status_scale}
     valued = [s for s in pack.rubric.status_scale if s.value is not None]
     top_status = max(valued, key=lambda s: s.value or 0).id if valued else ""
+    values = {s.id: s.value for s in pack.rubric.status_scale}
     by_domain = _load_gold_by_domain(path, statuses)
     total = sum(len(v) for v in by_domain.values())
+    breakdowns: dict[str, Breakdown] = {}
     # Gold pairs keyed by (primary_domain, criterion) so entity ids may differ across databases.
     results: list[tuple[str, dict[tuple[str, str], tuple[str, str]], float, int]] = []
     for name, url in parsed:
@@ -1533,6 +1541,9 @@ def run_bakeoff(
             domains = {ref.id: ref.primary_domain for ref in iter_entities(engine, pack.scope.id)}
             with Session(engine) as session:
                 rows = summarise_llm_calls(session, since=since_at)
+            if why_silent:
+                pairs = ((r.id, human[k]) for k, r in found[0].items() if r.status == SILENT)
+                breakdowns[name] = silent_breakdown(engine, pairs, SILENT)
         except SQLAlchemyError as exc:
             _exit_database_unavailable(engine, None, exc)
         finally:
@@ -1545,9 +1556,11 @@ def run_bakeoff(
     def overall(pairs: dict[tuple[str, str], tuple[str, str]]) -> CriterionMetrics:
         items = ((key[1], auto, gold_status) for key, (auto, gold_status) in pairs.items())
         if top_status:
-            metrics = compute_metrics(items, silent_status=SILENT, top_status=top_status)
+            metrics = compute_metrics(
+                items, silent_status=SILENT, top_status=top_status, values=values
+            )
         else:
-            metrics = compute_metrics(items, silent_status=SILENT)
+            metrics = compute_metrics(items, silent_status=SILENT, values=values)
         return next(m for m in metrics if m.criterion_id == OVERALL)
 
     scored = [
@@ -1558,10 +1571,17 @@ def run_bakeoff(
         typer.echo(
             f"variant {name} n {m.n} unmatched {total - len(matched)}"
             f" accuracy {_fmt_metric(m.accuracy)} kappa {_fmt_metric(m.kappa)}"
-            f" silent_rate {_fmt_metric(m.silent_rate)}"
+            f" silent_rate {_fmt_metric(m.silent_rate)} miss_rate {_fmt_metric(m.miss_rate)}"
             f" false_strong_rate {_fmt_metric(m.false_strong_rate)}"
             f" cost_usd {cost:.6f} calls {calls}"
         )
+    for name, *_rest in scored:
+        if name in breakdowns:
+            b = breakdowns[name]
+            typer.echo(f"silent {name} n {b.miss + b.abstain} miss {b.miss} abstain {b.abstain}")
+            for cause in CAUSES:
+                miss, abstain = b.cells[cause]
+                typer.echo(f"silent {name} cause {cause} miss {miss} abstain {abstain}")
     common = set.intersection(*(set(r[1]) for r in scored))
     typer.echo(f"common n {len(common)}")
     for name, matched, _cost, _calls, _m in scored:
@@ -4226,9 +4246,13 @@ def bakeoff(
         str | None,
         typer.Option("--since", help="ISO UTC timestamp; cost/calls count only newer llm_calls."),
     ] = None,
+    why_silent: Annotated[
+        bool,
+        typer.Option("--why-silent", help="Break silent gold pairs down by stored cause (BO-05)."),
+    ] = False,
 ) -> None:
     """Print one comparable metric/cost line per variant plus common-pair accuracy."""
-    run_bakeoff(scope, gold, rubric_version, variant, since)
+    run_bakeoff(scope, gold, rubric_version, variant, since, why_silent)
 
 
 @app.command(name="attribute-set", help="Record one manual attribute value for an entity.")
