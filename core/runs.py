@@ -14,6 +14,7 @@ partial failure.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -21,7 +22,10 @@ from typing import Final
 
 import sqlalchemy as sa
 from sqlalchemy import Engine, create_engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+
+_log = logging.getLogger(__name__)
 
 # Run statuses. A run starts ``running`` and ends ``finished`` or ``failed``.
 RUNNING: Final = "running"
@@ -161,7 +165,15 @@ class StageRunner:
             # The iterator or an uncaught handler error stopped the run; do not
             # leave an owned run ``running``.
             if owns_run:
-                self._close_run(run_id, FAILED)
+                try:
+                    self._close_run(run_id, FAILED)
+                except SQLAlchemyError as close_exc:
+                    # RT-03: keep the original exception; the run stays running.
+                    _log.warning(
+                        "could not close run %s as failed: %s",
+                        run_id,
+                        type(close_exc).__name__,
+                    )
             raise
 
         status = FAILED if failed else FINISHED
