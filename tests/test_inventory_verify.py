@@ -153,6 +153,59 @@ def test_bad_verifier_output_raises(engine) -> None:
         _run(engine, eid, _two_page(ids), FakeVerifier(object()))
 
 
+class SeqVerifier(FakeVerifier):
+    """Answers with each verdict in turn (the last one repeats)."""
+
+    def __init__(self, *verdicts: object) -> None:
+        super().__init__(verdicts[0])
+        self.seq = list(verdicts)
+
+    def complete(self, prompt: str, *, purpose: str, run_id: int, json_schema=None):  # type: ignore[override]
+        self.verdict = self.seq[min(len(self.prompts), len(self.seq) - 1)]
+        return super().complete(prompt, purpose=purpose, run_id=run_id, json_schema=json_schema)
+
+
+def _run_counted(
+    engine, verifier: FakeLLM, extractor: FakeLLM | None = None
+) -> tuple[Any, FakeLLM]:
+    eid, ids = standard_site(engine)
+    d = build_digest(engine, eid)
+    with Session(engine) as session, session.begin():
+        run = Run(stage="understand", status="running")
+        session.add(run)
+        session.flush()
+        rid = run.id
+    extractor = extractor or FakeLLM()
+    extractor.parsed = _two_page(ids)
+    u = understand_entity(engine, extractor, rid, d, OFFERINGS, verifier=verifier)
+    return u, extractor
+
+
+def test_unparseable_verifier_answer_retried_once(engine) -> None:
+    v = SeqVerifier(object(), "self")
+    u, extractor = _run_counted(engine, v)
+    assert len(extractor.prompts) == 1
+    assert len(v.prompts) == 2 and v.prompts[0] == v.prompts[1]
+    assert u.items[0].relation == "self_delivered"
+
+
+def test_two_unparseable_verifier_answers_raise(engine) -> None:
+    from core.understand import UnderstandError
+
+    v = SeqVerifier(object(), object(), "self")
+    extractor = FakeLLM()
+    with pytest.raises(UnderstandError):
+        _run_counted(engine, v, extractor)
+    assert len(extractor.prompts) == 1
+    assert len(v.prompts) == 2
+
+
+def test_valid_verifier_answer_not_retried(engine) -> None:
+    v = SeqVerifier("self")
+    _, extractor = _run_counted(engine, v)
+    assert len(extractor.prompts) == 1 and len(v.prompts) == 1
+
+
 def test_no_inventory_no_verifier_call(engine) -> None:
     eid, _ = standard_site(engine)
     v = FakeVerifier()
