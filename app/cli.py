@@ -4703,7 +4703,16 @@ def run_gold_pick(
         typer.echo(f"error: cloud judge failed ({type(exc).__name__}: {exc})", err=True)
         raise typer.Exit(1) from None
     except SQLAlchemyError as exc:
-        _exit_database_unavailable(engine, run_id, exc)
+        try:
+            _exit_database_unavailable(engine, run_id, exc)
+        finally:
+            engine.dispose()
+    except BaseException as exc:  # any other abort: close the row FAILED, keep exc (AB-03)
+        try:
+            _close_run_aborting(engine, run_id, exc)
+        finally:
+            engine.dispose()
+        raise
     if run_id is not None:
         _close_run(engine, run_id, FINISHED)
     engine.dispose()
