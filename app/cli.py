@@ -4449,16 +4449,22 @@ def run_recall(
             raise typer.Exit(2) from None
         run_id = _open_run(engine, "recall")
         try:
-            rows = recall_candidates(
-                llm, pack, segment=segment, country=country, limit=limit, run_id=run_id
-            )
-        except (RecallError, LlmError) as exc:  # messages never carry model output
-            _close_run(engine, run_id, FAILED)
-            typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
-            raise typer.Exit(1) from None
-        for row in rows:
-            typer.echo(f"{row.name}\t{row.url}")
-        saved = record_candidates(engine, rows) if save else None
+            try:
+                rows = recall_candidates(
+                    llm, pack, segment=segment, country=country, limit=limit, run_id=run_id
+                )
+            except (RecallError, LlmError) as exc:  # messages never carry model output
+                _close_run(engine, run_id, FAILED)
+                typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
+                raise typer.Exit(1) from None
+            for row in rows:
+                typer.echo(f"{row.name}\t{row.url}")
+            saved = record_candidates(engine, rows) if save else None
+        except (SQLAlchemyError, typer.Exit):
+            raise
+        except BaseException as exc:  # AB-02: any other abort closes the row FAILED
+            _close_run_aborting(engine, run_id, exc)
+            raise
         _close_run(engine, run_id, FINISHED)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, run_id, exc)
