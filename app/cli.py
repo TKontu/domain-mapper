@@ -2561,7 +2561,7 @@ class _AssessUnitFailed(Exception):
     """Raised by the assess unit handler (error already printed) so the unit and run fail."""
 
 
-_AssessOutcome = tuple[list[Any], Any, Any, int]
+_AssessOutcome = tuple[list[Any], Any, Any, int, str | None]
 
 
 def _assess_unit_hash(
@@ -2793,7 +2793,7 @@ def _run_assess_unit(
             abstain_reason=result.abstain_reason,
             entity_brief_id=None if brief is None else brief.id,
         )
-        return (chunks, result.extraction, result.route, assessment_id)
+        return (chunks, result.extraction, result.route, assessment_id, result.subject)
 
     def handle(_key: str) -> None:
         nonlocal outcome
@@ -2845,7 +2845,7 @@ def _run_assess_unit(
         except (AssessError, LlmError, EmbeddingError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
             raise _AssessUnitFailed(str(exc)) from exc
-        outcome = (chunks, extraction, routed, assessment_id)
+        outcome = (chunks, extraction, routed, assessment_id, None)
 
     summary = StageRunner(engine).run("assess", units(), handle, run_id=run_id, catch=())
     return None if summary.skipped else outcome
@@ -2954,7 +2954,7 @@ def _run_assess_batch(
             skipped += 1
             typer.echo(f"criterion {criterion.id} skipped")
             continue
-        _, extraction, routed, assessment_id = outcome
+        _, extraction, routed, assessment_id, _ = outcome
         if not extraction.checks_passed or routed.kind == "adjudicate":
             adjudicated += 1
         typer.echo(
@@ -3325,7 +3325,7 @@ def run_assess(
     if outcome is None:
         typer.echo("skipped 1")
         return
-    chunks, extraction, routed, assessment_id = outcome
+    chunks, extraction, routed, assessment_id, subject = outcome
     checks = "pass" if extraction.checks_passed else "fail"
     typer.echo(f"status {extraction.status} checks {checks} chunks {len(chunks)}")
     for quote in extraction.quotes:
@@ -3334,6 +3334,8 @@ def run_assess(
     for failure in extraction.failures:
         typer.echo(f"failure {failure}")
     typer.echo(f"rationale {extraction.rationale}")
+    if subject_match:  # CV-10-SG-OBS: the extractor's label, shown even when silent
+        typer.echo(f"subject {subject or '-'}")
     typer.echo(f"route {routed.kind} confidence {routed.confidence or '-'} reason {routed.reason}")
     typer.echo(f"assessment {assessment_id}")
     if not extraction.checks_passed or routed.kind == "adjudicate":

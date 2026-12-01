@@ -276,3 +276,55 @@ def test_cli_subject_match_changes_prompt_hash_and_stores_silent(engine) -> None
     assert first.status == "strong"
     assert (second.status, second.abstain_reason) == (SILENT, "subject_not_direct")
     assert len(set(_hashes(engine))) == 2
+
+
+# --- CV-10-SG-OBS: the parsed subject label is carried to the outcome and stdout -----------------
+
+SILENT_ADJACENT = {"status": SILENT, "quotes": [], "rationale": "r", "subject_match": "adjacent"}
+
+
+@pytest.mark.parametrize(("answer", "expected"), [
+    (SILENT_ADJACENT, "adjacent"),
+    (_strong(1, "direct"), "direct"),
+])  # fmt: skip
+def test_outcome_carries_subject_label(answer, expected) -> None:
+    it = item(chunk_id=1)
+    got = assess_staged.assess_staged(
+        FakeLLM(answer), FakeLLM(VERIFIER), RUBRIC, ISO, [(1, TEXT)], brief(it), [it], run_id=1,
+        subject_match=True,
+    )  # fmt: skip
+    assert got.subject == expected
+
+
+def test_outcome_subject_none_when_flag_off() -> None:
+    it = item(chunk_id=1)
+    got = assess_staged.assess_staged(
+        FakeLLM(SILENT_ADJACENT), FakeLLM(VERIFIER), RUBRIC, ISO, [(1, TEXT)], brief(it), [it],
+        run_id=1,
+    )  # fmt: skip
+    assert got.subject is None
+
+
+def test_batch_outcome_carries_subject_label() -> None:
+    it = item(chunk_id=1)
+    units = [assess_staged.BatchUnit(ISO, ((1, TEXT),), (it,))]
+    llm = FakeLLM({"answers": [{"criterion_id": ISO.id, **SILENT_ADJACENT}]})
+    out = assess_staged.assess_staged_batch(
+        llm, FakeLLM(VERIFIER), RUBRIC, units, brief(it), run_id=1, subject_match=True
+    )
+    assert out[ISO.id].subject == "adjacent"
+
+
+def test_cli_prints_subject_only_with_flag(engine) -> None:  # noqa: F811
+    eid, ids = seed(engine, "acme", [TEXT])
+    store_brief(engine, eid, [offering(ids[0])])
+    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    llm = FakeLLM(SILENT_ADJACENT)
+    off = invoke(llm, FakeLLM(VERIFIER), *args)
+    assert off.exit_code == 0, off.output
+    assert not any(line.startswith("subject") for line in off.output.splitlines())
+    on = invoke(llm, FakeLLM(VERIFIER), *args, "--subject-match")
+    assert on.exit_code == 0, on.output
+    lines = on.output.splitlines()
+    rationale = next(i for i, line in enumerate(lines) if line.startswith("rationale"))
+    assert lines[rationale + 1] == "subject adjacent"

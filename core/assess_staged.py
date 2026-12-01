@@ -97,6 +97,8 @@ class StagedOutcome:
     abstain_reason: str | None
     verdict: CriterionVerdict | None
     chunks: tuple[tuple[int, str], ...]
+    subject: str | None = None
+    """Parsed ``subject_match`` label (``--subject-match`` only), also on silent answers."""
 
 
 def brief_abstain_reason(brief: CurrentBrief) -> str | None:
@@ -603,7 +605,7 @@ def _finish(
     if gated and extraction.status != SILENT:
         note = f"Best quote subject is {subject}, not direct (extractor: {extraction.status})."
         stored, routed, why = _silent(extraction, SUBJECT_NOT_DIRECT, note)
-        return StagedOutcome(stored, routed, why, None, tuple(used))
+        return StagedOutcome(stored, routed, why, None, tuple(used), subject)
     verdict = None
     coverage = conjunct_cap and criterion.partial_cap is not None
     if extraction.status != SILENT and extraction.checks_passed:
@@ -614,7 +616,7 @@ def _finish(
     stored, routed, reason = staged_route(rubric, criterion, extraction, verdict, items)
     if coverage:
         stored, routed = conjunct_capped(rubric, criterion, stored, routed, verdict)
-    return StagedOutcome(stored, routed, reason, verdict, tuple(used))
+    return StagedOutcome(stored, routed, reason, verdict, tuple(used), subject)
 
 
 # --- batched criteria (CV-07 follow-up, design §4.2/§4.3 "Criteria, batched") ------------------
