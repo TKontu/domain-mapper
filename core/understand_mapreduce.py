@@ -318,7 +318,7 @@ def plan_cost(
     total = 0.0
     reduce_bytes = len(_reduce_head(offerings).encode()) + 64
     for p, k in zip(pages, keys, strict=True):
-        if k in cached:
+        if k in cached and _cached_note(cached[k]) is not None:
             reduce_bytes += len(cached[k].encode()) + 16
         else:
             total += worst_case_cost(
@@ -355,6 +355,41 @@ class _ReduceLLM:
         )
 
 
+_NOTE_KEYS: Final = frozenset(
+    ("page_kind", "summary_note", "roles", "customers_note", "candidates")
+)
+
+
+def _note_problem(note: object) -> str | None:
+    """Why ``note`` breaks the :func:`map_schema` top-level contract, or ``None`` if it holds.
+
+    Item shapes inside ``roles``/``candidates`` are left to the reduce step's grounding."""
+    if not isinstance(note, Mapping):
+        return "notes are not a JSON object"
+    keys = set(note)
+    if keys != _NOTE_KEYS:
+        missing, extra = sorted(_NOTE_KEYS - keys), sorted(keys - _NOTE_KEYS)
+        return f"notes keys wrong (missing {missing}, extra {extra})"
+    if note["page_kind"] not in PAGE_KINDS:
+        return f"page_kind {note['page_kind']!r} not in PAGE_KINDS"
+    for k in ("summary_note", "customers_note"):
+        if not isinstance(note[k], str):
+            return f"{k} is not a string"
+    for k in ("roles", "candidates"):
+        if not isinstance(note[k], list):
+            return f"{k} is not a list"
+    return None
+
+
+def _cached_note(raw: str) -> Mapping[str, object] | None:
+    """A cached note that parses and passes :func:`_note_problem`, else ``None`` (re-map)."""
+    try:
+        note = json.loads(raw)
+    except ValueError:
+        return None
+    return note if _note_problem(note) is None else None
+
+
 def _cap(confidence: str) -> str:
     return CONFIDENCE_CAP if _RANK[confidence] > _RANK[CONFIDENCE_CAP] else confidence
 
@@ -382,8 +417,9 @@ def understand_entity_mapreduce(
     notes: list[tuple[int, Mapping[str, object]]] = []
     calls = 0
     for p, k in zip(pages, keys, strict=True):
-        if k in cached:
-            note = json.loads(cached[k])
+        hit = _cached_note(cached[k]) if k in cached else None
+        if hit is not None:
+            note = hit
         else:
             result = llm.complete(
                 build_map_prompt(p.text, offerings),
@@ -392,19 +428,29 @@ def understand_entity_mapreduce(
                 json_schema=schema,
             )
             calls += 1
-            if not isinstance(result.parsed, Mapping):
-                raise UnderstandError(f"page {p.number} notes are not a JSON object")
+            problem = _note_problem(result.parsed)
+            if problem is not None:
+                raise UnderstandError(f"page {p.number} {problem}")
+            assert isinstance(result.parsed, Mapping)
             note = dict(result.parsed)
+            notes_json = json.dumps(note, sort_keys=True)
             with Session(engine) as session, session.begin():
-                session.add(
-                    PageNoteRow(
-                        note_key=k,
-                        entity_id=digest.entity_id,
-                        notes_json=json.dumps(note, sort_keys=True),
-                        run_id=run_id,
+                stale = session.scalars(
+                    sa.select(PageNoteRow).where(PageNoteRow.note_key == k)
+                ).one_or_none()
+                if stale is not None:  # cached note failed validation: replace in place
+                    stale.notes_json = notes_json
+                    stale.run_id = run_id
+                else:
+                    session.add(
+                        PageNoteRow(
+                            note_key=k,
+                            entity_id=digest.entity_id,
+                            notes_json=notes_json,
+                            run_id=run_id,
+                        )
                     )
-                )
-            cached[k] = json.dumps(note, sort_keys=True)
+            cached[k] = notes_json
         notes.append((p.number, note))
     reducer = _ReduceLLM(llm, build_reduce_prompt(notes, offerings), response_schema(offerings))
     u = understand_entity(engine, reducer, run_id, digest, offerings, verifier=verifier)
