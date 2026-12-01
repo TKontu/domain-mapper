@@ -248,3 +248,54 @@ class EntityCrawlRunTest(unittest.TestCase):
         result = self.crawl()
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(_runs(self.db), [])
+
+
+class IngestDbErrorTest(unittest.TestCase):  # CR-20
+    """A database error from ``ingest_page`` stops the crawl with exit 2, not a target failure."""
+
+    def _assert_ingest_db_exit_2(self, result: object) -> None:
+        self.assertEqual(result.exit_code, 2, result.output)
+        _assert_db_unavailable_line(self, result)
+        self.assertNotIn("sqlite", result.output)
+        self.assertNotIn("error http", result.output)
+        self.assertEqual(_runs(self.db), [("crawl", "failed", True)])
+
+    def _db_err(self) -> sa.exc.OperationalError:
+        return sa.exc.OperationalError("INSERT", {}, Exception("gone"))
+
+
+class UrlIngestDbErrorTest(IngestDbErrorTest):
+    setUp = url_tests.CrawlStageTest.setUp
+    crawl = url_tests.CrawlStageTest.crawl
+
+    def test_ingest_db_error_exits_2_with_one_line(self) -> None:
+        with mock.patch.object(cli, "ingest_page", side_effect=self._db_err()):
+            result = self.crawl(self.base + "/page")
+        self._assert_ingest_db_exit_2(result)
+
+    def test_ingest_non_db_error_stays_target_failure(self) -> None:
+        with mock.patch.object(cli, "ingest_page", side_effect=ValueError("bad")):
+            result = self.crawl(self.base + "/page")
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("error http", result.output)
+        self.assertEqual(_runs(self.db), [("crawl", "failed", True)])
+
+
+class EntityIngestDbErrorTest(IngestDbErrorTest):
+    setUp = entity_tests.EntityCrawlCliTest.setUp
+    seed = entity_tests.EntityCrawlCliTest.seed
+    crawl = entity_tests.EntityCrawlCliTest.crawl
+
+    def test_ingest_db_error_exits_2_with_one_line(self) -> None:
+        self.seed([(SCOPE_ID, "a.example.com")])
+        with mock.patch.object(cli, "ingest_page", side_effect=self._db_err()):
+            result = self.crawl()
+        self._assert_ingest_db_exit_2(result)
+
+    def test_ingest_non_db_error_stays_target_failure(self) -> None:
+        self.seed([(SCOPE_ID, "a.example.com")])
+        with mock.patch.object(cli, "ingest_page", side_effect=ValueError("bad")):
+            result = self.crawl()
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("error http", result.output)
+        self.assertEqual(_runs(self.db), [("crawl", "failed", True)])

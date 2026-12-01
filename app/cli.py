@@ -656,7 +656,8 @@ class _Crawler:
     status is printed as a skip, writes nothing and is not recorded in :attr:`failed`. A
     transient fetcher transport error is retried once after :data:`CRAWL_RETRY_BACKOFF_S` and a
     fresh limiter wait; a second failure takes the normal error path. ``sleep`` is injected so
-    tests never wait.
+    tests never wait. A ``SQLAlchemyError`` (e.g. from the snapshot write) is not a target
+    failure: it propagates so the caller exits 2 and closes the run ``failed`` (CR-20).
     """
 
     def __init__(
@@ -706,6 +707,8 @@ class _Crawler:
         except NonSuccessStatusError as exc:
             typer.echo(f"skipped {url} status={exc.status}")
             return None
+        except SQLAlchemyError:  # CR-20: the database is gone, not this target; stop the crawl
+            raise
         except Exception as exc:  # noqa: BLE001 - report and continue with the next URL
             self.failed = True
             detail = str(exc) if isinstance(exc, FetchError) else ""
