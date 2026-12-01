@@ -140,10 +140,8 @@ def load_settings(env_file: str | Path = DEFAULT_ENV_FILE) -> Settings:
         ),
         database_url=_text(raw("DATABASE_URL"), DEFAULT_DATABASE_URL),
         cloud_spend_ledger=_optional_text(raw("CLOUD_SPEND_LEDGER")),
-        cloud_cumulative_cap_usd=_parse_float(
-            "CLOUD_CUMULATIVE_CAP_USD",
-            raw("CLOUD_CUMULATIVE_CAP_USD"),
-            DEFAULT_CLOUD_CUMULATIVE_CAP_USD,
+        cloud_cumulative_cap_usd=_parse_cloud_total_budget(
+            raw("CLOUD_TOTAL_BUDGET_USD"), raw("CLOUD_CUMULATIVE_CAP_USD")
         ),
         cloud_run_estimate_usd=_parse_optional_float(
             "CLOUD_RUN_ESTIMATE_USD", raw("CLOUD_RUN_ESTIMATE_USD")
@@ -174,6 +172,13 @@ def _parse_choice(name: str, value: str | None, choices: tuple[str, ...]) -> str
     if parsed not in choices:
         raise ValueError(f"{ENV_PREFIX}{name} must be one of {', '.join(choices)}, got {value!r}")
     return parsed
+
+
+def _parse_cloud_total_budget(total: str | None, legacy: str | None) -> float:
+    """Cumulative cloud cap: DM_CLOUD_TOTAL_BUDGET_USD, else legacy DM_CLOUD_CUMULATIVE_CAP_USD."""
+    if total is not None and total.strip():
+        return _parse_float("CLOUD_TOTAL_BUDGET_USD", total, DEFAULT_CLOUD_CUMULATIVE_CAP_USD)
+    return _parse_float("CLOUD_CUMULATIVE_CAP_USD", legacy, DEFAULT_CLOUD_CUMULATIVE_CAP_USD)
 
 
 def _parse_float(name: str, value: str | None, default: float) -> float:

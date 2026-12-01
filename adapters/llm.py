@@ -885,7 +885,7 @@ def _guard_cloud_spend(settings: Settings, budget_usd: float | None) -> str:
     if total + estimate > cap:
         raise CloudSpendRefused(
             f"cumulative cloud spend {total:.4f} USD + run estimate {estimate:.4f} USD"
-            f" exceeds cap {cap:.4f} USD (DM_CLOUD_CUMULATIVE_CAP_USD)"
+            f" exceeds cap {cap:.4f} USD (DM_CLOUD_TOTAL_BUDGET_USD)"
         )
     return ledger
 
