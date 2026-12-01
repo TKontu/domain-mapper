@@ -65,6 +65,8 @@ layers:
 
 Required: `status_scale` (at least one `Status`) and `topics` (at least one `Topic`).
 
+- Optional top-level `version` (string): joins each assess unit hash when set; bump it when
+  `status_scale` ids or labels change so stale assessments re-run once (PV-03).
 - Status: `id`, `label`, `value` (number or `null`), `color`.
 - Topic: `id`, `label`, `criteria` (at least one); optional `segments` (empty means all).
 - Criterion: `id`, `question`, `applies_to` (at least one segment id), `statuses` (status id →

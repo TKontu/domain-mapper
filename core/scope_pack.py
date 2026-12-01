@@ -192,6 +192,7 @@ class Rubric(_Model):
     offerings: list[Offering] = Field(default_factory=list)
     status_scale: list[Status] = Field(min_length=1)
     topics: list[Topic] = Field(min_length=1)
+    version: str | None = None  # PV-03: joins the assess unit hash only when set
 
 
 # --- optional files -----------------------------------------------------------

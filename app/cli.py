@@ -2645,6 +2645,8 @@ def _assess_unit_hash(
         parts.append(["prompt_version", assess_mod.PROMPT_VERSION])
     if verify_mod.PROMPT_VERSION != "v1":  # PV-02: hash unchanged at the initial version
         parts.append(["verify_prompt_version", verify_mod.PROMPT_VERSION])
+    if pack.rubric.version is not None:  # PV-03: hash unchanged when unset
+        parts.append(["rubric_version", pack.rubric.version])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
 
