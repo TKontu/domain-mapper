@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
 from sqlalchemy.orm import Session
 
@@ -38,6 +38,7 @@ from core.grounding import VERBATIM_TIER_METHODS, ground_and_locate
 from core.scope_pack import Attribute
 
 PURPOSE = "attribute_extract"
+PROMPT_VERSION: Final = "v1"  # PV-01: bump on any prompt-template change
 
 
 class AttributeExtractError(ValueError):

@@ -116,7 +116,9 @@ from app.mosaic import (
     render_entity_page,
     render_mosaic,
 )
+from core import assess as assess_mod
 from core import assess_staged, inventory_verify
+from core import attribute_extract as attribute_extract_mod
 from core import silent_audit as silent_audit_mod
 from core import understand as understand_mod
 from core import understand_mapreduce as mapreduce_mod
@@ -2637,6 +2639,8 @@ def _assess_unit_hash(
         parts.append(["quote_vote", assess_staged.QUOTE_VOTE_VERSION, quote_vote])
     if temperature is not None:  # CV-10-DT: hash unchanged when unset
         parts.append(["temperature", temperature])
+    if assess_mod.PROMPT_VERSION != "v1":  # PV-01: hash unchanged at the initial version
+        parts.append(["prompt_version", assess_mod.PROMPT_VERSION])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
 
@@ -3525,7 +3529,10 @@ def _attribute_definition(attribute: Attribute) -> str:
 
 def _attribute_unit_hash(scope_id: str, definition: str, n: int, chunks: str) -> str:
     """Input hash of one ``attributes_extract`` unit, shared by single and batch modes (RT-01)."""
-    return hashlib.sha256(f"{scope_id}\0{definition}\0{n}\0{chunks}".encode()).hexdigest()
+    key = f"{scope_id}\0{definition}\0{n}\0{chunks}"
+    if attribute_extract_mod.PROMPT_VERSION != "v1":  # PV-01: hash unchanged at the initial version
+        key += f"\0{attribute_extract_mod.PROMPT_VERSION}"
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 class _AttributeUnitFailed(Exception):
