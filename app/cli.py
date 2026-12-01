@@ -1483,8 +1483,23 @@ def _parse_variants(variants: list[str]) -> list[tuple[str, str]]:
     return parsed
 
 
+def _parse_since(since: str | None) -> datetime | None:
+    """Parse ``--since`` as ISO 8601 (``Z`` allowed; no offset means UTC); bad value exits 2."""
+    if since is None:
+        return None
+    try:
+        return datetime.fromisoformat(since.strip())
+    except ValueError:
+        typer.echo("error: --since must be an ISO 8601 timestamp (UTC if no offset)", err=True)
+        raise typer.Exit(2) from None
+
+
 def run_bakeoff(
-    scope: Path, gold: Path | None, rubric_version: str | None, variants: list[str]
+    scope: Path,
+    gold: Path | None,
+    rubric_version: str | None,
+    variants: list[str],
+    since: str | None = None,
 ) -> None:
     """Score each variant run database against one gold set and print comparable lines (BO-01).
 
@@ -1495,9 +1510,12 @@ def run_bakeoff(
     then ``common n M`` (gold pairs matched in every variant) and ``common NAME accuracy A kappa
     K`` per variant over only those pairs. Variant parsing errors exit 2 before any database
     read; a database error exits 2 (URL never echoed). Variants run sequentially; each engine is
-    disposed before the next; memory is bounded by the gold labels per variant.
+    disposed before the next; memory is bounded by the gold labels per variant. With ``since``
+    (BO-03) cost and calls sum only ``llm_call`` rows with ``created_at >= since`` so rows
+    inherited from a copied base database are excluded; metrics are unaffected.
     """
     parsed = _parse_variants(variants)
+    since_at = _parse_since(since)
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
     path = gold if gold is not None else scope / "gold" / "labels.jsonl"
@@ -1514,7 +1532,7 @@ def run_bakeoff(
             human, found = _collect_gold_pairs(engine, pack.scope.id, by_domain, [rubric_version])
             domains = {ref.id: ref.primary_domain for ref in iter_entities(engine, pack.scope.id)}
             with Session(engine) as session:
-                rows = summarise_llm_calls(session)
+                rows = summarise_llm_calls(session, since=since_at)
         except SQLAlchemyError as exc:
             _exit_database_unavailable(engine, None, exc)
         finally:
@@ -4204,9 +4222,13 @@ def bakeoff(
     rubric_version: Annotated[
         str | None, typer.Option("--rubric-version", help="Rubric version.")
     ] = None,
+    since: Annotated[
+        str | None,
+        typer.Option("--since", help="ISO UTC timestamp; cost/calls count only newer llm_calls."),
+    ] = None,
 ) -> None:
     """Print one comparable metric/cost line per variant plus common-pair accuracy."""
-    run_bakeoff(scope, gold, rubric_version, variant)
+    run_bakeoff(scope, gold, rubric_version, variant, since)
 
 
 @app.command(name="attribute-set", help="Record one manual attribute value for an entity.")
