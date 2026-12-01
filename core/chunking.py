@@ -206,7 +206,7 @@ def _word_sections(source: str) -> Iterator[_Span]:
     removed = removed_spans(source)
     removed_starts = [start for start, _ in removed]
     dropped = False  # boilerplate dropped since the last yielded span
-    for heading_path, body_start, body_end in _sections(source):
+    for heading_path, body_start, body_end in _sections(source, removed, removed_starts):
         run: list[tuple[int, int]] = []
         joinable = True
         for para_start, para_end in _paragraphs(source, body_start, body_end):
@@ -280,8 +280,16 @@ def _common_prefix(left: tuple[str, ...], right: tuple[str, ...]) -> tuple[str, 
     return left[:size]
 
 
-def _sections(source: str) -> Iterator[tuple[tuple[str, ...], int, int]]:
-    """Yield ``(heading_path, body_start, body_end)`` per ATX section."""
+def _sections(
+    source: str,
+    removed: list[tuple[int, int]],
+    removed_starts: list[int],
+) -> Iterator[tuple[tuple[str, ...], int, int]]:
+    """Yield ``(heading_path, body_start, body_end)`` per ATX section.
+
+    A heading line starting inside a ``removed`` span is ordinary (removed) text, so it
+    never sets or changes the heading path (EQ-04).
+    """
     stack: list[tuple[int, str]] = []
     fence: tuple[str, int] | None = None
     section_path: tuple[str, ...] = ()
@@ -306,6 +314,10 @@ def _sections(source: str) -> Iterator[tuple[tuple[str, ...], int, int]]:
             continue
 
         heading = _ATX_HEADING.match(content)
+        if heading is not None and removed:  # bisect: is the line inside a removed span?
+            index = bisect_right(removed_starts, offset) - 1
+            if index >= 0 and removed[index][1] > offset:
+                heading = None
         if heading is not None:
             yield section_path, section_start, offset
             level = len(heading.group(1))
