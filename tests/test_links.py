@@ -10,6 +10,7 @@ from core.links import (
     entity_crawl_key,
     extract_links,
     is_deferred_link,
+    names_deferred_subject,
     normalise_url,
     www_counterpart,
 )
@@ -236,3 +237,29 @@ def test_service_phrase_with_a_deferred_word_is_deferred_by_design() -> None:
     """Documented risk: such a page is fetched last, never dropped."""
     assert is_deferred_link("https://example.com/services/data-protection-consulting")
     assert is_deferred_link("https://example.com/cookie-manufacturing")
+
+
+# CR-349: the same lists read in free text
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Is a privacy policy published?",
+        "GDPR",
+        "cookies, consent",
+        "Is there a data protection officer?",
+        "Onko tietosuojaseloste julkaistu?",
+        "Protection des donn\u00e9es",
+        "offre d'emploi",
+        "customer log-in",
+    ],
+)
+def test_text_names_a_deferred_subject(text: str) -> None:
+    assert names_deferred_subject(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "?!", "Are general terms published?", "fire protection of data centres", "accounting"],
+)
+def test_text_names_no_deferred_subject(text: str) -> None:
+    assert not names_deferred_subject(text)

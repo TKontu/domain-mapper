@@ -29,11 +29,13 @@ def make_engine(tmp_path: Path) -> Engine:
     return engine
 
 
-def add_snapshot(engine: Engine, entity_id: int | None) -> int:
+def add_snapshot(
+    engine: Engine, entity_id: int | None, url: str = "https://example.test/page"
+) -> int:
     row = SnapshotRow(
         entity_id=entity_id,
-        url="https://example.test/page",
-        final_url="https://example.test/page",
+        url=url,
+        final_url=url,
         content_type="text/html",
         sha256="0" * 64,
         fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
@@ -498,3 +500,90 @@ def test_reranker_rejects_out_of_range_index(tmp_path: Path) -> None:
         reranker = FixedReranker([RerankHit(index=bad_index, score=0.9)])
         with pytest.raises(ValueError):
             retrieve_evidence(engine, crit, entity_id=1, n=2, k=4, reranker=reranker)
+
+
+# CR-349: consent, login and job pages take evidence places last
+def _furniture_engine(tmp_path: Path) -> Engine:
+    """Furniture chunks score higher on both legs; ordinary chunks have the higher ids."""
+    engine = make_engine(tmp_path)
+    consent = add_snapshot(engine, 1, "https://example.test/cookie-policy")
+    service = add_snapshot(engine, 1, "https://example.test/services")
+    add_chunks(engine, consent, ["hint hint hint", "hint hint", "hint hint words"])
+    add_chunks(engine, service, ["hint with other long words", "hint with some more long words"])
+    ids = ids_by_text(engine)
+    for text, chunk_id in ids.items():
+        set_embedding(engine, chunk_id, [1.0, 0.0] if chunk_id <= 3 else [float(len(text)), 90.0])
+    return engine
+
+
+def _ids(chunks: list[tuple[int, str]]) -> list[int]:
+    return [chunk_id for chunk_id, _ in chunks]
+
+
+def test_furniture_takes_keyword_places_last(tmp_path: Path) -> None:
+    engine = _furniture_engine(tmp_path)
+    _, crit = _rubric(["hint"])
+    assert _ids(retrieve_evidence(engine, crit, entity_id=1, n=2, k=2)) == [4, 5]
+    assert _ids(retrieve_evidence(engine, crit, entity_id=1, n=3, k=3)) == [4, 5, 1]
+    # Other callers of the keyword search keep the plain score order.
+    plain = search_chunks(engine, build_query(crit), limit=2, entity_id=1)
+    assert [h.chunk_id for h in plain] == [1, 2]
+
+
+def test_furniture_is_used_when_nothing_else_matches(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    add_chunks(engine, add_snapshot(engine, 1, "https://example.test/login"), ["hint", "other"])
+    _, crit = _rubric(["hint"])
+    assert _ids(retrieve_evidence(engine, crit, entity_id=1)) == [1]
+
+
+def test_furniture_takes_fused_places_last(tmp_path: Path) -> None:
+    engine = _furniture_engine(tmp_path)
+    _, crit = _rubric(["hint"])
+    fake = FakeEmbedder([1.0, 0.0])
+    out = retrieve_evidence(engine, crit, entity_id=1, n=5, k=5, embedder=fake)
+    assert set(_ids(out)[:2]) == {4, 5}
+    assert _ids(out)[2] == 1
+    out = retrieve_evidence(engine, crit, entity_id=1, n=2, k=2, embedder=fake)
+    assert set(_ids(out)) == {4, 5}
+
+
+def test_fusion_keeps_furniture_found_by_both_legs_behind_one_leg_hits(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    login = add_snapshot(engine, 1, "https://example.test/login")
+    service = add_snapshot(engine, 1, "https://example.test/services")
+    add_chunks(engine, login, ["hint both legs"])
+    add_chunks(engine, service, ["hint keyword only", "vector only"])
+    set_embedding(engine, 1, [1.0, 0.0])
+    set_embedding(engine, 3, [0.0, 1.0])
+    _, crit = _rubric(["hint"])
+    out = retrieve_evidence(engine, crit, entity_id=1, n=3, k=3, embedder=FakeEmbedder([1.0, 0.0]))
+    assert _ids(out) == [2, 3, 1]
+
+
+@pytest.mark.parametrize("where", ["hint", "question"])
+def test_criterion_about_a_furniture_subject_ranks_nothing_down(tmp_path: Path, where: str) -> None:
+    engine = _furniture_engine(tmp_path)
+    _, crit = _rubric(["hint", "GDPR"] if where == "hint" else ["hint"])
+    if where == "question":
+        crit = crit.model_copy(update={"question": "Is a privacy policy published?"})
+    assert _ids(retrieve_evidence(engine, crit, entity_id=1, n=2, k=2)) == [1, 2]
+    fake = FakeEmbedder([1.0, 0.0])
+    out = retrieve_evidence(engine, crit, entity_id=1, n=2, k=2, embedder=fake)
+    assert _ids(out) == [1, 2]
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_reranker_orders_the_pool_it_is_given(tmp_path: Path, hybrid: bool) -> None:
+    engine = _furniture_engine(tmp_path)
+    _, crit = _rubric(["hint"])
+    embedder = FakeEmbedder([1.0, 0.0]) if hybrid else None
+    reranker = FakeReranker(scores=[0.1, 0.2, 0.9])
+    out = retrieve_evidence(
+        engine, crit, entity_id=1, n=3, k=3, embedder=embedder, reranker=reranker
+    )
+    texts = stored_texts(engine)
+    pool = reranker.documents[0]
+    assert set(pool[:2]) == {texts[4], texts[5]} and pool[2] == texts[1]
+    # The reranker may still put the furniture chunk first.
+    assert [text for _, text in out] == [pool[2], pool[1], pool[0]]

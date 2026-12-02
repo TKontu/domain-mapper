@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session
 
 from core.chunk_store import store_chunks
@@ -23,11 +23,13 @@ def make_engine(tmp_path: Path) -> Engine:
     return engine
 
 
-def add_snapshot(engine: Engine, entity_id: int | None) -> int:
+def add_snapshot(
+    engine: Engine, entity_id: int | None, url: str = "https://example.test/page"
+) -> int:
     row = SnapshotRow(
         entity_id=entity_id,
-        url="https://example.test/page",
-        final_url="https://example.test/page",
+        url=url,
+        final_url=url,
         content_type="text/html",
         sha256="0" * 64,
         fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
@@ -154,3 +156,65 @@ def test_heading_path_words_match_and_count_in_length(tmp_path: Path) -> None:
     idf = math.log(1 + (2 - 1 + 0.5) / 1.5)
     norm = 1.2 * (1 - 0.75 + 0.75 * 5 / 4)
     assert hits[0].score == pytest.approx(idf * 2.2 / (1 + norm), abs=1e-9)
+
+
+# CR-349: consent, login and job pages last, on request
+def _furniture_corpus(engine: Engine) -> None:
+    """Three high-scoring chunks on furniture pages (lowest ids), then two ordinary ones."""
+    consent = add_snapshot(engine, 1, "https://example.test/privacy-policy")
+    login = add_snapshot(engine, 1, "https://example.test/login")
+    service = add_snapshot(engine, 1, "https://example.test/services")
+    add_chunks(engine, consent, ["widget widget widget", "widget widget"])
+    add_chunks(engine, login, ["widget widget widget"])
+    add_chunks(engine, service, ["widget and other long words", "widget and some more long words"])
+
+
+def test_furniture_last_orders_before_the_limit_cut(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    _furniture_corpus(engine)
+    for size in (1, 2, 500):
+
+        def ids(limit: int, size: int = size) -> list[int]:
+            hits = search_chunks(
+                engine, "widget", limit=limit, entity_id=1, batch_size=size, furniture_last=True
+            )
+            return [h.chunk_id for h in hits]
+
+        # Ordinary by score, then furniture by score; 1 and 3 tie and break by id.
+        assert ids(10) == [4, 5, 1, 3, 2]
+        assert [ids(n) for n in (1, 2, 3)] == [[4], [4, 5], [4, 5, 1]]
+
+
+def test_furniture_last_changes_order_only(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    _furniture_corpus(engine)
+    default = search_chunks(engine, "widget", entity_id=1)
+    assert [h.chunk_id for h in default] == [1, 3, 2, 4, 5]
+    assert default == search_chunks(engine, "widget", entity_id=1, furniture_last=False)
+    last = search_chunks(engine, "widget", entity_id=1, furniture_last=True)
+    assert {h.chunk_id: h.score for h in last} == {h.chunk_id: h.score for h in default}
+    assert {h.chunk_id for h in last if h.furniture} == {1, 2, 3}
+    assert not any(h.furniture for h in default)
+
+
+def test_furniture_last_with_only_furniture_and_empty_url(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    jobs = add_snapshot(engine, 1, "https://example.test/careers")
+    add_chunks(engine, jobs, ["widget other", "widget widget"])
+    hits = search_chunks(engine, "widget", entity_id=1, furniture_last=True)
+    assert [h.chunk_id for h in hits] == [2, 1]
+    # A page without a URL is ordinary.
+    add_chunks(engine, add_snapshot(engine, 1, ""), ["widget and other long words"])
+    hits = search_chunks(engine, "widget", entity_id=1, furniture_last=True)
+    assert [h.chunk_id for h in hits] == [3, 2, 1]
+
+
+def test_furniture_last_adds_no_query(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    _furniture_corpus(engine)
+    statements: list[str] = []
+    event.listen(engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
+    search_chunks(engine, "widget", entity_id=1)
+    default = len(statements)
+    search_chunks(engine, "widget", entity_id=1, furniture_last=True)
+    assert len(statements) == 2 * default

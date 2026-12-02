@@ -5,7 +5,8 @@ Only ``<a href>`` is read. Each href is resolved against the page's final URL; o
 fragment and query dropped, obvious non-HTML extensions skipped and duplicates removed in document
 order. At most :data:`MAX_HREFS_PER_PAGE` hrefs are examined per page.
 
-:func:`is_deferred_link` (CR-344) names the links an entity crawl fetches last.
+:func:`is_deferred_link` (CR-344) names the links an entity crawl fetches last, and the pages whose
+chunks evidence retrieval ranks last unless :func:`names_deferred_subject` (CR-349) holds.
 :func:`www_counterpart` and :func:`entity_crawl_key` (CR-345) let an entity crawl treat the bare and
 ``www.`` names of its primary domain as one host.
 """
@@ -81,6 +82,7 @@ _DEFERRED_PREFIXES = tuple(
     ).split()
 )
 _WORD_BREAK = re.compile(r"[-_.]+")
+_TEXT_WORD = re.compile(r"[^\W_]+")
 
 
 class _HrefCollector(HTMLParser):
@@ -162,6 +164,23 @@ def _fold(text: str) -> str:
     return plain.replace("\u00f8", "o").replace("\u00e6", "ae")
 
 
+def _has_deferred_words(words: list[str]) -> bool:
+    """Whether folded consecutive ``words`` hold a listed word, compound prefix or slug."""
+    if any(word in _DEFERRED_WORDS or word.startswith(_DEFERRED_PREFIXES) for word in words):
+        return True
+    joined = f"-{'-'.join(words)}-"
+    return any(f"-{slug}-" in joined for slug in _DEFERRED_SLUGS)
+
+
+def names_deferred_subject(text: str) -> bool:
+    """Whether free ``text`` names a subject of :func:`is_deferred_link` pages (CR-349).
+
+    Same lists and folding, with words split on everything that is not a letter or digit; a listed
+    slug matches as consecutive words. Production caller: ``core.retrieve.retrieve_evidence``.
+    """
+    return _has_deferred_words(_TEXT_WORD.findall(_fold(text)))
+
+
 def is_deferred_link(url: str) -> bool:
     """Whether ``url`` looks like a consent/privacy, login/account or job page (CR-344).
 
@@ -169,19 +188,15 @@ def is_deferred_link(url: str) -> bool:
     ``-``, ``_`` and ``.``. True when a word is listed, starts with a listed compound prefix, or
     consecutive words of one segment form a listed slug. Known risk: a service page whose path
     contains such a word (data-protection consulting, cookie manufacturing) also matches, so a
-    caller must only postpone a matching link, never drop it. Production caller: ``_crawl_entity``
-    in ``app/cli.py``.
+    caller must only postpone a matching link, never drop it. Production callers: ``_crawl_entity``
+    in ``app/cli.py``; ``core.keyword_search`` and ``core.vector_search`` (``furniture_last``).
     """
     try:
         path = urlsplit(url).path
     except ValueError:
         return False
     for segment in _fold(unquote(path)).split("/"):
-        words = [word for word in _WORD_BREAK.split(segment) if word]
-        if any(word in _DEFERRED_WORDS or word.startswith(_DEFERRED_PREFIXES) for word in words):
-            return True
-        joined = f"-{'-'.join(words)}-"
-        if any(f"-{slug}-" in joined for slug in _DEFERRED_SLUGS):
+        if _has_deferred_words([word for word in _WORD_BREAK.split(segment) if word]):
             return True
     return False
 

@@ -11,6 +11,9 @@
 * Two keyset passes over ``chunk.id`` ascending, ``batch_size`` rows per page:
   pass 1 gathers N, total length and df of query terms; pass 2 scores and keeps
   a heap of size ``limit``. Memory is one batch plus the heap; dialect-independent.
+* ``furniture_last`` (CR-349) orders chunks of consent, login and job pages
+  (``is_deferred_link`` of the snapshot's ``final_url``) after all others, before the ``limit``
+  cut; scores and corpus are unchanged. Off by default; evidence retrieval turns it on.
 * Residual: full scan per query (O(corpus)); a Postgres full-text index is later work.
 """
 
@@ -25,10 +28,11 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 from sqlalchemy import Engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from core.chunk_store import ChunkRow
-from core.snapshot_store import latest_snapshot_ids
+from core.links import is_deferred_link
+from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 
 K1: Final = 1.2
 B: Final = 0.75
@@ -42,6 +46,7 @@ class KeywordHit:
     seq: int
     score: float
     heading_path: tuple[str, ...]
+    furniture: bool = False  # set only with ``furniture_last``
 
 
 def tokenize(text: str) -> list[str]:
@@ -66,8 +71,11 @@ def search_chunks(
     limit: int = 10,
     entity_id: int | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    furniture_last: bool = False,
 ) -> list[KeywordHit]:
-    """Return up to ``limit`` chunks with BM25 score > 0, score desc then chunk_id asc."""
+    """Return up to ``limit`` chunks with BM25 score > 0, score desc then chunk_id asc.
+
+    With ``furniture_last``, consent, login and job pages follow all other pages (CR-349)."""
     if limit < 1:
         raise ValueError("limit must be at least 1")
     if batch_size < 1:
@@ -91,8 +99,8 @@ def search_chunks(
         avgdl = total_len / n_docs
         idf = {t: math.log(1 + (n_docs - d + 0.5) / (d + 0.5)) for t, d in df.items()}
 
-        heap: list[tuple[float, int, KeywordHit]] = []
-        for page in _pages(session, entity_id, batch_size):
+        heap: list[tuple[bool, float, int, KeywordHit]] = []
+        for page in _pages(session, entity_id, batch_size, with_url=furniture_last):
             for row in page:
                 tokens = _doc_tokens(row)
                 score = _score(tokens, idf, avgdl)
@@ -104,14 +112,15 @@ def search_chunks(
                     seq=row.seq,
                     score=score,
                     heading_path=tuple(row.heading_path or ()),
+                    furniture=furniture_last and is_deferred_link(row.final_url),
                 )
-                # Min-heap on (score, -id): the root is the worst hit kept.
-                item = (score, -row.id, hit)
+                # Min-heap on (ordinary page, score, -id): the root is the worst hit kept.
+                item = (not hit.furniture, score, -row.id, hit)
                 if len(heap) < limit:
                     heapq.heappush(heap, item)
-                elif item[:2] > heap[0][:2]:
+                elif item[:3] > heap[0][:3]:
                     heapq.heapreplace(heap, item)
-    return [h for _, _, h in sorted(heap, key=lambda i: (-i[0], -i[1]))]
+    return [item[3] for item in sorted(heap, key=lambda item: item[:3], reverse=True)]
 
 
 def _doc_tokens(row: Any) -> list[str]:
@@ -127,12 +136,17 @@ def _score(tokens: Sequence[str], idf: dict[str, float], avgdl: float) -> float:
     return sum(idf[t] * f * (K1 + 1) / (f + norm) for t, f in tf.items())
 
 
-def _pages(session: Session, entity_id: int | None, batch_size: int) -> Iterator[Sequence[Any]]:
+def _pages(
+    session: Session, entity_id: int | None, batch_size: int, *, with_url: bool = False
+) -> Iterator[Sequence[Any]]:
     stmt = sa.select(
         ChunkRow.id, ChunkRow.snapshot_id, ChunkRow.seq, ChunkRow.text, ChunkRow.heading_path
     )
     # EQ-03 rank 2: only chunks of the latest snapshot per page (and entity, if given).
     stmt = stmt.where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)))
+    if with_url:  # aliased, so the subquery above does not correlate to this join
+        page_of = aliased(SnapshotRow)
+        stmt = stmt.add_columns(page_of.final_url).join(page_of, page_of.id == ChunkRow.snapshot_id)
     last_id = 0
     while True:
         page = session.execute(
