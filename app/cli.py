@@ -2760,6 +2760,7 @@ def _assess_unit_hash(
     conjunct_cap: bool = False,
     quote_vote: int = 1,
     temperature: float | None = None,
+    partial_support: bool = False,
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
     gated: Any = None
@@ -2798,6 +2799,8 @@ def _assess_unit_hash(
         parts.append(["calibrate_weak", assess_staged.CALIBRATE_WEAK_VERSION])
     if staged and calibrate_weak and calibrate_weak_skip:  # CV-10: only when set
         parts.append(["calibrate_weak_skip", sorted(calibrate_weak_skip)])
+    if staged and partial_support:  # BO-13: hash unchanged when the flag is off
+        parts.append(["partial_support", assess_staged.PARTIAL_SUPPORT_VERSION])
     if staged and gate_own_service:  # CV-10: hash unchanged when the flag is off
         parts.append(["gate_own_service", "cv10-gos-v1"])
     if staged and gate_ceiling:  # CV-10 Proposal 1: hash unchanged when the flag is off
@@ -2899,6 +2902,7 @@ def _run_assess_unit(
     conjunct_cap: bool = False,
     quote_vote: int = 1,
     temperature: float | None = None,
+    partial_support: bool = False,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -2928,6 +2932,7 @@ def _run_assess_unit(
             gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match,
             conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
+            partial_support=partial_support,
         )  # fmt: skip
         yield key, digest
 
@@ -2963,6 +2968,7 @@ def _run_assess_unit(
                 calibrate_weak=calibrate_weak,
                 calibrate_weak_skip=calibrate_weak_skip,
                 subject_match=subject_match,
+                partial_support=partial_support,
                 conjunct_cap=conjunct_cap,
                 quote_vote=quote_vote,
             )
@@ -3076,6 +3082,7 @@ def _run_assess_batch(
     conjunct_cap: bool = False,
     quote_vote: int = 1,
     temperature: float | None = None,
+    partial_support: bool = False,
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -3096,6 +3103,7 @@ def _run_assess_batch(
             calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
             calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
             subject_match=subject_match, conjunct_cap=conjunct_cap, temperature=temperature,
+            partial_support=partial_support,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
@@ -3117,6 +3125,7 @@ def _run_assess_batch(
                 llm, verify_llm, pack.rubric, units, brief, run_id=run_id,
                 headings=chunk_labels(engine, all_ids), calibrate_weak=calibrate_weak,
                 calibrate_weak_skip=calibrate_weak_skip, subject_match=subject_match,
+                partial_support=partial_support,
                 conjunct_cap=conjunct_cap,
             )  # fmt: skip
     except _AssessUnitFailed as exc:
@@ -3136,6 +3145,7 @@ def _run_assess_batch(
                 gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
                 temperature=temperature,
+                partial_support=partial_support,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -3260,6 +3270,7 @@ def run_assess(
     all_entities: bool = False,
     limit: int | None = None,
     temperature: float | None = None,
+    partial_support: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -3336,6 +3347,9 @@ def run_assess(
         raise typer.Exit(2)
     if calibrate_weak and not staged:
         typer.echo("error: --calibrate-weak needs --staged", err=True)
+        raise typer.Exit(2)
+    if partial_support and not staged:  # BO-13
+        typer.echo("error: --partial-support needs --staged", err=True)
         raise typer.Exit(2)
     if calibrate_weak_skip and not calibrate_weak:
         typer.echo("error: --calibrate-weak-skip needs --calibrate-weak", err=True)
@@ -3439,6 +3453,7 @@ def run_assess(
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
                     temperature=temperature,
+                    partial_support=partial_support,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -3460,6 +3475,7 @@ def run_assess(
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
                     temperature=temperature,
+                    partial_support=partial_support,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -3498,6 +3514,7 @@ def run_assess(
                 conjunct_cap=conjunct_cap,
                 quote_vote=quote_vote,
                 temperature=temperature,
+                partial_support=partial_support,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -4151,6 +4168,14 @@ def assess(
             help="Sampling temperature 0.0-1.0 for extractor and verifier; local only (CV-10-DT).",
         ),
     ] = None,
+    partial_support: Annotated[
+        bool,
+        typer.Option(
+            "--partial-support",
+            help="With --staged: partial support on own pages is the lowest non-silent status "
+            "(BO-13).",
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion."""
     run_assess(
@@ -4177,6 +4202,7 @@ def assess(
         all_entities,
         limit,
         temperature,
+        partial_support=partial_support,
     )
 
 

@@ -304,6 +304,16 @@ CALIBRATE_WEAK: Final = (
 """Opt-in (``assess --staged --calibrate-weak``, CV-10); appended after DISCIPLINE only then."""
 CALIBRATE_WEAK_VERSION: Final = "cv10-cw-v1"
 
+PARTIAL_SUPPORT: Final = (
+    "Partial support: when the entity's own pages in the supplied evidence give partial or "
+    "indirect support for what the criterion asks, present but not stated in full, answer the "
+    f"lowest status above '{SILENT}' with that quote, not '{SILENT}'. A mention, a partner's or "
+    "customer's activity, a different standard or programme and a general or marketing word "
+    f"stay '{SILENT}'.\n"
+)
+"""Opt-in (``assess --staged --partial-support``, BO-13); appended after DISCIPLINE only then."""
+PARTIAL_SUPPORT_VERSION: Final = "bo13-ps-v1"
+
 
 SUBJECT_MATCH: Final = (
     "Subject: for your best quote, set subject_match to 'direct' when it is the entity's own "
@@ -368,8 +378,11 @@ def conjunct_capped(
     return replace(extraction, status=cap), Route(route.kind, "medium", note)
 
 
-def _discipline(calibrate_weak: bool, subject_match: bool = False) -> str:
+def _discipline(
+    calibrate_weak: bool, subject_match: bool = False, partial_support: bool = False
+) -> str:
     text = DISCIPLINE + CALIBRATE_WEAK if calibrate_weak else DISCIPLINE
+    text += PARTIAL_SUPPORT if partial_support else ""
     return text + SUBJECT_MATCH if subject_match else text
 
 
@@ -414,6 +427,7 @@ def build_staged_prompt(
     *,
     calibrate_weak: bool = False,
     subject_match: bool = False,
+    partial_support: bool = False,
 ) -> str:
     context = context_block(brief, items)
     evidence = format_evidence(chunks, headings)
@@ -421,7 +435,7 @@ def build_staged_prompt(
     return (
         f"Criterion: {criterion.question}\n"
         f"Statuses:\n" + "\n".join(_status_lines(rubric, criterion)) + "\n\n"
-        f"{_discipline(calibrate_weak, subject_match)}"
+        f"{_discipline(calibrate_weak, subject_match, partial_support)}"
         "Give verbatim quotes copied exactly from the evidence chunks, each with the id of the "
         "chunk it comes from, and a short rationale. If the evidence does not address the "
         f"question, answer '{SILENT}' with no quotes.\n"
@@ -549,6 +563,7 @@ def assess_staged(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     quote_vote: int = 1,
+    partial_support: bool = False,
 ) -> StagedOutcome:
     """Steps 2-4 and the criterion verifier for a passed gate. ``LlmError`` propagates.
 
@@ -574,6 +589,7 @@ def assess_staged(
         headings,
         calibrate_weak=calibrate_weak and criterion.id not in calibrate_weak_skip,
         subject_match=subject_match,
+        partial_support=partial_support,
     )
     schema = _schema(rubric, [cid for cid, _ in used], subject_match)
     samples: list[tuple[Extraction, str | None]] = []
@@ -716,6 +732,7 @@ def build_batch_prompt(
     *,
     calibrate_weak: bool = False,
     subject_match: bool = False,
+    partial_support: bool = False,
 ) -> str:
     """One prompt for several criteria: one context block, then per criterion its evidence."""
     union: list[CurrentOffering] = []
@@ -734,7 +751,7 @@ def build_batch_prompt(
     return (
         "Assess each criterion below separately, using only the evidence section for that "
         "criterion.\n\n" + "\n\n".join(head) + "\n\n"
-        f"{_discipline(calibrate_weak, subject_match)}"
+        f"{_discipline(calibrate_weak, subject_match, partial_support)}"
         "Answer with one entry per criterion in 'answers', each with its criterion_id, status, "
         "quotes and rationale. Give verbatim quotes copied exactly from that criterion's "
         "evidence chunks, each with the id of the chunk it comes from, and a short rationale. If "
@@ -805,6 +822,7 @@ def assess_staged_batch(
     calibrate_weak_skip: Collection[str] = (),
     subject_match: bool = False,
     conjunct_cap: bool = False,
+    partial_support: bool = False,
 ) -> dict[str, StagedOutcome]:
     """Step 7c for several gated-in criteria with one extractor call per batch.
 
@@ -827,6 +845,7 @@ def assess_staged_batch(
                 run_id=run_id, max_chars=max_chars, headings=headings,
                 calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
                 subject_match=subject_match, conjunct_cap=conjunct_cap,
+                partial_support=partial_support,
             )  # fmt: skip
             continue
         used = _pack_logged(unit.chunks, max_chars, PURPOSE, headings)
@@ -848,6 +867,7 @@ def assess_staged_batch(
                     headings,
                     calibrate_weak=group_calibrate,
                     subject_match=subject_match,
+                    partial_support=partial_support,
                 ),  # fmt: skip
                 purpose=BATCH_PURPOSE,
                 run_id=run_id,
@@ -876,6 +896,7 @@ def assess_staged_batch(
                     run_id=run_id, max_chars=max_chars, headings=headings,
                     calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
+                    partial_support=partial_support,
                 )  # fmt: skip
                 continue
             out[c.id] = _finish(
