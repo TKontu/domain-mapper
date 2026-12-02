@@ -11,7 +11,8 @@ by the number of criteria.
 
 EV-04 gate report: :func:`gate_report` builds the JSON verdict written by
 ``landscape eval --gate --gate-out``; :func:`load_gate_report` reads it for
-``landscape export --gate-report`` (:class:`GateReportError` names the file only).
+``landscape export --gate-report`` (:class:`GateReportError` names the file only);
+:func:`load_gate_verdict` also returns the overall verdict and reasons (FE-10).
 """
 
 from __future__ import annotations
@@ -183,11 +184,28 @@ def gate_report(results: Iterable[GateResult]) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True)
+class GateVerdict:
+    """A read gate report: overall ``pass``/``fail``, and label and reasons per criterion id."""
+
+    overall: str
+    labels: Mapping[str, str]
+    reasons: Mapping[str, tuple[str, ...]]
+
+
 def load_gate_report(path: Path) -> Mapping[str, str]:
     """Read a :func:`gate_report` file into ``{criterion_id: release label}``.
 
     Any read, JSON or shape error raises :class:`GateReportError` naming ``path`` only.
     Caller: ``app.cli.run_export`` (``--gate-report``).
+    """
+    return load_gate_verdict(path).labels
+
+
+def load_gate_verdict(path: Path) -> GateVerdict:
+    """Read a :func:`gate_report` file with its overall verdict and reasons (FE-10).
+
+    Errors are those of :func:`load_gate_report`. Caller: ``app.cli.run_method``.
     """
     try:
         data: Any = json.loads(path.read_text(encoding="utf-8"))
@@ -207,7 +225,8 @@ def load_gate_report(path: Path) -> Mapping[str, str]:
     criteria = data.get("criteria")
     if not isinstance(criteria, dict):
         raise GateReportError(f"{path}: criteria must be an object")
-    out: dict[str, str] = {}
+    labels: dict[str, str] = {}
+    why: dict[str, tuple[str, ...]] = {}
     for cid, entry in criteria.items():
         if not isinstance(entry, dict):
             raise GateReportError(f"{path}: criterion entry must be an object")
@@ -217,5 +236,6 @@ def load_gate_report(path: Path) -> Mapping[str, str]:
         reasons = entry.get("reasons")
         if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
             raise GateReportError(f"{path}: reasons must be a list of strings")
-        out[cid] = release
-    return out
+        labels[cid] = release
+        why[cid] = tuple(reasons)
+    return GateVerdict(data["overall"], labels, why)

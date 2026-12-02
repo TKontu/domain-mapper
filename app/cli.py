@@ -118,6 +118,7 @@ from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from app.compare import CompareError, render_compare
 from app.matrix import render_matrix
+from app.method import render_method
 from app.mosaic import (
     entity_slug,
     filter_by_layers,
@@ -181,6 +182,7 @@ from core.eval_thresholds import (
     check_gate,
     gate_report,
     load_gate_report,
+    load_gate_verdict,
     load_thresholds,
 )
 from core.evidence_audit import build_report, frames, load_sample, sample_current_ids
@@ -2768,6 +2770,51 @@ def run_matrix(scope: Path, offerings: Path, out: Path) -> None:
     typer.echo(f"wrote matrix to {out}")
 
 
+def run_method(
+    scope: Path,
+    out: Path,
+    export: Path | None = None,
+    offerings: Path | None = None,
+    gate_report: Path | None = None,
+    gate_basis: str | None = None,
+) -> None:
+    """Write the FE-10 method page of ``scope`` to ``out``.
+
+    Offline: no settings or database. ``gate_report`` and a non-blank ``gate_basis`` go together,
+    because the report does not record who built its reference labels. That rule, a missing scope
+    or input file, a bad pack or report, or an unwritable output exits 2; a malformed line exits 1.
+    """
+    if (gate_report is None) != (gate_basis is None) or (
+        gate_basis is not None and not gate_basis.strip()
+    ):
+        typer.echo("error: --gate-report and a non-blank --gate-basis go together", err=True)
+        raise typer.Exit(2)
+    pack = _load_page_pack(scope, None, False)
+    for path in (export, offerings):
+        if path is not None and not path.is_file():
+            typer.echo(f"error: input file not found: {path}", err=True)
+            raise typer.Exit(2)
+    try:
+        page = render_method(
+            pack,
+            gate=None if gate_report is None else load_gate_verdict(gate_report),
+            basis=gate_basis,
+            export=None if export is None else _iter_jsonl(export),
+            offerings=None if offerings is None else _iter_jsonl(offerings),
+        )
+    except GateReportError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    except OSError as exc:
+        typer.echo(f"error: cannot read input: {exc.strerror or exc}", err=True)
+        raise typer.Exit(2) from None
+    except ValueError as exc:  # includes json.JSONDecodeError
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from None
+    _write_atomic(out, page)
+    typer.echo(f"wrote method page to {out}")
+
+
 def _export_object(row: CurrentAssessment) -> dict[str, object]:
     """One JSON Lines object for a current assessment, with its evidence nested per row."""
     return {
@@ -4925,6 +4972,30 @@ def matrix(
 ) -> None:
     """Write one self-contained capability matrix HTML page (FE-09) to ``--out``."""
     run_matrix(scope, offerings, out)
+
+
+@app.command(name="method", help="Write a static HTML method page from the scope pack.")
+def method(
+    scope: ScopeOpt,
+    out: Annotated[Path, typer.Option("--out", help="Output HTML file path.")],
+    export: Annotated[
+        Path | None, typer.Option("--export", help="export JSON Lines file; adds versions.")
+    ] = None,
+    offerings: Annotated[
+        Path | None,
+        typer.Option("--offerings", help="offerings-export JSON Lines file; adds versions."),
+    ] = None,
+    gate_report: Annotated[
+        Path | None,
+        typer.Option("--gate-report", help="EV-04 gate report JSON (needs --gate-basis)."),
+    ] = None,
+    gate_basis: Annotated[
+        str | None,
+        typer.Option("--gate-basis", help="Who built the report's reference labels."),
+    ] = None,
+) -> None:
+    """Write one self-contained method HTML page (FE-10) to ``--out``."""
+    run_method(scope, out, export, offerings, gate_report, gate_basis)
 
 
 @app.command(name="export", help="Export the current assessment view as JSON Lines or CSV.")
