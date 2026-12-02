@@ -209,16 +209,19 @@ def gate_ceiling(
 ) -> Ceiling | None:
     """``--gate-ceiling`` (CV-10, report cv10-recall-283 §5 Proposal 1); stored data only.
 
-    For a soft gate failure returns the cap: the lowest non-silent status when no required
-    offering is listed (``not_in_inventory``), one below top when it is listed but lowered
-    (``not_self_delivered`` with relations only in :data:`SOFT_RELATIONS`, or
-    ``weak_delivery_evidence``); the required items go to the prompt context. ``None`` keeps the
-    hard abstention (gate passed, ``not_a_provider``, ``no_pages``, other-party relations).
+    For a soft gate failure returns the cap: the lowest positive status (lowest status with
+    value > 0, never a flag status with value <= 0; the lowest non-silent status only when the
+    scale has no positive one) when no required offering is listed (``not_in_inventory``; BO-16:
+    the ceiling only lowers, so an extraction already at a flag status keeps it), one below top
+    when it is listed but lowered (``not_self_delivered`` with relations only in
+    :data:`SOFT_RELATIONS`, or ``weak_delivery_evidence``); the required items go to the prompt
+    context. ``None`` keeps the hard abstention (gate passed, ``not_a_provider``, ``no_pages``,
+    other-party relations).
     """
     if gated.reason not in SOFT_GATE_REASONS:
         return None
     if gated.reason == NOT_IN_INVENTORY:
-        return Ceiling(gated.reason, _lowest(rubric))
+        return Ceiling(gated.reason, _lowest_positive(rubric))
     required = tuple(o for o in brief.offerings if o.offering_id in criterion.requires)
     if gated.reason == NOT_SELF_DELIVERED and any(
         o.relation not in SOFT_RELATIONS for o in required
@@ -479,6 +482,12 @@ def top_status(rubric: Rubric) -> str | None:
 def _lowest(rubric: Rubric) -> str:
     valued = [s for s in rubric.status_scale if s.value is not None]
     return min(valued, key=lambda s: s.value or 0.0).id if valued else SILENT
+
+
+def _lowest_positive(rubric: Rubric) -> str:
+    """Lowest status with value > 0; falls back to :func:`_lowest` when there is none."""
+    positive = [s for s in rubric.status_scale if s.value is not None and s.value > 0]
+    return min(positive, key=lambda s: s.value or 0.0).id if positive else _lowest(rubric)
 
 
 def _below_top(rubric: Rubric) -> str:
