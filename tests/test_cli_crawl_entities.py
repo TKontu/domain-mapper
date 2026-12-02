@@ -715,16 +715,154 @@ class EntityCrawlCliTest(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(self.state.scrapes, ["https://example.com/", "https://www.example.com/a"])
 
-    def test_www_links_are_not_discovered_without_a_homepage_redirect(self) -> None:
-        self.seed([(SCOPE_ID, "example.com")])
-        self.page(
-            "https://example.com/",
-            '<a href="https://www.example.com/w">w</a><a href="/a">a</a>',
+    # --- CR-345: the bare and www names of the primary domain are one host ---
+
+    def crawl_site(
+        self,
+        domain: str,
+        pages: dict[str, list[str]],
+        max_pages: int,
+        *,
+        priority: str = "[]",
+        discover: str = "true",
+        scheme: str = "https",
+    ) -> list[str]:
+        """Crawl one entity whose ``pages`` map URL -> linked hrefs; return the URLs fetched."""
+        self.seed([(SCOPE_ID, domain)])
+        for url, hrefs in pages.items():
+            self.page(url, "".join(f'<a href="{href}">x</a>' for href in hrefs))
+        scope = self.scope_with_crawl(
+            f"crawl:\n  max_pages: {max_pages}\n  priority_paths: {priority}\n"
+            f"  discover_links: {discover}\n"
         )
-        scope = self.scope_with_crawl("crawl:\n  max_pages: 4\n  discover_links: true\n")
-        result = self.crawl(scope=scope)
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(self.state.scrapes, ["https://example.com/", "https://example.com/a"])
+        self.result = self.crawl("--entity-scheme", scheme, scope=scope)
+        return list(self.state.scrapes)
+
+    def test_www_links_are_discovered_without_a_homepage_redirect(self) -> None:
+        # Replaces the EQ-02 test that asserted the opposite rule.
+        home, www = "https://example.com/", "https://www.example.com"
+        pages = {home: [f"{www}/w", "/a"], f"{www}/w": ["/deep"]}
+        self.assertEqual(
+            self.crawl_site("example.com", pages, 9),
+            [home, f"{www}/w", "https://example.com/a", f"{www}/deep"],
+        )
+        self.assertEqual(self.result.exit_code, 0, self.result.output)
+
+    def test_bare_links_are_discovered_for_a_www_primary_domain(self) -> None:
+        home = "https://www.example.com/"
+        self.assertEqual(
+            self.crawl_site("www.example.com", {home: ["https://example.com/a", "/b", "/a"]}, 9),
+            [home, "https://example.com/a", "https://www.example.com/b"],
+        )
+
+    def test_bare_links_after_a_redirect_to_www_are_fetched_once(self) -> None:
+        home = "https://example.com/"
+        self.state.final_urls[home] = "https://www.example.com/"
+        links = ["https://example.com/a", "/a", "/b", "https://example.com/b/"]
+        self.assertEqual(
+            self.crawl_site("example.com", {home: links}, 9),
+            [home, "https://example.com/a", "https://www.example.com/b"],
+        )
+
+    def test_homepage_and_priority_paths_are_not_refetched_under_the_other_name(self) -> None:
+        home, www = "https://example.com/", "https://www.example.com"
+        links = [www, f"{www}/", f"{www}/about/", f"http://{www[8:]}/about", f"{www}/b"]
+        self.assertEqual(
+            self.crawl_site("example.com", {home: links}, 9, priority="[/about]"),
+            [home, "https://example.com/about", f"{www}/b"],
+        )
+
+    def test_deferred_links_under_both_names_are_fetched_once_and_last(self) -> None:
+        home, www = "https://example.com/", "https://www.example.com"
+        links = [f"{www}/login", "/login", "/privacy", f"{www}/privacy", f"{www}/b"]
+        self.assertEqual(
+            self.crawl_site("example.com", {home: links}, 9),
+            [home, f"{www}/b", f"{www}/login", "https://example.com/privacy"],
+        )
+
+    def test_both_names_use_one_unit_of_budget_even_when_the_fetch_fails(self) -> None:
+        home, www = "https://example.com/", "https://www.example.com"
+        self.state.broken.add(f"{www}/a")
+        links = [f"{www}/a", "/a", "/b", f"{www}/b", "/c", "/d"]
+        self.assertEqual(
+            self.crawl_site("example.com", {home: links}, 4),
+            [home, f"{www}/a", "https://example.com/b", "https://example.com/c"],
+        )
+        self.assertEqual(self.result.exit_code, 1, self.result.output)
+
+    def test_other_subdomains_and_lookalike_hosts_are_rejected(self) -> None:
+        home = "https://example.com/"
+        hosts = (
+            "shop.example.com",
+            "www.shop.example.com",
+            "www.www.example.com",
+            "www2.example.com",
+            "wwwexample.com",
+            "www.example.com.invalid",
+        )
+        links = [f"https://{host}/x" for host in hosts] + ["/a"]
+        self.assertEqual(
+            self.crawl_site("example.com", {home: links}, 20), [home, "https://example.com/a"]
+        )
+
+    def test_redirect_to_another_domain_does_not_add_its_counterpart(self) -> None:
+        home = "https://example.com/"
+        self.state.final_urls[home] = "https://other.invalid/"
+        links = ["https://www.other.invalid/x", "/a", "https://www.example.com/b"]
+        self.assertEqual(
+            self.crawl_site("example.com", {home: links}, 9),
+            [home, "https://other.invalid/a", "https://www.example.com/b"],
+        )
+
+    def test_primary_domain_with_a_port_accepts_both_names_on_that_port_only(self) -> None:
+        home, www = "http://example.com:8080/", "http://www.example.com:8080"
+        links = [f"{www}/a", "/a", "http://www.example.com:8081/b", "http://www.example.com/c"]
+        self.assertEqual(
+            self.crawl_site("example.com:8080", {home: links}, 9, scheme="http"),
+            [home, f"{www}/a"],
+        )
+
+    def test_ip_address_and_localhost_primary_domains_still_crawl(self) -> None:
+        for host in ("192.0.2.1", "localhost", "localhost:8080"):
+            with self.subTest(host=host):
+                self.state.scrapes.clear()
+                home = f"http://{host}/"
+                self.seed([(SCOPE_ID, host)])
+                self.page(home, '<a href="/a">a</a><a href="/a/">a</a>')
+                scope = self.scope_with_crawl("crawl:\n  max_pages: 4\n  discover_links: true\n")
+                result = self.crawl("--entity-scheme", "http", scope=scope)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(self.state.scrapes, [home, f"http://{host}/a"])
+
+    def test_discover_false_ignores_links_on_the_www_name(self) -> None:
+        home = "https://example.com/"
+        self.assertEqual(
+            self.crawl_site(
+                "example.com",
+                {home: ["https://www.example.com/w"]},
+                9,
+                priority="[/a, /b]",
+                discover="false",
+            ),
+            [home, "https://example.com/a", "https://example.com/b"],
+        )
+
+    def test_robots_are_checked_on_the_host_actually_fetched(self) -> None:
+        home = "https://example.com/"
+        asked: list[str] = []
+
+        def robots(url: str, **_: object) -> tuple[int, bytes]:
+            host = urlsplit(url).hostname or ""
+            asked.append(host)
+            return 200, ROBOTS_DISALLOW_ALL if host == "www.example.com" else b""
+
+        with mock.patch.object(cli, "get_robots", robots):
+            fetched = self.crawl_site(
+                "example.com", {home: ["https://www.example.com/w", "/a"]}, 9
+            )
+        self.assertEqual(fetched, [home, "https://example.com/a"])
+        self.assertEqual(asked, ["example.com", "www.example.com"])
+        self.assertIn("skipped https://www.example.com/w robots", self.result.output)
 
     # RT-01 (133/A1): each entity is one StageRunner unit of the crawl run row.
 

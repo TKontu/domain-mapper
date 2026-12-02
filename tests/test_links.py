@@ -7,9 +7,11 @@ import pytest
 from core.links import (
     MAX_HREFS_PER_PAGE,
     crawl_key,
+    entity_crawl_key,
     extract_links,
     is_deferred_link,
     normalise_url,
+    www_counterpart,
 )
 
 HOST = "alpha.example.com"
@@ -98,6 +100,66 @@ def test_crawl_key_folds_scheme_and_one_trailing_slash() -> None:
     assert crawl_key("https://example.com/") == "https://example.com/"
     assert crawl_key("ftp://example.com/a") is None
     assert crawl_key("not a url") is None
+
+
+# --- CR-345: the bare and www names of an entity's primary domain are one host ---
+
+
+def test_crawl_key_keeps_the_two_names_apart() -> None:
+    assert crawl_key("https://www.example.com/a") == "https://www.example.com/a"
+    assert crawl_key("https://example.com/a") == "https://example.com/a"
+
+
+def test_www_counterpart_adds_or_removes_one_www_label() -> None:
+    assert www_counterpart("Example.com") == "www.example.com"
+    assert www_counterpart("WWW.example.com") == "example.com"
+    assert www_counterpart("example.com:8080") == "www.example.com:8080"
+    assert www_counterpart("www.example.com:8080") == "example.com:8080"
+    assert www_counterpart("wwwexample.com") == "www.wwwexample.com"
+
+
+@pytest.mark.parametrize("primary", ["example.com", "www.example.com", "Example.com"])
+def test_entity_crawl_key_is_equal_for_both_names(primary: str) -> None:
+    bare = entity_crawl_key("https://example.com/a", primary)
+    assert bare is not None
+    assert entity_crawl_key("http://WWW.example.com/a/", primary) == bare
+    assert entity_crawl_key("https://www.example.com/b", primary) != bare
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://shop.example.com/a",
+        "https://www.shop.example.com/a",
+        "https://wwwexample.com/a",
+        "https://www.example.com.invalid/a",
+        "https://www.other.invalid/a",
+    ],
+)
+def test_entity_crawl_key_of_another_host_is_its_crawl_key(url: str) -> None:
+    assert entity_crawl_key(url, "example.com") == crawl_key(url)
+
+
+def test_entity_crawl_key_respects_the_port() -> None:
+    primary = "example.com:8080"
+    assert entity_crawl_key("http://www.example.com:8080/a", primary) == entity_crawl_key(
+        "http://example.com:8080/a", primary
+    )
+    for url in ("http://www.example.com:8081/a", "http://www.example.com/a"):
+        assert entity_crawl_key(url, primary) == crawl_key(url)
+
+
+@pytest.mark.parametrize("primary", ["192.0.2.1", "[2001:db8::1]", "[2001:db8::1]:80", "localhost"])
+def test_hosts_without_a_real_counterpart_do_not_raise(primary: str) -> None:
+    url = f"http://{primary}/a"
+    assert entity_crawl_key(url, primary) == crawl_key(url)
+    hosts = (primary, www_counterpart(primary))
+    page = '<a href="https://other.invalid/x">x</a>'
+    assert extract_links(page, base_url=url, host=hosts) == []
+
+
+def test_entity_crawl_key_of_an_unusable_url_is_none() -> None:
+    assert entity_crawl_key("ftp://example.com/a", "example.com") is None
 
 
 # --- CR-344: links fetched last ---

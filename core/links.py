@@ -6,6 +6,8 @@ fragment and query dropped, obvious non-HTML extensions skipped and duplicates r
 order. At most :data:`MAX_HREFS_PER_PAGE` hrefs are examined per page.
 
 :func:`is_deferred_link` (CR-344) names the links an entity crawl fetches last.
+:func:`www_counterpart` and :func:`entity_crawl_key` (CR-345) let an entity crawl treat the bare and
+``www.`` names of its primary domain as one host.
 """
 
 from __future__ import annotations
@@ -122,6 +124,34 @@ def crawl_key(url: str) -> str | None:
     if path != "/" and path.endswith("/"):
         path = path[:-1]
     return urlunsplit(("https", parts.netloc, path, "", ""))
+
+
+def www_counterpart(host: str) -> str:
+    """Lower-cased ``host[:port]`` with a leading ``www.`` removed, or added if absent (CR-345).
+
+    The name need not exist (``www.192.0.2.1``); as an accepted link host it then matches nothing.
+    Production caller: ``_crawl_entity`` in ``app/cli.py``.
+    """
+    host = host.lower()
+    return host[4:] if host.startswith("www.") else f"www.{host}"
+
+
+def entity_crawl_key(url: str, primary_domain: str) -> str | None:
+    """:func:`crawl_key` of ``url``, equal for both names of ``primary_domain`` (CR-345).
+
+    A URL on the primary domain's :func:`www_counterpart` gets the key of the same URL on the
+    primary domain; a port in ``primary_domain`` must match. Any other host keeps its
+    :func:`crawl_key`. Production caller: ``_crawl_entity`` in ``app/cli.py``.
+    """
+    key = crawl_key(url)
+    if key is None:
+        return None
+    parts = urlsplit(key)
+    host, port = _host_parts(parts.netloc)
+    primary_host, primary_port = _host_parts(primary_domain)
+    if host != www_counterpart(primary_host) or primary_port not in (None, port):
+        return key
+    return urlunsplit(parts._replace(netloc=www_counterpart(parts.netloc)))
 
 
 def _fold(text: str) -> str:
