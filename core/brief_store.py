@@ -88,6 +88,9 @@ class EntityBriefRow(Base):
     created_at: Mapped[datetime] = mapped_column(_UtcDateTime(), default=_utcnow)
     # BO-10: pack offering hash the brief was built against; NULL on briefs from before BO-10.
     offering_hash: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
+    # BO-15: digest character cap the brief was built with; NULL = before this column, read as
+    # core.digest.DEFAULT_CAP.
+    digest_cap: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)
 
 
 class OfferingRow(Base):
@@ -125,6 +128,7 @@ class BriefInput:
     run_id: int
     created_at: datetime | None = None
     offering_hash: str | None = None
+    digest_cap: int | None = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +173,7 @@ class CurrentBrief:
     created_at: datetime
     offerings: tuple[CurrentOffering, ...]
     offering_hash: str | None = None
+    digest_cap: int | None = None
 
 
 def record_entity_brief(
@@ -194,6 +199,7 @@ def record_entity_brief(
             run_id=brief.run_id,
             created_at=created_at,
             offering_hash=brief.offering_hash,
+            digest_cap=brief.digest_cap,
         )
         session.add(row)
         session.flush()
@@ -273,6 +279,7 @@ def _iter_current(
                     created_at=row.created_at,
                     offerings=tuple(offerings.get(row.id, ())),
                     offering_hash=row.offering_hash,
+                    digest_cap=row.digest_cap,
                 )
 
 

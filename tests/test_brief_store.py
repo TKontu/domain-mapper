@@ -261,3 +261,12 @@ def test_postgres_round_trip():
         assert [o.offering_id for o in current.offerings] == ["a", "b"]
     finally:
         pg.dispose()
+
+
+def test_digest_cap_round_trip_and_null_default(engine):
+    """BO-15: the digest cap a brief was built with is stored; NULL when not given."""
+    run_id = add_run(engine)
+    write(engine, brief(7, run_id, digest_cap=1234), [])
+    write(engine, brief(8, run_id), [])
+    caps = {b.entity_id: b.digest_cap for b in current_briefs(engine)}
+    assert caps == {7: 1234, 8: None}

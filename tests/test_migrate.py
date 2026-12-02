@@ -133,3 +133,18 @@ def test_postgres_second_run_is_a_no_op() -> None:
         assert migrate_additive(pg).statements == []
     finally:
         pg.dispose()
+
+
+def test_entity_brief_digest_cap_added_to_old_db(tmp_path) -> None:
+    """BO-15: an entity_brief table from before digest_cap gains the nullable column."""
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    try:
+        Base.metadata.create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(sa.text("ALTER TABLE entity_brief DROP COLUMN digest_cap"))
+        assert "digest_cap" not in columns(engine, "entity_brief")
+        plan = migrate_additive(engine)
+        assert any("entity_brief" in s and "digest_cap" in s for s in plan.statements)
+        assert "digest_cap" in columns(engine, "entity_brief")
+    finally:
+        engine.dispose()

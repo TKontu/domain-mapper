@@ -474,6 +474,7 @@ def store_understanding(
     model: str,
     run_id: int,
     offering_hash: str | None = None,
+    digest_cap: int | None = None,
 ) -> int:
     """Append one ``entity_brief`` (``path = map_reduce``) and its offerings in one transaction."""
     brief = BriefInput(
@@ -491,6 +492,7 @@ def store_understanding(
         prompt_version=PROMPT_VERSION,
         run_id=run_id,
         offering_hash=offering_hash,
+        digest_cap=digest_cap,
     )
     rows = [
         OfferingInput(
