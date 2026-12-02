@@ -19,8 +19,8 @@ Memory bound: one entity's page ids and URL prefixes plus, per distinct (path pr
 chunk text) key, a 32-byte digest and three integers (lowest chunk id, last page id seen,
 distinct page count). The first pass streams chunks ordered by (page id, chunk id), so a key's
 chunks on one page arrive together and a page is counted once without holding a set; chunk
-texts are streamed in two passes and never held. Deletes run in batches of
-:data:`DELETE_BATCH_SIZE` ids.
+texts are streamed in two passes and never held. Deletes flush in batches of
+:data:`DELETE_BATCH_SIZE` ids while the second pass streams; no list of all doomed ids is held.
 
 Production caller: ``_crawl_entity`` in ``app/cli.py``.
 """
@@ -171,14 +171,19 @@ def strip_entity_boilerplate(
         del seen
         if not keep and not section_keep:
             return 0
-        doomed = []
+        # Deletes flush while the stream is open: only already-streamed ids are deleted, and an
+        # owner (lowest chunk id per key) is never deleted, so later rows' fate is unchanged.
+        removed = 0
+        batch: list[int] = []
         for chunk_id, snapshot_id, digest in _stream(session, page_ids):
             owner = keep.get(digest)
             if owner is None:
                 owner = section_keep.get((digest, prefix_of[snapshot_id]))
             if owner is not None and owner != chunk_id:
-                doomed.append(chunk_id)
-        removed = 0
-        for start in range(0, len(doomed), DELETE_BATCH_SIZE):
-            removed += _delete(session, doomed[start : start + DELETE_BATCH_SIZE])
+                batch.append(chunk_id)
+                if len(batch) >= DELETE_BATCH_SIZE:
+                    removed += _delete(session, batch)
+                    batch = []
+        if batch:
+            removed += _delete(session, batch)
         return removed

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
 
 import pytest
@@ -284,3 +285,39 @@ def test_repeat_on_one_page_counts_once_and_lowest_id_kept_across_snapshots(
     assert low in left
     assert set(menu) <= left
     assert sum(1 for _, t in texts(engine) if t == FOOTER) == 1
+
+
+def test_doomed_chunks_deleted_in_streamed_batches(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EQ-04 round 407/A1: pass 2 flushes every DELETE_BATCH_SIZE ids while it streams."""
+    import core.boilerplate as bp
+
+    ids = pages(engine, 1, 7)
+    with Session(engine) as session, session.begin():
+        session.add(EvidenceRow(chunk_id=ids[3][1], quote="q", grounded=True))
+    monkeypatch.setattr(bp, "DELETE_BATCH_SIZE", 2)
+    monkeypatch.setattr(bp, "STREAM_BATCH_SIZE", 1)
+    streamed = [0]
+    calls: list[tuple[list[int], int]] = []
+    real_stream, real_delete = bp._stream, bp._delete
+
+    def counting_stream(session: Session, page_ids: list[int]) -> Iterator[tuple[int, int, bytes]]:
+        for row in real_stream(session, page_ids):
+            streamed[0] += 1
+            yield row
+
+    def recording_delete(session: Session, batch: list[int]) -> int:
+        calls.append((list(batch), streamed[0]))
+        return real_delete(session, batch)
+
+    monkeypatch.setattr(bp, "_stream", counting_stream)
+    monkeypatch.setattr(bp, "_delete", recording_delete)
+    assert strip_entity_boilerplate(engine, 1) == 5
+    candidates = [p[1] for p in ids[1:]]
+    assert [i for batch, _ in calls for i in batch] == candidates
+    assert all(len(batch) <= 2 for batch, _ in calls)
+    assert calls[0][1] < 2 * 14  # first flush happens before pass 2 has streamed every row
+    left = {i for i, _ in texts(engine)}
+    assert {ids[0][1], ids[3][1]} <= left
+    assert not left & (set(candidates) - {ids[3][1]})
