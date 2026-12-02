@@ -267,3 +267,46 @@ def test_heading_outside_removed_preamble_still_sets_heading_path() -> None:
 
     assert any(chunk.heading_path == ("Details",) for chunk in chunks)
     assert all("Menu" not in chunk.heading_path for chunk in chunks)
+
+
+def test_word_partly_overlapping_removed_span_keeps_outside_parts() -> None:
+    markdown = "Logo![](https://x/y.png)Home rest of text"
+    assert [markdown[s:e] for s, e in removed_spans(markdown)] == ["![](https://x/y.png)"]
+
+    chunks = list(chunk_document(make_document(markdown)))
+
+    assert_offsets(make_document(markdown), chunks)
+    texts = [chunk.text for chunk in chunks]
+    assert any("Logo" in text for text in texts)
+    assert any(text.startswith("Home") for text in texts)
+    assert all("![](" not in text and "png" not in text for text in texts)
+
+
+def test_split_removed_trims_partial_words_and_flags_cut() -> None:
+    from core.chunking import _split_removed
+
+    # "ab#cd ef": removed range covers "#" inside the first token.
+    words = [(0, 5), (6, 8)]
+    removed = [(2, 3)]
+    assert list(_split_removed(words, removed, [2])) == [
+        ([(0, 2)], False),
+        ([(3, 5), (6, 8)], True),
+    ]
+
+
+def test_split_removed_fully_covered_token_yields_no_empty_piece() -> None:
+    from core.chunking import _split_removed
+
+    words = [(0, 4), (5, 9), (10, 14)]
+    removed = [(5, 9)]
+    assert list(_split_removed(words, removed, [5])) == [
+        ([(0, 4)], False),
+        ([(10, 14)], True),
+    ]
+    # Removed range starting mid-token and running past the token's end.
+    assert list(_split_removed([(0, 4), (5, 9)], [(2, 7)], [2])) == [
+        ([(0, 2)], False),
+        ([(7, 9)], True),
+    ]
+    # Token entirely inside two adjacent removed ranges: nothing kept, cut signalled.
+    assert list(_split_removed([(0, 4)], [(0, 2), (2, 4)], [0, 2])) == [([], True)]
