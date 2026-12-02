@@ -15,6 +15,7 @@ confidence gate (CV-07) will call it too.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from datetime import datetime
 from typing import Final, Literal
 from urllib.parse import urlsplit
 
@@ -117,6 +118,28 @@ def chunk_sources(
             )
             for chunk_id, headings, final_url, url, kind in session.execute(stmt):
                 out[chunk_id] = derive_source(final_url or url, headings, kind)
+    return out
+
+
+def chunk_pages(engine: Engine, chunk_ids: Iterable[int]) -> dict[int, tuple[str, datetime]]:
+    """Snapshot ``(url, fetched_at)`` per chunk id, in ``IN`` batches (FE-09); read-only.
+
+    ``url`` is ``final_url``, else ``url``. A chunk that is absent or has no snapshot is left out.
+    Production caller: ``app.cli.run_offerings_export``.
+    """
+    ids = sorted(set(chunk_ids))
+    out: dict[int, tuple[str, datetime]] = {}
+    with Session(engine) as session:
+        for start in range(0, len(ids), _IN_CHUNK):
+            stmt = (
+                sa.select(
+                    ChunkRow.id, SnapshotRow.final_url, SnapshotRow.url, SnapshotRow.fetched_at
+                )
+                .join(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id)
+                .where(ChunkRow.id.in_(ids[start : start + _IN_CHUNK]))
+            )
+            for chunk_id, final_url, url, fetched_at in session.execute(stmt):
+                out[chunk_id] = (final_url or url, fetched_at)
     return out
 
 
