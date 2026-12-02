@@ -36,7 +36,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http.client import responses as _HTTP_REASONS
 from typing import Any, Final, Literal, Protocol, cast
@@ -475,6 +475,18 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         return content
 
 
+# AD-17: a structured cloud reply without a tool_use block is retried this many times.
+SCHEMA_RETRIES: Final = 1
+
+
+class _MissingToolUse(LlmSchemaError):
+    """Internal: structured reply had no tool_use block; carries that attempt's usage."""
+
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost: float = 0.0
+
+
 class AnthropicLLM(_BaseHttpLLM):
     """Anthropic Messages client; structured output uses an offered tool (tool_choice auto)."""
 
@@ -544,6 +556,48 @@ class AnthropicLLM(_BaseHttpLLM):
         run_id: int,
         json_schema: Mapping[str, object] | None = None,
     ) -> LlmResult:
+        """Call the model; a structured reply without a tool_use block is retried once (AD-17).
+
+        Each attempt is logged and passed to ``on_cost`` as its own billed call. A successful
+        retry returns tokens and cost summed over both attempts, so :class:`BudgetedLLM`
+        (which adds ``LlmResult.cost``) sees the extra spend. If both attempts miss, the error
+        propagates and, as for any raised call, only ``on_cost`` and the log carry the spend.
+        """
+        prior_in = prior_out = 0
+        prior_cost = 0.0
+        attempt = 0
+        while True:
+            try:
+                result = self._attempt(
+                    prompt, purpose=purpose, run_id=run_id, json_schema=json_schema
+                )
+            except _MissingToolUse as exc:
+                if attempt >= SCHEMA_RETRIES:
+                    raise LlmSchemaError(
+                        f"response has no tool_use block after {attempt + 1} attempts"
+                    ) from exc
+                prior_in += exc.tokens_in
+                prior_out += exc.tokens_out
+                prior_cost += exc.cost
+                attempt += 1
+                continue
+            if attempt == 0:
+                return result
+            return replace(
+                result,
+                tokens_in=result.tokens_in + prior_in,
+                tokens_out=result.tokens_out + prior_out,
+                cost=result.cost + prior_cost,
+            )
+
+    def _attempt(
+        self,
+        prompt: str,
+        *,
+        purpose: str,
+        run_id: int,
+        json_schema: Mapping[str, object] | None,
+    ) -> LlmResult:
         with self._log(prompt, purpose=purpose, run_id=run_id) as usage:
             payload = self._post(
                 f"{self._base_url}/v1/messages",
@@ -574,7 +628,11 @@ class AnthropicLLM(_BaseHttpLLM):
             if not isinstance(blocks, list):
                 raise LlmError("response has no content blocks")
             text = self._text(blocks)
-            parsed = self._tool_input(blocks) if json_schema is not None else None
+            try:
+                parsed = self._tool_input(blocks) if json_schema is not None else None
+            except _MissingToolUse as exc:
+                exc.tokens_in, exc.tokens_out, exc.cost = tokens_in, tokens_out, cost
+                raise
             return LlmResult(
                 text=text,
                 parsed=parsed,
@@ -606,7 +664,7 @@ class AnthropicLLM(_BaseHttpLLM):
                 # The API returns parsed tool input; a string is raw JSON.
                 if isinstance(value, str):
                     return _parse_structured(value, source="tool input")
-        raise LlmSchemaError("response has no tool_use block")
+        raise _MissingToolUse("response has no tool_use block")
 
 
 class BudgetedLLM:

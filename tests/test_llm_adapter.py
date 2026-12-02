@@ -25,6 +25,7 @@ from adapters.llm import (
     AnthropicLLM,
     HttpResponse,
     LlmError,
+    SCHEMA_RETRIES,
     LlmSchemaError,
     OpenAICompatibleLLM,
     build_llm,
@@ -509,18 +510,91 @@ class AnthropicTests(LlmAdapterTestCase):
         )
         self.assertEqual(result.parsed, {"status": "in"})
 
-    def test_schema_without_a_tool_use_block_raises_typed_error(self) -> None:
+    def test_schema_without_a_tool_use_block_raises_typed_error_after_one_retry(self) -> None:
+        no_tool = anthropic_payload([{"type": "text", "text": "no tool"}])
+        transport = FakeTransport(json_response(no_tool), json_response(no_tool))
+        costs: list[float] = []
+
+        with self.assertRaisesRegex(LlmSchemaError, "response has no tool_use block") as caught:
+            self.anthropic(
+                transport,
+                cost_per_mtok_in=1.0,
+                on_cost=lambda cost, _run: costs.append(cost),
+            ).complete(PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA)
+        self.assertNotIn(PROMPT, str(caught.exception))
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(len(costs), 2)
+        rows = self.rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([r.status for r in rows], [ERROR, ERROR])
+
+    def test_retry_count_is_one(self) -> None:
+        self.assertEqual(SCHEMA_RETRIES, 1)
+
+    def test_missing_tool_use_then_tool_use_returns_parsed_with_summed_cost(self) -> None:
         transport = FakeTransport(
-            json_response(anthropic_payload([{"type": "text", "text": "no tool"}]))
+            json_response(
+                anthropic_payload([{"type": "text", "text": "no tool"}], tokens_in=10, tokens_out=2)
+            ),
+            json_response(
+                anthropic_payload(
+                    [{"type": "tool_use", "id": "t1", "name": "emit_result", "input": {"status": "in"}}],
+                    tokens_in=20,
+                    tokens_out=4,
+                )
+            ),
+        )
+        costs: list[float] = []
+        llm = self.anthropic(
+            transport,
+            cost_per_mtok_in=1_000_000.0,
+            cost_per_mtok_out=0.0,
+            on_cost=lambda cost, _run: costs.append(cost),
         )
 
-        with self.assertRaises(LlmSchemaError) as caught:
-            self.anthropic(transport).complete(
-                PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA
+        result = llm.complete(PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA)
+
+        self.assertEqual(result.parsed, {"status": "in"})
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(costs, [10.0, 20.0])
+        self.assertEqual(result.cost, 30.0)
+        self.assertEqual((result.tokens_in, result.tokens_out), (30, 6))
+        rows = self.rows()
+        self.assertEqual([r.status for r in rows], [ERROR, OK])
+        self.assertEqual([r.tokens_in for r in rows], [10, 20])
+        self.assertEqual([r.tokens_out for r in rows], [2, 4])
+
+    def test_tool_use_on_first_attempt_makes_one_request(self) -> None:
+        transport = FakeTransport(
+            json_response(
+                anthropic_payload(
+                    [{"type": "tool_use", "id": "t1", "name": "emit_result", "input": {"status": "in"}}]
+                )
             )
-        self.assertNotIn(PROMPT, str(caught.exception))
-        self.assertEqual(len(self.rows()), 1)
-        self.assertEqual(self.rows()[0].status, ERROR)
+        )
+        result = self.anthropic(transport).complete(
+            PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA
+        )
+        self.assertEqual(result.parsed, {"status": "in"})
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_refusal_and_max_tokens_are_not_retried(self) -> None:
+        for stop in ("refusal", "max_tokens"):
+            with self.subTest(stop=stop):
+                body = anthropic_payload([{"type": "text", "text": "x"}])
+                body["stop_reason"] = stop
+                transport = FakeTransport(json_response(body))
+                with self.assertRaises(LlmError):
+                    self.anthropic(transport).complete(
+                        PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA
+                    )
+                self.assertEqual(len(transport.calls), 1)
+
+    def test_unstructured_call_without_tool_use_is_not_retried(self) -> None:
+        transport = FakeTransport(json_response(anthropic_payload([{"type": "text", "text": "t"}])))
+        result = self.anthropic(transport).complete(PROMPT, purpose="profile", run_id=self.run_id)
+        self.assertEqual(result.text, "t")
+        self.assertEqual(len(transport.calls), 1)
 
     def test_http_failure_is_prompt_free_and_logs_one_error_row(self) -> None:
         stream = self.configure_logging_for_test()
