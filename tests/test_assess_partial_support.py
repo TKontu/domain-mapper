@@ -54,7 +54,7 @@ def test_cli_partial_support_needs_staged(engine) -> None:  # noqa: F811
     eid, _ = seed(engine, "acme", ["Text."])
     result = invoke(
         FakeLLM({}), FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100",
-        "--partial-support",
+        "--no-staged", "--partial-support",
     )  # fmt: skip
     assert result.exit_code == 2
     assert "--partial-support needs --staged" in result.output
@@ -64,7 +64,8 @@ def test_cli_partial_support_needs_staged(engine) -> None:  # noqa: F811
 def test_cli_partial_support_changes_prompt_and_hash(engine) -> None:  # noqa: F811
     eid, ids = seed(engine, "acme", ["We deliver certified translation under ISO 17100 ourselves."])
     store_brief(engine, eid, [offering(ids[0])])
-    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    args = ("--entity", str(eid), "--criterion", "iso17100", "--no-subject-match",
+            "--no-gate-ceiling", "--no-conjunct-cap", "--quote-vote", "1")  # fmt: skip
     llm = FakeLLM({"status": "silent", "quotes": [], "rationale": "No."})
     first = invoke(llm, FakeLLM({}), *args)
     assert first.exit_code == 0, first.output
