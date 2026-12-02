@@ -278,19 +278,28 @@ def test_table_cell_plain_backslash_is_escaped() -> None:
 
 
 @pytest.mark.parametrize(
-    "body",
+    ("body", "paragraphs"),
     [
-        b"<body><table><caption>a</caption><tr><td>b</td><td>c</td></tr></table>",
-        b"<body><table><tr><td><pre>a</pre></td></tr><tr><td>b</td><td>c</td></tr></table>",
-        b"<body><table><tr><td>a</td></tr><tr><td>b</td><td>c</td></tr>",
+        (
+            b"<body><table><caption>a</caption><tr><td>b</td><td>c</td></tr></table>",
+            ["a", "b", "c"],
+        ),
+        # A pre block inside a cell keeps its fenced code form as its own paragraph.
+        (
+            b"<body><table><tr><td><pre>a</pre></td></tr><tr><td>b</td><td>c</td></tr></table>",
+            ["```\na\n```", "b", "c"],
+        ),
+        (
+            b"<body><table><tr><td>a</td></tr><tr><td>b</td><td>c</td></tr>",
+            ["a", "b", "c"],
+        ),
     ],
     ids=["caption", "pre-in-cell", "unclosed"],
 )
-def test_documented_fallbacks_produce_no_pipe_table(body: bytes) -> None:
+def test_documented_fallbacks_produce_no_pipe_table(body: bytes, paragraphs: list[str]) -> None:
     markdown = parse(body).markdown
-    assert "| --- |" not in markdown
-    assert not any(line.startswith("|") for line in markdown.split("\n"))
-    assert "a" in markdown and "b" in markdown and "c" in markdown
+    assert "|" not in markdown
+    assert markdown.split("\n\n") == paragraphs
 
 
 def test_table_survives_parse_and_chunk_under_its_heading() -> None:
