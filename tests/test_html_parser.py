@@ -197,3 +197,66 @@ def test_escaped_hash_text_is_not_a_heading_to_the_chunker() -> None:
     assert len(chunks) == 1
     assert chunks[0].heading_path == ()
     assert chunks[0].text == "\\# not a heading"
+
+
+# AD-07: simple tables render as GFM pipe tables.
+
+
+def test_simple_table_with_th_header_becomes_pipe_table() -> None:
+    body = (
+        b"<body><table><thead><tr><th>Plan</th><th>Price</th></tr></thead>"
+        b"<tbody><tr><td>Basic</td><td>10</td></tr><tr><td>Pro</td><td>20</td></tr>"
+        b"</tbody></table></body>"
+    )
+    assert parse(body).markdown == (
+        "| Plan | Price |\n| --- | --- |\n| Basic | 10 |\n| Pro | 20 |"
+    )
+
+
+def test_table_without_th_uses_first_row_as_header() -> None:
+    body = b"<body><table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>"
+    assert parse(body).markdown == "| a | b |\n| --- | --- |\n| c | d |"
+
+
+def test_table_cells_escape_pipes_and_collapse_newlines() -> None:
+    body = b"<body><table><tr><th>k</th></tr><tr><td>x | y<br>z</td></tr></table></body>"
+    assert parse(body).markdown == "| k |\n| --- |\n| x \\| y z |"
+
+
+def test_table_rows_are_padded_to_widest_row() -> None:
+    body = b"<body><table><tr><th>a</th></tr><tr><td>1</td><td>2</td><td>3</td></tr></table>"
+    assert parse(body).markdown == "| a |  |  |\n| --- | --- | --- |\n| 1 | 2 | 3 |"
+
+
+def test_table_sits_between_surrounding_blocks() -> None:
+    body = b"<body><p>before</p><table><tr><td>a</td></tr></table><p>after</p></body>"
+    assert parse(body).markdown == "before\n\n| a |\n| --- |\n\nafter"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<body><table><tr><td colspan='2'>a</td></tr><tr><td>b</td><td>c</td></tr></table>",
+        b"<body><table><tr><td rowspan='2'>a</td><td>b</td></tr><tr><td>c</td></tr></table>",
+        b"<body><table><tr><td>a<table><tr><td>b</td></tr></table></td><td>c</td></tr></table>",
+    ],
+)
+def test_complex_tables_fall_back_to_flattened_paragraphs(body: bytes) -> None:
+    markdown = parse(body).markdown
+    assert "|" not in markdown
+    assert markdown.split("\n\n") == ["a", "b", "c"]
+
+
+def test_table_survives_parse_and_chunk_under_its_heading() -> None:
+    body = (
+        b"<body><h1>Guide</h1><p>intro</p><h2>Prices</h2>"
+        b"<table><tr><th>Plan</th><th>Price</th></tr><tr><td>Basic</td><td>10</td></tr>"
+        b"</table><h2>Next</h2><p>after</p></body>"
+    )
+    chunks = list(
+        parse_and_chunk(body, content_type=HTML, url=URL, parser=HtmlParser(), min_tokens=1)
+    )
+    table = "| Plan | Price |\n| --- | --- |\n| Basic | 10 |"
+    holders = [c for c in chunks if table in c.text]
+    assert len(holders) == 1
+    assert holders[0].heading_path == ("Guide", "Prices")
