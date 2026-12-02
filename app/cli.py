@@ -2820,14 +2820,20 @@ _AssessOutcome = tuple[list[Any], Any, Any, int, str | None]
 _STALE_WARNED: set[int] = set()
 """Brief ids already warned about in this process (BO-10: one warning per entity brief)."""
 
-_DIGEST_SHA: dict[int, str] = {}
-"""BO-15: current site digest sha256 per entity, built at most once per process."""
+_DIGEST_SHA: dict[tuple[int, int], str] = {}
+"""BO-15: current site digest sha256 per (entity, cap), built at most once per process."""
 
 
-def _current_digest_sha(engine: Engine, entity_id: int) -> str:
-    if entity_id not in _DIGEST_SHA:
-        _DIGEST_SHA[entity_id] = build_digest(engine, entity_id).sha256
-    return _DIGEST_SHA[entity_id]
+def _current_digest_sha(engine: Engine, entity_id: int, cap: int = DIGEST_DEFAULT_CAP) -> str:
+    key = (entity_id, cap)
+    if key not in _DIGEST_SHA:
+        _DIGEST_SHA[key] = build_digest(engine, entity_id, cap=cap).sha256
+    return _DIGEST_SHA[key]
+
+
+def _brief_digest_cap(brief: Any) -> int:
+    """BO-15: the cap ``brief`` was built with; NULL (pre-column briefs) reads as the default."""
+    return getattr(brief, "digest_cap", None) or DIGEST_DEFAULT_CAP
 
 
 def _brief_stale_warn(pack: ScopePack, brief: Any, digest_sha: str | None = None) -> bool:
@@ -2900,7 +2906,11 @@ def _assess_unit_hash(
                 brief,
                 confidence=gate_confidence,
                 own_service=gate_own_service,
-                stale=_brief_stale_warn(pack, brief, _current_digest_sha(engine, entity_id)),
+                stale=_brief_stale_warn(
+                    pack,
+                    brief,
+                    _current_digest_sha(engine, entity_id, _brief_digest_cap(brief)),
+                ),
             )
         )
         parts.append(
@@ -5576,7 +5586,13 @@ def run_understand(
                     engine, llm, run_id, d, offerings, offer_hash, model, verifier=verifier
                 ).understanding
                 brief_id = mapreduce_mod.store_understanding(
-                    engine, u, d.sha256, model=model, run_id=run_id, offering_hash=offer_hash
+                    engine,
+                    u,
+                    d.sha256,
+                    model=model,
+                    run_id=run_id,
+                    offering_hash=offer_hash,
+                    digest_cap=cap,
                 )
             else:
                 u = understand_entity(
@@ -5595,6 +5611,7 @@ def run_understand(
                     run_id=run_id,
                     prompt_version=version,
                     offering_hash=offer_hash,
+                    digest_cap=cap,
                 )
             typer.echo(
                 f"entity {d.entity_id} brief {brief_id} items {len(u.items)}"
