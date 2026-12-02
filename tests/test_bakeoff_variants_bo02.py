@@ -118,7 +118,7 @@ def test_go_copies_and_runs_each_pair(setup, capsys):
     assert cmd == [
         "uv", "run", "landscape", "assess", "--scope", EXAMPLE_SCOPE,
         "--entity", str(setup["ids"]["a.example"]), "--criterion", "certified_translation",
-        "--n", "6",
+        "--no-staged", "--n", "6",  # CV-15: variants pin the flat chain
     ]  # fmt: skip
     assert env["DM_DATABASE_URL"] == f"sqlite:///{(setup['out'] / 'n6.db').resolve()}"
     assert "DM_X" not in env
