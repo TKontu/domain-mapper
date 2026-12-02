@@ -330,6 +330,7 @@ The private scope repo is already published (initial commit `d5714f3`).
 - [ ] Throughput: batch scheduling on vLLM, crawl concurrency per host, cache hit-rate metrics
 - [ ] Core-rubric pass for all; full-rubric pass for shortlist (profile-driven)
 - [ ] Compare view (2–4 entities); capability matrix view
+  - [x] **FE-08** → [docs/items/FE-08.md](docs/items/FE-08.md) `landscape compare --entity A --entity B [...]` writes one static page comparing 2 to 4 entities, criterion by criterion with evidence; `--only-differences` — done 2026-12-02: merged PR #788 at 2c51930 (main cfd72ac, round 427/A1; planner review APPROVE; planner gate 3022 passed, 8 skipped; CI pass); seen: docs/runs/FE-08.md (real exports, 3 entities, 19 criterion rows, 0 mismatches; statuses LLM-built, not expert); residuals: entities shown by id only, `--gate-report` seen on fixtures only, not viewed in a browser; the capability matrix view is still open
 
 **Milestone M3:** nested layers navigable from outer to inner with map + mosaic and published recall estimates.
 
