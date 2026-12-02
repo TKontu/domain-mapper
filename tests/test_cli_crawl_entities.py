@@ -43,6 +43,7 @@ class _State:
         self.pages: dict[str, str] = {}  # URL -> rawHtml; others serve HTML
         self.statuses: dict[str, int] = {}  # URL -> metadata.statusCode; default 200
         self.final_urls: dict[str, str] = {}  # URL -> metadata.url (redirect target); default URL
+        self.broken: set[str] = set()  # URLs whose scrape fails
 
 
 def _handler(state: _State) -> type[BaseHTTPRequestHandler]:
@@ -55,7 +56,7 @@ def _handler(state: _State) -> type[BaseHTTPRequestHandler]:
             url = json.loads(self.rfile.read(length))["url"]
             state.scrapes.append(url)
             host = urlsplit(url).hostname or ""
-            if host.startswith("broken."):
+            if host.startswith("broken.") or url in state.broken:
                 payload = {"success": False, "error": "scrape failed"}
             else:
                 payload = {
@@ -496,6 +497,77 @@ class EntityCrawlCliTest(unittest.TestCase):
             self.state.scrapes,
             [f"https://alpha.example.com{p}" for p in ("/", "/p", "/q", "/r")],
         )
+
+    # --- CR-344: discovered consent/privacy, login/account and job links are fetched last ---
+
+    def crawl_alpha(
+        self,
+        pages: dict[str, list[str]],
+        max_pages: int,
+        *,
+        priority: str = "[]",
+        discover: str = "true",
+    ) -> list[str]:
+        """Crawl one entity whose ``pages`` map path -> linked hrefs; return the paths fetched."""
+        self.seed([(SCOPE_ID, "alpha.example.com")])
+        for path, hrefs in pages.items():
+            body = "".join(f'<a href="{href}">x</a>' for href in hrefs)
+            self.page(f"https://alpha.example.com{path}", body)
+        scope = self.scope_with_crawl(
+            f"crawl:\n  max_pages: {max_pages}\n  priority_paths: {priority}\n"
+            f"  discover_links: {discover}\n"
+        )
+        self.result = self.crawl(scope=scope)
+        return [url.removeprefix("https://alpha.example.com") for url in self.state.scrapes]
+
+    def test_deferred_links_do_not_take_the_budget_of_a_service_link(self) -> None:
+        home = ["/privacy-policy", "/login", "/careers", "/services"]
+        self.assertEqual(self.crawl_alpha({"/": home}, 2), ["/", "/services"])
+
+    def test_deferred_links_fill_leftover_budget_last_in_discovery_order(self) -> None:
+        pages = {"/": ["/login", "/b", "/privacy", "/c"], "/b": ["/jobs", "/d"]}
+        self.assertEqual(
+            self.crawl_alpha(pages, 10), ["/", "/b", "/c", "/d", "/login", "/privacy", "/jobs"]
+        )
+
+    def test_second_level_service_link_beats_a_deferred_homepage_link(self) -> None:
+        pages = {"/": ["/login", "/b"], "/b": ["/services"]}
+        self.assertEqual(self.crawl_alpha(pages, 3), ["/", "/b", "/services"])
+
+    def test_links_on_a_deferred_page_follow_the_same_rules(self) -> None:
+        pages = {"/": ["/careers", "/login"], "/careers": ["/jobs/1", "/team"]}
+        self.assertEqual(
+            self.crawl_alpha(pages, 10), ["/", "/careers", "/team", "/login", "/jobs/1"]
+        )
+
+    def test_priority_path_that_looks_deferred_keeps_its_place(self) -> None:
+        pages = {"/": ["/b", "/privacy/", "/login"]}
+        self.assertEqual(
+            self.crawl_alpha(pages, 4, priority="[/privacy, /a]"), ["/", "/privacy", "/a", "/b"]
+        )
+
+    def test_deferred_accounting_counts_failures_and_never_repeats(self) -> None:
+        self.state.broken.add("https://alpha.example.com/login")
+        self.state.statuses["https://alpha.example.com/b"] = 404
+        links = ["/login", "/login/", "/b", "/privacy/", "/privacy", "/jobs", "/careers"]
+        pages = {"/": links, "/privacy/": ["/login", "/privacy", "/"]}
+        self.assertEqual(self.crawl_alpha(pages, 5), ["/", "/b", "/login", "/privacy/", "/jobs"])
+        self.assertEqual(self.result.exit_code, 1, self.result.output)
+
+    def test_more_deferred_links_than_budget(self) -> None:
+        home = [f"/jobs/{i}" for i in range(20)] + ["/services"]
+        self.assertEqual(self.crawl_alpha({"/": home}, 4), ["/", "/services", "/jobs/0", "/jobs/1"])
+
+    def test_discover_false_fetches_no_deferred_links(self) -> None:
+        pages = {"/": ["/login", "/services"]}
+        self.assertEqual(
+            self.crawl_alpha(pages, 5, priority="[/privacy, /a]", discover="false"),
+            ["/", "/privacy", "/a"],
+        )
+
+    def test_order_without_deferred_links_is_unchanged(self) -> None:
+        pages = {"/": ["/b", "/terms", "/c"], "/b": ["/d", "/c"], "/terms": ["/e"], "/c": ["/f"]}
+        self.assertEqual(self.crawl_alpha(pages, 6), ["/", "/b", "/terms", "/c", "/d", "/e"])
 
     # --- CR-07: a non-2xx fetch is skipped, writes nothing and is not a failure ---
 
