@@ -13,6 +13,7 @@ from unittest import mock
 
 import pytest
 import sqlalchemy as sa
+from core.llm_calls import LlmCall
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
@@ -553,20 +554,49 @@ def test_cli_checklist_refused_on_map_reduce(engine) -> None:
     assert result.exit_code == 2 and fake.prompts == []
 
 
-def test_cli_budget_refusal_names_prior_spend_and_minimum(engine, monkeypatch) -> None:
+def _seed_prior_spend(engine, model: str, cost: float) -> None:
+    with Session(engine) as session, session.begin():
+        prior = Run(stage="prior", status="finished", started_at=datetime.now(UTC))
+        session.add(prior)
+        session.flush()
+        session.add(
+            LlmCall(run_id=prior.id, model=model, purpose="prior", prompt_hash="0" * 64, cost=cost)
+        )
+
+
+def _runs(engine) -> int:
+    with Session(engine) as session:
+        return int(session.scalar(sa.select(sa.func.count()).select_from(Run)) or 0)
+
+
+def test_cli_budget_ignores_prior_db_spend(engine, monkeypatch) -> None:
+    """BG-02: prior logged spend >= budget does not refuse a run whose worst case fits."""
     eid, _ = standard_site(engine)
+    _seed_prior_spend(engine, FakeLLM.model, 5.0)
     monkeypatch.setenv("DM_LLM_BUDGET_USD", "0.5")
     monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_IN", "0.000001")  # planned ~0
     monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_OUT", "0.000001")
-    monkeypatch.setattr("app.cli.prior_cloud_spend", lambda _engine, _model: 1.2301)
     fake = FakeLLM(response([]))
     result = invoke(fake, "--entity", str(eid))
+    assert result.exit_code == 0, result.output
+    assert fake.prompts
+
+
+def test_cli_budget_refuses_when_planned_worst_case_exceeds(engine, monkeypatch) -> None:
+    eid, _ = standard_site(engine)
+    _seed_prior_spend(engine, FakeLLM.model, 5.0)
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", "0.0001")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_IN", "1000")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_OUT", "1000")
+    fake = FakeLLM(response([]))
+    runs_before = _runs(engine)
+    result = invoke(fake, "--entity", str(eid))
     assert result.exit_code == 2
-    assert "prior logged spend for model" in result.output
-    assert "1.2301 USD" in result.output
-    assert "planned worst case" in result.output
-    assert "minimum DM_LLM_BUDGET_USD that would pass: 1.24" in result.output
-    assert "cumulative over this database" in result.output and "assess" in result.output
-    assert fake.prompts == [] and briefs(engine) == []
-    with Session(engine) as session:
-        assert session.scalar(sa.select(sa.func.count()).select_from(Run)) == 0
+    assert "per-run" in result.output
+    assert "planned worst case for this run" in result.output
+    assert "minimum DM_LLM_BUDGET_USD that would pass" in result.output
+    assert "5.0000" not in result.output  # prior spend is not counted or shown
+    assert fake.prompts == []
+    assert _runs(engine) == runs_before
+
+

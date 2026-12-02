@@ -194,7 +194,6 @@ from core.gold_pick import (
     Judge,
     make_cloud_judge,
     pick_cells,
-    prior_cloud_spend,
     write_cells,
 )
 from core.gold_set import GoldSetError, load_gold_set
@@ -946,23 +945,20 @@ def _make_screen_llm(settings: Settings, db: DbTarget) -> LLM:
     )
 
 
-def _refuse_cumulative_budget(
-    spent: float, projected: float, budget: float, model: str
-) -> NoReturn:
-    """Exit 2 explaining a cumulative pre-flight refusal (understand, silent-audit; BG-01).
+def _refuse_run_budget(projected: float, budget: float, model: str) -> NoReturn:
+    """Exit 2 explaining a per-run pre-flight refusal (understand, silent-audit; BG-02).
 
-    Names prior logged spend, the planned worst case and the minimum passing budget, and
-    contrasts this DB-cumulative check with ``assess``'s per-run cap. Arithmetic unchanged.
+    Only this invocation's spend counts (zero before any call), so the planned worst case alone
+    exceeds the budget. Cross-run protection is the CS-01 cumulative ledger cap.
     """
-    minimum = math.ceil(round((spent + projected) * 100, 6)) / 100
+    minimum = math.ceil(round(projected * 100, 6)) / 100
     typer.echo(
-        f"error: budget: spent {spent:.4f} USD + planned calls up to {projected:.4f} USD"
-        f" exceeds DM_LLM_BUDGET_USD {budget:.4f}\n"
-        f"  prior logged spend for model {model} in this database: {spent:.4f} USD\n"
-        f"  planned worst case for this run: {projected:.4f} USD\n"
+        f"error: budget: planned calls up to {projected:.4f} USD"
+        f" exceed DM_LLM_BUDGET_USD {budget:.4f} (per-run cap)\n"
+        f"  planned worst case for this run on model {model}: {projected:.4f} USD\n"
         f"  minimum DM_LLM_BUDGET_USD that would pass: {minimum:.2f}\n"
-        "  note: this pre-flight is cumulative over this database (prior spend counts);"
-        " assess caps only the current run",
+        "  note: this pre-flight is per-run (prior spend in this database does not count);"
+        " the cross-run cap is DM_CLOUD_TOTAL_BUDGET_USD (CS-01 ledger)",
         err=True,
     )
     raise typer.Exit(2)
@@ -4291,7 +4287,7 @@ def assess(
     """Retrieve evidence for the entity and run the local extractor for the criterion.
 
     Budget: ``DM_LLM_BUDGET_USD`` caps this run only; prior spend logged in the DB is not
-    counted (LB-01). ``understand``/``silent-audit`` instead pre-flight cumulatively over the DB.
+    counted (LB-01). ``understand``/``silent-audit`` pre-flight per run too (BG-02).
 
     CV-15 (D-013 option a): staged is the default with ``--gate-ceiling --subject-match
     --conjunct-cap --quote-vote 3``; ``--no-staged`` passes exactly the old flat-default values.
@@ -5430,9 +5426,9 @@ def run_understand(
     ``--entity ID`` or ``--all`` (digests streamed one at a time). Each entity is one StageRunner
     unit of stage ``understand`` keyed by entity id with :func:`core.understand.cache_hash`
     (digest hash, pack offering hash, prompt version, model) as input hash: an unchanged entity
-    is skipped with no call. Pre-flight (§4.3 rule 1): cumulative logged spend
-    (:func:`core.gold_pick.prior_cloud_spend`) plus the worst-case cost of every uncached call
-    must stay within ``DM_LLM_BUDGET_USD``, and budget and cloud rates must be above zero;
+    is skipped with no call. Pre-flight (§4.3 rule 1, per run; BG-02): the worst-case
+    cost of every uncached call must stay within ``DM_LLM_BUDGET_USD`` (prior DB spend does not
+    count; the CS-01 ledger caps across runs), and budget and cloud rates must be above zero;
     otherwise exit 2 before any call or run row. Per entity: one ``entity_brief`` and its
     ``offering`` rows in one transaction. Prints ``entity N brief B items I roles R site_kind K
     abstain A`` per stored entity and ``understood X skipped Y failed Z``; any failed unit exits 1.
@@ -5538,9 +5534,8 @@ def run_understand(
                     rate_out=settings.cloud_cost_per_mtok_out,
                     max_tokens=settings.cloud_max_tokens,
                 )
-        spent = prior_cloud_spend(engine, model)
-        if spent + projected > settings.llm_budget_usd:
-            _refuse_cumulative_budget(spent, projected, settings.llm_budget_usd, model)
+        if projected > settings.llm_budget_usd:  # per-run: this run has spent 0 (BG-02)
+            _refuse_run_budget(projected, settings.llm_budget_usd, model)
 
         run_id = _open_run(engine, understand_mod.STAGE)
         current: dict[str, SiteDigest] = {}
@@ -5623,8 +5618,8 @@ class UnderstandPath(StrEnum):
     name="understand",
     help=(
         "Steps 7a+7b (CV-05): one cloud call per entity over its site digest; stores an"
-        " entity brief and its offering inventory. Refuses before any call when cumulative"
-        " spend plus planned calls would exceed DM_LLM_BUDGET_USD; unchanged entities are"
+        " entity brief and its offering inventory. Refuses before any call when this run's"
+        " planned calls would exceed DM_LLM_BUDGET_USD (per run); unchanged entities are"
         " skipped with no call. --verify (default) adds one blind inventory verifier call"
         " per entity on DM_VERIFIER_MODEL that may lower relations (both paths);"
         " --no-verify skips it. --cloud-verifier runs that verifier on the cloud model."
@@ -5702,7 +5697,7 @@ def run_silent_audit(
     :func:`core.silent_audit.sample_cells` draws up to ``sample`` cells with
     ``route_kind='silent'`` and a non-null ``abstain_reason`` (SQL seeded-hash order, bounded
     batches); :func:`core.silent_audit.prepare` retrieves each cell's most similar chunks (BM25).
-    Pre-flight like ``understand``: logged spend plus the worst-case cost of every planned call
+    Pre-flight like ``understand`` (per run; BG-02): the worst-case cost of every planned call
     must stay within ``DM_LLM_BUDGET_USD`` (budget and cloud rates above zero), otherwise exit 2
     before any call or run row. Then one run row of stage ``silent_audit`` and one call per cell
     (purpose ``silent_audit`` in the LLM call log). Prints ``sampled S yes Y no N ungrounded U
@@ -5744,9 +5739,8 @@ def run_silent_audit(
             for _, crit, chunks in items
             if crit is not None and chunks
         )
-        spent = prior_cloud_spend(engine, llm.model)
-        if spent + projected > settings.llm_budget_usd:
-            _refuse_cumulative_budget(spent, projected, settings.llm_budget_usd, llm.model)
+        if projected > settings.llm_budget_usd:  # per-run: this run has spent 0 (BG-02)
+            _refuse_run_budget(projected, settings.llm_budget_usd, llm.model)
         run_id = _open_run(engine, silent_audit_mod.STAGE)
         try:
             counts = silent_audit_mod.audit(llm, items, run_id=run_id, catch=(LlmError,))
