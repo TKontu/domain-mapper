@@ -243,7 +243,9 @@ def test_current_digest_sha_cached_per_cap(engine, monkeypatch) -> None:  # noqa
     calls: list[tuple[int, int]] = []
     real = cli.build_digest
     monkeypatch.setattr(
-        cli, "build_digest", lambda e, i, cap=DEFAULT_CAP: calls.append((i, cap)) or real(e, i, cap=cap)
+        cli,
+        "build_digest",
+        lambda e, i, cap=DEFAULT_CAP: calls.append((i, cap)) or real(e, i, cap=cap),
     )
     a = cli._current_digest_sha(engine, eid, cap)
     b = cli._current_digest_sha(engine, eid, DEFAULT_CAP)

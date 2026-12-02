@@ -542,7 +542,14 @@ class AnthropicTests(LlmAdapterTestCase):
             ),
             json_response(
                 anthropic_payload(
-                    [{"type": "tool_use", "id": "t1", "name": "emit_result", "input": {"status": "in"}}],
+                    [
+                        {
+                            "type": "tool_use",
+                            "id": "t1",
+                            "name": "emit_result",
+                            "input": {"status": "in"},
+                        }
+                    ],
                     tokens_in=20,
                     tokens_out=4,
                 )
@@ -572,7 +579,14 @@ class AnthropicTests(LlmAdapterTestCase):
         transport = FakeTransport(
             json_response(
                 anthropic_payload(
-                    [{"type": "tool_use", "id": "t1", "name": "emit_result", "input": {"status": "in"}}]
+                    [
+                        {
+                            "type": "tool_use",
+                            "id": "t1",
+                            "name": "emit_result",
+                            "input": {"status": "in"},
+                        }
+                    ]
                 )
             )
         )
@@ -606,7 +620,9 @@ class AnthropicTests(LlmAdapterTestCase):
         transport = FakeTransport(failure, failure)  # AD-18: one transient retry
 
         with self.assertRaises(LlmError) as caught:
-            self.anthropic(transport, sleep=lambda _s: None).complete(PROMPT, purpose="profile", run_id=self.run_id)
+            self.anthropic(transport, sleep=lambda _s: None).complete(
+                PROMPT, purpose="profile", run_id=self.run_id
+            )
 
         error = str(caught.exception)
         self.assertIn("429", error)

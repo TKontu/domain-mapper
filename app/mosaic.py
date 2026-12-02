@@ -50,6 +50,15 @@ def _hidden_mark(count: int) -> tuple[str, str]:
     )
 
 
+def _release_mark(release: Mapping[str, str] | None, criterion_id: str) -> tuple[str, str]:
+    """Return (attribute, suffix) labelling a criterion header; both empty without a gate report."""
+    if release is None:
+        return "", ""
+    label = release.get(criterion_id, UNGATED)
+    mark = " (experimental)" if label == "experimental" else ""
+    return f' data-release="{_e(label)}"', _e(mark)
+
+
 def _link(url: object) -> str:
     text = _e(url)
     if isinstance(url, str) and url.lower().startswith(("http://", "https://")):
@@ -130,16 +139,10 @@ def render_mosaic(
     for topic in topics:
         out.append('<th class="topic">score / coverage</th>')
         for c in shown[topic.id]:
-            if release is None:
-                out.append(
-                    f'<th data-criterion="{_e(c.id)}" title="{_e(c.question)}">{_e(c.id)}</th>'
-                )
-                continue
-            label = release.get(c.id, UNGATED)
-            mark = " (experimental)" if label == "experimental" else ""
+            attr, mark = _release_mark(release, c.id)
             out.append(
-                f'<th data-criterion="{_e(c.id)}" data-release="{_e(label)}"'
-                f' title="{_e(c.question)}">{_e(c.id)}{_e(mark)}</th>'
+                f'<th data-criterion="{_e(c.id)}"{attr}'
+                f' title="{_e(c.question)}">{_e(c.id)}{mark}</th>'
             )
     out.append("</tr></thead><tbody>")
     for line in scores_lines:

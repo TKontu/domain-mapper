@@ -116,6 +116,7 @@ from adapters.llm import (
 from adapters.parser import ParseError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
+from app.compare import CompareError, render_compare
 from app.mosaic import (
     entity_slug,
     filter_by_layers,
@@ -2473,6 +2474,38 @@ def _write_atomic(path: Path, text: str) -> None:
         raise typer.Exit(2) from None
 
 
+def _load_page_pack(scope: Path, gate_report: Path | None, hide_experimental: bool) -> ScopePack:
+    """Check the gate flags and load the pack for ``mosaic``/``compare``; exit 2 on error."""
+    if hide_experimental and gate_report is None:
+        typer.echo("error: --hide-experimental requires --gate-report", err=True)
+        raise typer.Exit(2)
+    if not scope.is_dir():
+        typer.echo(f"error: scope directory not found: {scope}", err=True)
+        raise typer.Exit(2)
+    return _load_pack_or_exit(scope)
+
+
+def _load_page_inputs(
+    scores: Path, export: Path, gate_report: Path | None, hide_experimental: bool
+) -> tuple[Mapping[str, str] | None, frozenset[str]]:
+    """Check input files; return (release labels, hidden criterion ids); exit 2 on error."""
+    for path in (scores, export):
+        if not path.is_file():
+            typer.echo(f"error: input file not found: {path}", err=True)
+            raise typer.Exit(2)
+    release: Mapping[str, str] | None = None
+    hidden: frozenset[str] = frozenset()
+    if gate_report is not None:
+        try:
+            release = load_gate_report(gate_report)
+        except GateReportError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        if hide_experimental:
+            hidden = frozenset(c for c, label in release.items() if label == "experimental")
+    return release, hidden
+
+
 def run_mosaic(
     scope: Path,
     scores: Path,
@@ -2498,13 +2531,7 @@ def run_mosaic(
     ``hide_experimental`` experimental criteria are omitted from mosaic and entity pages (topic
     scores stay as exported). ``hide_experimental`` without a report, or a bad report, exits 2.
     """
-    if hide_experimental and gate_report is None:
-        typer.echo("error: --hide-experimental requires --gate-report", err=True)
-        raise typer.Exit(2)
-    if not scope.is_dir():
-        typer.echo(f"error: scope directory not found: {scope}", err=True)
-        raise typer.Exit(2)
-    pack = _load_pack_or_exit(scope)
+    pack = _load_page_pack(scope, gate_report, hide_experimental)
     heading: str | None = None
     parts: list[str] = []
     if segments:
@@ -2523,20 +2550,7 @@ def run_mosaic(
         parts.append("layer: " + ", ".join(layer_names[la] for la in dict.fromkeys(layers)))
     if parts:
         heading = "; ".join(parts)
-    for path in (scores, export):
-        if not path.is_file():
-            typer.echo(f"error: input file not found: {path}", err=True)
-            raise typer.Exit(2)
-    release: Mapping[str, str] | None = None
-    hidden: frozenset[str] = frozenset()
-    if gate_report is not None:
-        try:
-            release = load_gate_report(gate_report)
-        except GateReportError as exc:
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(2) from None
-        if hide_experimental:
-            hidden = frozenset(c for c, label in release.items() if label == "experimental")
+    release, hidden = _load_page_inputs(scores, export, gate_report, hide_experimental)
 
     def score_lines() -> Iterator[Mapping[str, Any]]:
         lines: Iterator[Mapping[str, Any]] = _iter_jsonl(scores)
@@ -2588,6 +2602,41 @@ def run_mosaic(
         )
     _write_atomic(out, page)
     typer.echo(f"wrote mosaic to {out}")
+
+
+def run_compare(
+    scope: Path,
+    scores: Path,
+    export: Path,
+    entities: list[str],
+    out: Path,
+    gate_report: Path | None = None,
+    hide_experimental: bool = False,
+    only_differences: bool = False,
+) -> None:
+    """Write the FE-08 page comparing 2 to 4 ``entities`` to ``out``.
+
+    Offline: no settings or database. Inputs, gate flags and the atomic write are those of
+    :func:`run_mosaic`. A bad entity selection, an id absent from ``scores``, a missing input or a
+    bad pack exits 2; a malformed JSON line exits 1.
+    """
+    pack = _load_page_pack(scope, gate_report, hide_experimental)
+    release, hidden = _load_page_inputs(scores, export, gate_report, hide_experimental)
+    try:
+        page = render_compare(
+            pack,
+            entities,
+            _iter_jsonl(scores),
+            _iter_jsonl(export),
+            release=release,
+            hidden=hidden,
+            only_differences=only_differences,
+        )
+    except ValueError as exc:  # CompareError, or a malformed line (json.JSONDecodeError)
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2 if isinstance(exc, CompareError) else 1) from None
+    _write_atomic(out, page)
+    typer.echo(f"wrote comparison to {out}")
 
 
 def _export_object(row: CurrentAssessment) -> dict[str, object]:
@@ -4694,6 +4743,35 @@ def mosaic(
     """Write one self-contained mosaic HTML page (FE-01) to ``--out``; entity pages (FE-02)."""
     run_mosaic(
         scope, scores, export, out, entity_dir, segment, layer, gate_report, hide_experimental
+    )
+
+
+@app.command(name="compare", help="Write a static HTML page comparing 2 to 4 entities.")
+def compare(
+    scope: ScopeOpt,
+    scores: Annotated[Path, typer.Option("--scores", help="scores-export JSON Lines file.")],
+    export: Annotated[Path, typer.Option("--export", help="export JSON Lines file.")],
+    out: Annotated[Path, typer.Option("--out", help="Output HTML file path.")],
+    entity: Annotated[
+        list[str] | None,
+        typer.Option("--entity", help="Entity id; repeat 2 to 4 times, in column order."),
+    ] = None,
+    gate_report: Annotated[
+        Path | None,
+        typer.Option("--gate-report", help="EV-04 gate report JSON; label criterion headers."),
+    ] = None,
+    hide_experimental: Annotated[
+        bool,
+        typer.Option("--hide-experimental", help="Omit experimental criteria (needs report)."),
+    ] = False,
+    only_differences: Annotated[
+        bool,
+        typer.Option("--only-differences", help="Omit criteria where all statuses are equal."),
+    ] = False,
+) -> None:
+    """Write one self-contained comparison HTML page (FE-08) to ``--out``."""
+    run_compare(
+        scope, scores, export, entity or [], out, gate_report, hide_experimental, only_differences
     )
 
 
