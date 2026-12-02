@@ -587,3 +587,23 @@ def test_reranker_orders_the_pool_it_is_given(tmp_path: Path, hybrid: bool) -> N
     assert set(pool[:2]) == {texts[4], texts[5]} and pool[2] == texts[1]
     # The reranker may still put the furniture chunk first.
     assert [text for _, text in out] == [pool[2], pool[1], pool[0]]
+
+
+# IX-06: chunks that match only function words take keyword places last
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_function_word_chunks_take_keyword_places_last(tmp_path: Path, hybrid: bool) -> None:
+    engine = make_engine(tmp_path)
+    add_chunks(
+        engine,
+        add_snapshot(engine, 1),
+        ["are the on are the on", "conditions among several other long words"],
+    )
+    _, crit = _rubric(["conditions"])
+    crit = crit.model_copy(update={"question": "Are the rules on the site?"})
+    # No stored embeddings: the hybrid path gets its hits from the keyword leg alone.
+    embedder = FakeEmbedder([1.0, 0.0]) if hybrid else None
+    for n, expected in ((1, [2]), (2, [2, 1])):
+        out = retrieve_evidence(engine, crit, entity_id=1, n=n, k=n, embedder=embedder)
+        assert _ids(out) == expected
+    # Other callers of the keyword search keep the plain score order.
+    assert [h.chunk_id for h in search_chunks(engine, build_query(crit), entity_id=1)] == [1, 2]

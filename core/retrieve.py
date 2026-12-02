@@ -23,6 +23,10 @@ Site furniture (CR-349): chunks of consent/privacy, login/account and job pages
 :func:`build_query` names such a subject (:func:`core.links.names_deferred_subject`) is
 exempt: nothing is ranked down for it. A reranker still orders its pool freely.
 
+Function words (IX-06): in the keyword leg, chunks that share only function words ("the", "in")
+with the query come after every chunk that shares a content word (before the ``k`` cut, within
+the CR-349 order); they are never dropped. The vector leg and the fusion do not use this rule.
+
 With ``reranker`` given, the candidate pool (keyword top-``k``, or fused top-``k``
 on the hybrid path) is loaded once and reranked on the criterion ``question``;
 the result is returned in reranker order (score descending, ties by
@@ -94,7 +98,12 @@ def retrieve_evidence(
     furniture_last = not names_deferred_subject(query)
     if embedder is None:
         hits = search_chunks(
-            engine, query, limit=k, entity_id=entity_id, furniture_last=furniture_last
+            engine,
+            query,
+            limit=k,
+            entity_id=entity_id,
+            furniture_last=furniture_last,
+            function_words_last=True,
         )
         if reranker is None:
             return _with_texts(engine, [hit.chunk_id for hit in hits[:n]])
@@ -107,7 +116,12 @@ def retrieve_evidence(
     if len(vectors) != 1:
         raise ValueError("embedder must return exactly one vector for the question")
     keyword_hits = search_chunks(
-        engine, query, limit=k, entity_id=entity_id, furniture_last=furniture_last
+        engine,
+        query,
+        limit=k,
+        entity_id=entity_id,
+        furniture_last=furniture_last,
+        function_words_last=True,
     )
     vector_hits = search_chunks_by_vector(
         engine,
