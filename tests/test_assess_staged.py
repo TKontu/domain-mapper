@@ -36,6 +36,17 @@ from tests.injection_cases import CASE_IDS, CASES
 from tests.overclaim_cases import CASES as OVERCLAIM
 from tests.test_cli_assess import EXAMPLE_SCOPE, assessments, engine, seed  # noqa: F401
 
+# CV-15: staged is the CLI default; these tests pin the pre-CV-15 bare staged chain.
+BARE_STAGED = (
+    "--staged",
+    "--no-gate-ceiling",
+    "--no-subject-match",
+    "--no-conjunct-cap",
+    "--quote-vote",
+    "1",
+)
+
+
 PACK = load_scope_pack(EXAMPLE_SCOPE)
 RUBRIC = PACK.rubric
 ISO = next(c for t in RUBRIC.topics for c in t.criteria if c.id == "iso17100")
@@ -389,7 +400,7 @@ def test_cli_gate_abstains_without_model_call_and_stores_staged_row(engine) -> N
     eid, ids = seed(engine, "acme", ["We mention certified translation once."])
     bid = store_brief(engine, eid, [offering(ids[0], relation="mentioned_only")])
     llm, ver = FakeLLM({}), FakeLLM({})
-    result = invoke(llm, ver, "--entity", str(eid), "--criterion", "iso17100", "--staged")
+    result = invoke(llm, ver, "--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED)
     assert result.exit_code == 0, result.output
     assert llm.prompts == [] and ver.prompts == []
     [row] = assessments(engine)
@@ -404,7 +415,7 @@ def test_cli_gate_abstains_without_model_call_and_stores_staged_row(engine) -> N
 def test_cli_no_pages(engine) -> None:  # noqa: F811
     eid, _ = seed(engine, "empty", [])
     llm = FakeLLM({})
-    result = invoke(llm, FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100", "--staged")
+    result = invoke(llm, FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED)
     assert result.exit_code == 0, result.output
     assert llm.prompts == []
     [row] = assessments(engine)
@@ -414,7 +425,7 @@ def test_cli_no_pages(engine) -> None:  # noqa: F811
 def test_cli_missing_brief_exits_2(engine) -> None:  # noqa: F811
     eid, _ = seed(engine, "acme", ["Text."])
     result = invoke(
-        FakeLLM({}), FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100", "--staged"
+        FakeLLM({}), FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED
     )
     assert result.exit_code == 2
     assert "no entity brief" in result.output
@@ -432,7 +443,7 @@ def test_cli_staged_full_path_and_rerun_zero_calls(engine) -> None:  # noqa: F81
         }
     )
     ver = FakeLLM({"status": "standard", "self_quotes": [0], "reason": "Own delivery."})
-    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    args = ("--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED)
     result = invoke(llm, ver, *args)
     assert result.exit_code == 0, result.output
     assert "route accept confidence high" in result.output
@@ -456,7 +467,7 @@ def test_cli_extractor_silent_is_not_addressed(engine) -> None:  # noqa: F811
     store_brief(engine, eid, [])
     llm = FakeLLM({"status": SILENT, "quotes": [], "rationale": "No."})
     result = invoke(
-        llm, FakeLLM({}), "--entity", str(eid), "--criterion", "public_terms", "--staged"
+        llm, FakeLLM({}), "--entity", str(eid), "--criterion", "public_terms", *BARE_STAGED
     )
     assert result.exit_code == 0, result.output
     [row] = assessments(engine)
@@ -479,6 +490,7 @@ def test_cli_flat_path_prompt_and_hash_unchanged(engine) -> None:  # noqa: F811
         str(eid),
         "--criterion",
         "public_terms",
+        "--no-staged",  # CV-15 rollback: the old flat default, same prompt and hash
     )
     assert result.exit_code == 0, result.output
     chunks = [(ids[0], "Our general terms and conditions are published here.")]
@@ -515,7 +527,7 @@ def test_gate_confidence_rejects_unknown_level() -> None:
 def test_cli_gate_confidence_medium_keeps_hash_and_low_is_rejected(engine) -> None:  # noqa: F811
     eid, ids = seed(engine, "acme", ["We deliver certified translation under ISO 17100 ourselves."])
     store_brief(engine, eid, [offering(ids[0], confidence="low")])
-    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    args = ("--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED)
     llm = FakeLLM({})
     default = invoke(llm, FakeLLM({}), *args)
     assert default.exit_code == 0, default.output
@@ -535,7 +547,7 @@ def test_cli_gate_confidence_needs_staged(engine) -> None:  # noqa: F811
     eid, _ = seed(engine, "acme", ["Text."])
     result = invoke(
         FakeLLM({}), FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100",
-        "--gate-confidence", "medium",
+        "--no-staged", "--gate-confidence", "medium",
     )  # fmt: skip
     assert result.exit_code == 2
     assert "--gate-confidence needs --staged" in result.output
@@ -666,10 +678,10 @@ def test_quote_vote_must_be_positive() -> None:
 def test_cli_rejects_new_flags_without_staged(engine) -> None:  # noqa: F811
     llm, ver = FakeLLM({}), FakeLLM({})
     for flag in (["--conjunct-cap"], ["--quote-vote", "3"]):
-        result = invoke(llm, ver, "--entity", "1", "--criterion", "iso17100", *flag)
+        result = invoke(llm, ver, "--entity", "1", "--criterion", "iso17100", "--no-staged", *flag)
         assert result.exit_code == 2, result.output
         assert "needs --staged" in result.output
-    result = invoke(llm, ver, "--entity", "1", "--staged", "--batch", "--quote-vote", "3")
+    result = invoke(llm, ver, "--entity", "1", *BARE_STAGED, "--batch", "--quote-vote", "3")
     assert result.exit_code == 2 and "--quote-vote" in result.output
 
 

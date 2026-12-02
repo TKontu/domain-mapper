@@ -23,6 +23,16 @@ from tests.test_assess_staged_batch import (
 )
 from tests.test_cli_assess import assessments, engine, seed  # noqa: F401
 
+# CV-15: staged is the CLI default; these tests pin the pre-CV-15 bare staged chain.
+BARE_STAGED = (
+    "--staged",
+    "--no-gate-ceiling",
+    "--no-subject-match",
+    "--no-conjunct-cap",
+    "--quote-vote",
+    "1",
+)
+
 
 def good(ids: list[int]) -> dict[str, Any]:
     return {
@@ -68,7 +78,7 @@ class Combo(FakeLLM):
 def test_all_streams_entities_with_briefs_one_run(engine) -> None:  # noqa: F811
     (ea, ia), (eb, ib), no_brief, no_chunks = population(engine)
     llm, ver = FakeLLM(good(ia), good(ib)), FakeLLM(VERDICT)
-    result = invoke(llm, ver, "--staged", "--batch", "--all")
+    result = invoke(llm, ver, *BARE_STAGED, "--batch", "--all")
     assert result.exit_code == 0, result.output
     assert f"entity {ea} criteria 2 failed 0 adjudicated 0" in result.output
     assert f"entity {eb} criteria 2 failed 0 adjudicated 0" in result.output
@@ -82,7 +92,7 @@ def test_all_streams_entities_with_briefs_one_run(engine) -> None:  # noqa: F811
     }
     [run] = runs(engine)
     assert run.status == FINISHED
-    again = invoke(llm, ver, "--staged", "--batch", "--all")
+    again = invoke(llm, ver, *BARE_STAGED, "--batch", "--all")
     assert again.exit_code == 0, again.output
     assert len(llm.prompts) == 2  # unit hashes unchanged: done units skipped
 
@@ -91,7 +101,7 @@ def test_all_adjudicated_exits_1_after_every_entity(engine) -> None:  # noqa: F8
     (ea, ia), (eb, ib), _, _ = population(engine)
     bad = good(ia)
     bad["answers"][0] = answer("iso17100", "standard", ia[0], "words that are on no page")
-    result = invoke(FakeLLM(bad, good(ib)), FakeLLM(VERDICT), "--staged", "--batch", "--all")
+    result = invoke(FakeLLM(bad, good(ib)), FakeLLM(VERDICT), *BARE_STAGED, "--batch", "--all")
     assert result.exit_code == 1, result.output
     assert f"entity {ea} criteria 2 failed 0 adjudicated 1" in result.output
     assert f"entity {eb} criteria 2 failed 0 adjudicated 0" in result.output
@@ -107,7 +117,7 @@ def test_all_failed_unit_closes_run_failed(engine) -> None:  # noqa: F811
         FailingLLM(assess_staged.BATCH_PURPOSE, 1, good(ib)),
         FailingLLM(assess_staged.PURPOSE, 0, {}),
     )
-    result = invoke(llm, FakeLLM(VERDICT), "--staged", "--batch", "--all")
+    result = invoke(llm, FakeLLM(VERDICT), *BARE_STAGED, "--batch", "--all")
     assert result.exit_code == 1, result.output
     assert f"entity {ea} criteria 2 failed 2 adjudicated 0" in result.output
     assert f"entity {eb} criteria 2 failed 0 adjudicated 0" in result.output
@@ -119,7 +129,7 @@ def test_all_failed_unit_closes_run_failed(engine) -> None:  # noqa: F811
 def test_all_limit_caps_entities(engine) -> None:  # noqa: F811
     (ea, ia), (eb, _), _, _ = population(engine)
     result = invoke(
-        FakeLLM(good(ia)), FakeLLM(VERDICT), "--staged", "--batch", "--all", "--limit", "1"
+        FakeLLM(good(ia)), FakeLLM(VERDICT), *BARE_STAGED, "--batch", "--all", "--limit", "1"
     )
     assert result.exit_code == 0, result.output
     assert f"entity {ea} criteria 2" in result.output
@@ -130,13 +140,13 @@ def test_all_limit_caps_entities(engine) -> None:  # noqa: F811
 @pytest.mark.parametrize(
     "args",
     [
-        ("--staged", "--batch", "--all", "--entity", "1"),
+        (*BARE_STAGED, "--batch", "--all", "--entity", "1"),
         ("--all",),
-        ("--staged", "--all"),
-        ("--batch", "--all"),
-        ("--staged", "--batch", "--all", "--criterion", "iso17100"),
-        ("--staged", "--batch", "--entity", "1", "--limit", "1"),
-        ("--staged", "--batch", "--all", "--limit", "0"),
+        (*BARE_STAGED, "--all"),
+        ("--no-staged", "--batch", "--all"),
+        (*BARE_STAGED, "--batch", "--all", "--criterion", "iso17100"),
+        (*BARE_STAGED, "--batch", "--entity", "1", "--limit", "1"),
+        (*BARE_STAGED, "--batch", "--all", "--limit", "0"),
     ],
 )
 def test_invalid_all_flags_exit_2_no_run(engine, args: tuple[str, ...]) -> None:  # noqa: F811
@@ -149,6 +159,6 @@ def test_invalid_all_flags_exit_2_no_run(engine, args: tuple[str, ...]) -> None:
 
 def test_all_no_brief_line_absent_when_every_entity_has_brief(engine) -> None:  # noqa: F811
     (_, ia), (_, ib) = pages(engine, "alpha"), pages(engine, "beta")
-    result = invoke(FakeLLM(good(ia), good(ib)), FakeLLM(VERDICT), "--staged", "--batch", "--all")
+    result = invoke(FakeLLM(good(ia), good(ib)), FakeLLM(VERDICT), *BARE_STAGED, "--batch", "--all")
     assert result.exit_code == 0, result.output
     assert "without brief" not in result.output

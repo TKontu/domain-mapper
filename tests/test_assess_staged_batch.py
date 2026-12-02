@@ -35,6 +35,17 @@ from tests.test_assess_staged import (
 )
 from tests.test_cli_assess import assessments, engine, seed  # noqa: F401
 
+# CV-15: staged is the CLI default; these tests pin the pre-CV-15 bare staged chain.
+BARE_STAGED = (
+    "--staged",
+    "--no-gate-ceiling",
+    "--no-subject-match",
+    "--no-conjunct-cap",
+    "--quote-vote",
+    "1",
+)
+
+
 ISO_TEXT = "We deliver certified translation under ISO 17100 ourselves."
 TERMS_TEXT = "Our general terms and conditions are published here."
 VERDICT = {"status": "standard", "self_quotes": [0], "reason": "Own delivery."}
@@ -70,7 +81,7 @@ def test_two_gated_criteria_one_call(engine) -> None:  # noqa: F811
         }
     )
     ver = FakeLLM(VERDICT)
-    result = invoke(llm, ver, "--entity", str(eid), "--staged", "--batch")
+    result = invoke(llm, ver, "--entity", str(eid), *BARE_STAGED, "--batch")
     assert result.exit_code == 0, result.output
     assert llm.purposes == [assess_staged.BATCH_PURPOSE]
     got = rows(engine)
@@ -79,7 +90,7 @@ def test_two_gated_criteria_one_call(engine) -> None:  # noqa: F811
     assert got["iso17100"].status == "standard" and got["public_terms"].status == "standard"
     assert len(ver.prompts) == 2  # verifier runs per criterion
     # rerun with unchanged inputs: zero model calls
-    again = invoke(llm, ver, "--entity", str(eid), "--staged", "--batch")
+    again = invoke(llm, ver, "--entity", str(eid), *BARE_STAGED, "--batch")
     assert again.exit_code == 0, again.output
     assert "skipped 2" in again.output
     assert len(llm.prompts) == 1 and len(ver.prompts) == 2
@@ -90,7 +101,7 @@ def test_gated_out_stored_with_reason_and_one_call(engine) -> None:  # noqa: F81
     llm = FakeLLM(
         {"answers": [answer("public_terms", "standard", ids[1], "general terms and conditions")]}
     )
-    result = invoke(llm, FakeLLM(VERDICT), "--entity", str(eid), "--staged", "--batch")
+    result = invoke(llm, FakeLLM(VERDICT), "--entity", str(eid), *BARE_STAGED, "--batch")
     assert result.exit_code == 0, result.output
     assert len(llm.prompts) == 1
     assert "Criterion iso17100" not in llm.prompts[0]
@@ -113,7 +124,7 @@ def test_adjudicate_route_exits_1_after_all_criteria(engine) -> None:  # noqa: F
             ]
         }
     )
-    result = invoke(llm, FakeLLM(VERDICT), "--entity", str(eid), "--staged", "--batch")
+    result = invoke(llm, FakeLLM(VERDICT), "--entity", str(eid), *BARE_STAGED, "--batch")
     assert result.exit_code == 1, result.output
     got = rows(engine)
     assert set(got) == {"iso17100", "public_terms"}
@@ -141,7 +152,7 @@ def test_missing_duplicate_or_bad_entry_falls_back(engine, bad: Any) -> None:  #
     entries = [iso, terms, terms] if bad == "dup" else [iso, *bad]
     single = {k: v for k, v in terms.items() if k != "criterion_id"}
     llm = FakeLLM({"answers": [*entries, answer("unknown_x", SILENT, ids[0], "x")]}, single)
-    result = invoke(llm, FakeLLM(VERDICT), "--entity", str(eid), "--staged", "--batch")
+    result = invoke(llm, FakeLLM(VERDICT), "--entity", str(eid), *BARE_STAGED, "--batch")
     assert result.exit_code == 0, result.output
     assert llm.purposes == [assess_staged.BATCH_PURPOSE, assess_staged.PURPOSE]
     assert "Criterion: " + TERMS.question in llm.prompts[1]
@@ -225,7 +236,7 @@ def test_without_batch_staged_prompt_and_hash_unchanged(engine) -> None:  # noqa
             "rationale": "Stated.",
         }
     )
-    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    args = ("--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED)
     result = invoke(llm, FakeLLM(VERDICT), *args)
     assert result.exit_code == 0, result.output
     from core.brief_store import current_briefs
@@ -272,9 +283,9 @@ def test_batch_hash_differs_from_single(engine) -> None:  # noqa: F811
 @pytest.mark.parametrize(
     "args",
     [
-        ("--entity", "1", "--batch"),
-        ("--staged", "--batch"),
-        ("--entity", "1", "--staged", "--batch", "--criterion", "iso17100"),
+        ("--no-staged", "--entity", "1", "--batch"),
+        (*BARE_STAGED, "--batch"),
+        ("--entity", "1", *BARE_STAGED, "--batch", "--criterion", "iso17100"),
     ],
 )
 def test_invalid_batch_flags_exit_2(args: tuple[str, ...]) -> None:
@@ -346,7 +357,7 @@ def test_batch_gate_confidence_medium_keeps_hash_and_low_is_rejected(engine) -> 
     """CV-14 on the batch path: explicit ``medium`` keeps the hash; ``low`` is rejected."""
     eid, ids = seed(engine, "acme", [ISO_TEXT, TERMS_TEXT])
     store_brief(engine, eid, [offering(ids[0], confidence="low")])
-    args = ("--entity", str(eid), "--staged", "--batch")
+    args = ("--entity", str(eid), *BARE_STAGED, "--batch")
     terms = answer("public_terms", "standard", ids[1], "general terms and conditions")
     llm = FakeLLM({"answers": [terms]})
     default = invoke(llm, FakeLLM(VERDICT), *args)

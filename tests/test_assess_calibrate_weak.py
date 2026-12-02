@@ -27,6 +27,17 @@ from tests.test_assess_staged import (
 )
 from tests.test_cli_assess import assessments, engine, seed  # noqa: F401
 
+# CV-15: staged is the CLI default; these tests pin the pre-CV-15 bare staged chain.
+BARE_STAGED = (
+    "--staged",
+    "--no-gate-ceiling",
+    "--no-subject-match",
+    "--no-conjunct-cap",
+    "--quote-vote",
+    "1",
+)
+
+
 SINGLE_GOLDEN = "e1d685604c1182ab39ddde2a47721a95bfaffe924bfb3aa69249f99bb76fad5a"
 BATCH_GOLDEN = "2c6386ecffa43ba3090dbd2e00d740c8d066933b75d5106160644e7116386cba"
 
@@ -80,7 +91,7 @@ def test_cli_calibrate_weak_needs_staged(engine) -> None:  # noqa: F811
     eid, _ = seed(engine, "acme", ["Text."])
     result = invoke(
         FakeLLM({}), FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100",
-        "--calibrate-weak",
+        "--no-staged", "--calibrate-weak",
     )  # fmt: skip
     assert result.exit_code == 2
     assert "--calibrate-weak needs --staged" in result.output
@@ -90,7 +101,7 @@ def test_cli_calibrate_weak_needs_staged(engine) -> None:  # noqa: F811
 def test_cli_calibrate_weak_changes_prompt_and_hash(engine) -> None:  # noqa: F811
     eid, ids = seed(engine, "acme", ["We deliver certified translation under ISO 17100 ourselves."])
     store_brief(engine, eid, [offering(ids[0])])
-    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    args = ("--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED)
     answer = {"status": "silent", "quotes": [], "rationale": "No."}
     llm = FakeLLM(answer)
     first = invoke(llm, FakeLLM({}), *args)
@@ -113,7 +124,7 @@ def test_cli_batch_calibrate_weak_reaches_batch_prompt(engine) -> None:  # noqa:
     store_brief(engine, eid, [offering(ids[0])])
     llm = FakeLLM({"answers": []}, {"status": "silent", "quotes": [], "rationale": "No."})
     result = invoke(
-        llm, FakeLLM({}), "--entity", str(eid), "--staged", "--batch", "--calibrate-weak"
+        llm, FakeLLM({}), "--entity", str(eid), *BARE_STAGED, "--batch", "--calibrate-weak"
     )
     assert llm.prompts, result.output
     assert all(p.count(assess_staged.CALIBRATE_WEAK) == 1 for p in llm.prompts)

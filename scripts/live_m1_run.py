@@ -451,7 +451,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         runner.run(["screen", *scope, "--jobs", str(ns.jobs)])
         calls = [
-            (["assess", *scope, "--entity", str(eid), "--criterion", cid], f"assess {eid} {cid}")
+            (
+                ["assess", *scope, "--entity", str(eid), "--criterion", cid, "--no-staged"],
+                f"assess {eid} {cid}",
+            )
             for eid, cid in assess_pairs(db_url, ids, criteria)
         ]
         runner.run_many(calls, ns.jobs)
