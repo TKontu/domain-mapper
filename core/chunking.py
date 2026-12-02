@@ -37,8 +37,9 @@ Semantics:
   :mod:`core.page_boilerplate`) are dropped before chunking (EQ-02); no chunk
   spans dropped text. Pages without such paragraphs chunk as before.
 * Structural junk and a link-dense preamble (:mod:`core.content_cleaner`, EQ-04) are
-  dropped the same way, before chunks are cut: a word overlapping a removed span is
-  dropped and splits its paragraph. Pages where neither layer fires chunk as before.
+  dropped the same way, before chunks are cut: removed text splits its paragraph, and a
+  word only partly inside a removed span keeps its outside characters (EQ-05).
+  Pages where neither layer fires chunk as before.
 * Invalid parameters raise :class:`ValueError` eagerly, before iteration.
 
 Scale: a generator that holds one already-bounded document (the Parser's caps
@@ -240,20 +241,33 @@ def _split_removed(
 ) -> Iterator[tuple[list[tuple[int, int]], bool]]:
     """Yield runs of ``words`` outside ``removed`` spans, flagging runs that follow a drop.
 
-    With no removed span overlapping the paragraph this yields ``(words, False)`` once
-    (or nothing for an empty paragraph), so clean text is untouched.
+    ``removed`` is sorted and non-overlapping. A word partly inside a removed range keeps
+    its characters outside it as word pieces with exact offsets (EQ-05); the paragraph is
+    split at the removed range. With no removed span overlapping the paragraph this
+    yields ``(words, False)`` once (or nothing for an empty paragraph), so clean text is
+    untouched.
     """
     run: list[tuple[int, int]] = []
     cut = False
     for start, end in words:
         index = bisect_right(removed_starts, end - 1) - 1
-        if index >= 0 and removed[index][1] > start:
+        if index < 0 or removed[index][1] <= start:
+            run.append((start, end))
+            continue
+        first = index
+        while first > 0 and removed[first - 1][1] > start:
+            first -= 1
+        position = start
+        for drop_start, drop_end in removed[first : index + 1]:
+            if drop_start > position:
+                run.append((position, drop_start))
             if run:
                 yield run, cut
                 run = []
             cut = True
-            continue
-        run.append((start, end))
+            position = max(position, drop_end)
+        if position < end:
+            run.append((position, end))
     if run or cut:
         yield run, cut  # an empty run only signals junk at the paragraph's end
 
