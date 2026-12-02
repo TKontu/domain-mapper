@@ -132,12 +132,21 @@ def own_service_marked(item: CurrentOffering) -> bool:
     return False
 
 
+def brief_stale(brief: CurrentBrief, current_offering_hash: str) -> bool | None:
+    """BO-10: ``True`` when the brief's stored offering hash differs from the current pack's,
+    ``False`` when it matches, ``None`` when the brief stores none (built before BO-10)."""
+    if brief.offering_hash is None:
+        return None
+    return brief.offering_hash != current_offering_hash
+
+
 def gate(
     criterion: Criterion,
     brief: CurrentBrief,
     *,
     confidence: str = GATE_CONFIDENCE_DEFAULT,
     own_service: bool = False,
+    stale: bool = False,
 ) -> GateResult:
     """§3.4.1 gate over the stored (verifier-lowered) inventory; never calls a model.
 
@@ -145,6 +154,8 @@ def gate(
     accepts medium and high); any other value, including the removed ``low``, raises ``ValueError``.
     ``own_service`` (CV-10, opt-in): a required offering that would cause ``not_self_delivered`` or
     ``weak_delivery_evidence`` is accepted when :func:`own_service_marked`; stored data only.
+    ``stale`` (BO-10, see :func:`brief_stale`): the inventory was built against another offering
+    list, so a required offering missing from it is not ``not_in_inventory`` (gate passes).
     """
     if confidence not in _GATE_ACCEPTED:
         raise ValueError(f"unknown gate confidence {confidence!r}")
@@ -155,7 +166,7 @@ def gate(
         return GateResult(None)
     required = [o for o in brief.offerings if o.offering_id in criterion.requires]
     if not required:
-        return GateResult(NOT_IN_INVENTORY)
+        return GateResult(None) if stale else GateResult(NOT_IN_INVENTORY)
     delivered = [o for o in required if o.relation in criterion.delivery]
     if own_service:
         accepted = tuple(

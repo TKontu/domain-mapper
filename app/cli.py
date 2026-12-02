@@ -2715,6 +2715,28 @@ class _AssessUnitFailed(Exception):
 _AssessOutcome = tuple[list[Any], Any, Any, int, str | None]
 
 
+_STALE_WARNED: set[int] = set()
+"""Brief ids already warned about in this process (BO-10: one warning per entity brief)."""
+
+
+def _brief_stale_warn(pack: ScopePack, brief: Any) -> bool:
+    """BO-10: whether ``brief`` was built against another pack offering list; warns once per brief.
+
+    A brief without a stored offering hash (built before BO-10) is unknown: warn, keep the gate."""
+    stale = assess_staged.brief_stale(brief, understand_mod.offering_hash(pack.rubric.offerings))
+    if stale is not False and brief.id not in _STALE_WARNED:
+        _STALE_WARNED.add(brief.id)
+        why = "is stale (built against another offering list; inventory gate skipped)"
+        if stale is None:
+            why = "has no stored offering hash (staleness unknown; inventory gate kept)"
+        typer.echo(
+            f"warning: entity {brief.entity_id} brief {brief.id} {why};"
+            " rebuild it with landscape understand",
+            err=True,
+        )
+    return bool(stale)
+
+
 def _assess_unit_hash(
     engine: Engine,
     pack: ScopePack,
@@ -2752,7 +2774,11 @@ def _assess_unit_hash(
             assess_staged.GateResult(assess_staged.NO_PAGES)
             if not chunks
             else assess_staged.gate(
-                criterion, brief, confidence=gate_confidence, own_service=gate_own_service
+                criterion,
+                brief,
+                confidence=gate_confidence,
+                own_service=gate_own_service,
+                stale=_brief_stale_warn(pack, brief),
             )
         )
         parts.append(
@@ -5372,7 +5398,7 @@ def run_understand(
                     engine, llm, run_id, d, offerings, offer_hash, model, verifier=verifier
                 ).understanding
                 brief_id = mapreduce_mod.store_understanding(
-                    engine, u, d.sha256, model=model, run_id=run_id
+                    engine, u, d.sha256, model=model, run_id=run_id, offering_hash=offer_hash
                 )
             else:
                 u = understand_entity(
@@ -5384,7 +5410,13 @@ def run_understand(
                     else understand_mod.PROMPT_VERSION
                 )
                 brief_id = store_understanding(
-                    engine, u, d.sha256, model=model, run_id=run_id, prompt_version=version
+                    engine,
+                    u,
+                    d.sha256,
+                    model=model,
+                    run_id=run_id,
+                    prompt_version=version,
+                    offering_hash=offer_hash,
                 )
             typer.echo(
                 f"entity {d.entity_id} brief {brief_id} items {len(u.items)}"

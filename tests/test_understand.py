@@ -372,6 +372,9 @@ def test_cli_entity_stores_and_rerun_makes_no_call(engine) -> None:
     assert "understood 0 skipped 1" in second.output
     assert len(fake.prompts) == 1
     assert len(briefs(engine)) == 1
+    # BO-10: the brief stores the pack offering hash it was built against.
+    [stored] = briefs(engine)
+    assert stored.offering_hash == offering_hash(load_scope_pack(EXAMPLE_SCOPE).rubric.offerings)
 
 
 def test_cli_all_streams_entities(engine) -> None:
