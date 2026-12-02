@@ -16,6 +16,7 @@ from app import cli
 from core.assess import Extraction, Quote
 from core.assessment_store import record_assessment
 from core.entity_store import Entity
+from core.presence_store import record_presence
 from core.runs import Run, create_all
 from core.screen_store import ScreenResultRow
 from core.verify import Route
@@ -119,8 +120,8 @@ def test_two_screened_entities_match_scores_json(engine, tmp_path) -> None:
     assert result.exit_code == 0, result.output
     lines = out.read_text(encoding="utf-8").splitlines()
     assert [json.loads(line) for line in lines] == [
-        {**scores_json(a), "layers": []},
-        {**scores_json(b), "layers": []},
+        {**scores_json(a), "layers": [], "countries": []},
+        {**scores_json(b), "layers": [], "countries": []},
     ]
     assert result.stdout == f"exported 2 entities to {out} (skipped 0 without screen result)\n"
     assert not Path(f"{out}.tmp").exists()
@@ -150,7 +151,33 @@ def test_screened_entity_without_assessments_has_null_scores(engine, tmp_path) -
     topics = json.loads(line)["topics"]
     assert topics and all(t["score"] is None for t in topics)
     assert all(t["coverage"] in (None, 0.0) for t in topics)
-    assert json.loads(line) == {**scores_json(a), "layers": []}
+    assert json.loads(line) == {**scores_json(a), "layers": [], "countries": []}
+
+
+def test_countries_are_sorted_distinct_presence_codes(engine, tmp_path) -> None:
+    rid = add_run(engine)
+    a = add_entity(engine, "alpha")
+    b = add_entity(engine, "beta")
+    for entity_id in (a, b):
+        add_screen(engine, rid, entity_id, ["agency"])
+    for country, kind in (("XZ", "hq"), ("XA", "site"), ("XA", "hq")):
+        record_presence(engine, a, country, kind)
+    out = tmp_path / "scores.jsonl"
+    assert export(out).exit_code == 0
+    first, second = (json.loads(x) for x in out.read_text(encoding="utf-8").splitlines())
+    assert first["countries"] == ["XA", "XZ"]
+    assert first["layers"] == ["home", "region", "global"]
+    assert second["countries"] == []
+    args = ["scores-export", "--scope", EXAMPLE_SCOPE, "--out", str(out), "--format", "csv"]
+    assert CliRunner().invoke(cli.app, args).exit_code == 0
+    assert out.read_bytes() == (
+        b"entity_id,segments,layers,rubric_version,"
+        b"certification.score,certification.coverage,certification.applicable,"
+        b"certification.scored,certification.evidenced,"
+        b"terms.score,terms.coverage,terms.applicable,terms.scored,terms.evidenced\n"
+        b"1,agency,home;region;global,0.0.1,,0.0,1,0,0,,0.0,1,0,0\n"
+        b"2,agency,,0.0.1,,0.0,1,0,0,,0.0,1,0,0\n"
+    )
 
 
 def test_empty_scope_writes_empty_file(engine, tmp_path) -> None:

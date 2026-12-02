@@ -117,6 +117,7 @@ from adapters.parser import ParseError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from app.compare import CompareError, render_compare
+from app.market import render_market
 from app.matrix import render_matrix
 from app.method import render_method
 from app.mosaic import (
@@ -2367,7 +2368,8 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
     :func:`core.screen_store.latest_screen_segments_many` query and one
     :func:`core.assessment_store.iter_current_assessments` query per batch (AG-05), plus one
     :func:`core.presence_store.presences_many` query per batch whose countries give each line's
-    ``layers`` (FE-04; scope layer order, ``[]`` without presence). Entities
+    ``layers`` (FE-04; scope layer order, ``[]`` without presence) and, in JSON Lines only,
+    ``countries`` (FE-11; sorted distinct codes, read by ``landscape market``). Entities
     without a screen result are skipped and counted; the rest are scored and written one line at
     a time to ``<out>.tmp``, renamed to ``out`` on success so a failure leaves no ``PATH``. Setup
     errors or an unwritable output directory exit 2; a ``ValueError`` from ``score_topics`` exits
@@ -2424,8 +2426,9 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
                             typer.echo(f"error: entity {entity_id}: {exc}", err=True)
                             raise typer.Exit(1) from None
                         obj = _scores_object(entity_id, segments, version, scores)
-                        countries = (c for c, _ in presences.get(entity_id, ()))
+                        countries = sorted({c for c, _ in presences.get(entity_id, ())})
                         obj["layers"] = layer_ids_for(pack.scope.layers, countries)
+                        obj["countries"] = countries
                         if writer is None:
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         else:
@@ -2526,7 +2529,8 @@ def run_offerings_export(scope: Path, out: Path) -> None:
     query and one chunk/snapshot lookup. An entity without a brief is written with ``brief_id``
     null and no offerings. ``verified`` is true when the inventory verifier stored verdicts.
     Errors, exit codes and the tmp-then-rename write are those of :func:`run_attributes_export`.
-    Production caller: the ``offerings-export`` command; consumer: ``landscape matrix``.
+    Production caller: the ``offerings-export`` command; consumers: ``landscape matrix`` and
+    ``landscape market``.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -2768,6 +2772,40 @@ def run_matrix(scope: Path, offerings: Path, out: Path) -> None:
         raise typer.Exit(1) from None
     _write_atomic(out, page)
     typer.echo(f"wrote matrix to {out}")
+
+
+def _iter_named_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+    """:func:`_iter_jsonl` whose decoding errors name ``path``, for pages with several inputs."""
+    try:
+        yield from _iter_jsonl(path)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{path}: {exc}") from None
+
+
+def run_market(scope: Path, scores: Path, offerings: Path, out: Path) -> None:
+    """Write the FE-11 market page for ``scores`` and ``offerings`` JSON Lines to ``out``.
+
+    Offline: no settings or database. A missing scope or input file, a bad pack, a pack without
+    offerings or an unwritable output exits 2; a malformed line exits 1.
+    """
+    pack = _load_page_pack(scope, None, False)
+    if not pack.rubric.offerings:
+        typer.echo("error: the scope pack declares no offerings", err=True)
+        raise typer.Exit(2)
+    for path in (scores, offerings):
+        if not path.is_file():
+            typer.echo(f"error: input file not found: {path}", err=True)
+            raise typer.Exit(2)
+    try:
+        page = render_market(pack, _iter_named_jsonl(scores), _iter_named_jsonl(offerings))
+    except OSError as exc:
+        typer.echo(f"error: cannot read input: {exc.strerror or exc}", err=True)
+        raise typer.Exit(2) from None
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from None
+    _write_atomic(out, page)
+    typer.echo(f"wrote market page to {out}")
 
 
 def run_method(
@@ -4972,6 +5010,19 @@ def matrix(
 ) -> None:
     """Write one self-contained capability matrix HTML page (FE-09) to ``--out``."""
     run_matrix(scope, offerings, out)
+
+
+@app.command(name="market", help="Write a static HTML market page: counts, coverage and gaps.")
+def market(
+    scope: ScopeOpt,
+    scores: Annotated[Path, typer.Option("--scores", help="scores-export JSON Lines file.")],
+    offerings: Annotated[
+        Path, typer.Option("--offerings", help="offerings-export JSON Lines file.")
+    ],
+    out: Annotated[Path, typer.Option("--out", help="Output HTML file path.")],
+) -> None:
+    """Write one self-contained market HTML page (FE-11) to ``--out``."""
+    run_market(scope, scores, offerings, out)
 
 
 @app.command(name="method", help="Write a static HTML method page from the scope pack.")
