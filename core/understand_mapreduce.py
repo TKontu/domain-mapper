@@ -467,7 +467,13 @@ def understand_entity_mapreduce(
 
 
 def store_understanding(
-    engine: Engine, u: Understanding, digest_sha256: str, *, model: str, run_id: int
+    engine: Engine,
+    u: Understanding,
+    digest_sha256: str,
+    *,
+    model: str,
+    run_id: int,
+    offering_hash: str | None = None,
 ) -> int:
     """Append one ``entity_brief`` (``path = map_reduce``) and its offerings in one transaction."""
     brief = BriefInput(
@@ -484,6 +490,7 @@ def store_understanding(
         model=model,
         prompt_version=PROMPT_VERSION,
         run_id=run_id,
+        offering_hash=offering_hash,
     )
     rows = [
         OfferingInput(
