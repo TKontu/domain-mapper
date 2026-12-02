@@ -45,3 +45,14 @@ def _cloud_spend_ledger(tmp_path_factory: pytest.TempPathFactory) -> Iterator[No
     yield
     mp.undo()
     _RECORDER.discard()
+
+
+@pytest.fixture(autouse=True)
+def _digest_sha_cache() -> Iterator[None]:
+    """BO-15: the per-process current-digest cache is keyed by entity id, which repeats across
+    test databases; start every test empty."""
+    from app import cli
+
+    cli._DIGEST_SHA.clear()
+    yield
+    cli._DIGEST_SHA.clear()

@@ -29,6 +29,7 @@ from core.brief_store import (
     OfferingInput,
     record_entity_brief,
 )
+from core.digest import build_digest
 from core.runs import WorkUnit
 from core.scope_pack import Criterion, load_scope_pack
 from core.verify import CriterionVerdict
@@ -383,8 +384,9 @@ def store_brief(
         session.add(run)
         session.flush()
         rid = run.id
+    digest = build_digest(db, eid).sha256  # BO-15: a fresh brief matches the current digest
     b = BriefInput(
-        eid, "0" * 64, "A provider.", json.dumps([{"role": "performer"}]), None, "own_site",
+        eid, digest, "A provider.", json.dumps([{"role": "performer"}]), None, "own_site",
         json.dumps(coverage or {}), "long", "fake", "cv05-v1", rid,
     )  # fmt: skip
     with Session(db) as session:
