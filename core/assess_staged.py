@@ -132,9 +132,22 @@ def own_service_marked(item: CurrentOffering) -> bool:
     return False
 
 
-def brief_stale(brief: CurrentBrief, current_offering_hash: str) -> bool | None:
+def digest_stale(brief: CurrentBrief, current_digest_sha256: str) -> bool:
+    """BO-15: ``True`` when the brief was built from another site digest than the entity's
+    current one (:func:`core.digest.build_digest` ``sha256``, as stored by understand)."""
+    return brief.digest_sha256 != current_digest_sha256
+
+
+def brief_stale(
+    brief: CurrentBrief, current_offering_hash: str, current_digest_sha256: str | None = None
+) -> bool | None:
     """BO-10: ``True`` when the brief's stored offering hash differs from the current pack's,
-    ``False`` when it matches, ``None`` when the brief stores none (built before BO-10)."""
+    ``False`` when it matches, ``None`` when the brief stores none (built before BO-10).
+
+    BO-15: with ``current_digest_sha256``, a digest mismatch (:func:`digest_stale`) is ``True``
+    regardless of the offering hash."""
+    if current_digest_sha256 is not None and digest_stale(brief, current_digest_sha256):
+        return True
     if brief.offering_hash is None:
         return None
     return brief.offering_hash != current_offering_hash

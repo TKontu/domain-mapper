@@ -2824,16 +2824,35 @@ _AssessOutcome = tuple[list[Any], Any, Any, int, str | None]
 _STALE_WARNED: set[int] = set()
 """Brief ids already warned about in this process (BO-10: one warning per entity brief)."""
 
+_DIGEST_SHA: dict[int, str] = {}
+"""BO-15: current site digest sha256 per entity, built at most once per process."""
 
-def _brief_stale_warn(pack: ScopePack, brief: Any) -> bool:
+
+def _current_digest_sha(engine: Engine, entity_id: int) -> str:
+    if entity_id not in _DIGEST_SHA:
+        _DIGEST_SHA[entity_id] = build_digest(engine, entity_id).sha256
+    return _DIGEST_SHA[entity_id]
+
+
+def _brief_stale_warn(pack: ScopePack, brief: Any, digest_sha: str | None = None) -> bool:
     """BO-10: whether ``brief`` was built against another pack offering list; warns once per brief.
 
-    A brief without a stored offering hash (built before BO-10) is unknown: warn, keep the gate."""
-    stale = assess_staged.brief_stale(brief, understand_mod.offering_hash(pack.rubric.offerings))
+    BO-15: with ``digest_sha`` (the entity's current digest), a brief built from another digest
+    is stale too. A brief without a stored offering hash (built before BO-10) and a matching
+    digest is unknown: warn, keep the gate."""
+    digest_mismatch = digest_sha is not None and assess_staged.digest_stale(brief, digest_sha)
+    stale = assess_staged.brief_stale(
+        brief, understand_mod.offering_hash(pack.rubric.offerings), digest_sha
+    )
     if stale is not False and brief.id not in _STALE_WARNED:
         _STALE_WARNED.add(brief.id)
         why = "is stale (built against another offering list; inventory gate skipped)"
-        if stale is None:
+        if digest_mismatch:
+            why = (
+                "is stale (digest mismatch: built from another site digest than the current"
+                " chunks; inventory gate skipped)"
+            )
+        elif stale is None:
             why = "has no stored offering hash (staleness unknown; inventory gate kept)"
         typer.echo(
             f"warning: entity {brief.entity_id} brief {brief.id} {why};"
@@ -2885,7 +2904,7 @@ def _assess_unit_hash(
                 brief,
                 confidence=gate_confidence,
                 own_service=gate_own_service,
-                stale=_brief_stale_warn(pack, brief),
+                stale=_brief_stale_warn(pack, brief, _current_digest_sha(engine, entity_id)),
             )
         )
         parts.append(
