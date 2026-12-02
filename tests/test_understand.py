@@ -598,5 +598,3 @@ def test_cli_budget_refuses_when_planned_worst_case_exceeds(engine, monkeypatch)
     assert "5.0000" not in result.output  # prior spend is not counted or shown
     assert fake.prompts == []
     assert _runs(engine) == runs_before
-
-
