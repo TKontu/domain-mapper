@@ -208,9 +208,7 @@ def test_simple_table_with_th_header_becomes_pipe_table() -> None:
         b"<tbody><tr><td>Basic</td><td>10</td></tr><tr><td>Pro</td><td>20</td></tr>"
         b"</tbody></table></body>"
     )
-    assert parse(body).markdown == (
-        "| Plan | Price |\n| --- | --- |\n| Basic | 10 |\n| Pro | 20 |"
-    )
+    assert parse(body).markdown == ("| Plan | Price |\n| --- | --- |\n| Basic | 10 |\n| Pro | 20 |")
 
 
 def test_table_without_th_uses_first_row_as_header() -> None:
