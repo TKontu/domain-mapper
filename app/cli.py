@@ -204,7 +204,13 @@ from core.gold_pick import (
 from core.gold_set import GoldSetError, load_gold_set
 from core.ingest import IngestResult, NonSuccessStatusError, ingest_page
 from core.keyword_search import search_chunks
-from core.links import entity_crawl_key, extract_links, is_deferred_link, www_counterpart
+from core.links import (
+    entity_crawl_key,
+    extract_links,
+    is_deferred_link,
+    is_homepage_version,
+    www_counterpart,
+)
 from core.llm_calls import CostSummaryRow, summarise_llm_calls
 from core.log import configure_logging
 from core.parse_chunk import parse_and_chunk
@@ -608,21 +614,25 @@ def _crawl_entity(
 
     With ``discover_links`` the remaining ``max_pages`` budget is filled breadth-first, in
     document order, with same-host links from this entity's successfully fetched HTML pages.
-    Discovered consent/privacy, login/account and job links (``is_deferred_link``) wait, in
-    discovery order, until no other link is left and budget remains (CR-344); the homepage and
-    priority paths are never deferred.
+    Two tiers of discovered links wait, each in discovery order, until no ordinary link is left
+    and budget remains: first other versions of the homepage (``is_homepage_version``, CR-348),
+    then consent/privacy, login/account and job links (``is_deferred_link``, CR-344). Ordinary
+    links found on a postponed page are taken before the next postponed one. The homepage and
+    priority paths are never postponed.
     Every URL counts against the budget once, fetched or not, and none is attempted twice.
     Accepted link hosts are the primary domain, its ``www.``/bare counterpart (CR-345) and the
     host the homepage fetch finally answered on (a redirect target, without its counterpart); no
     other page widens them (EQ-02). The two names of the primary domain share one seen key, so a
     page is attempted under the first name met only, even if that attempt fails. The URL fetched
     is the one discovered.
-    State held: at most ``max_pages`` URLs in the seen set/frontier and as many deferred ones,
-    plus one page's links (at most ``MAX_HREFS_PER_PAGE``).
+    State held: at most ``max_pages`` URLs in the seen set/frontier and as many in each
+    postponed tier, plus one page's links (at most ``MAX_HREFS_PER_PAGE``).
     """
     seen: set[str] = set()  # keys of URLs attempted or in the frontier: the budget used
     frontier: deque[str] = deque()
-    deferred: dict[str, str] = {}  # key -> URL in discovery order; outside the budget until taken
+    # Postponed tiers: key -> URL in discovery order; outside the budget until taken.
+    versions: dict[str, str] = {}
+    deferred: dict[str, str] = {}
     for url, _ in _entity_targets(entity, policy, scheme):
         key = entity_crawl_key(url, entity.primary_domain) or url
         if key not in seen:
@@ -631,10 +641,11 @@ def _crawl_entity(
     homepage = _homepage(entity, scheme)
     primary = entity.primary_domain.lower()
     hosts: tuple[str, ...] = (primary, www_counterpart(primary))
-    while frontier or (deferred and len(seen) < policy.max_pages):
+    while frontier or ((versions or deferred) and len(seen) < policy.max_pages):
         if not frontier:
-            key = next(iter(deferred))
-            frontier.append(deferred.pop(key))
+            tier = versions or deferred
+            key = next(iter(tier))
+            frontier.append(tier.pop(key))
             seen.add(key)
         url = frontier.popleft()
         result = crawler.crawl(url, entity.id)
@@ -653,9 +664,10 @@ def _crawl_entity(
             key = entity_crawl_key(link, entity.primary_domain) or link
             if key in seen:
                 continue
-            if is_deferred_link(link):
-                if len(deferred) < policy.max_pages:
-                    deferred.setdefault(key, link)
+            if is_deferred_link(link) or is_homepage_version(link):
+                tier = deferred if is_deferred_link(link) else versions
+                if len(tier) < policy.max_pages:
+                    tier.setdefault(key, link)
                 continue
             seen.add(key)
             frontier.append(link)

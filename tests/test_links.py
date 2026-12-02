@@ -10,6 +10,7 @@ from core.links import (
     entity_crawl_key,
     extract_links,
     is_deferred_link,
+    is_homepage_version,
     names_deferred_subject,
     normalise_url,
     www_counterpart,
@@ -263,3 +264,50 @@ def test_text_names_a_deferred_subject(text: str) -> None:
 )
 def test_text_names_no_deferred_subject(text: str) -> None:
     assert not names_deferred_subject(text)
+
+
+# --- CR-348: other versions of the homepage ---
+
+HOMEPAGE_VERSIONS = {
+    "root": "/ //",
+    "alias": "/index /home /default /homepage /home-page /index.html /INDEX.HTM /index.php "
+    "/Default.aspx /home.asp /index.jsp /index.shtml",
+    "alias words": "/etusivu /kotisivu /startsida /hem /hjem /startside /forside /startseite "
+    "/accueil /inicio /portada /pagina-iniziale /startpagina /etusivu.html",
+    "language": "/en /fi /sv /no /nb /da /de /fr /es /nl /EN /%65n",
+    "country": "/se /dk /uk /us /gb /at /ch",
+    "language and region": "/en-gb /fi_fi /en-US /pt-br /it-it /hr-hr /it-ch /en-it /id-id",
+    "two locales": "/us/en /ch/de /en/gb /en-gb/en",
+    "locale and alias": "/en/index.html /us/en/home /fi/etusivu /en-gb/default.aspx",
+}
+
+NOT_HOMEPAGE_VERSIONS = {
+    "two letters, a service or department": "/ai /qa /hr /pr /it /el /id /my /ar-vr /bi /ml /pm "
+    "/xx /it/index.html /en/it /en/hr /en/ai /fi/el /it/en /it-hr /hr-it /it-ai /ai-en",
+    "further segment": "/en/services /en-gb/services /us/en/services /en/index.html/services "
+    "/home/services /index.php/services /index.html/en /en/us/en /services/en /services/index.html",
+    "longer word": "/english /home-care /homecare /home-automation /indexing /index-funds "
+    "/default-settings /hemtjanst /en-services /services /about /contact /news",
+    "not a page extension": "/index.services /home.care /en.services /.html",
+}
+
+
+@pytest.mark.parametrize("path", _cases(HOMEPAGE_VERSIONS))
+def test_homepage_version(path: str) -> None:
+    url = f"https://example.com{path}"
+    assert is_homepage_version(url)
+    assert is_homepage_version(f"{url}/")
+    assert not is_deferred_link(url)  # CR-349: never ranked down as evidence
+
+
+@pytest.mark.parametrize("path", _cases(NOT_HOMEPAGE_VERSIONS))
+def test_not_homepage_version(path: str) -> None:
+    assert not is_homepage_version(f"https://example.com{path}")
+    assert not is_homepage_version(f"https://example.com{path}/")
+
+
+def test_homepage_version_reads_the_path_only() -> None:
+    assert is_homepage_version("https://example.com")
+    assert is_homepage_version("https://example.com/en?next=/services#services")
+    assert not is_homepage_version("https://en.example.com/services?lang=/en#/en")
+    assert not is_homepage_version("http://[bad/en")

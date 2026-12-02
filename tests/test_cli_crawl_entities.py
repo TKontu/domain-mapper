@@ -569,6 +569,60 @@ class EntityCrawlCliTest(unittest.TestCase):
         pages = {"/": ["/b", "/terms", "/c"], "/b": ["/d", "/c"], "/terms": ["/e"], "/c": ["/f"]}
         self.assertEqual(self.crawl_alpha(pages, 6), ["/", "/b", "/terms", "/c", "/d", "/e"])
 
+    # --- CR-348: other versions of the homepage are fetched after ordinary links ---
+
+    def test_service_link_beats_a_language_root_found_before_it(self) -> None:
+        home = ["/en", "/index.html", "/us/en/", "/services"]
+        self.assertEqual(self.crawl_alpha({"/": home}, 2), ["/", "/services"])
+
+    def test_second_level_service_link_beats_a_language_root(self) -> None:
+        pages = {"/": ["/en", "/b"], "/b": ["/services"]}
+        self.assertEqual(self.crawl_alpha(pages, 3), ["/", "/b", "/services"])
+
+    def test_services_linked_only_from_a_language_root_are_reached(self) -> None:
+        pages = {"/": ["/privacy", "/en"], "/en": ["/en/services", "/en/a"]}
+        self.assertEqual(self.crawl_alpha(pages, 4), ["/", "/en", "/en/services", "/en/a"])
+
+    def test_tiers_are_ordinary_then_homepage_versions_then_deferred(self) -> None:
+        pages = {"/": ["/login", "/en", "/b", "/privacy", "/sv"], "/b": ["/home", "/c"]}
+        self.assertEqual(
+            self.crawl_alpha(pages, 20),
+            ["/", "/b", "/c", "/en", "/sv", "/home", "/login", "/privacy"],
+        )
+
+    def test_links_on_a_homepage_version_follow_the_same_rules(self) -> None:
+        pages = {"/": ["/login", "/en", "/sv"], "/en": ["/de", "/en/a"], "/en/a": ["/en/b"]}
+        self.assertEqual(
+            self.crawl_alpha(pages, 20), ["/", "/en", "/en/a", "/en/b", "/sv", "/de", "/login"]
+        )
+
+    def test_homepage_version_found_on_a_deferred_page_is_taken_next(self) -> None:
+        pages = {"/": ["/login", "/privacy"], "/login": ["/en"], "/en": ["/en/a"]}
+        self.assertEqual(self.crawl_alpha(pages, 20), ["/", "/login", "/en", "/en/a", "/privacy"])
+
+    def test_more_homepage_versions_than_budget(self) -> None:
+        home = ["/login", "/en", "/sv", "/da", "/de", "/fr", "/es", "/nl", "/services"]
+        self.assertEqual(self.crawl_alpha({"/": home}, 4), ["/", "/services", "/en", "/sv"])
+
+    def test_priority_path_that_looks_like_a_homepage_version_keeps_its_place(self) -> None:
+        pages = {"/": ["/b", "/en/", "/sv"]}
+        self.assertEqual(
+            self.crawl_alpha(pages, 4, priority="[/en, /a]"), ["/", "/en", "/a", "/b"]
+        )
+
+    def test_homepage_version_accounting_counts_failures_and_never_repeats(self) -> None:
+        self.state.broken.add("https://alpha.example.com/en")
+        self.state.statuses["https://alpha.example.com/sv/"] = 404
+        pages = {"/": ["/en", "/en/", "/sv/", "/sv", "/b", "/da", "/de"], "/da": ["/en", "/sv"]}
+        self.assertEqual(self.crawl_alpha(pages, 5), ["/", "/b", "/en", "/sv/", "/da"])
+        self.assertEqual(self.result.exit_code, 1, self.result.output)
+
+    def test_discover_false_fetches_no_homepage_versions(self) -> None:
+        pages = {"/": ["/sv", "/services"]}
+        self.assertEqual(
+            self.crawl_alpha(pages, 5, priority="[/en, /a]", discover="false"), ["/", "/en", "/a"]
+        )
+
     # --- CR-07: a non-2xx fetch is skipped, writes nothing and is not a failure ---
 
     def test_non_2xx_priority_path_prints_skipped_and_snapshots_only_homepage(self) -> None:
@@ -778,6 +832,23 @@ class EntityCrawlCliTest(unittest.TestCase):
         self.assertEqual(
             self.crawl_site("example.com", {home: links}, 9),
             [home, f"{www}/b", f"{www}/login", "https://example.com/privacy"],
+        )
+
+    def test_homepage_versions_under_both_names_are_fetched_once_and_after_others(self) -> None:
+        home, www = "https://example.com/", "https://www.example.com"
+        self.state.broken.add(f"{www}/en")
+        links = [f"{www}/en", "/en/", "/sv", f"{www}/sv", f"{www}/", f"{www}/b", "/login"]
+        self.assertEqual(
+            self.crawl_site("example.com", {home: links}, 9),
+            [home, f"{www}/b", f"{www}/en", "https://example.com/sv", "https://example.com/login"],
+        )
+
+    def test_root_of_another_final_host_is_a_homepage_version(self) -> None:
+        home = "https://example.com/"
+        self.state.final_urls[home] = "https://other.invalid/start"
+        self.assertEqual(
+            self.crawl_site("example.com", {home: ["/", "/a"]}, 9),
+            [home, "https://other.invalid/a", "https://other.invalid/"],
         )
 
     def test_both_names_use_one_unit_of_budget_even_when_the_fetch_fails(self) -> None:

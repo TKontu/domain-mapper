@@ -7,6 +7,8 @@ order. At most :data:`MAX_HREFS_PER_PAGE` hrefs are examined per page.
 
 :func:`is_deferred_link` (CR-344) names the links an entity crawl fetches last, and the pages whose
 chunks evidence retrieval ranks last unless :func:`names_deferred_subject` (CR-349) holds.
+:func:`is_homepage_version` (CR-348) names the links an entity crawl fetches just before those; it
+plays no part in retrieval.
 :func:`www_counterpart` and :func:`entity_crawl_key` (CR-345) let an entity crawl treat the bare and
 ``www.`` names of its primary domain as one host.
 """
@@ -83,6 +85,27 @@ _DEFERRED_PREFIXES = tuple(
 )
 _WORD_BREAK = re.compile(r"[-_.]+")
 _TEXT_WORD = re.compile(r"[^\W_]+")
+
+# CR-348: path segments that name another version of the homepage. Explicit lists, because most
+# two-letter words (ai, bi, pm, vr) name services or departments. Folded form of ``_fold``.
+_LANGUAGE_CODES = frozenset(
+    "en fi sv no nb nn da de fr es it nl pt pl cs sk sl hu ro bg hr sr bs mk sq el et lv lt is mt "
+    "uk ru tr ca eu he ar zh ja ko th vi id".split()
+)
+_REGION_CODES = frozenset(
+    "fi se no dk is ee lv lt de at ch li nl be lu fr es pt it ie uk gb pl cz sk si hu ro bg hr rs "
+    "gr cy mt ua tr eu us ca mx br ar cl au nz in sg hk tw cn jp kr th vn id my za ae sa il qa "
+    "pr".split()
+)
+# Alone these also name a service, department or customer page (IT, human resources, Nordic "el" =
+# electricity, identity, "my" pages, quality assurance, public relations): ordinary links.
+_AMBIGUOUS_CODES = frozenset("it hr el id my qa pr".split())
+_LOCALE_ROOTS = (_LANGUAGE_CODES | _REGION_CODES) - _AMBIGUOUS_CODES
+_HOMEPAGE_ALIASES = frozenset(
+    "index home default homepage home-page etusivu kotisivu startsida hem hjem startside forside "
+    "startseite accueil inicio portada pagina-iniziale startpagina".split()
+)
+_PAGE_EXTENSION = re.compile(r"\.(?:x?html?|shtml|php|aspx?|jspx?|cfm)$")
 
 
 class _HrefCollector(HTMLParser):
@@ -199,6 +222,41 @@ def is_deferred_link(url: str) -> bool:
         if _has_deferred_words([word for word in _WORD_BREAK.split(segment) if word]):
             return True
     return False
+
+
+def _is_locale(segment: str) -> bool:
+    """Whether a folded path segment is a listed locale: ``en``, ``se``, ``en-gb`` or ``fi_fi``."""
+    if segment in _LOCALE_ROOTS:
+        return True
+    language, _, region = segment.replace("_", "-").partition("-")
+    if language not in _LANGUAGE_CODES or region not in _REGION_CODES:
+        return False
+    # "it-it" is a locale; "it-hr" is as likely two departments.
+    return language == region or not {language, region} <= _AMBIGUOUS_CODES
+
+
+def is_homepage_version(url: str) -> bool:
+    """Whether ``url`` looks like another version of the homepage (CR-348).
+
+    Reads the path only: percent-decoded, folded, trailing slash ignored. True when the whole path
+    is the root, a homepage alias (``/index.html``, ``/etusivu``), one or two locale segments
+    (``/en``, ``/se``, ``/en-gb``, ``/us/en``), or those followed by one alias
+    (``/en/index.html``). Any further segment (``/en/services``) makes it false.
+
+    ``/it`` is ambiguous: Italian, or IT services. It is treated as IT services and stays an
+    ordinary link, since a wrongly postponed service page costs more than one page of budget; the
+    same holds for the other ``_AMBIGUOUS_CODES``, also after a locale (``/en/it``). With a region
+    (``/it-it``) they are locales. A match can still be wrong, so a caller must only postpone the
+    link, never drop it. Production caller: ``_crawl_entity`` in ``app/cli.py``.
+    """
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return False
+    segments = [segment for segment in _fold(unquote(path)).split("/") if segment]
+    if segments and _PAGE_EXTENSION.sub("", segments[-1]) in _HOMEPAGE_ALIASES:
+        segments.pop()
+    return len(segments) <= 2 and all(_is_locale(segment) for segment in segments)
 
 
 def _host_parts(host: str) -> tuple[str, int | None]:
