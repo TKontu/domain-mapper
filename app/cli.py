@@ -22,6 +22,11 @@ A transient fetcher transport error prints ``retry <url> <ErrorName>: <detail>``
 :data:`CRAWL_RETRY_BACKOFF_S`, waits on the per-host limiter and fetches the URL once more; the
 second outcome is handled as above (or as an error).
 
+``rechunk`` (EQ-06) re-chunks an entity's stored snapshots from their raw blobs (no network) with
+the current chunker via :func:`~core.rechunk.rechunk_entity`, then strips boilerplate, printing
+``entity <id> snapshots S chunks_before B chunks_after A stripped K`` per entity and a total line;
+an entity with referenced chunks is refused and a missing blob is reported (exit 1 for either).
+
 ``web-search`` (DS-01) runs one query against SearXNG (``SEARXNG_URL``) and prints
 ``<rank>\t<url>\t<title>`` per result. With ``--save`` (DS-02) each result is also written as one
 ``candidate`` row (channel ``search``) via :func:`~core.candidate_store.record_candidates`.
@@ -92,7 +97,7 @@ from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from adapters.blob_store import FilesystemBlobStore, raw_store_root
+from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
 from adapters.crawl_policy import HostRateLimiter, RobotsPolicy
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
 from adapters.fetcher import DEFAULT_MAX_BYTES, Fetcher, FetchError, TransientFetchError
@@ -108,6 +113,7 @@ from adapters.llm import (
     build_llm,
     read_ledger_total,
 )
+from adapters.parser import ParseError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from app.mosaic import (
@@ -152,6 +158,7 @@ from core.boilerplate import strip_entity_boilerplate
 from core.brief_store import EntityBriefRow, current_briefs
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.chunk_store import ChunkRow
+from core.chunking import Chunk
 from core.config import Settings, load_settings
 from core.digest import DEFAULT_CAP as DIGEST_DEFAULT_CAP
 from core.digest import SiteDigest, build_digest, iter_digests
@@ -196,6 +203,7 @@ from core.keyword_search import search_chunks
 from core.links import crawl_key, extract_links
 from core.llm_calls import CostSummaryRow, summarise_llm_calls
 from core.log import configure_logging
+from core.parse_chunk import parse_and_chunk
 from core.presence_extract import CompiledTerms, compile_terms, extract_presence
 from core.presence_store import (
     PRESENCE_TYPES,
@@ -209,6 +217,7 @@ from core.publish import PublishError, build_bundle
 from core.recall import MAX_LIMIT as RECALL_MAX_LIMIT
 from core.recall import RecallError, recall_candidates, validate_request
 from core.recapture import iter_candidate_observations, recapture_estimates
+from core.rechunk import rechunk_entity
 from core.resolve import ApplySummary, apply_resolution, group_candidates
 from core.retrieve import _with_texts, chunk_labels, chunk_neighbours, retrieve_evidence
 from core.runs import (
@@ -1830,6 +1839,80 @@ def run_presences(scope: Path, entity_id: int) -> None:
         typer.echo(f"{country} {presence_type}{suffix}")
     layers = layer_ids_for(pack.scope.layers, {country for country, _, _ in rows})
     typer.echo(f"layers: {', '.join(layers)}")
+
+
+def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> None:
+    """Re-chunk stored snapshots of the scope's entities (or ``--entity`` ids) from raw blobs.
+
+    Per entity: ``entity <id> refused: N referenced chunks``, or ``entity <id> snapshot <sid>
+    missing raw`` / ``... parse error`` lines then the counts line; finally ``total entities E
+    snapshots S chunks_before B chunks_after A stripped K``. ``--dry-run`` prints ``dry-run: no
+    writes`` first and writes nothing (``stripped`` is 0). Exit 1 if any entity was refused or any
+    blob was missing.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    engine = _open_engine(settings)
+    blob_store = FilesystemBlobStore(raw_store_root(os.environ))
+    parser = HtmlParser()
+
+    def read_raw(digest: str) -> bytes | None:
+        try:
+            return blob_store.get(digest)
+        except BlobNotFound:
+            return None
+
+    def chunk(body: bytes, content_type: str, url: str) -> Iterator[Chunk] | None:
+        try:
+            return parse_and_chunk(body, content_type=content_type, url=url, parser=parser)
+        except ParseError:
+            return None
+
+    failed = False
+    totals = [0, 0, 0, 0, 0]
+    if dry_run:
+        typer.echo("dry-run: no writes")
+    try:
+        ids: Iterable[int]
+        if entity_ids:
+            ids = sorted(set(entity_ids))
+            with Session(engine) as session:
+                for entity_id in ids:
+                    if not _entity_in_scope(session, entity_id, pack.scope.id):
+                        typer.echo(f"error: unknown entity {entity_id}", err=True)
+                        raise typer.Exit(2)
+        else:
+            ids = (entity.id for entity in iter_entities(engine, pack.scope.id))
+        for entity_id in ids:
+            r = rechunk_entity(engine, entity_id, read_raw=read_raw, chunk=chunk, dry_run=dry_run)
+            totals[0] += 1
+            if r.refused:
+                typer.echo(f"entity {entity_id} refused: {r.refused} referenced chunks")
+                failed = True
+                continue
+            for sid in r.missing:
+                typer.echo(f"entity {entity_id} snapshot {sid} missing raw")
+                failed = True
+            for sid in r.parse_errors:
+                typer.echo(f"entity {entity_id} snapshot {sid} parse error")
+            typer.echo(
+                f"entity {entity_id} snapshots {r.snapshots} chunks_before {r.chunks_before} "
+                f"chunks_after {r.chunks_after} stripped {r.stripped}"
+            )
+            for i, v in enumerate(
+                (r.snapshots, r.chunks_before, r.chunks_after, r.stripped), start=1
+            ):
+                totals[i] += v
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
+    typer.echo(
+        f"total entities {totals[0]} snapshots {totals[1]} chunks_before {totals[2]} "
+        f"chunks_after {totals[3]} stripped {totals[4]}"
+    )
+    if failed:
+        raise typer.Exit(1)
 
 
 def run_presence_extract(
@@ -4386,6 +4469,18 @@ def presence_set(
 ) -> None:
     """Validate and store one presence row; print its id."""
     run_presence_set(scope, entity_id, country, presence_type, evidence_id)
+
+
+@app.command(name="rechunk", help="Re-chunk stored snapshots from raw blobs (no network).")
+def rechunk(
+    scope: ScopeOpt,
+    entity_ids: Annotated[
+        list[int] | None, typer.Option("--entity", help="Entity id (repeatable).")
+    ] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Print the plan only.")] = False,
+) -> None:
+    """Re-chunk each entity's snapshots with the current chunker, then strip boilerplate."""
+    run_rechunk(scope, entity_ids, dry_run)
 
 
 @app.command(name="presence-extract", help="Extract market presence from stored chunks.")
