@@ -14,6 +14,7 @@ from core.assess import SILENT
 from core.brief_store import BriefInput, record_entity_brief
 from core.understand import offering_hash
 from tests.test_assess_staged import (
+    BARE_STAGED,
     ISO,
     PACK,
     FakeLLM,
@@ -63,7 +64,7 @@ def _run_cli(db: sa.Engine, offer_hash: str | None) -> tuple[Any, list[str]]:
     _store(db, eid, [], offer_hash)  # empty inventory
     llm = FakeLLM({"status": SILENT, "quotes": [], "rationale": "None."})
     ver = FakeLLM({"status": SILENT, "self_quotes": [], "reason": "None."})
-    result = invoke(llm, ver, "--entity", str(eid), "--criterion", "iso17100", "--staged")
+    result = invoke(llm, ver, "--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED)
     assert result.exit_code == 0, result.output
     return result, llm.prompts
 

@@ -226,9 +226,19 @@ def main(argv: Sequence[str] | None = None, runner: Runner = subprocess_runner) 
         ok = failed = 0
         for entity_id, criterion in pairs:
             cmd = [
-                "uv", "run", "landscape", "assess", "--scope", str(ns.scope),
-                "--entity", str(entity_id), "--criterion", criterion, *v.args,
-            ]  # fmt: skip
+                "uv",
+                "run",
+                "landscape",
+                "assess",
+                "--scope",
+                str(ns.scope),
+                "--entity",
+                str(entity_id),
+                "--criterion",
+                criterion,
+                "--no-staged",
+                *v.args,
+            ]  # fmt: skip  (CV-15: variants measure the flat chain)
             if runner(cmd, env) == 0:
                 ok += 1
             else:

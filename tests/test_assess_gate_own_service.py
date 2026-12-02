@@ -25,6 +25,16 @@ from tests.test_assess_staged import (
 )
 from tests.test_cli_assess import assessments, engine, seed  # noqa: F401
 
+# CV-15: staged is the CLI default; these tests pin the pre-CV-15 bare staged chain.
+BARE_STAGED = (
+    "--staged",
+    "--no-gate-ceiling",
+    "--no-subject-match",
+    "--no-conjunct-cap",
+    "--quote-vote",
+    "1",
+)
+
 
 def marked(relation: str, confidence: str, markers: list[str], id_: int = 10) -> CurrentOffering:
     quotes = json.dumps([{"chunk_id": 1, "quote": "x", "markers": markers}])
@@ -116,7 +126,7 @@ def _offering(chunk_id: int, relation: str, confidence: str, markers: list[str])
 def test_cli_skip_needs_calibrate_weak(engine) -> None:  # noqa: F811
     eid, _ = seed(engine, "acme", ["Text."])
     result = invoke(
-        FakeLLM({}), FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100", "--staged",
+        FakeLLM({}), FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED,
         "--calibrate-weak-skip", "iso17100",
     )  # fmt: skip
     assert result.exit_code == 2
@@ -141,7 +151,7 @@ def _hashes(db) -> list[str]:
 def test_cli_gate_own_service_passes_gate_and_changes_hash(engine) -> None:  # noqa: F811
     eid, ids = seed(engine, "acme", ["We run our own team of certified translators."])
     store_brief(engine, eid, [_offering(ids[0], "mentioned_only", "low", ["own_resources"])])
-    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    args = ("--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED)
     llm = FakeLLM({"status": "silent", "quotes": [], "rationale": "No."})
     off = invoke(llm, FakeLLM({}), *args)
     assert off.exit_code == 0, off.output
@@ -158,7 +168,7 @@ def test_cli_gate_own_service_passes_gate_and_changes_hash(engine) -> None:  # n
 def test_cli_skip_changes_hash_only_when_set(engine) -> None:  # noqa: F811
     eid, ids = seed(engine, "acme", ["We deliver certified translation under ISO 17100 ourselves."])
     store_brief(engine, eid, [_offering(ids[0], "self_delivered", "high", [])])
-    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged", "--calibrate-weak")
+    args = ("--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED, "--calibrate-weak")
     llm = FakeLLM({"status": "silent", "quotes": [], "rationale": "No."})
     assert invoke(llm, FakeLLM({}), *args).exit_code == 0
     skipped = invoke(llm, FakeLLM({}), *args, "--calibrate-weak-skip", "iso17100")

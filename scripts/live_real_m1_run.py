@@ -167,7 +167,8 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             engine.dispose()
         for eid, cid in _base.assess_pairs(db_url, ids, criteria):
-            args = ["assess", *scope, "--entity", str(eid), "--criterion", cid]
+            # CV-15: no understand step here, so pin the flat chain.
+            args = ["assess", *scope, "--no-staged", "--entity", str(eid), "--criterion", cid]
             runner.run(args, label=f"assess {eid} {cid}")
     except StepFailed as exc:
         failed = str(exc)
