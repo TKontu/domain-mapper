@@ -21,8 +21,8 @@ from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
 from app import cli
-from core.chunk_store import ChunkRow
 from app.cli import app
+from core.chunk_store import ChunkRow
 from core.runs import Run
 from core.snapshot_store import SnapshotRow
 
@@ -168,6 +168,28 @@ class CrawlStageTest(unittest.TestCase):
             f"ok {url} snapshot={snaps[0].id} chunks={len(chunks)} raw={digest}", result.output
         )
         self.assertEqual(self.state.robots_hits, 1)
+
+    def test_fetched_html_is_chunked_by_html_parser(self) -> None:
+        """AD-10/AD-11: crawl → ingest_page → HtmlParser; heading paths and fenced ``pre``."""
+        words = " ".join(["widget"] * 350)  # above min_tokens, so sections are not merged
+        page = (
+            "<html><head><title>T</title></head><body>"
+            f"<h1>Guide</h1><p>Intro {words}</p>"
+            f"<h2>Setup</h2><p>Setup {words}</p>"
+            f"<h3>Detail</h3><p>Detail {words}</p><pre>## not a heading\n  indented</pre>"
+            "</body></html>"
+        )
+        with mock.patch(f"{__name__}.HTML", page):
+            result = self.crawl(self.base + "/page")
+        self.assertEqual(result.exit_code, 0, result.output)
+        _, chunks = self.rows()
+        paths = {tuple(c.heading_path) for c in chunks}
+        self.assertIn(("Guide",), paths)
+        self.assertIn(("Guide", "Setup"), paths)
+        self.assertIn(("Guide", "Setup", "Detail"), paths)
+        self.assertFalse(any("not a heading" in part for p in paths for part in p))
+        text = "\n".join(c.text for c in chunks)
+        self.assertRegex(text, r"```\n## not a heading\n  indented\n```")
 
     def test_robots_disallow_skips_without_fetch(self) -> None:
         url = self.base + "/private/x"
