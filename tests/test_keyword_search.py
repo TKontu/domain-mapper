@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from core.chunk_store import store_chunks
 from core.chunking import Chunk
-from core.keyword_search import KeywordHit, search_chunks, tokenize
+from core.keyword_search import FUNCTION_WORDS, KeywordHit, search_chunks, tokenize
 from core.runs import create_all
 from core.snapshot_store import SnapshotRow
 
@@ -217,4 +217,146 @@ def test_furniture_last_adds_no_query(tmp_path: Path) -> None:
     search_chunks(engine, "widget", entity_id=1)
     default = len(statements)
     search_chunks(engine, "widget", entity_id=1, furniture_last=True)
+    assert len(statements) == 2 * default
+
+
+# IX-06: chunks that match only function words last, on request
+def _ids(hits: list[KeywordHit]) -> list[int]:
+    return [h.chunk_id for h in hits]
+
+
+def _function_word_corpus(engine: Engine) -> None:
+    """Chunks 1, 2 and 4 match only function words of ``QUERY``; 3 and 5 match ``widget``."""
+    page = add_snapshot(engine, 1)
+    add_chunks(
+        engine,
+        page,
+        [
+            "in other long words",
+            "does the in does the in",
+            "widget among several other long words",
+            "in other long words",
+            "widget widget",
+            "nothing shared",
+        ],
+    )
+
+
+QUERY = "Does the widget work in"
+
+
+def test_function_words_last_puts_one_content_word_before_many_function_words(
+    tmp_path: Path,
+) -> None:
+    engine = make_engine(tmp_path)
+    _function_word_corpus(engine)
+    assert _ids(search_chunks(engine, QUERY, entity_id=1))[0] == 2
+    for size in (1, 2, 500):
+        for limit in (1, 2, 3, 4, 5, 10):
+            hits = search_chunks(
+                engine,
+                QUERY,
+                limit=limit,
+                entity_id=1,
+                batch_size=size,
+                function_words_last=True,
+            )
+            # Content by score, then function-only by score; 1 and 4 tie and break by id.
+            assert _ids(hits) == [5, 3, 2, 1, 4][:limit]
+
+
+def test_function_words_last_scores_content_terms_only(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    add_chunks(
+        engine, add_snapshot(engine, 1), ["the widget in the box", "the box", "widget", "other"]
+    )
+    hits = search_chunks(engine, "the widget in", entity_id=1, function_words_last=True)
+    scores = {h.chunk_id: h.score for h in hits}
+    content = {h.chunk_id: h.score for h in search_chunks(engine, "widget", entity_id=1)}
+    function = {h.chunk_id: h.score for h in search_chunks(engine, "the in", entity_id=1)}
+    assert scores == {**content, 2: function[2]}
+
+
+def test_function_words_last_with_furniture_last_gives_four_tiers(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    consent = add_snapshot(engine, 1, "https://example.test/privacy-policy")
+    service = add_snapshot(engine, 1, "https://example.test/services")
+    add_chunks(engine, consent, ["the in the in", "widget widget"])
+    add_chunks(engine, service, ["the in other words", "widget and several other long words"])
+
+    def ids(limit: int, size: int) -> list[int]:
+        return _ids(
+            search_chunks(
+                engine,
+                "the widget in",
+                limit=limit,
+                entity_id=1,
+                batch_size=size,
+                furniture_last=True,
+                function_words_last=True,
+            )
+        )
+
+    for size in (1, 3, 500):
+        assert [ids(n, size) for n in (1, 2, 3, 4)] == [[4], [4, 3], [4, 3, 2], [4, 3, 2, 1]]
+
+
+@pytest.mark.parametrize("word", ["IT", "WHO", "CAN"])
+def test_function_word_in_capitals_is_a_content_word(tmp_path: Path, word: str) -> None:
+    engine = make_engine(tmp_path)
+    low = word.lower()
+    add_chunks(engine, add_snapshot(engine, 1), ["the the the", f"{low} and other long words"])
+
+    def ids(query: str) -> list[int]:
+        return _ids(search_chunks(engine, query, entity_id=1, function_words_last=True))
+
+    # In capitals the word is content, also when the query repeats it in lower case.
+    assert ids(f"the {word} widget") == ids(f"{low} the {word}-widget") == [2, 1]
+    # Lower case or title case: both chunks match function words only, so score decides.
+    assert ids(f"the {low} widget") == ids(f"the {word.title()} widget") == [1, 2]
+
+
+def test_single_capital_letter_stays_a_function_word(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    add_chunks(engine, add_snapshot(engine, 1), ["a a a", "widget and other long words"])
+    hits = search_chunks(engine, "A widget", entity_id=1, function_words_last=True)
+    assert _ids(hits) == [2, 1]
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["does the in", "widget words", "the missing in"],
+    ids=["function words only", "no function word", "content word not in corpus"],
+)
+def test_function_words_last_keeps_order_and_scores(tmp_path: Path, query: str) -> None:
+    engine = make_engine(tmp_path)
+    _function_word_corpus(engine)
+    default = search_chunks(engine, query, entity_id=1)
+    assert default
+    assert search_chunks(engine, query, entity_id=1, function_words_last=True) == default
+
+
+def test_function_words_last_is_off_by_default(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    _function_word_corpus(engine)
+    default = search_chunks(engine, QUERY, entity_id=1)
+    assert default == search_chunks(engine, QUERY, entity_id=1, function_words_last=False)
+    assert [h.score for h in default] == sorted((h.score for h in default), reverse=True)
+    assert default != search_chunks(engine, QUERY, entity_id=1, function_words_last=True)
+
+
+def test_function_word_list_is_casefolded_and_leaves_content_words_out() -> None:
+    assert all(tokenize(word) == [word] for word in FUNCTION_WORDS)
+    assert {"the", "it", "does", "in", "and", "which"} <= FUNCTION_WORDS
+    assert not FUNCTION_WORDS & {"own", "new", "public", "provider", "mine", "need", "use"}
+
+
+def test_function_words_last_adds_no_query(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    _function_word_corpus(engine)
+    statements: list[str] = []
+    event.listen(engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
+    search_chunks(engine, QUERY, entity_id=1)
+    default = len(statements)
+    search_chunks(engine, QUERY, entity_id=1, function_words_last=True)
     assert len(statements) == 2 * default
