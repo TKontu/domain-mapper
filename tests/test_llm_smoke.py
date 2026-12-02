@@ -50,7 +50,7 @@ def _ok(url: str, *, headers: Mapping[str, str], body: bytes, timeout: float) ->
 
 
 def _fail(url: str, *, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
-    return HttpResponse(status=503)
+    return HttpResponse(status=400)
 
 
 def _check_no_leak(capsys, out: Path) -> str:
@@ -126,7 +126,7 @@ class _Slow:
             with self.lock:
                 self.active -= 1
         if n == self.fail_on:
-            return HttpResponse(status=503)
+            return HttpResponse(status=400)
         return _ok(url, headers=headers, body=body, timeout=timeout)
 
 
