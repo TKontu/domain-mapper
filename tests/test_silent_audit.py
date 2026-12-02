@@ -281,3 +281,24 @@ def test_cli_out_not_written_on_abort(engine, tmp_path) -> None:
         )
     assert result.exit_code != 0
     assert not out.exists() and not Path(f"{out}.tmp").exists()
+
+
+def test_cli_preflight_refusal_names_prior_spend_and_minimum(engine, monkeypatch) -> None:
+    run_id, _, _ = _fixture(engine, cells=3)
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", "0.5")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_IN", "0.000001")  # planned ~0
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_OUT", "0.000001")
+    monkeypatch.setattr("app.cli.prior_cloud_spend", lambda _engine, _model: 1.2301)
+    fake = FakeLLM({"found": False, "chunk_id": None, "quote": ""})
+    with Session(engine) as session:
+        runs_before = session.scalar(sa.select(sa.func.count()).select_from(Run))
+    result = invoke(fake, "--run", str(run_id), "--sample", "3", "--seed", "5")
+    assert result.exit_code == 2
+    assert "prior logged spend for model" in result.output
+    assert "1.2301 USD" in result.output
+    assert "planned worst case" in result.output
+    assert "minimum DM_LLM_BUDGET_USD that would pass: 1.24" in result.output
+    assert "cumulative over this database" in result.output and "assess" in result.output
+    assert fake.prompts == []
+    with Session(engine) as session:
+        assert session.scalar(sa.select(sa.func.count()).select_from(Run)) == runs_before
