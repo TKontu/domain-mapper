@@ -354,6 +354,14 @@ def test_dedup_by_crawl_key_first_url_kept_verbatim(pack) -> None:
     ]
 
 
+def test_dedup_keeps_bare_and_www_candidates_apart(pack) -> None:
+    """CR-345 folds the two names for an entity crawl only."""
+    urls = ["https://example.org/", "https://www.example.org/"]
+    llm = FakeLLM(proposals(("A", urls[0]), ("B", urls[1])))
+    rows = recall_candidates(llm, pack, segment="agency", country="XA", limit=10, run_id=1)
+    assert [r.url for r in rows] == urls
+
+
 def test_limit_counts_deduplicated_rows(pack) -> None:
     llm = FakeLLM(
         proposals(
