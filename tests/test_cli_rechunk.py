@@ -203,3 +203,32 @@ def test_dry_run_writes_nothing(env) -> None:
 def test_unknown_entity_exits_2(env) -> None:
     result = run("--entity", "42")
     assert result.exit_code == 2
+
+
+def parsed_chunks(engine: Engine, snapshot_id: int) -> int | None:
+    with Session(engine) as session:
+        return session.scalars(
+            sa.select(SnapshotRow.parsed_chunks).where(SnapshotRow.id == snapshot_id)
+        ).one()
+
+
+def test_rechunk_sets_parsed_chunks_both_ways(env) -> None:
+    """CR-346: the count follows the current parse; a dry run and a missing blob leave it."""
+    engine, store = env["engine"], env["store"]
+    add_entity(engine, 1)
+    full = add_snapshot(engine, 1, HTML, store, "/")
+    empty = add_snapshot(engine, 1, b"<html><body></body></html>", store, "/empty")
+    gone = add_snapshot(engine, 1, HTML + b"<!-- gone -->", None, "/gone")
+    with Session(engine) as session, session.begin():
+        session.execute(
+            sa.update(SnapshotRow).where(SnapshotRow.id == full).values(parsed_chunks=0)
+        )
+        session.execute(
+            sa.update(SnapshotRow).where(SnapshotRow.id == empty).values(parsed_chunks=3)
+        )
+    run("--entity", "1", "--dry-run")
+    assert [parsed_chunks(engine, s) for s in (full, empty, gone)] == [0, 3, None]
+    run("--entity", "1")
+    want = len(expected("/"))
+    assert want > 0
+    assert [parsed_chunks(engine, s) for s in (full, empty, gone)] == [want, 0, None]

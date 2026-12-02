@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,9 @@ from adapters.fetcher import FetchError, FetchResult, InMemoryFetcher
 from adapters.html_parser import HtmlParser
 from adapters.parser import ParseError
 from core.chunk_store import ChunkRow
+from core.digest import build_digest
 from core.ingest import IngestResult, NonSuccessStatusError, ingest_page
+from core.keyword_search import search_chunks
 from core.runs import create_all
 from core.snapshot_store import SnapshotRow
 
@@ -184,6 +187,39 @@ def test_parse_error_keeps_snapshot_and_writes_no_chunks() -> None:
         )
     assert len(snapshots(engine)) == 1
     assert chunks(engine) == []
+    assert snapshots(engine)[0].parsed_chunks is None  # rejected: unknown, not empty
+
+
+def test_empty_refetch_keeps_older_text_in_search_and_digest() -> None:
+    """CR-346 end to end: ingest text, then a script-only body of the same page."""
+    engine = memory_engine()
+    url = "https://example.com/"
+    kw = dict(parser=HtmlParser(), url=url, entity_id=1, source_kind="web")
+    day1, day2 = datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC)
+
+    def at(body: bytes, when: datetime) -> InMemoryFetcher:
+        result = FetchResult(
+            final_url=url,
+            status=200,
+            content_type="text/html",
+            body_bytes=body,
+            headers={},
+            fetched_at=when,
+        )
+        return InMemoryFetcher({url: result})
+
+    text = b"<html><body><h1>Widgets</h1><p>We repair widgets.</p></body></html>"
+    script = b"<html><body><script>render()</script></body></html>"
+    old = ingest_page(engine, fetcher=at(text, day1), **kw)  # type: ignore[arg-type]
+    new = ingest_page(engine, fetcher=at(script, day2), **kw)  # type: ignore[arg-type]
+    assert new.chunks_written == 0
+    assert {h.snapshot_id for h in search_chunks(engine, "widgets", entity_id=1)} == {
+        old.snapshot_id
+    }
+    digest = build_digest(engine, 1)
+    assert "We repair widgets." in digest.text
+    assert digest.pages_included == 1
+    assert [s.parsed_chunks for s in snapshots(engine)] == [old.chunks_written, 0]
 
 
 def test_reingest_creates_new_snapshot() -> None:

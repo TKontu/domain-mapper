@@ -9,6 +9,8 @@ Semantics:
 
 * One row per call, never updated or deleted by this module. Two calls with
   identical input produce two rows (re-crawls are distinct observations).
+* ``parsed_chunks`` (CR-346) is NULL here; :func:`core.chunk_store.store_chunks`
+  sets it, the only column written after the insert.
 * ``sha256`` is the lowercase hex digest of ``result.body_bytes``; no raw bytes
   are stored here (the raw-storage backend is an open decision).
 * ``entity_id`` is nullable and indexed without a foreign key: the entity table
@@ -39,6 +41,9 @@ from sqlalchemy.types import TypeDecorator
 
 from adapters.fetcher import FetchResult
 from core.runs import Base
+
+# The chunk table by name: core.chunk_store imports this module, so ChunkRow cannot be imported.
+_CHUNK = sa.table("chunk", sa.column("snapshot_id", sa.Integer))
 
 
 class UtcDateTime(TypeDecorator[datetime]):
@@ -72,7 +77,7 @@ class UtcDateTime(TypeDecorator[datetime]):
 
 
 class SnapshotRow(Base):
-    """One fetched observation; append-only, no update or delete path."""
+    """One fetched observation; append-only except ``parsed_chunks``, no delete path."""
 
     __tablename__ = "snapshot"
     # Covers the latest_snapshot_ids NOT EXISTS probe (EQ-03): page, then recency.
@@ -93,6 +98,9 @@ class SnapshotRow(Base):
     # The invocation's crawl run row (CR-15); indexed and FK-constrained like
     # ``screen_result.run_id``. NULL for snapshots written outside ``landscape crawl``.
     run_id: Mapped[int | None] = mapped_column(sa.ForeignKey("run.id"), index=True)
+    # Chunks the latest parse produced, before any boilerplate strip (CR-346). 0: the fetch did
+    # not observe the page's content. NULL: unknown (older row, or a body the parser rejected).
+    parsed_chunks: Mapped[int | None] = mapped_column()
 
 
 def record_snapshot(
@@ -127,12 +135,35 @@ def record_snapshot(
     return snapshot_id
 
 
-def latest_snapshot_ids(entity_id: int | None = None) -> sa.Select[int]:
-    """Select the id of the latest snapshot per page (EQ-03 rank 2).
+def _not_known_empty(row: type[SnapshotRow]) -> sa.ColumnElement[bool]:
+    """Whether ``row`` parsed to chunks or its count is unknown; never SQL NULL."""
+    return sa.or_(row.parsed_chunks.is_(None), row.parsed_chunks != 0)
 
-    A page is ``(entity_id, final_url)``, NULL entity_id its own group; latest is the
-    greatest ``fetched_at``, ties broken by the greatest id. With ``entity_id`` given,
-    only that entity's snapshots are selected. One portable SQL statement (NOT EXISTS).
+
+def _page_has_text(of: type[SnapshotRow]) -> sa.ColumnElement[bool]:
+    """Whether a snapshot of ``of``'s page is not known to be empty and still has a chunk."""
+    other = aliased(SnapshotRow)
+    return (
+        sa.exists()
+        .where(
+            other.final_url == of.final_url,
+            other.entity_id.is_not_distinct_from(of.entity_id),
+            _not_known_empty(other),
+            sa.exists().where(_CHUNK.c.snapshot_id == other.id).correlate(other),
+        )
+        .correlate(of)
+    )
+
+
+def latest_snapshot_ids(entity_id: int | None = None) -> sa.Select[int]:
+    """Select the id of the current snapshot per page (EQ-03 rank 2, CR-346).
+
+    A page is ``(entity_id, final_url)``, NULL entity_id its own group; current is the
+    greatest ``fetched_at``, ties broken by the greatest id. A snapshot that parsed to no
+    chunks (``parsed_chunks`` 0) is passed over when another snapshot of the page has text. One
+    whose chunks the boilerplate strip deleted is not, and NULL (unknown) is not. With
+    ``entity_id`` given, only that entity's snapshots are selected. One portable SQL
+    statement (NOT EXISTS), one id per page.
     """
     newer = aliased(SnapshotRow)
     beaten = sa.exists().where(
@@ -142,8 +173,11 @@ def latest_snapshot_ids(entity_id: int | None = None) -> sa.Select[int]:
             newer.fetched_at > SnapshotRow.fetched_at,
             sa.and_(newer.fetched_at == SnapshotRow.fetched_at, newer.id > SnapshotRow.id),
         ),
+        sa.or_(_not_known_empty(newer), ~_page_has_text(newer)),
     )
-    stmt = sa.select(SnapshotRow.id).where(~beaten)
+    stmt = sa.select(SnapshotRow.id).where(
+        ~beaten, sa.or_(_not_known_empty(SnapshotRow), ~_page_has_text(SnapshotRow))
+    )
     if entity_id is not None:
         stmt = stmt.where(SnapshotRow.entity_id == entity_id)
     return stmt

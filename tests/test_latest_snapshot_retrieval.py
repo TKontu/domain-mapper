@@ -1,7 +1,8 @@
 """EQ-03 rank 2: keyword and vector legs read only the latest snapshot per page.
 
 A page is ``snapshot.final_url``; latest is greatest ``fetched_at``, then greatest id,
-per (entity_id, final_url). Offline, SQLite.
+per (entity_id, final_url). CR-346: a snapshot that parsed to no chunks is passed over when
+another snapshot of the page has text. Offline, SQLite.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from core.chunk_store import ChunkRow, store_chunks
 from core.chunking import Chunk
 from core.keyword_search import search_chunks
 from core.runs import create_all
-from core.snapshot_store import SnapshotRow
+from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 from core.vector_search import search_chunks_by_vector
 
 MODEL = "m"
@@ -106,11 +107,11 @@ def test_equal_fetched_at_higher_id_wins(tmp_path: Path) -> None:
     assert both_legs(engine) == [{high}, {high}]
 
 
-def test_latest_without_chunks_hides_older(tmp_path: Path) -> None:
+def test_empty_refetch_does_not_hide_older_text(tmp_path: Path) -> None:
     engine = make_engine(tmp_path)
-    add_page(engine, url=A, final_url=A, day=1, texts=["widget old"])
+    old = add_page(engine, url=A, final_url=A, day=1, texts=["widget old"])
     add_page(engine, url=A, final_url=A, day=2, texts=[])
-    assert both_legs(engine) == [set(), set()]
+    assert both_legs(engine) == [{old}, {old}]
 
 
 def test_entity_filter_and_groups_per_entity(tmp_path: Path) -> None:
@@ -142,3 +143,111 @@ def test_bm25_idf_over_filtered_corpus(tmp_path: Path) -> None:
     got = search_chunks(engine, "widget", entity_id=1)
     want = search_chunks(only, "widget", entity_id=1)
     assert [h.score for h in got] == pytest.approx([h.score for h in want])
+
+
+# CR-346: which snapshot is current when some parsed to no chunks.
+
+TEXT = "text"  # parsed to a chunk that is still stored
+EMPTY = "empty"  # parsed to no chunks
+STRIPPED = "stripped"  # parsed to a chunk that was deleted afterwards
+NULL_TEXT = "null-text"  # count unknown, chunk stored
+NULL_EMPTY = "null-empty"  # count unknown, no chunk stored
+
+
+def add_kind(
+    engine: Engine, kind: str, day: int, *, url: str = A, entity_id: int | None = 1
+) -> int:
+    texts = [] if kind in (EMPTY, NULL_EMPTY) else [f"widget day {day}"]
+    snap = add_page(engine, url=url, final_url=url, day=day, texts=texts, entity_id=entity_id)
+    with engine.begin() as conn:
+        if kind == STRIPPED:
+            conn.execute(sa.delete(ChunkRow).where(ChunkRow.snapshot_id == snap))
+        if kind in (NULL_TEXT, NULL_EMPTY):
+            conn.execute(
+                sa.update(SnapshotRow).where(SnapshotRow.id == snap).values(parsed_chunks=None)
+            )
+    return snap
+
+
+def latest(engine: Engine, entity_id: int | None = None) -> list[int]:
+    with engine.connect() as conn:
+        return sorted(conn.scalars(latest_snapshot_ids(entity_id)))
+
+
+@pytest.mark.parametrize("entity_id", [1, None])
+@pytest.mark.parametrize(
+    ("kinds", "current"),
+    [
+        ((TEXT, EMPTY), 0),
+        ((TEXT, EMPTY, EMPTY), 0),
+        ((TEXT, TEXT, EMPTY), 1),
+        ((EMPTY, TEXT), 1),
+        ((TEXT, EMPTY, TEXT), 2),
+        ((EMPTY, EMPTY), 1),
+        ((EMPTY,), 0),
+        # Observed, then emptied by the strip: stays current, old chunks stay hidden.
+        ((TEXT, STRIPPED), 1),
+        ((TEXT, STRIPPED, EMPTY), 1),
+        # No snapshot of the page has text: the newest, as before.
+        ((STRIPPED, EMPTY), 1),
+        ((NULL_EMPTY, EMPTY), 1),
+        # Unknown count: as before, newest wins.
+        ((NULL_TEXT, NULL_EMPTY), 1),
+        ((TEXT, NULL_EMPTY), 1),
+        ((NULL_TEXT, NULL_TEXT), 1),
+        ((NULL_TEXT, EMPTY), 0),
+    ],
+)
+def test_current_snapshot_of_page(
+    tmp_path: Path, kinds: tuple[str, ...], current: int, entity_id: int | None
+) -> None:
+    engine = make_engine(tmp_path)
+    ids = [add_kind(engine, k, day, entity_id=entity_id) for day, k in enumerate(kinds, start=1)]
+    assert latest(engine) == [ids[current]]
+    if entity_id is not None:
+        assert latest(engine, entity_id) == [ids[current]]
+
+
+@pytest.mark.parametrize("kinds", [(TEXT, EMPTY), (EMPTY, TEXT)])
+def test_tie_on_fetched_at_prefers_text(tmp_path: Path, kinds: tuple[str, str]) -> None:
+    engine = make_engine(tmp_path)
+    ids = [add_kind(engine, k, 1) for k in kinds]
+    assert latest(engine) == [ids[kinds.index(TEXT)]]
+
+
+def test_tie_on_fetched_at_all_empty_higher_id(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    ids = [add_kind(engine, EMPTY, 1) for _ in range(2)]
+    assert latest(engine) == [ids[1]]
+
+
+def test_text_of_another_entity_or_page_does_not_count(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    one_old = add_kind(engine, TEXT, 1, entity_id=1)
+    add_kind(engine, EMPTY, 2, entity_id=1)
+    add_kind(engine, EMPTY, 1, entity_id=2)
+    two_new = add_kind(engine, EMPTY, 2, entity_id=2)
+    orphan = add_kind(engine, EMPTY, 3, entity_id=None)
+    other_page = add_kind(engine, EMPTY, 3, url=B, entity_id=1)
+    assert latest(engine) == sorted([one_old, two_new, orphan, other_page])
+    assert latest(engine, 1) == sorted([one_old, other_page])
+    assert latest(engine, 2) == [two_new]
+
+
+def test_query_plan_probes_per_page_by_index(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    for entity_id in (None, 1):
+        sql = str(
+            latest_snapshot_ids(entity_id).compile(engine, compile_kwargs={"literal_binds": True})
+        )
+        with engine.connect() as conn:
+            plan = [r[3] for r in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {sql}")]
+        probes = [d for d in plan if d.startswith(("SEARCH", "SCAN"))]
+        outer, inner = probes[0], probes[1:]
+        assert outer.startswith("SCAN snapshot") if entity_id is None else "SEARCH" in outer, plan
+        assert inner and all(d.startswith("SEARCH") for d in inner), plan
+        by_page = [d for d in inner if "ix_snapshot_page_latest" in d]
+        assert all("entity_id=? AND final_url=?" in d for d in by_page), plan
+        # Every inner probe is the page index or the chunk table's snapshot_id index.
+        rest = [d for d in inner if d not in by_page]
+        assert by_page and rest and all("(snapshot_id=?" in d for d in rest), plan

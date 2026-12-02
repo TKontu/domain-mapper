@@ -221,12 +221,14 @@ class TestSchema(StoreFixture):
             "fetched_at",
             "source_kind",
             "run_id",
+            "parsed_chunks",
         }
         nullable = {
             column["name"]: column["nullable"] for column in inspector.get_columns("snapshot")
         }
         assert nullable["entity_id"] is True
         assert nullable["run_id"] is True
+        assert nullable["parsed_chunks"] is True
         assert nullable["id"] is False
 
     def test_run_id_is_indexed_and_fk_to_run(self) -> None:
