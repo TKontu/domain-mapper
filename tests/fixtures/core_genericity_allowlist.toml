@@ -2,6 +2,12 @@
 # Must agree entry for entry with docs/genericity-log.md (tests/test_core_genericity.py).
 
 [[hit]]
+file = "app/market.py"
+term = "certification"
+verdict = "generic-keep"
+reason = "names the ARCHITECTURE §10 statistic \"certification share\" the page does not compute"
+
+[[hit]]
 file = "core/keyword_search.py"
 term = "terms"
 verdict = "generic-keep"

@@ -12,6 +12,7 @@ Verdicts: `generic-keep` (a generic word that merely coincides with an `_example
 | File | Term | Verdict | Note |
 | --- | --- | --- | --- |
 | `app/cli.py` | `terms` | generic-keep | local name for serialised `presence_terms` |
+| `app/market.py` | `certification` | generic-keep | names the ARCHITECTURE §10 statistic "certification share" the page does not compute |
 | `core/keyword_search.py` | `terms` | generic-keep | BM25 query terms |
 | `core/presence_extract.py` | `terms` | generic-keep | `presence_terms` schema field |
 | `core/retrieve.py` | `terms` | generic-keep | docstring on tokenised query terms |
