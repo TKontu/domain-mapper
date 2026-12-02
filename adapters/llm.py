@@ -32,6 +32,7 @@ import math
 import os
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -53,6 +54,12 @@ DEFAULT_MAX_TOKENS: Final = 1024
 ANTHROPIC_VERSION: Final = "2023-06-01"
 # The result tool's name; the response's ``tool_use`` block carries the object.
 RESULT_TOOL_NAME: Final = "emit_result"
+
+# AD-18: a POST answered with one of these transient statuses is retried HTTP_RETRIES times
+# after a fixed delay. Module constants, not configuration; no Retry-After parsing.
+HTTP_RETRIES: Final = 1
+HTTP_RETRY_DELAY_SECONDS: Final = 2.0
+HTTP_RETRY_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504, 529})
 
 SchemaMode = Literal["response_format", "guided_json"]
 DbTarget = Session | Engine
@@ -303,8 +310,10 @@ class _BaseHttpLLM:
         timeout: float,
         cost_per_mtok_in: float,
         cost_per_mtok_out: float,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.model = _require_text(model, "model")
+        self._sleep = sleep
         self._db = db
         self.transport: Transport = urllib_transport if transport is None else transport
         self._timeout = _validate_timeout(timeout)
@@ -321,8 +330,22 @@ class _BaseHttpLLM:
         headers: Mapping[str, str],
         payload: Mapping[str, object],
     ) -> dict[str, Any]:
+        """POST ``payload``; retry once after a fixed delay on a transient status (AD-18).
+
+        Only a reply with a status in ``HTTP_RETRY_STATUSES`` is retried. Transport exceptions
+        and timeouts are not (a timed-out call must not double its wait). A non-2xx reply carries
+        no usage and is not billed, so a retry adds no cost. ``_post`` runs inside the caller's
+        ``_log`` context: one ``llm_calls`` row per ``complete`` attempt, the retry adds none.
+        Nested in AD-17's tool_use retry the worst case is 2 x 2 POSTs.
+        """
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        response = self.transport(url, headers=headers, body=body, timeout=self._timeout)
+        retries = HTTP_RETRIES
+        while True:
+            response = self.transport(url, headers=headers, body=body, timeout=self._timeout)
+            if response.status not in HTTP_RETRY_STATUSES or retries <= 0:
+                break
+            retries -= 1
+            self._sleep(HTTP_RETRY_DELAY_SECONDS)
         _raise_for_status(response)
         return _decode_body(response)
 
@@ -359,6 +382,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         cost_per_mtok_out: float = 0.0,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         super().__init__(
             model,
@@ -367,6 +391,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
             timeout=timeout,
             cost_per_mtok_in=cost_per_mtok_in,
             cost_per_mtok_out=cost_per_mtok_out,
+            sleep=sleep,
         )
         self._base_url = _require_text(base_url, "base_url").rstrip("/")
         if schema_mode not in ("response_format", "guided_json"):
@@ -503,6 +528,7 @@ class AnthropicLLM(_BaseHttpLLM):
         cost_per_mtok_in: float = 0.0,
         cost_per_mtok_out: float = 0.0,
         on_cost: Callable[[float, int], None] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         super().__init__(
             model,
@@ -511,6 +537,7 @@ class AnthropicLLM(_BaseHttpLLM):
             timeout=timeout,
             cost_per_mtok_in=cost_per_mtok_in,
             cost_per_mtok_out=cost_per_mtok_out,
+            sleep=sleep,
         )
         # CS-01: called with (cost, run_id) for every call the provider answered (billed).
         self._on_cost = on_cost

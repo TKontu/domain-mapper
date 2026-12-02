@@ -25,6 +25,9 @@ from adapters.llm import (
     AnthropicLLM,
     HttpResponse,
     LlmError,
+    HTTP_RETRY_DELAY_SECONDS,
+    HTTP_RETRY_STATUSES,
+    HTTP_RETRIES,
     SCHEMA_RETRIES,
     LlmSchemaError,
     OpenAICompatibleLLM,
@@ -290,8 +293,9 @@ class OpenAITests(LlmAdapterTestCase):
 
     def test_http_failure_raises_status_and_writes_one_error_row(self) -> None:
         stream = self.configure_logging_for_test()
-        transport = FakeTransport(HttpResponse(status=500, body=RESPONSE_BODY.encode("utf-8")))
-        llm = self.openai(transport, api_key="sk-local-secret")
+        failure = HttpResponse(status=500, body=RESPONSE_BODY.encode("utf-8"))
+        transport = FakeTransport(failure, failure)  # AD-18: one transient retry
+        llm = self.openai(transport, api_key="sk-local-secret", sleep=lambda _s: None)
 
         with self.assertRaises(LlmError) as caught:
             llm.complete(PROMPT, purpose="screen", run_id=self.run_id)
@@ -598,10 +602,11 @@ class AnthropicTests(LlmAdapterTestCase):
 
     def test_http_failure_is_prompt_free_and_logs_one_error_row(self) -> None:
         stream = self.configure_logging_for_test()
-        transport = FakeTransport(HttpResponse(status=429, body=RESPONSE_BODY.encode("utf-8")))
+        failure = HttpResponse(status=429, body=RESPONSE_BODY.encode("utf-8"))
+        transport = FakeTransport(failure, failure)  # AD-18: one transient retry
 
         with self.assertRaises(LlmError) as caught:
-            self.anthropic(transport).complete(PROMPT, purpose="profile", run_id=self.run_id)
+            self.anthropic(transport, sleep=lambda _s: None).complete(PROMPT, purpose="profile", run_id=self.run_id)
 
         error = str(caught.exception)
         self.assertIn("429", error)
@@ -700,7 +705,7 @@ class FactoryTests(LlmAdapterTestCase):
         self.addCleanup(logging.getLogger().removeHandler, handler)
         transport = FakeTransport(
             json_response(openai_payload("hi")),
-            HttpResponse(status=500, body=RESPONSE_BODY.encode("utf-8")),
+            HttpResponse(status=400, body=RESPONSE_BODY.encode("utf-8")),
         )
         llm = build_llm(
             self.settings(llm_gateway_api_key="fake-test-key"),
@@ -809,6 +814,116 @@ class LoggingBoundaryTests(LlmAdapterTestCase):
         with log_llm_call(self.engine, run_id=self.run_id, model="x", purpose="test", prompt="p"):
             pass
         self.assertEqual(len(self.rows()), 1)
+
+
+class HttpRetryTests(LlmAdapterTestCase):
+    """AD-18: one retry of the POST on a transient HTTP status."""
+
+    def make(self, kind: str, transport: Any) -> tuple[Any, list[float], list[float]]:
+        sleeps: list[float] = []
+        costs: list[float] = []
+        if kind == "openai":
+            llm: Any = self.openai(
+                transport, sleep=sleeps.append, cost_per_mtok_in=1.0, cost_per_mtok_out=2.0
+            )
+        else:
+            llm = self.anthropic(
+                transport,
+                sleep=sleeps.append,
+                cost_per_mtok_in=1.0,
+                cost_per_mtok_out=2.0,
+                on_cost=lambda cost, _run: costs.append(cost),
+            )
+        return llm, sleeps, costs
+
+    def ok(self, kind: str) -> HttpResponse:
+        if kind == "openai":
+            return json_response(openai_payload("hi", tokens_in=100, tokens_out=10))
+        return json_response(
+            anthropic_payload([{"type": "text", "text": "hi"}], tokens_in=100, tokens_out=10)
+        )
+
+    def test_constants(self) -> None:
+        self.assertEqual(HTTP_RETRIES, 1)
+        self.assertGreater(HTTP_RETRY_DELAY_SECONDS, 0)
+        self.assertEqual(set(HTTP_RETRY_STATUSES), {408, 429, 500, 502, 503, 504, 529})
+
+    def test_429_then_200_returns_result(self) -> None:
+        for kind in ("openai", "anthropic"):
+            with self.subTest(kind=kind):
+                before = len(self.rows())
+                transport = FakeTransport(HttpResponse(status=429, body=b"slow"), self.ok(kind))
+                llm, sleeps, costs = self.make(kind, transport)
+                result = llm.complete(PROMPT, purpose="screen", run_id=self.run_id)
+                self.assertEqual(result.text, "hi")
+                self.assertEqual(len(transport.calls), 2)
+                self.assertEqual(transport.calls[0].body, transport.calls[1].body)
+                self.assertEqual(sleeps, [HTTP_RETRY_DELAY_SECONDS])
+                self.assertEqual(len(self.rows()) - before, 1)
+                expected = 100 / 1_000_000 * 1.0 + 10 / 1_000_000 * 2.0
+                self.assertAlmostEqual(result.cost, expected)
+                if kind == "anthropic":
+                    self.assertEqual(len(costs), 1)
+                    self.assertAlmostEqual(costs[0], expected)
+
+    def test_503_twice_raises_after_two_posts(self) -> None:
+        for kind in ("openai", "anthropic"):
+            with self.subTest(kind=kind):
+                transport = FakeTransport(
+                    HttpResponse(status=503, body=b"x"), HttpResponse(status=503, body=b"x")
+                )
+                llm, sleeps, _ = self.make(kind, transport)
+                with self.assertRaises(LlmError) as caught:
+                    llm.complete(PROMPT, purpose="screen", run_id=self.run_id)
+                self.assertEqual(caught.exception.status, 503)
+                self.assertEqual(len(transport.calls), 2)
+                self.assertEqual(len(sleeps), 1)
+
+    def test_non_transient_4xx_is_not_retried(self) -> None:
+        for kind in ("openai", "anthropic"):
+            for status in (400, 401, 404):
+                with self.subTest(kind=kind, status=status):
+                    transport = FakeTransport(HttpResponse(status=status, body=b"x"))
+                    llm, sleeps, _ = self.make(kind, transport)
+                    with self.assertRaises(LlmError) as caught:
+                        llm.complete(PROMPT, purpose="screen", run_id=self.run_id)
+                    self.assertEqual(caught.exception.status, status)
+                    self.assertEqual(len(transport.calls), 1)
+                    self.assertEqual(sleeps, [])
+
+    def test_transport_failure_is_not_retried(self) -> None:
+        for kind in ("openai", "anthropic"):
+            with self.subTest(kind=kind):
+                calls: list[str] = []
+
+                def failing(url: str, **_: Any) -> HttpResponse:
+                    calls.append(url)
+                    raise LlmError("transport failed: timed out")
+
+                llm, sleeps, _ = self.make(kind, failing)
+                with self.assertRaises(LlmError):
+                    llm.complete(PROMPT, purpose="screen", run_id=self.run_id)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(sleeps, [])
+
+    def test_success_first_makes_one_post(self) -> None:
+        for kind in ("openai", "anthropic"):
+            with self.subTest(kind=kind):
+                transport = FakeTransport(self.ok(kind))
+                llm, sleeps, _ = self.make(kind, transport)
+                llm.complete(PROMPT, purpose="screen", run_id=self.run_id)
+                self.assertEqual(len(transport.calls), 1)
+                self.assertEqual(sleeps, [])
+
+    def test_each_transient_status_retries(self) -> None:
+        for kind in ("openai", "anthropic"):
+            for status in (408, 429, 500, 502, 503, 504, 529):
+                with self.subTest(kind=kind, status=status):
+                    transport = FakeTransport(HttpResponse(status=status, body=b"x"), self.ok(kind))
+                    llm, sleeps, _ = self.make(kind, transport)
+                    llm.complete(PROMPT, purpose="screen", run_id=self.run_id)
+                    self.assertEqual(len(transport.calls), 2)
+                    self.assertEqual(sleeps, [HTTP_RETRY_DELAY_SECONDS])
 
 
 if __name__ == "__main__":
