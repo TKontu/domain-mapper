@@ -24,7 +24,15 @@ Conversion:
 * Runs of whitespace collapse to one space; ``br`` becomes a line break. A
   paragraph line whose output would start with ``#`` is escaped (``\\#``) so
   the chunker does not read it as an ATX heading.
-* Table cell text is flattened into paragraphs; no table Markdown is produced.
+* Simple tables (``table``/``thead``/``tbody``/``tfoot``/``tr``/``th``/``td``)
+  become GFM pipe tables: the first row is the header (``th`` or not), then a
+  ``---`` separator and one Markdown row per ``tr``. Pipes in cell text are
+  escaped (``\\|``), line breaks inside a cell collapse to spaces, and short
+  rows are padded with empty cells to the widest row. A table with a nested
+  table, a ``colspan``/``rowspan`` other than ``1``, a ``pre`` block in a cell
+  or text outside its cells (e.g. ``caption``) falls back to the flattened
+  form: each cell's text becomes its own paragraph. An unclosed table stays
+  flattened too.
 
 Caps and decoding:
 
@@ -155,6 +163,33 @@ def _split_content_type(content_type: str) -> tuple[str, str | None]:
     return media_type, charset
 
 
+def _table_cell(text: str) -> str:
+    """Return one cell's text safe for a single GFM table row."""
+    return _SPACE_RUN.sub(" ", text).strip().replace("|", "\\|")
+
+
+def _render_table(rows: list[list[str]]) -> str:
+    """Render rows as a GFM pipe table, first row as header."""
+    width = max(len(row) for row in rows)
+    padded = [row + [""] * (width - len(row)) for row in rows]
+    lines = [" ".join(["|", *(f"{cell} |" for cell in padded[0])])]
+    lines.append("| " + " | ".join(["---"] * width) + " |")
+    lines.extend(" ".join(["|", *(f"{cell} |" for cell in row)]) for row in padded[1:])
+    return "\n".join(lines)
+
+
+class _Table:
+    """Rows collected for one open ``table`` element."""
+
+    def __init__(self, start: int, *, complex_: bool) -> None:
+        self.start = start
+        self.complex = complex_
+        self.rows: list[list[str]] = []
+        self.row: list[str] | None = None
+        self.cell_start: int | None = None
+        self.claimed = start
+
+
 class _MarkdownBuilder(HTMLParser):
     """Collect ATX Markdown blocks from one HTML body."""
 
@@ -174,6 +209,7 @@ class _MarkdownBuilder(HTMLParser):
         self._in_pre = False
         self._pre_parts: list[str] = []
         self._links: list[tuple[int, str]] = []
+        self._tables: list[_Table] = []
 
     @property
     def title(self) -> str | None:
@@ -241,6 +277,58 @@ class _MarkdownBuilder(HTMLParser):
             return
         if tag in _BLOCK_TAGS:
             self._flush_pending()
+        if tag == "table":
+            for table in self._tables:
+                table.complex = True
+            self._tables.append(_Table(len(self.blocks), complex_=bool(self._tables)))
+        elif self._tables and tag in {"tr", "td", "th"}:
+            self._table_start(tag, attrs)
+
+    def _table_start(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        table = self._tables[-1]
+        self._end_cell(table)
+        if tag == "tr":
+            self._end_row(table)
+            table.row = []
+            return
+        for name, value in attrs:
+            if name in {"colspan", "rowspan"} and (value or "").strip() not in {"", "1"}:
+                table.complex = True
+        if len(self.blocks) != table.claimed:
+            table.complex = True
+        if table.row is None:
+            table.row = []
+        table.cell_start = len(self.blocks)
+
+    def _end_cell(self, table: _Table) -> None:
+        if table.cell_start is None:
+            return
+        self._flush_pending()
+        blocks = self.blocks[table.cell_start :]
+        if any(kind == "code" for kind, _ in blocks):
+            table.complex = True
+        if table.row is not None:
+            table.row.append(_table_cell(" ".join(text for _, text in blocks)))
+        table.cell_start = None
+        table.claimed = len(self.blocks)
+
+    def _end_row(self, table: _Table) -> None:
+        if table.row is not None:
+            if table.row:
+                table.rows.append(table.row)
+            table.row = None
+
+    def _end_table(self) -> None:
+        table = self._tables.pop()
+        self._end_cell(table)
+        self._end_row(table)
+        if len(self.blocks) != table.claimed:
+            table.complex = True
+        if table.complex:
+            return
+        del self.blocks[table.start :]
+        if table.rows:
+            self.blocks.append(("table", _render_table(table.rows)))
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
@@ -284,6 +372,15 @@ class _MarkdownBuilder(HTMLParser):
             return
         if tag in _BLOCK_TAGS:
             self._flush_pending()
+        if self._tables:
+            if tag == "table":
+                self._end_table()
+            elif tag in {"td", "th"}:
+                self._end_cell(self._tables[-1])
+            elif tag == "tr":
+                table = self._tables[-1]
+                self._end_cell(table)
+                self._end_row(table)
 
     def handle_data(self, data: str) -> None:
         if self._in_title:
