@@ -26,13 +26,13 @@ Conversion:
   the chunker does not read it as an ATX heading.
 * Simple tables (``table``/``thead``/``tbody``/``tfoot``/``tr``/``th``/``td``)
   become GFM pipe tables: the first row is the header (``th`` or not), then a
-  ``---`` separator and one Markdown row per ``tr``. Pipes in cell text are
-  escaped (``\\|``), line breaks inside a cell collapse to spaces, and short
-  rows are padded with empty cells to the widest row. A table with a nested
-  table, a ``colspan``/``rowspan`` other than ``1``, a ``pre`` block in a cell
-  or text outside its cells (e.g. ``caption``) falls back to the flattened
-  form: each cell's text becomes its own paragraph. An unclosed table stays
-  flattened too.
+  ``---`` separator and one Markdown row per ``tr``. Backslashes then pipes in
+  cell text are escaped (``\\\\``, ``\\|``), line breaks inside a cell collapse
+  to spaces, and short rows are padded with empty cells to the widest row. A
+  table with a nested table, a ``colspan``/``rowspan`` other than ``1``, a
+  ``pre`` block in a cell or text outside its cells (e.g. ``caption``) falls
+  back to the flattened form: each cell's text becomes its own paragraph. An
+  unclosed table stays flattened too.
 
 Caps and decoding:
 
@@ -165,7 +165,7 @@ def _split_content_type(content_type: str) -> tuple[str, str | None]:
 
 def _table_cell(text: str) -> str:
     """Return one cell's text safe for a single GFM table row."""
-    return _SPACE_RUN.sub(" ", text).strip().replace("|", "\\|")
+    return _SPACE_RUN.sub(" ", text).strip().replace("\\", "\\\\").replace("|", "\\|")
 
 
 def _render_table(rows: list[list[str]]) -> str:

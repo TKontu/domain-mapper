@@ -247,6 +247,52 @@ def test_complex_tables_fall_back_to_flattened_paragraphs(body: bytes) -> None:
     assert markdown.split("\n\n") == ["a", "b", "c"]
 
 
+def _row_cells(line: str) -> list[str]:
+    """Split a GFM row on unescaped pipes (a backslash escapes the next char)."""
+    cells, current, i = [], "", 0
+    while i < len(line):
+        if line[i] == "\\" and i + 1 < len(line):
+            current += line[i : i + 2]
+            i += 2
+            continue
+        if line[i] == "|":
+            cells.append(current)
+            current = ""
+        else:
+            current += line[i]
+        i += 1
+    cells.append(current)
+    return [c.strip() for c in cells[1:-1]]
+
+
+def test_table_cell_escapes_backslash_before_pipe() -> None:
+    body = b"<body><table><tr><th>k</th><th>v</th></tr><tr><td>a\\|b</td><td>c</td></tr></table>"
+    lines = parse(body).markdown.split("\n")
+    assert [len(_row_cells(line)) for line in lines] == [2, 2, 2]
+    assert lines[2] == "| a\\\\\\|b | c |"
+
+
+def test_table_cell_plain_backslash_is_escaped() -> None:
+    body = b"<body><table><tr><th>path</th></tr><tr><td>a\\b</td></tr></table>"
+    assert parse(body).markdown == "| path |\n| --- |\n| a\\\\b |"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<body><table><caption>a</caption><tr><td>b</td><td>c</td></tr></table>",
+        b"<body><table><tr><td><pre>a</pre></td></tr><tr><td>b</td><td>c</td></tr></table>",
+        b"<body><table><tr><td>a</td></tr><tr><td>b</td><td>c</td></tr>",
+    ],
+    ids=["caption", "pre-in-cell", "unclosed"],
+)
+def test_documented_fallbacks_produce_no_pipe_table(body: bytes) -> None:
+    markdown = parse(body).markdown
+    assert "| --- |" not in markdown
+    assert not any(line.startswith("|") for line in markdown.split("\n"))
+    assert "a" in markdown and "b" in markdown and "c" in markdown
+
+
 def test_table_survives_parse_and_chunk_under_its_heading() -> None:
     body = (
         b"<body><h1>Guide</h1><p>intro</p><h2>Prices</h2>"
