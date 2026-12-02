@@ -24,11 +24,13 @@ def make_engine(tmp_path: Path) -> Engine:
     return engine
 
 
-def add_snapshot(engine: Engine, entity_id: int | None) -> int:
+def add_snapshot(
+    engine: Engine, entity_id: int | None, url: str = "https://example.test/page"
+) -> int:
     row = SnapshotRow(
         entity_id=entity_id,
-        url="https://example.test/page",
-        final_url="https://example.test/page",
+        url=url,
+        final_url=url,
         content_type="text/html",
         sha256="0" * 64,
         fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
@@ -204,3 +206,39 @@ def test_invalid_query_vectors(tmp_path: Path, query: list[object]) -> None:
             model="m1",
             limit=1,
         )
+
+
+# CR-349: consent, login and job pages last, on request
+def test_furniture_last_orders_before_the_limit_cut(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    add_chunks(engine, add_snapshot(engine, 1, "https://example.test/login"), ["f1", "f2", "f3"])
+    add_chunks(engine, add_snapshot(engine, 1, "https://example.test/services"), ["o1", "o2"])
+    add_chunks(engine, add_snapshot(engine, 1, ""), ["no url"])
+    vectors = {
+        "f1": [1.0, 1.0],
+        "f2": [1.0, 0.0],
+        "f3": [1.0, 0.0],
+        "o1": [0.0, 1.0],
+        "o2": [1.0, 2.0],
+        "no url": [0.0, 1.0],
+    }
+    ids = ids_by_text(engine)
+    for text, vector in vectors.items():
+        set_embedding(engine, ids[text], vector, "m1")
+    names = {chunk_id: text for text, chunk_id in ids.items()}
+
+    def search(limit: int, **kwargs: int | bool) -> list[VectorHit]:
+        return search_chunks_by_vector(
+            engine, [1.0, 0.0], model="m1", limit=limit, entity_id=1, **kwargs
+        )
+
+    default = search(10)
+    assert [names[h.chunk_id] for h in default] == ["f2", "f3", "f1", "o2", "o1", "no url"]
+    assert default == search(10, furniture_last=False)
+    for size in (1, 2, 500):
+        last = search(10, batch_size=size, furniture_last=True)
+        assert [names[h.chunk_id] for h in last] == ["o2", "o1", "no url", "f2", "f3", "f1"]
+        assert {h.chunk_id: h.score for h in last} == {h.chunk_id: h.score for h in default}
+        for limit in (1, 2, 4):
+            assert search(limit, batch_size=size, furniture_last=True) == last[:limit]
+    assert [names[h.chunk_id] for h in last if h.furniture] == ["f2", "f3", "f1"]

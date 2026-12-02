@@ -10,19 +10,24 @@ tokenisation then treats repeated terms once (see :mod:`core.keyword_search`).
   :func:`core.keyword_search.search_chunks` for the entity with ``limit=k``,
   keeps the first ``n`` hits in hit (score) order and loads their texts in one
   query, returning the ``(chunk_id, text)`` pairs that
-  :func:`core.assess.extract_criterion` takes. This path is unchanged from AS-02.
+  :func:`core.assess.extract_criterion` takes.
 * ``embedder`` given: hybrid. It embeds the criterion ``question`` once, runs the
   keyword leg on :func:`build_query` and the vector leg
   (:func:`core.vector_search.search_chunks_by_vector`, stored embeddings for
   ``model``) with ``limit=k`` each, fuses them by reciprocal-rank fusion
   (``k_rrf=60``, ties by ``chunk_id`` ascending) and cuts to ``n``.
 
+Site furniture (CR-349): chunks of consent/privacy, login/account and job pages
+(:func:`core.links.is_deferred_link`) come after every other matching chunk in both legs
+(before the ``k`` cut) and after fusion; they are never dropped. A criterion whose
+:func:`build_query` names such a subject (:func:`core.links.names_deferred_subject`) is
+exempt: nothing is ranked down for it. A reranker still orders its pool freely.
+
 With ``reranker`` given, the candidate pool (keyword top-``k``, or fused top-``k``
 on the hybrid path) is loaded once and reranked on the criterion ``question``;
 the result is returned in reranker order (score descending, ties by
 ``chunk_id`` ascending) cut to ``n``. An out-of-range hit index raises
-``ValueError``. ``reranker=None`` keeps both existing paths byte-for-byte
-unchanged.
+``ValueError``.
 
 ARCHITECTURE.md §4 stage 7 targets hybrid retrieval (BM25 on hints + vector on
 question) → top-k → reranker → top-n; ``k`` is the reranker's candidate pool.
@@ -49,6 +54,7 @@ from adapters.embedding import Embedder, Reranker
 from core.assess import ChunkLabel, ChunkNeighbours
 from core.chunk_store import ChunkRow
 from core.keyword_search import KeywordHit, search_chunks
+from core.links import names_deferred_subject
 from core.scope_pack import Criterion
 from core.snapshot_store import SnapshotRow
 from core.vector_search import VectorHit, search_chunks_by_vector
@@ -84,8 +90,12 @@ def retrieve_evidence(
         raise ValueError("n must be at least 1")
     if k < n:
         raise ValueError("k must be at least n")
+    query = build_query(criterion)
+    furniture_last = not names_deferred_subject(query)
     if embedder is None:
-        hits = search_chunks(engine, build_query(criterion), limit=k, entity_id=entity_id)
+        hits = search_chunks(
+            engine, query, limit=k, entity_id=entity_id, furniture_last=furniture_last
+        )
         if reranker is None:
             return _with_texts(engine, [hit.chunk_id for hit in hits[:n]])
         return _rerank(engine, criterion, [hit.chunk_id for hit in hits], reranker=reranker, n=n)
@@ -96,9 +106,16 @@ def retrieve_evidence(
     vectors = embedder.embed([criterion.question])
     if len(vectors) != 1:
         raise ValueError("embedder must return exactly one vector for the question")
-    keyword_hits = search_chunks(engine, build_query(criterion), limit=k, entity_id=entity_id)
+    keyword_hits = search_chunks(
+        engine, query, limit=k, entity_id=entity_id, furniture_last=furniture_last
+    )
     vector_hits = search_chunks_by_vector(
-        engine, vectors[0], model=resolved_model, limit=k, entity_id=entity_id
+        engine,
+        vectors[0],
+        model=resolved_model,
+        limit=k,
+        entity_id=entity_id,
+        furniture_last=furniture_last,
     )
     fused = _fuse(keyword_hits, vector_hits, n=n if reranker is None else k)
     if reranker is None:
@@ -107,13 +124,17 @@ def retrieve_evidence(
 
 
 def _fuse(keyword: Sequence[KeywordHit], vector: Sequence[VectorHit], *, n: int) -> list[int]:
-    """Reciprocal-rank fusion; higher score first, ties by chunk id ascending."""
+    """Reciprocal-rank fusion; higher score first, ties by chunk id ascending.
+
+    Hits marked ``furniture`` follow all others, whatever their fused score (CR-349)."""
     scores: dict[int, float] = {}
     for rank, keyword_hit in enumerate(keyword, start=1):
         scores[keyword_hit.chunk_id] = scores.get(keyword_hit.chunk_id, 0.0) + 1.0 / (RRF_K + rank)
     for rank, vector_hit in enumerate(vector, start=1):
         scores[vector_hit.chunk_id] = scores.get(vector_hit.chunk_id, 0.0) + 1.0 / (RRF_K + rank)
-    ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+    furniture = {hit.chunk_id for hit in keyword if hit.furniture}
+    furniture |= {hit.chunk_id for hit in vector if hit.furniture}
+    ranked = sorted(scores.items(), key=lambda item: (item[0] in furniture, -item[1], item[0]))
     return [chunk_id for chunk_id, _ in ranked[:n]]
 
 

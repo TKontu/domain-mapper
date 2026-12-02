@@ -21,6 +21,9 @@ Semantics:
   1 and an empty ``model`` raise before scanning.
 * Ties break by ``chunk_id`` ascending; ``limit`` below the corpus size keeps the
   lowest ids among equal scores.
+* ``furniture_last`` (CR-349) orders chunks of consent, login and job pages
+  (``is_deferred_link`` of the snapshot's ``final_url``) after all others, before
+  the ``limit`` cut; scores are unchanged. Off by default.
 
 Caller: :func:`core.retrieve.retrieve_evidence` runs this as the vector leg of
 hybrid retrieval. That module's ``embedder`` argument is unwired by design until
@@ -38,10 +41,11 @@ from typing import Any, Final
 
 import sqlalchemy as sa
 from sqlalchemy import Engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from core.chunk_store import ChunkRow
-from core.snapshot_store import latest_snapshot_ids
+from core.links import is_deferred_link
+from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 
 DEFAULT_BATCH_SIZE: Final = 500
 
@@ -53,6 +57,7 @@ class VectorHit:
     seq: int
     score: float
     heading_path: tuple[str, ...]
+    furniture: bool = False  # set only with ``furniture_last``
 
 
 def search_chunks_by_vector(
@@ -63,8 +68,11 @@ def search_chunks_by_vector(
     limit: int,
     entity_id: int | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    furniture_last: bool = False,
 ) -> list[VectorHit]:
-    """Return up to ``limit`` chunks by cosine score, score desc then chunk_id asc."""
+    """Return up to ``limit`` chunks by cosine score, score desc then chunk_id asc.
+
+    With ``furniture_last``, consent, login and job pages follow all other pages (CR-349)."""
     if limit < 1:
         raise ValueError("limit must be at least 1")
     if batch_size < 1:
@@ -74,9 +82,9 @@ def search_chunks_by_vector(
     query = _query_vector(query_vector)
     query_norm = math.sqrt(math.fsum(value * value for value in query))
 
-    heap: list[tuple[float, int, VectorHit]] = []
+    heap: list[tuple[bool, float, int, VectorHit]] = []
     with Session(engine) as session:
-        for page in _pages(session, entity_id, model, batch_size):
+        for page in _pages(session, entity_id, model, batch_size, with_url=furniture_last):
             for row in page:
                 # The JSON column stores Python None as JSON ``null``, which is
                 # not SQL NULL on SQLite, so unembedded rows are skipped here.
@@ -95,14 +103,15 @@ def search_chunks_by_vector(
                     seq=row.seq,
                     score=score,
                     heading_path=tuple(row.heading_path or ()),
+                    furniture=furniture_last and is_deferred_link(row.final_url),
                 )
-                # Min-heap on (score, -id): the root is the worst hit kept.
-                item = (score, -row.id, hit)
+                # Min-heap on (ordinary page, score, -id): the root is the worst hit kept.
+                item = (not hit.furniture, score, -row.id, hit)
                 if len(heap) < limit:
                     heapq.heappush(heap, item)
-                elif item[:2] > heap[0][:2]:
+                elif item[:3] > heap[0][:3]:
                     heapq.heapreplace(heap, item)
-    return [hit for _, _, hit in sorted(heap, key=lambda item: (-item[0], -item[1]))]
+    return [item[3] for item in sorted(heap, key=lambda item: item[:3], reverse=True)]
 
 
 def _query_vector(query_vector: Sequence[float]) -> list[float]:
@@ -144,7 +153,7 @@ def _cosine(query: Sequence[float], query_norm: float, vector: Sequence[float]) 
 
 
 def _pages(
-    session: Session, entity_id: int | None, model: str, batch_size: int
+    session: Session, entity_id: int | None, model: str, batch_size: int, *, with_url: bool = False
 ) -> Iterator[Sequence[Any]]:
     stmt = sa.select(
         ChunkRow.id,
@@ -155,6 +164,9 @@ def _pages(
     ).where(ChunkRow.embedding_model == model)
     # EQ-03 rank 2: only chunks of the latest snapshot per page (and entity, if given).
     stmt = stmt.where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)))
+    if with_url:  # aliased, so the subquery above does not correlate to this join
+        page_of = aliased(SnapshotRow)
+        stmt = stmt.add_columns(page_of.final_url).join(page_of, page_of.id == ChunkRow.snapshot_id)
     last_id = 0
     while True:
         page = session.execute(
