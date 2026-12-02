@@ -138,7 +138,9 @@ def invoke(llm: FakeLLM | None, *args: str, verifier: FakeLLM | None = None) -> 
         mock.patch.object(cli, "_make_assess_llm", return_value=fake),
         mock.patch.object(cli, "_make_verify_llm", return_value=vfake),
     ):
-        return CliRunner().invoke(cli.app, ["assess", "--scope", EXAMPLE_SCOPE, *args])
+        # CV-15: staged is the default; without --staged these tests cover the flat chain.
+        flat = () if "--staged" in args else ("--no-staged",)
+        return CliRunner().invoke(cli.app, ["assess", "--scope", EXAMPLE_SCOPE, *flat, *args])
 
 
 def test_happy_path_grounded(engine) -> None:
@@ -288,7 +290,8 @@ def test_verifier_built_from_verifier_model(engine, monkeypatch) -> None:
     ):
         result = CliRunner().invoke(
             cli.app,
-            ["assess", "--scope", EXAMPLE_SCOPE, "--entity", str(eid), "--criterion", CRIT],
+            ["assess", "--scope", EXAMPLE_SCOPE, "--no-staged", "--entity", str(eid)]
+            + ["--criterion", CRIT],
         )
     assert result.exit_code == 0, result.output
     assert built == [("local", "verifier-x")]
@@ -681,7 +684,8 @@ def test_cloud_flag_selects_the_backend_of_both_seams(
     ):
         result = CliRunner().invoke(
             cli.app,
-            ["assess", "--scope", EXAMPLE_SCOPE, "--entity", str(eid), "--criterion", CRIT, *flag],
+            ["assess", "--scope", EXAMPLE_SCOPE, "--no-staged", "--entity", str(eid)]
+            + ["--criterion", CRIT, *flag],
         )
     assert result.exit_code == 0, result.output
     # CV-10-DT: --temperature reaches both seams; unset passes None (no payload change).

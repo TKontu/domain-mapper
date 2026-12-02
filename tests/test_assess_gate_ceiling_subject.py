@@ -29,6 +29,17 @@ from tests.test_assess_staged import (
 )
 from tests.test_cli_assess import assessments, engine, seed  # noqa: F401
 
+# CV-15: staged is the CLI default; these tests pin the pre-CV-15 bare staged chain.
+BARE_STAGED = (
+    "--staged",
+    "--no-gate-ceiling",
+    "--no-subject-match",
+    "--no-conjunct-cap",
+    "--quote-vote",
+    "1",
+)
+
+
 TEXT = "We deliver certified translation under ISO 17100 ourselves."
 STRONG = {"status": "strong", "quotes": [{"chunk_id": 0, "quote": TEXT}], "rationale": "Own."}
 VERIFIER = {"status": "strong", "self_quotes": [0], "reason": "ok"}
@@ -132,7 +143,7 @@ def test_cli_gate_ceiling_needs_staged(engine) -> None:  # noqa: F811
     eid, _ = seed(engine, "acme", ["Text."])
     result = invoke(
         FakeLLM({}), FakeLLM({}), "--entity", str(eid), "--criterion", "iso17100",
-        "--gate-ceiling",
+        "--no-staged", "--gate-ceiling",
     )  # fmt: skip
     assert result.exit_code == 2
     assert "--gate-ceiling needs --staged" in result.output
@@ -141,7 +152,7 @@ def test_cli_gate_ceiling_needs_staged(engine) -> None:  # noqa: F811
 def test_cli_gate_ceiling_off_abstains_on_runs_and_caps(engine) -> None:  # noqa: F811
     eid, ids = seed(engine, "acme", [TEXT])
     store_brief(engine, eid, [offering(ids[0], relation="mentioned_only")])
-    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    args = ("--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED)
     llm, ver = FakeLLM(_strong(ids[0])), FakeLLM(VERIFIER)
     off = invoke(llm, ver, *args)
     assert off.exit_code == 0, off.output
@@ -161,7 +172,7 @@ def test_cli_gate_ceiling_keeps_hard_abstention(engine) -> None:  # noqa: F811
     store_brief(engine, eid, [offering(ids[0], relation="resold")])
     llm = FakeLLM(_strong(ids[0]))
     result = invoke(
-        llm, FakeLLM(VERIFIER), "--entity", str(eid), "--criterion", "iso17100", "--staged",
+        llm, FakeLLM(VERIFIER), "--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED,
         "--gate-ceiling",
     )  # fmt: skip
     assert result.exit_code == 0, result.output
@@ -178,7 +189,7 @@ def test_cli_batch_gate_ceiling_caps(engine) -> None:  # noqa: F811
                            "rationale": "No."}]}  # fmt: skip
     llm = FakeLLM(answer)
     result = invoke(
-        llm, FakeLLM(VERIFIER), "--entity", str(eid), "--staged", "--batch", "--gate-ceiling"
+        llm, FakeLLM(VERIFIER), "--entity", str(eid), *BARE_STAGED, "--batch", "--gate-ceiling"
     )
     assert llm.prompts, result.output
     rows = {r.criterion_id: r for r in assessments(engine)}
@@ -250,7 +261,7 @@ def test_batch_subject_match_adjacent_is_silent() -> None:
     assert assess_staged.SUBJECT_MATCH in llm.prompts[0]
 
 
-@pytest.mark.parametrize("extra", [(), ("--calibrate-weak", "--staged")])
+@pytest.mark.parametrize("extra", [(), ("--calibrate-weak", *BARE_STAGED)])
 def test_cli_subject_match_bad_combinations_exit_2(engine, extra) -> None:  # noqa: F811
     eid, _ = seed(engine, "acme", ["Text."])
     result = invoke(
@@ -264,7 +275,7 @@ def test_cli_subject_match_bad_combinations_exit_2(engine, extra) -> None:  # no
 def test_cli_subject_match_changes_prompt_hash_and_stores_silent(engine) -> None:  # noqa: F811
     eid, ids = seed(engine, "acme", [TEXT])
     store_brief(engine, eid, [offering(ids[0])])
-    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    args = ("--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED)
     llm = FakeLLM(_strong(ids[0], "adjacent"))
     off = invoke(llm, FakeLLM(VERIFIER), *args)
     assert off.exit_code == 0, off.output
@@ -318,7 +329,7 @@ def test_batch_outcome_carries_subject_label() -> None:
 def test_cli_prints_subject_only_with_flag(engine) -> None:  # noqa: F811
     eid, ids = seed(engine, "acme", [TEXT])
     store_brief(engine, eid, [offering(ids[0])])
-    args = ("--entity", str(eid), "--criterion", "iso17100", "--staged")
+    args = ("--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED)
     llm = FakeLLM(SILENT_ADJACENT)
     off = invoke(llm, FakeLLM(VERIFIER), *args)
     assert off.exit_code == 0, off.output

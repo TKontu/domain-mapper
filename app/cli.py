@@ -4076,9 +4076,13 @@ def assess(
         ),
     ] = False,
     staged: Annotated[
-        bool,
-        typer.Option("--staged", help="Step 7c: gate on the stored inventory (CV-07, opt-in)."),
-    ] = False,
+        bool | None,
+        typer.Option(
+            "--staged/--no-staged",
+            help="Step 7c staged chain (default, CV-15); --no-staged runs the flat chain. "
+            "--staged is a deprecated no-op alias.",
+        ),
+    ] = None,
     batch: Annotated[
         bool,
         typer.Option(
@@ -4121,34 +4125,35 @@ def assess(
         ),
     ] = False,
     gate_ceiling: Annotated[
-        bool,
+        bool | None,
         typer.Option(
-            "--gate-ceiling",
+            "--gate-ceiling/--no-gate-ceiling",
             help="With --staged: a soft gate failure caps the status instead of abstaining "
             "(CV-10).",
         ),
-    ] = False,
+    ] = None,
     subject_match: Annotated[
-        bool,
+        bool | None,
         typer.Option(
-            "--subject-match",
+            "--subject-match/--no-subject-match",
             help="With --staged: adjacent or no subject match is stored silent (CV-10).",
         ),
-    ] = False,
+    ] = None,
     conjunct_cap: Annotated[
-        bool,
+        bool | None,
         typer.Option(
-            "--conjunct-cap",
+            "--conjunct-cap/--no-conjunct-cap",
             help="With --staged: partial coverage of a partial_cap criterion caps it (CV-10).",
         ),
-    ] = False,
+    ] = None,
     quote_vote: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--quote-vote",
-            help="With --staged, no --batch: N extractor samples, majority status (CV-10).",
+            help="With --staged, no --batch: N extractor samples, majority status "
+            "(default 3 staged single-criterion, else 1; CV-15).",
         ),
-    ] = 1,
+    ] = None,
     all_entities: Annotated[
         bool,
         typer.Option(
@@ -4177,7 +4182,24 @@ def assess(
         ),
     ] = False,
 ) -> None:
-    """Retrieve evidence for the entity and run the local extractor for the criterion."""
+    """Retrieve evidence for the entity and run the local extractor for the criterion.
+
+    CV-15 (D-013 option a): staged is the default with ``--gate-ceiling --subject-match
+    --conjunct-cap --quote-vote 3``; ``--no-staged`` passes exactly the old flat-default values.
+    Unset sub-flags follow the staged setting (``--subject-match`` stays off with
+    ``--calibrate-weak``; ``--quote-vote`` stays 1 with ``--batch``); explicit values win.
+    """
+    if staged is True:  # flag lifecycle: alias removed by a later row
+        typer.echo("warning: --staged is deprecated (staged is the default; CV-15)", err=True)
+    staged = staged is not False
+    if gate_ceiling is None:
+        gate_ceiling = staged
+    if subject_match is None:
+        subject_match = staged and not calibrate_weak
+    if conjunct_cap is None:
+        conjunct_cap = staged
+    if quote_vote is None:
+        quote_vote = 3 if staged and not batch else 1
     run_assess(
         scope,
         entity_id,
