@@ -73,6 +73,20 @@ def scope_countries(pack: ScopePack) -> set[str]:
     return {c for layer in pack.scope.layers for c in layer.countries if c != "*"}
 
 
+def _country_allowed(pack: ScopePack, country: str) -> bool:
+    """A concrete scope country, or any two-letter uppercase ASCII code when a layer lists ``*``."""
+    if country in scope_countries(pack):
+        return True
+    wildcard = any("*" in layer.countries for layer in pack.scope.layers)
+    return (
+        wildcard
+        and len(country) == 2
+        and country.isascii()
+        and country.isalpha()
+        and country.isupper()
+    )
+
+
 def validate_request(pack: ScopePack, *, segment: str, country: str, limit: int) -> None:
     """Raise ``ValueError`` for a blank/unknown segment or country or a limit outside 1..100."""
     if not segment.strip():
@@ -81,7 +95,7 @@ def validate_request(pack: ScopePack, *, segment: str, country: str, limit: int)
         raise ValueError("--country must be non-blank")
     if segment not in {s.id for s in pack.scope.segments}:
         raise ValueError(f"unknown segment {segment!r}")
-    if country not in scope_countries(pack):
+    if not _country_allowed(pack, country):
         raise ValueError(f"country {country!r} is not in the scope pack")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
         raise ValueError(f"--limit must be between 1 and {MAX_LIMIT}")
