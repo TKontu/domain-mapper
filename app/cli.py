@@ -74,6 +74,7 @@ import functools
 import hashlib
 import heapq
 import json
+import math
 import os
 import time
 from collections import deque
@@ -934,6 +935,28 @@ def _make_screen_llm(settings: Settings, db: DbTarget) -> LLM:
         timeout=settings.llm_timeout_s,
         max_tokens=settings.local_max_tokens,
     )
+
+
+def _refuse_cumulative_budget(
+    spent: float, projected: float, budget: float, model: str
+) -> NoReturn:
+    """Exit 2 explaining a cumulative pre-flight refusal (understand, silent-audit; BG-01).
+
+    Names prior logged spend, the planned worst case and the minimum passing budget, and
+    contrasts this DB-cumulative check with ``assess``'s per-run cap. Arithmetic unchanged.
+    """
+    minimum = math.ceil(round((spent + projected) * 100, 6)) / 100
+    typer.echo(
+        f"error: budget: spent {spent:.4f} USD + planned calls up to {projected:.4f} USD"
+        f" exceeds DM_LLM_BUDGET_USD {budget:.4f}\n"
+        f"  prior logged spend for model {model} in this database: {spent:.4f} USD\n"
+        f"  planned worst case for this run: {projected:.4f} USD\n"
+        f"  minimum DM_LLM_BUDGET_USD that would pass: {minimum:.2f}\n"
+        "  note: this pre-flight is cumulative over this database (prior spend counts);"
+        " assess caps only the current run",
+        err=True,
+    )
+    raise typer.Exit(2)
 
 
 def _open_run(engine: Engine, stage: str) -> int:
@@ -4184,6 +4207,9 @@ def assess(
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion.
 
+    Budget: ``DM_LLM_BUDGET_USD`` caps this run only; prior spend logged in the DB is not
+    counted (LB-01). ``understand``/``silent-audit`` instead pre-flight cumulatively over the DB.
+
     CV-15 (D-013 option a): staged is the default with ``--gate-ceiling --subject-match
     --conjunct-cap --quote-vote 3``; ``--no-staged`` passes exactly the old flat-default values.
     Unset sub-flags follow the staged setting (``--subject-match`` stays off with
@@ -5419,12 +5445,7 @@ def run_understand(
                 )
         spent = prior_cloud_spend(engine, model)
         if spent + projected > settings.llm_budget_usd:
-            typer.echo(
-                f"error: budget: spent {spent:.4f} USD + planned calls up to {projected:.4f} USD"
-                f" exceeds DM_LLM_BUDGET_USD {settings.llm_budget_usd:.4f}",
-                err=True,
-            )
-            raise typer.Exit(2)
+            _refuse_cumulative_budget(spent, projected, settings.llm_budget_usd, model)
 
         run_id = _open_run(engine, understand_mod.STAGE)
         current: dict[str, SiteDigest] = {}
@@ -5630,12 +5651,7 @@ def run_silent_audit(
         )
         spent = prior_cloud_spend(engine, llm.model)
         if spent + projected > settings.llm_budget_usd:
-            typer.echo(
-                f"error: budget: spent {spent:.4f} USD + planned calls up to {projected:.4f} USD"
-                f" exceeds DM_LLM_BUDGET_USD {settings.llm_budget_usd:.4f}",
-                err=True,
-            )
-            raise typer.Exit(2)
+            _refuse_cumulative_budget(spent, projected, settings.llm_budget_usd, llm.model)
         run_id = _open_run(engine, silent_audit_mod.STAGE)
         try:
             counts = silent_audit_mod.audit(llm, items, run_id=run_id, catch=(LlmError,))
