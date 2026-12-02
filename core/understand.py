@@ -532,6 +532,7 @@ def store_understanding(
     model: str,
     run_id: int,
     prompt_version: str = PROMPT_VERSION,
+    offering_hash: str | None = None,
 ) -> int:
     """Append one ``entity_brief`` and its ``offering`` rows in one transaction."""
     brief = BriefInput(
@@ -548,6 +549,7 @@ def store_understanding(
         model=model,
         prompt_version=prompt_version,
         run_id=run_id,
+        offering_hash=offering_hash,
     )
     rows = [
         OfferingInput(

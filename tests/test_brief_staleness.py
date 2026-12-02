@@ -1,0 +1,96 @@
+"""BO-10: a brief built against a different pack offering list does not silently gate pairs."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import sqlalchemy as sa
+from sqlalchemy.orm import Session
+
+from app import cli
+from core import assess_staged
+from core.assess import SILENT
+from core.brief_store import BriefInput, record_entity_brief
+from core.understand import offering_hash
+from tests.test_assess_staged import (
+    ISO,
+    PACK,
+    FakeLLM,
+    brief,
+    invoke,
+    item,
+    offering,
+)
+from tests.test_cli_assess import assessments, engine, seed  # noqa: F401
+
+CURRENT = offering_hash(PACK.rubric.offerings)
+
+
+def _store(db: sa.Engine, eid: int, items: list[Any], offer_hash: str | None) -> int:
+    from core.runs import Run
+
+    with Session(db) as session, session.begin():
+        run = Run(stage="understand", status="finished")
+        session.add(run)
+        session.flush()
+        rid = run.id
+    b = BriefInput(
+        eid, "0" * 64, "A provider.", json.dumps([{"role": "performer"}]), None, "own_site",
+        "{}", "long", "fake", "cv05-v1", rid, offering_hash=offer_hash,
+    )  # fmt: skip
+    with Session(db) as session:
+        return record_entity_brief(session, b, items)
+
+
+def test_brief_stale_states() -> None:
+    assert assess_staged.brief_stale(brief(), CURRENT) is None
+    fresh = brief().__class__(**{**brief().__dict__, "offering_hash": CURRENT})
+    stale = brief().__class__(**{**brief().__dict__, "offering_hash": "f" * 64})
+    assert assess_staged.brief_stale(fresh, CURRENT) is False
+    assert assess_staged.brief_stale(stale, CURRENT) is True
+
+
+def test_gate_stale_skips_not_in_inventory_only() -> None:
+    assert assess_staged.gate(ISO, brief(), stale=True) == assess_staged.GateResult(None)
+    assert assess_staged.gate(ISO, brief()) == assess_staged.GateResult("not_in_inventory")
+    weak = brief(item(confidence="low"))
+    assert assess_staged.gate(ISO, weak, stale=True).reason == "weak_delivery_evidence"
+
+
+def _run_cli(db: sa.Engine, offer_hash: str | None) -> tuple[Any, list[str]]:
+    eid, ids = seed(db, "acme", ["We deliver certified translation under ISO 17100 ourselves."])
+    _store(db, eid, [], offer_hash)  # empty inventory
+    llm = FakeLLM({"status": SILENT, "quotes": [], "rationale": "None."})
+    ver = FakeLLM({"status": SILENT, "self_quotes": [], "reason": "None."})
+    result = invoke(llm, ver, "--entity", str(eid), "--criterion", "iso17100", "--staged")
+    assert result.exit_code == 0, result.output
+    return result, llm.prompts
+
+
+def test_cli_stale_brief_not_gated_and_warns_once(engine) -> None:  # noqa: F811
+    cli._STALE_WARNED.clear()
+    result, prompts = _run_cli(engine, "f" * 64)
+    assert len(prompts) == 1  # not gated: the model is asked
+    [row] = assessments(engine)
+    assert row.abstain_reason != "not_in_inventory"
+    assert result.output.count("stale") == 1
+    assert "landscape understand" in result.output
+
+
+def test_cli_fresh_brief_gate_unchanged(engine) -> None:  # noqa: F811
+    cli._STALE_WARNED.clear()
+    result, prompts = _run_cli(engine, CURRENT)
+    assert prompts == []
+    [row] = assessments(engine)
+    assert row.abstain_reason == "not_in_inventory"
+    assert "stale" not in result.output
+
+
+def test_cli_unknown_brief_warns_and_gate_unchanged(engine) -> None:  # noqa: F811
+    cli._STALE_WARNED.clear()
+    result, prompts = _run_cli(engine, None)
+    assert prompts == []
+    [row] = assessments(engine)
+    assert row.abstain_reason == "not_in_inventory"
+    assert result.output.count("no stored offering hash") == 1

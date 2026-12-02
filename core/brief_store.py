@@ -86,6 +86,8 @@ class EntityBriefRow(Base):
     prompt_version: Mapped[str] = mapped_column(sa.String(64))
     run_id: Mapped[int] = mapped_column(sa.ForeignKey("run.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(_UtcDateTime(), default=_utcnow)
+    # BO-10: pack offering hash the brief was built against; NULL on briefs from before BO-10.
+    offering_hash: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
 
 
 class OfferingRow(Base):
@@ -122,6 +124,7 @@ class BriefInput:
     prompt_version: str
     run_id: int
     created_at: datetime | None = None
+    offering_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +168,7 @@ class CurrentBrief:
     run_id: int
     created_at: datetime
     offerings: tuple[CurrentOffering, ...]
+    offering_hash: str | None = None
 
 
 def record_entity_brief(
@@ -189,6 +193,7 @@ def record_entity_brief(
             prompt_version=brief.prompt_version,
             run_id=brief.run_id,
             created_at=created_at,
+            offering_hash=brief.offering_hash,
         )
         session.add(row)
         session.flush()
@@ -267,6 +272,7 @@ def _iter_current(
                     run_id=row.run_id,
                     created_at=row.created_at,
                     offerings=tuple(offerings.get(row.id, ())),
+                    offering_hash=row.offering_hash,
                 )
 
 
