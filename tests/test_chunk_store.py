@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
@@ -16,10 +17,12 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from adapters.parser import InMemoryParser, ParsedDocument
+from core.boilerplate import strip_entity_boilerplate
 from core.chunk_store import ChunkRow, store_chunks
 from core.chunking import Chunk
 from core.parse_chunk import parse_and_chunk
 from core.runs import create_all
+from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 
 POSTGRES_URL = os.environ.get("DM_TEST_DATABASE_URL")
 URL = "https://example.test/doc"
@@ -284,3 +287,67 @@ class TestPostgres:
                     ChunkRow.__table__.drop(connection, checkfirst=True)
         finally:
             engine.dispose()
+
+
+class TestParsedChunks(StoreFixture):
+    """CR-346: ``snapshot.parsed_chunks`` is written with the chunks and only by the parse."""
+
+    def _snapshot(self, path: str = "/") -> int:
+        url = f"https://example.com{path}"
+        row = SnapshotRow(
+            entity_id=1,
+            url=url,
+            final_url=url,
+            content_type="text/html",
+            sha256="0" * 64,
+            fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+            source_kind="web",
+        )
+        with Session(self.engine) as session, session.begin():
+            session.add(row)
+            session.flush()
+            return row.id
+
+    def _count(self, snapshot_id: int) -> int | None:
+        with Session(self.engine) as session:
+            return session.scalars(
+                sa.select(SnapshotRow.parsed_chunks).where(SnapshotRow.id == snapshot_id)
+            ).one()
+
+    def test_count_follows_each_store(self) -> None:
+        sid, other = self._snapshot(), self._snapshot("/other")
+        assert self._count(sid) is None
+        store_chunks(self.engine, sid, [make_chunk(i) for i in range(3)], batch_size=2)
+        assert self._count(sid) == 3
+        store_chunks(self.engine, sid, [])
+        assert self._count(sid) == 0
+        assert self._count(other) is None
+
+    def test_failed_store_rolls_the_count_back(self) -> None:
+        sid = self._snapshot()
+        store_chunks(self.engine, sid, [make_chunk(0)])
+
+        def broken() -> Iterator[Chunk]:
+            yield make_chunk(0)
+            yield make_chunk(1)
+            raise RuntimeError("stop")
+
+        with pytest.raises(RuntimeError, match="stop"):
+            store_chunks(self.engine, sid, broken(), batch_size=1)
+        assert self._count(sid) == 1
+        assert len(rows_for(self.engine, sid)) == 1
+
+    def test_boilerplate_strip_leaves_the_count_and_the_current_page(self) -> None:
+        old = self._snapshot("/p0")
+        store_chunks(self.engine, old, [make_chunk(0, text="older text")])
+        pages = [self._snapshot(f"/p{i}") for i in (1, 2, 3, 0)]
+        for sid in pages:
+            store_chunks(self.engine, sid, [make_chunk(0, text="shared menu")])
+        assert strip_entity_boilerplate(self.engine, 1) == 3
+        emptied = pages[-1]
+        assert rows_for(self.engine, emptied) == []
+        assert self._count(emptied) == 1
+        with Session(self.engine) as session:
+            current = set(session.scalars(latest_snapshot_ids(1)))
+        assert current == set(pages)
+        assert old not in current

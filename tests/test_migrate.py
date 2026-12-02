@@ -14,7 +14,8 @@ from core.assess import Quote
 from core.assessment_store import AssessmentRow as AR
 from core.assessment_store import current_assessments
 from core.migrate import MigrationRefused, migrate_additive, plan_additive
-from core.runs import Base
+from core.runs import Base, create_all
+from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 from core.verify import Route
 from tests.test_assessment_store import CRIT, add_entity, add_run, extraction, record
 
@@ -146,5 +147,36 @@ def test_entity_brief_digest_cap_added_to_old_db(tmp_path) -> None:
         plan = migrate_additive(engine)
         assert any("entity_brief" in s and "digest_cap" in s for s in plan.statements)
         assert "digest_cap" in columns(engine, "entity_brief")
+    finally:
+        engine.dispose()
+
+
+def test_snapshot_parsed_chunks_added_to_old_db(tmp_path) -> None:
+    """CR-346: old snapshot rows read NULL (unknown), so the newest is still the current one."""
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    try:
+        Base.metadata.create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(sa.text("ALTER TABLE snapshot DROP COLUMN parsed_chunks"))
+            for day in (1, 2):
+                conn.execute(
+                    sa.text(
+                        "INSERT INTO snapshot (id, entity_id, url, final_url, content_type, sha256,"
+                        " fetched_at, source_kind) VALUES (:d, 1, 'https://example.com/',"
+                        " 'https://example.com/', 'text/html', 'x', :at, 'web')"
+                    ),
+                    {"d": day, "at": f"2026-01-0{day} 00:00:00.000000"},
+                )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO chunk (snapshot_id, seq, text, heading_path, char_start, char_end)"
+                    " VALUES (1, 0, 'old', '[]', 0, 3)"
+                )
+            )
+        create_all(engine)
+        assert "parsed_chunks" in columns(engine, "snapshot")
+        with engine.connect() as conn:
+            assert conn.scalars(sa.select(SnapshotRow.parsed_chunks)).all() == [None, None]
+            assert conn.scalars(latest_snapshot_ids(1)).all() == [2]
     finally:
         engine.dispose()

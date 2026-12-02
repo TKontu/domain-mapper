@@ -12,6 +12,8 @@ Semantics:
 * One transaction per snapshot: delete the snapshot's existing rows, then
   insert the new ones. An error anywhere — including while the input iterator
   is being consumed — rolls the whole snapshot back to its previous rows.
+* The same transaction sets the snapshot's ``parsed_chunks`` to the rows written (CR-346), so
+  a later boilerplate strip does not change it. Without a snapshot row nothing is set.
 * ``chunks`` is consumed lazily in batches of ``batch_size`` records, so at
   most one batch plus the current chunk is held in memory; the input is never
   materialised as a list.
@@ -41,6 +43,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from core.chunking import Chunk
 from core.runs import Base
+from core.snapshot_store import SnapshotRow
 
 DEFAULT_BATCH_SIZE: Final = 500
 
@@ -87,6 +90,11 @@ def store_chunks(
                 batch.clear()
         if batch:
             written += _flush(session, batch)
+        session.execute(
+            sa.update(SnapshotRow)
+            .where(SnapshotRow.id == snapshot_id)
+            .values(parsed_chunks=written)
+        )
     return written
 
 
