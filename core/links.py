@@ -4,12 +4,16 @@ Only ``<a href>`` is read. Each href is resolved against the page's final URL; o
 ``https`` links on exactly ``host`` are kept (a ``host:port`` host matches by host and port), with
 fragment and query dropped, obvious non-HTML extensions skipped and duplicates removed in document
 order. At most :data:`MAX_HREFS_PER_PAGE` hrefs are examined per page.
+
+:func:`is_deferred_link` (CR-344) names the links an entity crawl fetches last.
 """
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 MAX_HREFS_PER_PAGE = 500
 _SKIP_EXTENSIONS = frozenset(
@@ -19,6 +23,62 @@ _SKIP_EXTENSIONS = frozenset(
         ".xlsx", ".ppt", ".pptx", ".css", ".js", ".xml", ".json", ".csv", ".exe", ".dmg",
     }
 )  # fmt: skip
+
+# CR-344: site-furniture pages in en, fi, sv, no, da, de, fr, es, it and nl. All entries are in
+# the folded form of ``_fold`` (no accents, ``o`` for o-slash, ``ae`` for the ae ligature).
+# Deliberately absent because they also name services or criteria pages: contract conditions,
+# integrity, register, recruitment, "application(s)" alone, "access" words, fi "ura" and
+# fr "compte"/"emploi".
+_DEFERRED_WORDS = frozenset(
+    (
+        # consent and privacy
+        "cookie cookies consent privacy gdpr rgpd dsgvo kakor samtycke samtykke suostumus "
+        "integritet informasjonskapsler einwilligung confidentialite consentement privacidad "
+        "consentimiento riservatezza gegevensbescherming persoonsgegevens "
+        # login, account and password
+        "login logon logout signin account myaccount password lostpassword "
+        "kirjaudu kirjautuminen sisaankirjautuminen salasana kayttajatili "
+        "inloggning innlogging konto losenord passord minside adgangskode kodeord "
+        "anmelden anmeldung einloggen kundenkonto benutzerkonto passwort kennwort "
+        "connexion contrasena accedi inloggen aanmelden wachtwoord "
+        # careers, jobs, vacancies and job applications
+        "career careers job jobs vacancy vacancies "
+        "tyopaikat tyopaikkailmoitukset tyohakemus toihin rekry "
+        "jobb jobba karriar spontanansokan jobbansokan platsannonser "
+        "karriere stillinger jobbsoknad jobopslag ansogning "
+        "stellenangebot stellenangebote stellenanzeigen stellenausschreibungen bewerbung "
+        "emplois candidature candidatura empleo empleos vacantes "
+        "vacature vacatures sollicitatie solliciteren"
+    ).split()
+)
+# Whole consecutive words inside one path segment.
+_DEFERRED_SLUGS = tuple(
+    (
+        "data-protection donnees-personnelles protection-des-donnees vie-privee "
+        "proteccion-de-datos datos-personales protezione-dei-dati protezione-dati dati-personali "
+        "log-in log-on sign-in oma-tili logga-in mina-sidor logg-inn logg-pa min-side log-ind "
+        "se-connecter mon-compte mot-de-passe iniciar-sesion inicio-de-sesion mi-cuenta "
+        "area-riservata "
+        "open-positions open-application avoin-hakemus avoimet-tehtavat lediga-tjanster "
+        "offene-stellen offre-d-emploi offres-d-emploi offre-emploi offres-emploi "
+        "nous-rejoindre rejoignez-nous trabaja-con-nosotros trabaje-con-nosotros "
+        "ofertas-de-trabajo bolsa-de-trabajo lavora-con-noi posizioni-aperte offerte-di-lavoro "
+        "werken-bij"
+    ).split()
+)
+# Starts of compound words (statement, policy, settings ...); each is long enough to name only
+# cookies or privacy, so e.g. "cookiecutter" and "privacyfilm" do not match.
+_DEFERRED_PREFIXES = tuple(
+    (
+        "cookiepol cookiesett cookieconsent cookienotice cookieerkl cookieeinst cookierichtl "
+        "cookieinst cookieinnst cookiebeleid cookieverkl "
+        "privacypol privacystat privacynotice privacybeleid privacyverkl "
+        "evaste tietosuoja rekisteriseloste integritetspol dataskydd personuppgift "
+        "personvern personoplysning persondata privatlivspol databeskyttelse "
+        "datenschutz privatspha"
+    ).split()
+)
+_WORD_BREAK = re.compile(r"[-_.]+")
 
 
 class _HrefCollector(HTMLParser):
@@ -62,6 +122,38 @@ def crawl_key(url: str) -> str | None:
     if path != "/" and path.endswith("/"):
         path = path[:-1]
     return urlunsplit(("https", parts.netloc, path, "", ""))
+
+
+def _fold(text: str) -> str:
+    """Casefolded ``text`` without accents, so one entry matches both slug spellings."""
+    plain = "".join(
+        c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c)
+    )
+    return plain.replace("\u00f8", "o").replace("\u00e6", "ae")
+
+
+def is_deferred_link(url: str) -> bool:
+    """Whether ``url`` looks like a consent/privacy, login/account or job page (CR-344).
+
+    Reads the path only: percent-decoded, folded, split into segments on ``/`` and into words on
+    ``-``, ``_`` and ``.``. True when a word is listed, starts with a listed compound prefix, or
+    consecutive words of one segment form a listed slug. Known risk: a service page whose path
+    contains such a word (data-protection consulting, cookie manufacturing) also matches, so a
+    caller must only postpone a matching link, never drop it. Production caller: ``_crawl_entity``
+    in ``app/cli.py``.
+    """
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return False
+    for segment in _fold(unquote(path)).split("/"):
+        words = [word for word in _WORD_BREAK.split(segment) if word]
+        if any(word in _DEFERRED_WORDS or word.startswith(_DEFERRED_PREFIXES) for word in words):
+            return True
+        joined = f"-{'-'.join(words)}-"
+        if any(f"-{slug}-" in joined for slug in _DEFERRED_SLUGS):
+            return True
+    return False
 
 
 def _host_parts(host: str) -> tuple[str, int | None]:

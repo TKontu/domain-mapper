@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from core.links import MAX_HREFS_PER_PAGE, crawl_key, extract_links, normalise_url
+import pytest
+
+from core.links import (
+    MAX_HREFS_PER_PAGE,
+    crawl_key,
+    extract_links,
+    is_deferred_link,
+    normalise_url,
+)
 
 HOST = "alpha.example.com"
 BASE = "https://alpha.example.com/dir/page"
@@ -90,3 +98,79 @@ def test_crawl_key_folds_scheme_and_one_trailing_slash() -> None:
     assert crawl_key("https://example.com/") == "https://example.com/"
     assert crawl_key("ftp://example.com/a") is None
     assert crawl_key("not a url") is None
+
+
+# --- CR-344: links fetched last ---
+
+DEFERRED = {
+    "en": "cookies cookie-settings privacy privacy-policy privacypolicy.html data-protection "
+    "login wp-login.php sign-in log_in my-account account forgot-password careers jobs/123 "
+    "vacancies job-application open-application",
+    "fi": "evasteet evasteasetukset ev%C3%A4steet tietosuoja tietosuojaseloste rekisteriseloste "
+    "kirjaudu kirjautuminen oma-tili salasana avoimet-tyopaikat ty%C3%B6paikat avoin-hakemus",
+    "sv": "kakor integritetspolicy dataskyddspolicy personuppgiftspolicy logga-in inloggning "
+    "mitt-konto l%C3%B6senord lediga-jobb lediga-tjanster karri%C3%A4r spontanansokan",
+    "no": "informasjonskapsler personvern personvernerkl%C3%A6ring logg-inn innlogging passord "
+    "min-side ledige-stillinger karriere jobbs%C3%B8knad",
+    "da": "cookiepolitik privatlivspolitik persondatapolitik databeskyttelse log-ind "
+    "adgangskode min-konto ledige-stillinger jobopslag ans%C3%B8gning",
+    "de": "cookie-richtlinie datenschutz Datenschutzerkl%C3%A4rung datenschutzerklaerung "
+    "anmelden kundenkonto passwort karriere stellenangebote offene-stellen bewerbung",
+    "fr": "politique-de-confidentialit%C3%A9 donnees-personnelles protection-des-donnees "
+    "vie-privee connexion mon-compte mot-de-passe offres-d-emploi nous-rejoindre candidature",
+    "es": "politica-de-privacidad proteccion-de-datos iniciar-sesion mi-cuenta "
+    "contrase%C3%B1a empleo trabaja-con-nosotros vacantes",
+    "it": "informativa-privacy protezione-dei-dati riservatezza accedi area-riservata "
+    "lavora-con-noi posizioni-aperte candidature",
+    "nl": "cookiebeleid privacyverklaring privacybeleid gegevensbescherming inloggen "
+    "wachtwoord mijn-account vacatures werken-bij solliciteren",
+}
+
+NOT_DEFERRED = {
+    "terms": "terms terms-and-conditions toimitusehdot allmanna-villkor agb cgv "
+    "condiciones-generales condizioni-generali algemene-voorwaarden vilkar",
+    "quality": "quality laatu kvalitet qualitat qualite calidad qualita kwaliteit integrity",
+    "certification": "certification certificates sertifikaatit certifikat zertifikate",
+    "about": "about about-us yritys om-oss om-os ueber-uns a-propos sobre-nosotros chi-siamo "
+    "over-ons team",
+    "contact": "contact contact-us yhteystiedot kontakt contacto contatti",
+    "imprint": "imprint impressum mentions-legales aviso-legal colofon",
+    "news": "news uutiset nyheter nyheder aktuelles actualites noticias notizie nieuws "
+    "compte-rendu",
+    "case": "case cases case-studies asiakastarinat",
+    "reference": "references referenssit referenser referenzen",
+    "service": "services palvelut tjanster tjenester ydelser leistungen servicios servizi diensten",
+    "near miss": "accounting accountancy kontor kontorsmaterial kontakt jobbing cookiecutter "
+    "cookware privacyfilm data-sheets fire-protection data/protection applications "
+    "application-engineering tyopaikkaruokailu kirjanpito kirjasto tilitoimisto ura stellen "
+    "stellwerk personal personnel private-label registration register integration "
+    "mode-d-emploi control-de-acceso logistics blogin signing password123x open careersx",
+}
+
+
+def _cases(table: dict[str, str]) -> list[str]:
+    return [path for paths in table.values() for path in paths.split()]
+
+
+@pytest.mark.parametrize("path", _cases(DEFERRED))
+def test_deferred_link(path: str) -> None:
+    assert is_deferred_link(f"https://example.com/{path}")
+    assert is_deferred_link(f"https://example.com/xx/{path.upper()}/")
+
+
+@pytest.mark.parametrize("path", _cases(NOT_DEFERRED))
+def test_not_deferred_link(path: str) -> None:
+    assert not is_deferred_link(f"https://example.com/{path}")
+    assert not is_deferred_link(f"https://example.com/xx/{path}/")
+
+
+def test_deferred_link_reads_the_path_only() -> None:
+    assert not is_deferred_link("https://login.example.com/")
+    assert not is_deferred_link("https://careers.example.com/a?next=/login#privacy")
+    assert not is_deferred_link("http://[bad/login")
+
+
+def test_service_phrase_with_a_deferred_word_is_deferred_by_design() -> None:
+    """Documented risk: such a page is fetched last, never dropped."""
+    assert is_deferred_link("https://example.com/services/data-protection-consulting")
+    assert is_deferred_link("https://example.com/cookie-manufacturing")
