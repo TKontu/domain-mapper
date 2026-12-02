@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from datetime import UTC
 from pathlib import Path
@@ -10,7 +11,13 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from core.recall import RECALL_SCHEMA, RecallError, build_prompt, recall_candidates
+from core.recall import (
+    RECALL_SCHEMA,
+    RecallError,
+    build_prompt,
+    recall_candidates,
+    validate_request,
+)
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
@@ -130,7 +137,7 @@ def test_prompt_marks_output_unverified_and_forbids_invented_urls(pack) -> None:
     ("segment", "country", "limit"),
     [
         ("nope", "XA", 5),
-        ("agency", "ZZ", 5),
+        ("agency", "zz", 5),
         (" ", "XA", 5),
         ("agency", " ", 5),
         ("agency", "XA", 0),
@@ -141,6 +148,38 @@ def test_core_rejects_bad_inputs_before_llm(pack, segment, country, limit) -> No
     with pytest.raises(ValueError):
         recall_candidates(llm, pack, segment=segment, country=country, limit=limit, run_id=1)
     assert llm.calls == []
+
+
+def concrete_only(pack):
+    """The example pack with its ``*`` layer removed (synthetic, concrete countries only)."""
+    layers = [layer for layer in pack.scope.layers if "*" not in layer.countries]
+    return pack.model_copy(update={"scope": pack.scope.model_copy(update={"layers": layers})})
+
+
+def wildcard_only(pack):
+    """The example pack whose single layer lists only ``*``."""
+    layer = pack.scope.layers[0].model_copy(update={"countries": ["*"]})
+    return pack.model_copy(update={"scope": pack.scope.model_copy(update={"layers": [layer]})})
+
+
+@pytest.mark.parametrize("variant", [lambda p: p, wildcard_only])
+@pytest.mark.parametrize("country", ["XA", "ZZ", "QQ"])
+def test_wildcard_scope_accepts_well_formed_country(pack, variant, country) -> None:
+    validate_request(variant(pack), segment="agency", country=country, limit=5)
+
+
+@pytest.mark.parametrize("variant", [lambda p: p, wildcard_only])
+@pytest.mark.parametrize("country", ["xa", "Xa", "X", "XAB", "X1", "1A", "ÄB", "X-", "XA "])
+def test_wildcard_scope_refuses_malformed_country(pack, variant, country) -> None:
+    with pytest.raises(ValueError, match=re.escape(repr(country))):
+        validate_request(variant(pack), segment="agency", country=country, limit=5)
+
+
+def test_concrete_only_scope_keeps_membership_check(pack) -> None:
+    concrete = concrete_only(pack)
+    validate_request(concrete, segment="agency", country="XB", limit=5)
+    with pytest.raises(ValueError, match="'ZZ' is not in the scope pack"):
+        validate_request(concrete, segment="agency", country="ZZ", limit=5)
 
 
 # --- CLI --------------------------------------------------------------------
@@ -239,7 +278,7 @@ def test_cli_invalid_output_exits_1_and_saves_nothing(engine, monkeypatch, error
     "args",
     [
         ["--segment", "nope", "--country", "XA"],
-        ["--segment", "agency", "--country", "ZZ"],
+        ["--segment", "agency", "--country", "zz"],
         ["--segment", " ", "--country", "XA"],
         ["--segment", "agency", "--country", " "],
         ["--segment", "agency", "--country", "XA", "--limit", "0"],
