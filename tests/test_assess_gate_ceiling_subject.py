@@ -80,7 +80,7 @@ def test_default_schema_has_no_subject_field() -> None:
 @pytest.mark.parametrize(
     ("b", "status", "n_items"),
     [
-        (brief(), "red_flag", 0),  # not_in_inventory: lowest non-silent status
+        (brief(), "weak", 0),  # not_in_inventory: lowest positive status (BO-16)
         (brief(item(relation="mentioned_only")), "standard", 1),  # listed but lowered
         (brief(item(relation="unclear")), "standard", 1),
         (brief(item(confidence="low")), "standard", 1),  # weak_delivery_evidence
@@ -124,6 +124,26 @@ def test_apply_ceiling_caps_and_keeps_reason() -> None:
     assert capped.extraction.status == "red_flag"
     assert capped.abstain_reason == "not_in_inventory"
     assert "gate ceiling red_flag" in capped.route.reason
+
+
+def test_not_in_inventory_ceiling_keeps_red_flag_and_caps_standard() -> None:
+    """BO-16: the cap is never a value <= 0 status; it only lowers."""
+    b = brief()
+    ceiling = assess_staged.gate_ceiling(RUBRIC, ISO, b, assess_staged.gate(ISO, b))
+    assert ceiling is not None and ceiling.status == "weak"
+    out = assess_staged.gated_outcome("x")
+    for status, expected in (("standard", "weak"), ("strong", "weak"), ("red_flag", "red_flag")):
+        cell = out.__class__(
+            out.extraction.__class__(status, (), "r", True, ()),
+            out.route.__class__("accept", "high", "ok"), None, None, (),
+        )  # fmt: skip
+        assert assess_staged.apply_ceiling(RUBRIC, cell, ceiling).extraction.status == expected
+
+
+def test_lowest_positive_falls_back_without_positive_status() -> None:
+    scale = tuple(s for s in RUBRIC.status_scale if s.value is None or s.value <= 0)
+    rubric = RUBRIC.__class__(**{**RUBRIC.__dict__, "status_scale": scale})
+    assert assess_staged._lowest_positive(rubric) == assess_staged._lowest(rubric) == "red_flag"
 
 
 def test_apply_ceiling_keeps_subject_not_direct() -> None:
@@ -193,7 +213,7 @@ def test_cli_batch_gate_ceiling_caps(engine) -> None:  # noqa: F811
     )
     assert llm.prompts, result.output
     rows = {r.criterion_id: r for r in assessments(engine)}
-    assert (rows[ISO.id].status, rows[ISO.id].abstain_reason) == ("red_flag", "not_in_inventory")
+    assert (rows[ISO.id].status, rows[ISO.id].abstain_reason) == ("weak", "not_in_inventory")
 
 
 # --- Proposal 2: subject match ------------------------------------------------------------------
