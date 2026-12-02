@@ -117,6 +117,7 @@ from adapters.parser import ParseError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from app.compare import CompareError, render_compare
+from app.matrix import render_matrix
 from app.mosaic import (
     entity_slug,
     filter_by_layers,
@@ -156,7 +157,7 @@ from core.attribute_store import (
     record_attribute_value,
 )
 from core.boilerplate import strip_entity_boilerplate
-from core.brief_store import EntityBriefRow, current_briefs
+from core.brief_store import CurrentBrief, EntityBriefRow, current_briefs
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.chunk_store import ChunkRow
 from core.chunking import Chunk
@@ -254,7 +255,7 @@ from core.silent_breakdown import CAUSES, Breakdown, silent_breakdown
 from core.snapshot_diff import SnapshotDiffError, diff_entity_runs, stale_assessments
 from core.snapshot_store import SnapshotRow
 from core.source_catalogue import SeedSummary, Source, seed_sources
-from core.source_tier import chunk_sources
+from core.source_tier import chunk_pages, chunk_sources
 from core.understand import UnderstandError, store_understanding, understand_entity
 from core.verify import route, verify_extraction
 
@@ -2451,6 +2452,112 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
     typer.echo(f"exported {count} entities to {out} (skipped {skipped} without screen result)")
 
 
+OFFERINGS_EXPORT_BATCH = 500
+
+
+def _json_list(text: str) -> list[Any]:
+    """Decode a stored JSON list; anything else (as in ``core.assess_staged``) reads as empty."""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return []
+    return value if isinstance(value, list) else []
+
+
+def _offerings_objects(
+    engine: Engine, entity_ids: Sequence[int]
+) -> Iterator[tuple[bool, dict[str, object]]]:
+    """Yield ``(has a brief, FE-09 export object)`` per entity id, in the order given."""
+    briefs: dict[int, CurrentBrief] = {
+        b.entity_id: b for b in current_briefs(engine, entity_ids, batch=len(entity_ids))
+    }
+    quotes = {
+        o.id: [q for q in _json_list(o.markers_json) if isinstance(q, dict)]
+        for b in briefs.values()
+        for o in b.offerings
+    }
+    pages = chunk_pages(
+        engine,
+        (q["chunk_id"] for qs in quotes.values() for q in qs if isinstance(q.get("chunk_id"), int)),
+    )
+
+    def evidence(q: Mapping[str, Any]) -> dict[str, object]:
+        url, fetched_at = pages.get(q.get("chunk_id"), (None, None))  # type: ignore[arg-type]
+        return {
+            "chunk_id": q.get("chunk_id"),
+            "quote": q.get("quote"),
+            "method": q.get("method"),
+            "source_tier": q.get("source_tier"),
+            "url": url,
+            "fetched_at": fetched_at.isoformat() if fetched_at else None,
+        }
+
+    for entity_id in entity_ids:
+        brief = briefs.get(entity_id)
+        yield (
+            brief is not None,
+            {
+                "entity_id": entity_id,
+                "brief_id": brief.id if brief else None,
+                "created_at": brief.created_at.isoformat() if brief else None,
+                "model": brief.model if brief else None,
+                "prompt_version": brief.prompt_version if brief else None,
+                "offerings": [
+                    {
+                        "offering_id": o.offering_id,
+                        "label": o.label,
+                        "relation": o.relation,
+                        "confidence": o.confidence,
+                        "verified": bool(_json_list(o.verifier_json)),
+                        "evidence": [evidence(q) for q in quotes[o.id]],
+                    }
+                    for o in (brief.offerings if brief else ())
+                ],
+            },
+        )
+
+
+def run_offerings_export(scope: Path, out: Path) -> None:
+    """Write the current offering inventory of each entity of ``scope`` to ``out`` (FE-09).
+
+    Entities stream in ascending id in batches of ``OFFERINGS_EXPORT_BATCH``, each with one brief
+    query and one chunk/snapshot lookup. An entity without a brief is written with ``brief_id``
+    null and no offerings. ``verified`` is true when the inventory verifier stored verdicts.
+    Errors, exit codes and the tmp-then-rename write are those of :func:`run_attributes_export`.
+    Production caller: the ``offerings-export`` command; consumer: ``landscape matrix``.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    tmp = Path(f"{out}.tmp")
+    with_brief = without = 0
+    try:
+        with tmp.open("w", encoding="utf-8", newline="") as handle:
+            engine = _open_engine(settings)
+            try:
+                entity_ids = (entity.id for entity in iter_entities(engine, pack.scope.id))
+                while batch := list(islice(entity_ids, OFFERINGS_EXPORT_BATCH)):
+                    for has_brief, obj in _offerings_objects(engine, batch):
+                        handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
+                        with_brief += has_brief
+                        without += not has_brief
+            except SQLAlchemyError as exc:
+                _exit_database_unavailable(engine, None, exc)
+            finally:
+                engine.dispose()
+        os.replace(tmp, out)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        typer.echo(f"error: cannot write {out}: {exc.strerror or exc}", err=True)
+        raise typer.Exit(2) from None
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    typer.echo(
+        f"exported {with_brief + without} entities to {out} "
+        f"({with_brief} with a brief, {without} without)"
+    )
+
+
 def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
     """Yield one JSON object per non-blank line of ``path`` (streaming)."""
     with path.open(encoding="utf-8") as handle:
@@ -2637,6 +2744,28 @@ def run_compare(
         raise typer.Exit(2 if isinstance(exc, CompareError) else 1) from None
     _write_atomic(out, page)
     typer.echo(f"wrote comparison to {out}")
+
+
+def run_matrix(scope: Path, offerings: Path, out: Path) -> None:
+    """Write the FE-09 entities x offerings page for ``offerings`` JSON Lines to ``out``.
+
+    Offline: no settings or database. A missing scope or input file, a bad pack, a pack without
+    offerings or an unwritable output exits 2; a malformed line exits 1.
+    """
+    pack = _load_page_pack(scope, None, False)
+    if not pack.rubric.offerings:
+        typer.echo("error: the scope pack declares no offerings", err=True)
+        raise typer.Exit(2)
+    if not offerings.is_file():
+        typer.echo(f"error: input file not found: {offerings}", err=True)
+        raise typer.Exit(2)
+    try:
+        page = render_matrix(pack, _iter_jsonl(offerings))
+    except ValueError as exc:  # includes json.JSONDecodeError
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from None
+    _write_atomic(out, page)
+    typer.echo(f"wrote matrix to {out}")
 
 
 def _export_object(row: CurrentAssessment) -> dict[str, object]:
@@ -4773,6 +4902,29 @@ def compare(
     run_compare(
         scope, scores, export, entity or [], out, gate_report, hide_experimental, only_differences
     )
+
+
+@app.command(
+    name="offerings-export", help="Export current offering inventories per entity as JSON Lines."
+)
+def offerings_export(
+    scope: ScopeOpt,
+    out: Annotated[Path, typer.Option("--out", help="Output file path.")],
+) -> None:
+    """Write one offering-inventory object per entity of the scope to ``--out``."""
+    run_offerings_export(scope, out)
+
+
+@app.command(name="matrix", help="Write a static HTML entities x offerings matrix page.")
+def matrix(
+    scope: ScopeOpt,
+    offerings: Annotated[
+        Path, typer.Option("--offerings", help="offerings-export JSON Lines file.")
+    ],
+    out: Annotated[Path, typer.Option("--out", help="Output HTML file path.")],
+) -> None:
+    """Write one self-contained capability matrix HTML page (FE-09) to ``--out``."""
+    run_matrix(scope, offerings, out)
 
 
 @app.command(name="export", help="Export the current assessment view as JSON Lines or CSV.")
