@@ -1,4 +1,4 @@
-"""Tests for ``landscape snapshot-diff`` (SD-01); SQLite under a temp dir, CLI via CliRunner."""
+"""Tests for ``landscape snapshot-diff`` (SD-01, SD-05); SQLite under a temp dir, CLI via CliRunner."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from typer.testing import CliRunner
 import core.snapshot_store  # noqa: F401  (registers the snapshot table)
 from adapters.fetcher import FetchResult
 from app import cli
+from core.chunk_store import store_chunks
+from core.chunking import Chunk
 from core.runs import Run, create_all
 from core.snapshot_store import record_snapshot
 
@@ -28,7 +30,7 @@ def add_run(engine: Engine) -> int:
         return run.id
 
 
-def snap(engine: Engine, run_id: int, url: str, body: bytes) -> None:
+def snap(engine: Engine, run_id: int, url: str, body: bytes) -> int:
     result = FetchResult(
         final_url=url,
         status=200,
@@ -37,7 +39,9 @@ def snap(engine: Engine, run_id: int, url: str, body: bytes) -> None:
         headers={},
         fetched_at=T0,
     )
-    record_snapshot(engine, entity_id=1, url=url, result=result, source_kind="crawl", run_id=run_id)
+    return record_snapshot(
+        engine, entity_id=1, url=url, result=result, source_kind="crawl", run_id=run_id
+    )
 
 
 @pytest.fixture
@@ -76,6 +80,18 @@ def test_prints_lines_and_total(engine):
         "removed\thttps://e/gone",
         "added\thttps://e/new",
         "total changed 1 unchanged 1 added 1 removed 1",
+    ]
+
+
+def test_same_text_with_another_body_hash_prints_unchanged(engine):
+    for body in (b"1", b"2"):
+        sid = snap(engine, add_run(engine), "https://e/a", body)
+        store_chunks(engine, sid, [Chunk(0, "t", None, (), 0, 1)])
+    result = invoke("--entity", "1")
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        "unchanged\thttps://e/a",
+        "total changed 0 unchanged 1 added 0 removed 0",
     ]
 
 
