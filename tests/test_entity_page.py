@@ -15,8 +15,8 @@ from app.mosaic import entity_slug, render_entity_page, render_mosaic
 from core.scope_pack import load_scope_pack
 
 EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
-# sha256 of render_mosaic(SCORES, EXPORT) at base ccc90c0 (FE-01, before FE-02).
-BASE_MOSAIC_SHA256 = "f63dbaf84ec4d65a6d2ed33ab4a8370d4654c4b1e23310447e075594678faba5"
+# sha256 of render_mosaic(SCORES, EXPORT) without entity links; re-pinned by XP-307 (data-why).
+BASE_MOSAIC_SHA256 = "20298452b86f17b536552ebd9ddd08d15b590ffb8dbdfbc9aacdd405f15fc891"
 
 SCORES = [
     {
@@ -76,7 +76,7 @@ def test_entity_page_lists_every_criterion_in_rubric_order() -> None:
     row = page.split('data-criterion="iso17100"')[1].split("</tr>")[0]
     assert 'data-color="green"' in row and "Strong" in row and "0.9" in row
     assert '<a href="https://example.org/cert"' in row and "2026-01-02T03:04:05+00:00" in row
-    assert page.count("not assessed") == len(expected) - 1
+    assert page.count('data-why="unassessed_not_recorded"') == len(expected) - 1
     assert '<a href="../page.html">' in page
     assert "<script>" not in page and "&lt;script&gt;" in page
     assert re.findall(r"https?://[^\s\"'<>]+", page) == ["https://example.org/cert"] * 2

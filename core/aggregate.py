@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from core.assessment_store import CurrentAssessment
-from core.scope_pack import Rubric
+from core.scope_pack import Criterion, Rubric, Topic
 
 NA: Final = "na"
 """Status id meaning "does not apply" when its scale value is null."""
@@ -44,6 +44,17 @@ class TopicScore:
     applicable: int
     scored: int
     evidenced: int
+
+
+def criterion_applies(topic: Topic, criterion: Criterion, segments: Collection[str]) -> bool:
+    """Whether ``criterion`` of ``topic`` applies to an entity in ``segments``.
+
+    The segment part of *applicable* (module docstring), without the "does not apply" status.
+    Callers: :func:`score_topics` and the pages of ``landscape mosaic`` (XP-307).
+    """
+    if topic.segments and not any(s in topic.segments for s in segments):
+        return False
+    return any(s in criterion.applies_to for s in segments)
 
 
 def score_topics(
@@ -69,26 +80,21 @@ def score_topics(
     for topic in rubric.topics:
         applicable = scored = evidenced = 0
         total = 0.0
-        if not topic.segments or segments.intersection(topic.segments):
-            for criterion in topic.criteria:
-                if not segments.intersection(criterion.applies_to):
-                    continue
-                assessed = current.get(criterion.id)
-                if (
-                    assessed is not None
-                    and assessed.status == NA
-                    and values[assessed.status] is None
-                ):
-                    continue
-                applicable += 1
-                if assessed is None:
-                    continue
-                value = values[assessed.status]
-                if value is not None:
-                    scored += 1
-                    total += value
-                if any(evidence.grounded for evidence in assessed.evidence):
-                    evidenced += 1
+        for criterion in topic.criteria:
+            if not criterion_applies(topic, criterion, segments):
+                continue
+            assessed = current.get(criterion.id)
+            if assessed is not None and assessed.status == NA and values[assessed.status] is None:
+                continue
+            applicable += 1
+            if assessed is None:
+                continue
+            value = values[assessed.status]
+            if value is not None:
+                scored += 1
+                total += value
+            if any(evidence.grounded for evidence in assessed.evidence):
+                evidenced += 1
         scores.append(
             TopicScore(
                 topic_id=topic.id,

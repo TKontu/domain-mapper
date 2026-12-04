@@ -30,11 +30,12 @@ DEFAULT_BATCH = 500
 
 @dataclass(frozen=True, slots=True)
 class EntityRef:
-    """Identity, name and homepage host of one entity, as read by :func:`iter_entities`."""
+    """Identity, name, homepage host and status of one entity, read by :func:`iter_entities`."""
 
     id: int
     primary_domain: str
     name: str
+    status: str
 
 
 class Entity(Base):
@@ -115,7 +116,7 @@ def _iter_entities(
     while remaining is None or remaining > 0:
         page_size = batch if remaining is None else min(batch, remaining)
         stmt = (
-            sa.select(Entity.id, Entity.primary_domain, Entity.name)
+            sa.select(Entity.id, Entity.primary_domain, Entity.name, Entity.status)
             .where(Entity.scope_id == scope_id, Entity.id > last_id)
             .order_by(Entity.id)
             .limit(page_size)
@@ -126,8 +127,8 @@ def _iter_entities(
             rows = list(session.execute(stmt))
         if not rows:
             return
-        for entity_id, primary_domain, name in rows:
-            yield EntityRef(id=entity_id, primary_domain=primary_domain, name=name)
+        for entity_id, primary_domain, name, stored in rows:
+            yield EntityRef(id=entity_id, primary_domain=primary_domain, name=name, status=stored)
         last_id = rows[-1][0]
         if remaining is not None:
             remaining -= len(rows)

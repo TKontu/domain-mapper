@@ -37,6 +37,7 @@ KEYS = {
     "run_id",
     "created_at",
     "evidence",
+    "abstain_reason",
 }
 
 
@@ -133,6 +134,7 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
                 "fetched_at": None,
             }
         ],
+        "abstain_reason": None,
     }
     assert second["evidence"] == [
         {

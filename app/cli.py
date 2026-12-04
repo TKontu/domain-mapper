@@ -2531,7 +2531,8 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
     :func:`core.assessment_store.iter_current_assessments` query per batch (AG-05), plus one
     :func:`core.presence_store.presences_many` query per batch whose countries give each line's
     ``layers`` (FE-04; scope layer order, ``[]`` without presence) and, in JSON Lines only,
-    ``countries`` (FE-11; sorted distinct codes, read by ``landscape market``). Entities
+    ``countries`` (FE-11; sorted distinct codes, read by ``landscape market``) and
+    ``entity_status`` (XP-307; the stored entity status, read by ``landscape mosaic``). Entities
     without a screen result are skipped and counted; the rest are scored and written one line at
     a time to ``<out>.tmp``, renamed to ``out`` on success so a failure leaves no ``PATH``. Setup
     errors or an unwritable output directory exit 2; a ``ValueError`` from ``score_topics`` exits
@@ -2567,6 +2568,7 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
             engine = _open_engine(settings)
             try:
                 batch: list[int] = []
+                statuses: dict[int, str] = {}
 
                 def flush() -> None:
                     nonlocal count, skipped
@@ -2591,15 +2593,18 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
                         countries = sorted({c for c, _ in presences.get(entity_id, ())})
                         obj["layers"] = layer_ids_for(pack.scope.layers, countries)
                         obj["countries"] = countries
+                        obj["entity_status"] = statuses[entity_id]
                         if writer is None:
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         else:
                             writer.writerow(_scores_csv_row(obj, topic_ids))
                         count += 1
                     batch.clear()
+                    statuses.clear()
 
                 for entity in iter_entities(engine, pack.scope.id):
                     batch.append(entity.id)
+                    statuses[entity.id] = entity.status
                     if len(batch) >= SCORES_EXPORT_BATCH:
                         flush()
                 if batch:
@@ -2805,6 +2810,7 @@ def run_mosaic(
     ``gate_report`` (FE-06) labels criterion headers release/experimental/ungated; with
     ``hide_experimental`` experimental criteria are omitted from mosaic and entity pages (topic
     scores stay as exported). ``hide_experimental`` without a report, or a bad report, exits 2.
+    Every page says why a cell has no status and counts each class it shows (XP-307).
     """
     pack = _load_page_pack(scope, gate_report, hide_experimental)
     heading: str | None = None
@@ -3042,6 +3048,7 @@ def _export_object(row: CurrentAssessment) -> dict[str, object]:
             }
             for ev in row.evidence
         ],
+        "abstain_reason": row.abstain_reason,
     }
 
 
@@ -3067,6 +3074,7 @@ EXPORT_CSV_HEADER = (
     "grounded_count",
     "first_url",
     "first_fetched_at",
+    "abstain_reason",
 )
 
 
@@ -3080,6 +3088,7 @@ def _export_csv_row(row: CurrentAssessment) -> list[str]:
         sum(1 for ev in row.evidence if ev.grounded),
         first.url if first else None,
         first.fetched_at.isoformat() if first and first.fetched_at else None,
+        row.abstain_reason,
     ]
     return [_csv_cell(value) for value in values]
 
@@ -3097,7 +3106,8 @@ def run_export(
 
     ``format`` ``json`` writes JSON Lines; ``csv`` (XP-04) writes one RFC 4180 row per current
     assessment under ``EXPORT_CSV_HEADER`` (always written), evidence summarised as counts plus
-    the first evidence row's url/fetched_at, every cell via :func:`_csv_cell`. Any other format
+    the first evidence row's url/fetched_at, every cell via :func:`_csv_cell`. Both carry
+    ``abstain_reason`` (XP-307; null or empty when none is stored). Any other format
     exits 2 before setup. Rows go one at a time to ``<out>.tmp``, renamed to ``out`` on success,
     so a failed export leaves no ``PATH``. Bad input or an unwritable output directory exits 2;
     an empty view writes an empty file (CSV: header only) and prints
