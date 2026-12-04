@@ -24,9 +24,10 @@ quote each, customers, site kind) and zero or more inventory items (pack offerin
   ``listing_page``/``parked_or_empty`` give no inventory and ``abstain_reason`` ``not_a_provider``
   (§6.1), stored in ``coverage_json`` beside the code-filled page and character counts.
 
-Cache key (§3.6): :func:`cache_hash` over entity, digest hash, pack offering hash, prompt version
-and model; ``landscape understand`` uses it as the StageRunner input hash, so an unchanged entity
-makes no call on rerun. Budget (§4.3 rule 1): :func:`worst_case_cost` with the gold-pick bound.
+Cache key (§3.6): :func:`cache_hash` over entity, digest content hash (no chunk ids, SD-06), pack
+offering hash, prompt version and model; ``landscape understand`` uses it as the StageRunner input
+hash, so an unchanged entity makes no call on rerun, also after an identical re-crawl.
+Budget (§4.3 rule 1): :func:`worst_case_cost` with the gold-pick bound.
 
 Production caller: ``landscape understand`` (:func:`app.cli.run_understand`). Rows are consumed
 by CV-07.
@@ -176,7 +177,7 @@ def offering_hash(offerings: Sequence[Offering]) -> str:
 
 def cache_hash(
     entity_id: int,
-    digest_sha256: str,
+    digest_hash: str,
     offer_hash: str,
     model: str,
     *,
@@ -185,9 +186,12 @@ def cache_hash(
 ) -> str:
     """StageRunner input hash: (entity, digest hash, pack offering hash, prompt version, model).
 
+    ``digest_hash`` is ``SiteDigest.content_sha256``. Units from before SD-06 were stored with
+    ``SiteDigest.sha256`` in its place, which holds chunk ids.
+
     With ``verifier_model`` (CV-06) the verifier model and prompt version join the key, so an
     unchanged entity and inventory makes no extractor or verifier call on rerun."""
-    parts: list[object] = [entity_id, digest_sha256, offer_hash, PROMPT_VERSION, model]
+    parts: list[object] = [entity_id, digest_hash, offer_hash, PROMPT_VERSION, model]
     if verifier_model is not None:
         parts += [verifier_model, inventory_verify.PROMPT_VERSION]
     if checklist:  # off: key unchanged, so default caches stay valid

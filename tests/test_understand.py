@@ -452,7 +452,7 @@ def unit_hashes(engine) -> set[str]:
 def expected_hash(engine, eid: int, verifier_model: str) -> str:
     d = build_digest(engine, eid)
     return cache_hash(
-        eid, d.sha256, offering_hash(OFFERINGS), "fake-cloud", verifier_model=verifier_model
+        eid, d.content_sha256, offering_hash(OFFERINGS), "fake-cloud", verifier_model=verifier_model
     )
 
 
