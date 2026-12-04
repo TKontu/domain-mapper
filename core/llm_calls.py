@@ -2,9 +2,9 @@
 
 Every model call writes exactly one ``llm_call`` row (ARCHITECTURE.md §5:
 ``id, run_id, model, purpose, prompt_hash, tokens_in, tokens_out, cost,
-latency_ms, cache_hit``, plus ``created_at`` and the RT-02 additions ``status``
-and ``error``). Rows share the run-tracking declarative ``Base`` from
-:mod:`core.runs`, so ``run_id`` is a foreign key to ``run.id``.
+latency_ms, cache_hit``, plus ``created_at``, the RT-02 additions ``status``
+and ``error`` and the BG-03 size ``prompt_bytes``). Rows share the run-tracking
+declarative ``Base`` from :mod:`core.runs`, so ``run_id`` is a foreign key to ``run.id``.
 
 Two entry points:
 
@@ -15,7 +15,7 @@ Two entry points:
 
 One row is committed per call in its own short transaction; nothing is buffered
 in memory. Prompt and response text are never stored or logged: callers hand
-over the prompt, only its SHA-256 ``prompt_hash`` is kept. Error rows keep the
+over the prompt, only its SHA-256 ``prompt_hash`` and UTF-8 length are kept. Error rows keep the
 exception's type and message (capped), which the caller must not fill with
 prompt/response content.
 
@@ -77,6 +77,8 @@ class LlmCall(Base):
     purpose: Mapped[str] = mapped_column(sa.String(64))
     # SHA-256 of the prompt; the prompt itself is never persisted.
     prompt_hash: Mapped[str] = mapped_column(sa.String(64), index=True)
+    # UTF-8 length of the prompt (BG-03); NULL when only the hash was given or on older rows.
+    prompt_bytes: Mapped[int | None] = mapped_column()
     tokens_in: Mapped[int] = mapped_column(default=0)
     tokens_out: Mapped[int] = mapped_column(default=0)
     cost: Mapped[float] = mapped_column(
@@ -175,10 +177,11 @@ def record_llm_call(
 ) -> int:
     """Write exactly one ``llm_call`` row and return its id.
 
-    Pass ``prompt`` (hashed here) or an already computed ``prompt_hash``; the
-    prompt text is never stored or logged. With an :class:`~sqlalchemy.Engine`
-    the row gets its own short transaction; with a :class:`Session` the row joins
-    the session's open transaction, or gets a short one when none is open.
+    Pass ``prompt`` (hashed and measured here) or an already computed ``prompt_hash``
+    (``prompt_bytes`` is then NULL); the prompt text is never stored or logged. With an
+    :class:`~sqlalchemy.Engine` the row gets its own short transaction; with a
+    :class:`Session` the row joins the session's open transaction, or gets a short one
+    when none is open.
     """
     if status not in STATUSES:
         raise ValueError(f"status must be one of {STATUSES}, got {status!r}")
@@ -190,6 +193,7 @@ def record_llm_call(
         model=model,
         purpose=purpose,
         prompt_hash=_resolve_prompt_hash(prompt, prompt_hash),
+        prompt_bytes=None if prompt is None else len(prompt.encode("utf-8")),
         tokens_in=tokens_in,
         tokens_out=tokens_out,
         cost=cost,

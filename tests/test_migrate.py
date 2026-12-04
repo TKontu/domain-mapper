@@ -13,6 +13,7 @@ import core.brief_store  # noqa: F401 - registers entity_brief/offering on Base
 from core.assess import Quote
 from core.assessment_store import AssessmentRow as AR
 from core.assessment_store import current_assessments
+from core.llm_calls import LlmCall
 from core.migrate import MigrationRefused, migrate_additive, plan_additive
 from core.runs import Base, create_all
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
@@ -178,5 +179,29 @@ def test_snapshot_parsed_chunks_added_to_old_db(tmp_path) -> None:
         with engine.connect() as conn:
             assert conn.scalars(sa.select(SnapshotRow.parsed_chunks)).all() == [None, None]
             assert conn.scalars(latest_snapshot_ids(1)).all() == [2]
+    finally:
+        engine.dispose()
+
+
+def test_llm_call_prompt_bytes_added_to_old_db(tmp_path) -> None:
+    """BG-03: an llm_call table from before prompt_bytes gains it; old rows read NULL."""
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    try:
+        Base.metadata.create_all(engine)
+        add_run(engine)
+        with engine.begin() as conn:
+            conn.execute(sa.text("ALTER TABLE llm_call DROP COLUMN prompt_bytes"))
+            conn.execute(
+                sa.text(
+                    "INSERT INTO llm_call (run_id, model, purpose, prompt_hash, tokens_in,"
+                    " tokens_out, cost, latency_ms, cache_hit, status, created_at) VALUES"
+                    " (1, 'm', 'p', 'h', 1, 1, 0, 0, 0, 'ok', '2026-01-01 00:00:00.000000')"
+                )
+            )
+        plan = migrate_additive(engine)
+        assert any("llm_call" in s and "prompt_bytes" in s for s in plan.statements)
+        with Session(engine) as session:
+            assert session.scalars(sa.select(LlmCall.prompt_bytes)).all() == [None]
+        assert migrate_additive(engine).statements == []
     finally:
         engine.dispose()

@@ -163,6 +163,17 @@ class LlmCallTestCase(unittest.TestCase):
         foreign_keys = list(LlmCall.__table__.c.run_id.foreign_keys)
         self.assertEqual([fk.target_fullname for fk in foreign_keys], ["run.id"])
 
+    def test_prompt_bytes_is_the_utf8_length_or_null(self) -> None:
+        """BG-03: size only; NULL when just the hash is known."""
+        common = {"run_id": self.run_id, "model": "m", "purpose": "p"}
+        record_llm_call(self.engine, prompt="é€", **common)
+        record_llm_call(self.engine, prompt_hash=hash_prompt("é€"), **common)
+        with log_llm_call(self.engine, prompt="é", **common):
+            pass
+        with self.assertRaises(RuntimeError), log_llm_call(self.engine, prompt="abc", **common):
+            raise RuntimeError("boom")
+        self.assertEqual([r.prompt_bytes for r in self.rows()], [5, None, 2, 3])
+
     def test_record_llm_call_accepts_a_session(self) -> None:
         with Session(self.engine) as session:
             call_id = record_llm_call(

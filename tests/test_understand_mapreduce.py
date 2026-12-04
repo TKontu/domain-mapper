@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -17,7 +18,10 @@ from adapters.llm import LlmResult
 from app import cli
 from core import understand_mapreduce as mr
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
+from core.config import DEFAULT_CLOUD_MAX_TOKENS
+from core.cost_estimate import SAFETY_MARGIN, UNMEASURED, CostProfile
 from core.digest import build_digest
+from core.gold_pick import worst_case_cost
 from core.runs import Run
 from core.understand import offering_hash
 from tests.injection_cases import ATTACK_QUOTE, CASES, FACT
@@ -34,6 +38,7 @@ from tests.test_understand import (  # noqa: F401 - engine is a fixture
     response,
     run_core,
     seed,
+    seed_calls,
     standard_site,
 )
 
@@ -291,6 +296,45 @@ def test_plan_cost_counts_map_and_reduce(engine) -> None:
     assert one_call_out < after < 2 * one_call_out  # reduce only
 
 
+def test_plan_cost_with_a_measured_profile(engine) -> None:
+    """BG-03: the output figure also sizes the reduce prompt; the worst case stays the cap."""
+    eid, _ = standard_site(engine)
+    d = build_digest(engine, eid)
+    kw = {"rate_in": 3.0, "rate_out": 15.0, "max_tokens": 1000}
+    bound = mr.plan_cost(engine, d, OFFERINGS, OHASH, "fake-cloud", **kw)
+
+    # Without a profile: the figure of before BG-03, written out.
+    pages = [mr.build_map_prompt(p.text, OFFERINGS) for p in mr.split_pages(d)]
+    reduce = "x" * (len(mr._reduce_head(OFFERINGS).encode()) + 64 + 3 * 1000 * 16)
+    assert bound == sum(worst_case_cost(p, **kw) for p in [*pages, reduce])
+
+    def plan(profile: CostProfile) -> float:
+        return mr.plan_cost(engine, d, OFFERINGS, OHASH, "fake-cloud", profile=profile, **kw)
+
+    assert plan(UNMEASURED) == bound
+    assert plan(CostProfile(9.0, 30, 9000, 30)) == bound
+    out_only = plan(CostProfile(None, 0, 100, 30))
+    saved_tokens = 1000 - math.ceil(100 * SAFETY_MARGIN)
+    saved = 4 * saved_tokens * 15.0 + 3 * saved_tokens * mr.NOTE_BYTES_PER_TOKEN * 3.0
+    assert out_only == pytest.approx(bound - saved / 1e6)
+    assert plan(CostProfile(0.3, 30, 100, 30)) < out_only
+
+
+def test_cli_map_reduce_uses_the_measured_profile(engine, monkeypatch) -> None:
+    eid, _ = standard_site(engine)
+    d = build_digest(engine, eid)
+    kw = {"rate_in": 3.0, "rate_out": 15.0, "max_tokens": DEFAULT_CLOUD_MAX_TOKENS}
+    bound = mr.plan_cost(engine, d, OFFERINGS, OHASH, "fake-cloud", **kw)
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", f"{bound / 2:.8f}")
+    args = ("--entity", str(eid), "--path", "map-reduce", "--no-verify")
+    refused = invoke(MRFake(response([])), *args)
+    assert refused.exit_code == 2 and "worst case" in refused.output
+    seed_calls(engine, 30, model="fake-cloud")
+    ok = invoke(MRFake(response([])), *args)
+    assert ok.exit_code == 0, ok.output
+    assert "extractor input measured (30 rows), output measured (30 rows)" in ok.output
+
+
 def test_cli_rejects_unknown_path(engine) -> None:
     result = invoke(MRFake(None), "--entity", "1", "--path", "short")
     assert result.exit_code == 2
@@ -410,7 +454,7 @@ def test_cli_map_reduce_preflight_counts_verifier(engine, monkeypatch) -> None:
     d = build_digest(engine, eid)
     kw = {"rate_in": 3.0, "rate_out": 15.0, "max_tokens": DEFAULT_CLOUD_MAX_TOKENS}
     plan = mr.plan_cost(engine, d, OFFERINGS, OHASH, "fake-cloud", **kw)
-    verifier = mr.worst_case_cost(iv.preflight_prompt(d.text, OFFERINGS), **kw)
+    verifier = worst_case_cost(iv.preflight_prompt(d.text, OFFERINGS), **kw)
     monkeypatch.setenv("DM_LLM_BUDGET_USD", f"{plan + verifier / 2:.8f}")
     fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
     v = MRVerifier()
