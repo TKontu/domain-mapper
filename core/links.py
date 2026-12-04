@@ -3,7 +3,8 @@
 Only ``<a href>`` is read. Each href is resolved against the page's final URL; only ``http``/
 ``https`` links on exactly ``host`` are kept (a ``host:port`` host matches by host and port), with
 fragment and query dropped, obvious non-HTML extensions skipped and duplicates removed in document
-order. At most :data:`MAX_HREFS_PER_PAGE` hrefs are examined per page.
+order. At most :data:`MAX_HREFS_PER_PAGE` hrefs are examined per page. With ``pdf`` the result is
+the ``.pdf`` links instead, under the same rules (SO-01).
 
 :func:`is_deferred_link` (CR-344) names the links an entity crawl fetches last, and the pages whose
 chunks evidence retrieval ranks last unless :func:`names_deferred_subject` (CR-349) holds.
@@ -268,19 +269,37 @@ def _host_parts(host: str) -> tuple[str, int | None]:
         return host.lower(), None
 
 
+def is_on_host(url: str, host: str | tuple[str, ...]) -> bool:
+    """Whether ``url`` is on ``host``: one ``host[:port]`` or a tuple of them, any may match.
+
+    Production callers: :func:`extract_links`; the document redirects of ``app/cli.py``."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    wanted = (_host_parts(h) for h in ((host,) if isinstance(host, str) else host))
+    return any(parts.hostname == name and want in (None, port) for name, want in wanted)
+
+
 def extract_links(
-    html: str, *, base_url: str, host: str | tuple[str, ...], cap: int = MAX_HREFS_PER_PAGE
+    html: str,
+    *,
+    base_url: str,
+    host: str | tuple[str, ...],
+    cap: int = MAX_HREFS_PER_PAGE,
+    pdf: bool = False,
 ) -> list[str]:
     """Same-host page links in ``html`` resolved against ``base_url``, in document order.
 
-    ``host`` is one ``host[:port]`` or a tuple of them; a link matching any one is kept."""
+    ``host`` is one ``host[:port]`` or a tuple of them; a link matching any one is kept. With
+    ``pdf`` only the links whose path ends in ``.pdf`` are returned, which are never page links."""
     collector = _HrefCollector(cap)
     try:
         collector.feed(html)
         collector.close()
     except Exception:  # noqa: BLE001 - malformed markup: keep what was collected
         pass
-    wanted = [_host_parts(h) for h in ((host,) if isinstance(host, str) else host)]
     seen: set[str] = set()
     links: list[str] = []
     for href in collector.hrefs:
@@ -289,16 +308,11 @@ def extract_links(
         except ValueError:
             continue
         url = normalise_url(absolute)
-        if url is None:
-            continue
-        parts = urlsplit(url)
-        if not any(
-            parts.hostname == want_host and (want_port is None or parts.port == want_port)
-            for want_host, want_port in wanted
-        ):
+        if url is None or not is_on_host(url, host):
             continue
         last = urlsplit(url).path.rsplit("/", 1)[-1].lower()
-        if "." in last and last[last.rindex(".") :] in _SKIP_EXTENSIONS:
+        extension = last[last.rindex(".") :] if "." in last else ""
+        if extension != ".pdf" if pdf else extension in _SKIP_EXTENSIONS:
             continue
         if url not in seen:
             seen.add(url)

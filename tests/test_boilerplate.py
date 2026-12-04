@@ -321,3 +321,15 @@ def test_doomed_chunks_deleted_in_streamed_batches(
     left = {i for i, _ in texts(engine)}
     assert {ids[0][1], ids[3][1]} <= left
     assert not left & (set(candidates) - {ids[3][1]})
+
+
+def test_documents_neither_dilute_the_page_share_nor_lose_chunks(engine: Engine) -> None:  # SO-01
+    pages(engine, 1, 4)
+    for i in range(6):
+        ids = add_page(engine, 1, f"https://e1.test/d{i}.pdf", [f"document {i}", "repeated"])
+        with Session(engine) as session, session.begin():
+            snapshot = session.get(SnapshotRow, snapshot_of(engine, ids[0]))
+            assert snapshot is not None
+            snapshot.content_type = "application/pdf"
+    assert strip_entity_boilerplate(engine, 1) == 3
+    assert [t for _, t in texts(engine)].count("repeated") == 6
