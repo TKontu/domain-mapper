@@ -58,15 +58,24 @@ def add_run(engine) -> int:
         return run.id
 
 
-def add_chunks(engine, entity_id: int, chunks: list[list[tuple[int, str]]]) -> list[int]:
-    """Insert one snapshot per ``chunks`` group, in the given order; return snapshot ids."""
+def add_chunks(
+    engine,
+    entity_id: int,
+    chunks: list[list[tuple[int, str]]],
+    paths: list[str] | None = None,
+) -> list[int]:
+    """Insert one snapshot per ``chunks`` group, in the given order; return snapshot ids.
+
+    Each group is its own page unless ``paths`` names the pages.
+    """
     snapshot_ids: list[int] = []
     with Session(engine) as session, session.begin():
-        for group in chunks:
+        for index, group in enumerate(chunks):
+            path = paths[index] if paths else f"page-{index}"
             snapshot = SnapshotRow(
                 entity_id=entity_id,
-                url="https://acme.example/",
-                final_url="https://acme.example/",
+                url=f"https://acme.example/{path}",
+                final_url=f"https://acme.example/{path}",
                 content_type="text/html",
                 sha256="0" * 64,
                 fetched_at=datetime.now(UTC),
@@ -210,6 +219,88 @@ def test_load_entity_text_caps_at_max_chars(engine) -> None:
     assert len(text) == 60
     assert "MIDDLE" in text
     assert "y" * 50 not in text
+
+
+# --- SC-03: a bounded sample over the current pages ------------------------------
+
+BANNER = "We use cookies. Accept all. Reject all. Manage preferences."
+
+
+def test_sample_takes_text_from_several_pages_within_the_bound(engine) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, letter * 20_000)] for letter in "abcd"])
+    text = load_entity_text(engine, entity_id)
+    assert len(text) == DEFAULT_MAX_CHARS
+    excerpts = text.split("\n\n")
+    assert [set(e) for e in excerpts] == [{"a"}, {"b"}, {"c"}, {"d"}]
+    assert min(map(len, excerpts)) >= 1500
+
+
+def test_sample_gives_the_room_short_pages_leave_to_long_ones(engine) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, "short")], [(0, "x" * 3000), (1, "y" * 20_000)]])
+    text = load_entity_text(engine, entity_id)
+    assert len(text) == DEFAULT_MAX_CHARS
+    assert text.startswith("short\n\n" + "x" * 3000 + "\n\n" + "y" * 1000)
+
+
+def test_sample_reads_past_one_batch_of_small_chunks(engine) -> None:
+    entity_id = add_entity(engine)
+    words = [f"w{i}" for i in range(50)]
+    add_chunks(engine, entity_id, [list(enumerate(words))])
+    assert load_entity_text(engine, entity_id) == "\n\n".join(words)
+
+
+def test_superseded_snapshot_is_not_sampled(engine) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, "old")], [(0, "other")], [(0, "new")]], ["p", "q", "p"])
+    assert load_entity_text(engine, entity_id) == "new\n\nother"
+
+
+def test_refetching_the_same_text_in_another_order_keeps_the_sample(engine) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, "one")], [(0, "two")]], ["p", "q"])
+    before = load_entity_text(engine, entity_id)
+    add_chunks(engine, entity_id, [[(0, "two")], [(0, "one")]], ["q", "p"])
+    assert load_entity_text(engine, entity_id) == before
+
+
+def test_furniture_page_comes_last_and_only_in_room_left(engine) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(
+        engine,
+        entity_id,
+        [[(0, "FURNITURE")], [(0, "m" * 600)]],
+        ["privacy-policy", "services"],
+    )
+    assert load_entity_text(engine, entity_id) == "m" * 600 + "\n\nFURNITURE"
+    assert load_entity_text(engine, entity_id, max_chars=600) == "m" * 600
+
+
+def test_boilerplate_paragraph_is_skipped(engine) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, f"before\n\n{BANNER}\n\nafter"), (1, BANNER), (2, "end")]])
+    assert load_entity_text(engine, entity_id) == "before\n\nafter\n\nend"
+
+
+def test_entity_with_only_boilerplate_still_gets_text(engine) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, BANNER)]])
+    assert load_entity_text(engine, entity_id) == BANNER
+
+
+@pytest.mark.parametrize("max_chars", [1, 2, 3, 499, 500, 501, 502, 503, 1003, 8000])
+def test_sample_never_exceeds_max_chars_and_is_repeatable(engine, max_chars: int) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(
+        engine,
+        entity_id,
+        [[(0, "a" * 700), (1, "b" * 10)], [(0, "c")], [(0, "d" * 2000)], [(0, "e" * 900)]],
+        ["a", "b", "cookies", "d"],
+    )
+    text = load_entity_text(engine, entity_id, max_chars=max_chars)
+    assert 0 < len(text) <= max_chars
+    assert load_entity_text(engine, entity_id, max_chars=max_chars) == text
 
 
 def test_load_entity_text_empty_without_chunks(engine) -> None:

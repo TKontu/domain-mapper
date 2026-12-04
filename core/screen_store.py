@@ -6,9 +6,10 @@ whether it needs review. :func:`record_screen_result` also moves the entity's st
 (``in_scope``/``out_of_scope``/``borderline``) in the same transaction, so a result and its status
 never disagree.
 
-:func:`load_entity_text` reads the entity's stored chunks through ``chunk`` → ``snapshot`` in
-``(snapshot_id, seq)`` order and stops once ``max_chars`` have been collected, so one entity's
-whole chunk set is never held in memory. Rows are yielded in batches by the driver.
+:func:`load_entity_text` samples the entity's current pages within ``max_chars`` (SC-03), reading
+a few chunks of a page at a time, so one entity's whole chunk set is never held in memory.
+:func:`is_screen_owed` and :func:`reopen_owed_unit` decide from the stored ``screen`` work units
+whether that text still needs a verdict.
 
 The declarative base is ``core.runs.Base`` (reused, not duplicated), so
 ``core.runs.create_all`` creates the ``screen_result`` table alongside the run, entity, snapshot
@@ -19,6 +20,7 @@ the Assess stage is a later row (unwired here); the production writer is ``lands
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Final
@@ -29,10 +31,12 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from sqlalchemy.types import TypeDecorator
 
 from core.chunk_store import ChunkRow
-from core.entity_store import Entity
-from core.runs import Base
+from core.entity_store import STATUS_UNSCREENED, Entity
+from core.links import is_deferred_link
+from core.page_boilerplate import is_page_boilerplate
+from core.runs import DONE, PENDING, Base, WorkUnit
 from core.screen import ScreenResult
-from core.snapshot_store import SnapshotRow
+from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 
 DEFAULT_MAX_CHARS: Final = 8000
 """Characters of entity text handed to ``screen_entity`` (matches its SC-01 default)."""
@@ -41,8 +45,15 @@ STATUS_IN_SCOPE: Final = "in_scope"
 STATUS_OUT_OF_SCOPE: Final = "out_of_scope"
 STATUS_BORDERLINE: Final = "borderline"
 
+SCREENED_STATUSES: Final = frozenset({STATUS_IN_SCOPE, STATUS_OUT_OF_SCOPE, STATUS_BORDERLINE})
+
+PAGE_TURN_CHARS: Final = 500
+"""Characters one page adds per round-robin turn: at the default bound, 16 long pages fit."""
+
+_STAGE: Final = "screen"
 _TEXT_SEPARATOR: Final = "\n\n"
-_TEXT_BATCH: Final = 100
+_CHUNK_BATCH: Final = 8
+_BLANK_LINE: Final = re.compile(r"\n\s*\n")
 
 
 def _utcnow() -> datetime:
@@ -183,33 +194,180 @@ def latest_screen_segments_many(
         return {entity_id: tuple(segments) for entity_id, segments in session.execute(stmt)}
 
 
+def is_screen_owed(engine: Engine, entity_id: int, input_hash: str) -> bool:
+    """Return whether ``entity_id`` needs a verdict on the input ``input_hash``; read-only.
+
+    An ``unscreened`` entity always does. A screened one does when its latest ``screen_result``
+    was given on another input, or on an unknown one (a verdict older than the work units). A
+    screened status without any ``screen_result`` was not set by the screen and is left alone.
+    Production caller: ``app.cli.run_screen`` with ``--rescreen-changed``.
+    """
+    with Session(engine) as session:
+        return _is_owed(session, entity_id, input_hash)
+
+
+def reopen_owed_unit(engine: Engine, entity_id: int, input_hash: str) -> None:
+    """Set a ``done`` screen unit back to ``pending`` when a verdict on its input is still owed.
+
+    ``StageRunner`` skips a ``done`` unit, which is wrong for an entity set back to ``unscreened``
+    and for text that went A, B and back to A. The check repeats :func:`is_screen_owed`, so work
+    another run finished in the meantime stays done. Production caller: ``app.cli.run_screen``.
+    """
+    with Session(engine) as session, session.begin():
+        unit = session.scalar(
+            sa.select(WorkUnit).where(
+                WorkUnit.stage == _STAGE,
+                WorkUnit.unit_key == str(entity_id),
+                WorkUnit.input_hash == input_hash,
+                WorkUnit.status == DONE,
+            )
+        )
+        if unit is not None and _is_owed(session, entity_id, input_hash):
+            unit.status = PENDING
+
+
+def _is_owed(session: Session, entity_id: int, input_hash: str) -> bool:
+    status = session.scalar(sa.select(Entity.status).where(Entity.id == entity_id))
+    if status == STATUS_UNSCREENED:
+        return True
+    if status not in SCREENED_STATUSES:
+        return False
+    verdict_run = session.scalar(
+        sa.select(ScreenResultRow.run_id)
+        .where(ScreenResultRow.entity_id == entity_id)
+        .order_by(ScreenResultRow.created_at.desc(), ScreenResultRow.id.desc())
+        .limit(1)
+    )
+    if verdict_run is None:
+        return False
+    # A run screens an entity at most once and a unit keeps the last run that touched it, so this
+    # is the verdict's input. The unit's status is not read: the verdict is stored before it.
+    verdict_hash = session.scalar(
+        sa.select(WorkUnit.input_hash).where(
+            WorkUnit.stage == _STAGE,
+            WorkUnit.unit_key == str(entity_id),
+            WorkUnit.run_id == verdict_run,
+        )
+    )
+    return verdict_hash != input_hash
+
+
+class _PageText:
+    """One page's chunk text in ``seq`` order, read ``_CHUNK_BATCH`` rows at a time."""
+
+    def __init__(self, session: Session, snapshot_id: int, *, strip: bool) -> None:
+        self._session = session
+        self._snapshot_id = snapshot_id
+        self._strip = strip
+        self._last_seq: int | None = None
+        self._rest = ""
+        self._exhausted = False
+        self.excerpt = ""
+
+    def take(self, size: int) -> int:
+        """Move up to ``size`` more characters into ``excerpt``; return how many."""
+        while len(self._rest) < size and not self._exhausted:
+            self._read_batch()
+        piece, self._rest = self._rest[:size], self._rest[size:]
+        self.excerpt += piece
+        return len(piece)
+
+    def _read_batch(self) -> None:
+        stmt = (
+            sa.select(ChunkRow.seq, ChunkRow.text)
+            .where(ChunkRow.snapshot_id == self._snapshot_id)
+            .order_by(ChunkRow.seq)
+            .limit(_CHUNK_BATCH)
+        )
+        if self._last_seq is not None:
+            stmt = stmt.where(ChunkRow.seq > self._last_seq)
+        rows = self._session.execute(stmt).all()
+        self._exhausted = len(rows) < _CHUNK_BATCH
+        for seq, text in rows:
+            self._last_seq = seq
+            if self._strip:
+                text = _without_boilerplate(text)
+            if not text.strip():
+                continue
+            if self.excerpt or self._rest:
+                self._rest += _TEXT_SEPARATOR
+            self._rest += text
+
+
+def _without_boilerplate(text: str) -> str:
+    """``text`` without its boilerplate paragraphs; unchanged when it has none."""
+    paragraphs = _BLANK_LINE.split(text)
+    kept = [p for p in paragraphs if not is_page_boilerplate(p)]
+    return text if len(kept) == len(paragraphs) else _TEXT_SEPARATOR.join(kept)
+
+
 def load_entity_text(
     engine: Engine,
     entity_id: int,
     *,
     max_chars: int = DEFAULT_MAX_CHARS,
 ) -> str:
-    """Return up to ``max_chars`` of ``entity_id``'s stored chunk text.
+    """Return a sample of at most ``max_chars`` of ``entity_id``'s current pages (SC-03).
 
-    Chunks are read through their snapshot in ``(snapshot_id, seq)`` order and joined with blank
-    lines. Reading stops as soon as ``max_chars`` have been collected; the result is truncated to
-    exactly ``max_chars`` so the model prompt is bounded. An entity with no chunks yields ``""``.
+    Only current snapshots are read (:func:`core.snapshot_store.latest_snapshot_ids`). Pages take
+    turns in the order they were first stored, which a re-fetch does not change. Each turn adds
+    the page's next :data:`PAGE_TURN_CHARS` characters, in chunk ``seq`` order, until the bound is
+    reached or the pages run out. Site-furniture pages (:func:`core.links.is_deferred_link`) get
+    turns only once the other pages have run out. The excerpts are joined with blank lines in page
+    order, so the same stored pages always give the same text.
+
+    Paragraphs that :func:`core.page_boilerplate.is_page_boilerplate` flags are skipped, unless
+    nothing else is stored. An entity with no chunk text yields ``""``.
+
+    Memory: the id and URL of each current page, plus at most ``_CHUNK_BATCH`` chunks for each
+    page with text left over, of which there are about ``max_chars / PAGE_TURN_CHARS``.
     """
     if max_chars < 1:
         raise ValueError(f"max_chars must be >= 1, got {max_chars}")
-    stmt = (
-        sa.select(ChunkRow.text)
-        .join(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id)
+    first_stored = (
+        sa.select(SnapshotRow.final_url, sa.func.min(SnapshotRow.id).label("first_id"))
         .where(SnapshotRow.entity_id == entity_id)
-        .order_by(ChunkRow.snapshot_id, ChunkRow.seq)
+        .group_by(SnapshotRow.final_url)
+        .subquery()
     )
-    parts: list[str] = []
-    collected = 0
+    stmt = (
+        sa.select(SnapshotRow.id, SnapshotRow.final_url)
+        .join(first_stored, first_stored.c.final_url == SnapshotRow.final_url)
+        .where(SnapshotRow.id.in_(latest_snapshot_ids(entity_id)))
+        .order_by(first_stored.c.first_id)
+    )
     with Session(engine) as session:
-        rows = session.execute(stmt.execution_options(yield_per=_TEXT_BATCH))
-        for (chunk_text,) in rows:
-            parts.append(chunk_text)
-            collected += len(chunk_text)
-            if collected >= max_chars:
-                break
-    return _TEXT_SEPARATOR.join(parts)[:max_chars]
+        ordinary: list[int] = []
+        furniture: list[int] = []
+        for snapshot_id, url in session.execute(stmt):
+            (furniture if is_deferred_link(url) else ordinary).append(snapshot_id)
+        groups = (ordinary, furniture)
+        return _sample(session, groups, max_chars, strip=True) or _sample(
+            session, groups, max_chars, strip=False
+        )
+
+
+def _sample(
+    session: Session, groups: Sequence[Sequence[int]], max_chars: int, *, strip: bool
+) -> str:
+    """Fill ``max_chars`` round robin over each group's pages, one group after the other."""
+    sampled: list[_PageText] = []
+    room = max_chars
+    for group in groups:
+        active = [_PageText(session, snapshot_id, strip=strip) for snapshot_id in group]
+        while active:
+            still_active: list[_PageText] = []
+            for page in active:
+                gap = len(_TEXT_SEPARATOR) if sampled and not page.excerpt else 0
+                if room <= gap:
+                    return _TEXT_SEPARATOR.join(p.excerpt for p in sampled)
+                first = not page.excerpt
+                taken = page.take(min(PAGE_TURN_CHARS, room - gap))
+                if not taken:
+                    continue
+                if first:
+                    sampled.append(page)
+                room -= taken + gap
+                still_active.append(page)
+            active = still_active
+    return _TEXT_SEPARATOR.join(p.excerpt for p in sampled)
