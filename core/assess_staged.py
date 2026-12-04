@@ -43,6 +43,7 @@ from core.assess import (
     format_evidence,
 )
 from core.brief_store import CurrentBrief, CurrentOffering
+from core.retrieve import normalise_text
 from core.scope_pack import Criterion, Rubric
 from core.verify import CriterionVerdict, Route, verify_criterion
 
@@ -266,12 +267,20 @@ def item_chunk_ids(items: Sequence[CurrentOffering]) -> list[int]:
 def order_evidence(
     item_chunks: Sequence[tuple[int, str]], retrieved: Sequence[tuple[int, str]]
 ) -> list[tuple[int, str]]:
-    """§3.4.2: gated items' chunks first, then retrieval chunks not already present."""
-    seen: set[int] = set()
+    """§3.4.2: gated items' chunks first, then retrieval chunks not already present.
+
+    A chunk whose text is already present under another id is left out too
+    (:func:`core.retrieve.normalise_text`, IX-09). Every item text stays, under an item chunk's id:
+    a repeat is dropped only after the first one, and item chunks come first. Quotes are checked
+    against the chunks returned here, and :func:`staged_route` takes the cited ids from the items,
+    so no quote or citation needs the dropped id. A left-out chunk's place is not filled again.
+    """
+    seen: set[str] = set()  # the same id has the same text, so this covers repeated ids
     out: list[tuple[int, str]] = []
     for cid, text in [*item_chunks, *retrieved]:
-        if cid not in seen:
-            seen.add(cid)
+        key = normalise_text(text)
+        if key not in seen:
+            seen.add(key)
             out.append((cid, text))
     return out
 

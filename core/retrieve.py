@@ -33,6 +33,13 @@ the result is returned in reranker order (score descending, ties by
 ``chunk_id`` ascending) cut to ``n``. An out-of-range hit index raises
 ``ValueError``.
 
+Distinct text (IX-09): a chunk whose :func:`normalise_text` equals that of a chunk already chosen
+is skipped and the next distinct candidate takes the place; the first in the order wins. With a
+reranker this holds for the pool it is given. Each leg returns up to ``DEPTH_FACTOR * k`` hits from
+its one scan. Hits beyond the top ``k`` are used only when the top ``k`` hold too few distinct
+texts; they never change the order of the top ``k``. A distinct match beyond that depth is not
+found, so a place can then stay empty.
+
 ARCHITECTURE.md §4 stage 7 targets hybrid retrieval (BM25 on hints + vector on
 question) → top-k → reranker → top-n; ``k`` is the reranker's candidate pool.
 
@@ -40,13 +47,16 @@ Unwired by design: the production caller is the later ``landscape assess`` CLI r
 which passes an :class:`~adapters.embedding.Embedder`; until then only tests call
 the hybrid path. The ``reranker`` argument is likewise unwired until the later
 ``landscape assess`` reranker row (AS-09). Scale: inherits the O(entity corpus)
-scan of ``search_chunks`` and the vector leg (IX-03/AS-06 residuals); the text load
-is one query for at most ``2k`` fused ids, and one rerank call over at most ``k``
-texts, cut to ``n``.
+scan of ``search_chunks`` and the vector leg (IX-03/AS-06 residuals); texts
+are loaded ``n`` at a time (``k`` with a reranker) until enough distinct ones are found, so a cell
+holds at most two such pages of texts and reads at most ``DEPTH_FACTOR * k`` texts per leg
+(hybrid: plus the fused top ``k`` once more). One rerank call covers at most ``k`` texts, cut to
+``n``.
 """
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Sequence
 from typing import Final
 
@@ -64,6 +74,16 @@ from core.snapshot_store import SnapshotRow
 from core.vector_search import VectorHit, search_chunks_by_vector
 
 RRF_K: Final = 60
+# IX-09: how far each leg looks for distinct texts, as a multiple of ``k`` (480 hits for k=24).
+DEPTH_FACTOR: Final = 20
+
+
+def normalise_text(text: str) -> str:
+    """The form in which two chunk texts count as the same (IX-09): Unicode NFKC, case folded,
+    white space collapsed. Nothing fuzzy: another number, word or punctuation mark is another text.
+
+    Callers: :func:`retrieve_evidence` and :func:`core.assess_staged.order_evidence`."""
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
 def build_query(criterion: Criterion) -> str:
@@ -82,7 +102,7 @@ def retrieve_evidence(
     model: str | None = None,
     reranker: Reranker | None = None,
 ) -> list[tuple[int, str]]:
-    """Return up to ``n`` ``(chunk_id, text)`` pairs for ``entity_id``, best first.
+    """Return up to ``n`` ``(chunk_id, text)`` pairs for ``entity_id``, best first, no text twice.
 
     With ``embedder`` given, ``model`` selects the stored embedding model
     (default: ``embedder.model``) and both legs are fused by reciprocal-rank
@@ -96,18 +116,19 @@ def retrieve_evidence(
         raise ValueError("k must be at least n")
     query = build_query(criterion)
     furniture_last = not names_deferred_subject(query)
+    depth = k * DEPTH_FACTOR
+    wanted = n if reranker is None else k
     if embedder is None:
         hits = search_chunks(
             engine,
             query,
-            limit=k,
+            limit=depth,
             entity_id=entity_id,
             furniture_last=furniture_last,
             function_words_last=True,
         )
-        if reranker is None:
-            return _with_texts(engine, [hit.chunk_id for hit in hits[:n]])
-        return _rerank(engine, criterion, [hit.chunk_id for hit in hits], reranker=reranker, n=n)
+        found = _distinct(engine, [hit.chunk_id for hit in hits], wanted)
+        return found if reranker is None else _rerank(criterion, found, reranker=reranker, n=n)
 
     resolved_model = model if model is not None else embedder.model
     if not resolved_model:
@@ -118,7 +139,7 @@ def retrieve_evidence(
     keyword_hits = search_chunks(
         engine,
         query,
-        limit=k,
+        limit=depth,
         entity_id=entity_id,
         furniture_last=furniture_last,
         function_words_last=True,
@@ -127,45 +148,65 @@ def retrieve_evidence(
         engine,
         vectors[0],
         model=resolved_model,
-        limit=k,
+        limit=depth,
         entity_id=entity_id,
         furniture_last=furniture_last,
     )
-    fused = _fuse(keyword_hits, vector_hits, n=n if reranker is None else k)
-    if reranker is None:
-        return _with_texts(engine, fused)
-    return _rerank(engine, criterion, fused, reranker=reranker, n=n)
+    found = _distinct(engine, _fuse(keyword_hits[:k], vector_hits[:k], k=k), wanted)
+    if len(found) < wanted and max(len(keyword_hits), len(vector_hits)) > k:
+        found = _distinct(engine, _fuse(keyword_hits, vector_hits, k=k), wanted)
+    return found if reranker is None else _rerank(criterion, found, reranker=reranker, n=n)
 
 
-def _fuse(keyword: Sequence[KeywordHit], vector: Sequence[VectorHit], *, n: int) -> list[int]:
+def _fuse(keyword: Sequence[KeywordHit], vector: Sequence[VectorHit], *, k: int) -> list[int]:
     """Reciprocal-rank fusion; higher score first, ties by chunk id ascending.
 
-    Hits marked ``furniture`` follow all others, whatever their fused score (CR-349)."""
-    scores: dict[int, float] = {}
-    for rank, keyword_hit in enumerate(keyword, start=1):
-        scores[keyword_hit.chunk_id] = scores.get(keyword_hit.chunk_id, 0.0) + 1.0 / (RRF_K + rank)
-    for rank, vector_hit in enumerate(vector, start=1):
-        scores[vector_hit.chunk_id] = scores.get(vector_hit.chunk_id, 0.0) + 1.0 / (RRF_K + rank)
-    furniture = {hit.chunk_id for hit in keyword if hit.furniture}
-    furniture |= {hit.chunk_id for hit in vector if hit.furniture}
-    ranked = sorted(scores.items(), key=lambda item: (item[0] in furniture, -item[1], item[0]))
-    return [chunk_id for chunk_id, _ in ranked[:n]]
+    Chunks in the top ``k`` of a leg are scored on those ranks alone and precede chunks found only
+    deeper (IX-09). Hits marked ``furniture`` follow all others, whatever their score (CR-349)."""
+    top: dict[int, float] = {}
+    deep: dict[int, float] = {}
+    furniture: set[int] = set()
+    legs: tuple[Sequence[KeywordHit | VectorHit], ...] = (keyword, vector)
+    for leg in legs:
+        for rank, hit in enumerate(leg, start=1):
+            scores = top if rank <= k else deep
+            scores[hit.chunk_id] = scores.get(hit.chunk_id, 0.0) + 1.0 / (RRF_K + rank)
+            if hit.furniture:
+                furniture.add(hit.chunk_id)
+    ranked = {**deep, **top}
+    return sorted(ranked, key=lambda cid: (cid in furniture, cid not in top, -ranked[cid], cid))
+
+
+def _distinct(engine: Engine, ids: Sequence[int], wanted: int) -> list[tuple[int, str]]:
+    """The first ``wanted`` of ``ids`` whose text is not a repeat, with their texts (IX-09).
+
+    Loads ``wanted`` texts per query and stops as soon as enough distinct ones are found."""
+    out: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for start in range(0, len(ids), wanted):
+        for chunk_id, text in _with_texts(engine, ids[start : start + wanted]):
+            key = normalise_text(text)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((chunk_id, text))
+            if len(out) == wanted:
+                return out
+    return out
 
 
 def _rerank(
-    engine: Engine,
     criterion: Criterion,
-    chunk_ids: Sequence[int],
+    candidates: Sequence[tuple[int, str]],
     *,
     reranker: Reranker,
     n: int,
 ) -> list[tuple[int, str]]:
-    """Load candidate texts once, rerank on the question, return the top ``n``.
+    """Rerank the candidate pool on the question, return the top ``n``.
 
     Hits index into the candidate pool; the result is score descending, ties by
     chunk id ascending. An out-of-range index is a malformed response.
     """
-    candidates = _with_texts(engine, chunk_ids)
     hits = reranker.rerank(criterion.question, [text for _, text in candidates], top_n=n)
     ranked: list[tuple[float, int, str]] = []
     for hit in hits:

@@ -607,3 +607,118 @@ def test_function_word_chunks_take_keyword_places_last(tmp_path: Path, hybrid: b
         assert _ids(out) == expected
     # Other callers of the keyword search keep the plain score order.
     assert [h.chunk_id for h in search_chunks(engine, build_query(crit), entity_id=1)] == [1, 2]
+
+
+# IX-09: one cell's evidence places never hold the same text twice
+def _same_text_engine(tmp_path: Path, pages: list[list[str]]) -> Engine:
+    """One page per list; chunk ids run on over the pages. Chunk ``i`` has a vector that ranks
+    it ``i``-th on the vector leg of ``FakeEmbedder([1.0, 0.0])``."""
+    engine = make_engine(tmp_path)
+    for number, texts in enumerate(pages):
+        add_chunks(engine, add_snapshot(engine, 1, f"https://example.test/{number}"), texts)
+    for chunk_id in stored_texts(engine):
+        set_embedding(engine, chunk_id, [100.0, float(chunk_id)])
+    return engine
+
+
+# Same length, so the keyword score falls with the number of hint words.
+FIRST, SECOND, THIRD = "hint hint hint one", "hint hint pad two", "hint pad pad three"
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("rerank", [False, True])
+def test_equal_text_takes_one_place(tmp_path: Path, hybrid: bool, rerank: bool) -> None:
+    engine = _same_text_engine(tmp_path, [[FIRST], [FIRST, SECOND], [THIRD]])
+    _, crit = _rubric(["hint"])
+    embedder = FakeEmbedder([1.0, 0.0]) if hybrid else None
+    reranker = FakeReranker() if rerank else None
+    for n, expected in ((1, [1]), (2, [1, 3]), (3, [1, 3, 4]), (4, [1, 3, 4])):
+        out = retrieve_evidence(
+            engine, crit, entity_id=1, n=n, k=4, embedder=embedder, reranker=reranker
+        )
+        assert _ids(out) == expected
+    if reranker is not None:  # the reranker is not given the repeat either
+        assert reranker.documents[-1] == [FIRST, SECOND, THIRD]
+
+
+@pytest.mark.parametrize(
+    ("other", "repeat"),
+    [
+        ("Hint  HINT\n\thint One ", True),  # white space and case
+        ("hint hint hint ｏne", True),  # NFKC: no-break space, full-width letter
+        ("hint hint hint two", False),
+        ("hint hint hint 1", False),
+        ("hint hint hint one.", False),
+    ],
+)
+def test_only_white_space_case_and_nfkc_are_ignored(
+    tmp_path: Path, other: str, repeat: bool
+) -> None:
+    engine = _same_text_engine(tmp_path, [[FIRST, other]])
+    _, crit = _rubric(["hint"])
+    out = retrieve_evidence(engine, crit, entity_id=1)
+    assert out == ([(1, FIRST)] if repeat else [(1, FIRST), (2, other)])
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("rerank", [False, True])
+def test_repeats_that_fill_the_pool_do_not_starve_the_places(
+    tmp_path: Path, hybrid: bool, rerank: bool
+) -> None:
+    engine = _same_text_engine(tmp_path, [[FIRST]] * 9 + [[SECOND], [SECOND], [THIRD]])
+    _, crit = _rubric(["hint"])
+    out = retrieve_evidence(
+        engine,
+        crit,
+        entity_id=1,
+        n=3,
+        k=3,
+        embedder=FakeEmbedder([1.0, 0.0]) if hybrid else None,
+        reranker=FakeReranker() if rerank else None,
+    )
+    assert _ids(out) == [1, 10, 12]
+
+
+def test_the_search_for_distinct_text_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _same_text_engine(tmp_path, [[FIRST]] * 4 + [[SECOND]])
+    _, crit = _rubric(["hint"])
+    monkeypatch.setattr("core.retrieve.DEPTH_FACTOR", 2)
+    assert _ids(retrieve_evidence(engine, crit, entity_id=1, n=2, k=2)) == [1]
+    monkeypatch.setattr("core.retrieve.DEPTH_FACTOR", 3)
+    assert _ids(retrieve_evidence(engine, crit, entity_id=1, n=2, k=2)) == [1, 5]
+
+
+def test_hybrid_order_of_distinct_chunks_is_the_fused_order(tmp_path: Path) -> None:
+    """The fused ranks count repeats as before: a deeper look never reorders the top ``k``."""
+    engine = _same_text_engine(
+        tmp_path, [[FIRST], [FIRST], [SECOND], [THIRD], ["only the vector leg"]]
+    )
+    for chunk_id, x in ((1, 5.0), (2, 4.0), (3, 0.0), (4, 1.0), (5, 9.0)):
+        set_embedding(engine, chunk_id, [x, 5.0])
+    _, crit = _rubric(["hint"])
+    fake = FakeEmbedder([1.0, 0.0])
+    # Keyword leg 1 2 3 4, vector leg 5 1 2 4 3; the top 3 of each fuse to 1 2 5 3.
+    out = retrieve_evidence(engine, crit, entity_id=1, n=3, k=3, embedder=fake)
+    assert _ids(out) == [1, 5, 3]
+    reranker = FakeReranker()
+    retrieve_evidence(engine, crit, entity_id=1, n=3, k=3, embedder=fake, reranker=reranker)
+    assert reranker.documents == [[FIRST, "only the vector leg", SECOND]]
+
+
+def test_hybrid_fills_from_ordinary_pages_before_furniture(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    login = add_snapshot(engine, 1, "https://example.test/login")
+    add_chunks(engine, login, ["hint login"])
+    for number, text in enumerate(["vector same"] * 3 + ["vector other"]):
+        add_chunks(engine, add_snapshot(engine, 1, f"https://example.test/{number}"), [text])
+    for chunk_id in (2, 3, 4, 5):
+        set_embedding(engine, chunk_id, [100.0, float(chunk_id)])
+    _, crit = _rubric(["hint"])
+    fake = FakeEmbedder([1.0, 0.0])
+    # The top 2 hold two distinct texts, so nothing deeper is used.
+    assert _ids(retrieve_evidence(engine, crit, entity_id=1, n=2, k=2, embedder=fake)) == [2, 1]
+    # The top 3 also hold only two: the deeper ordinary chunk goes in, before the login page.
+    out = retrieve_evidence(engine, crit, entity_id=1, n=3, k=3, embedder=fake)
+    assert _ids(out) == [2, 5, 1]
