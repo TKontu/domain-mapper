@@ -175,7 +175,14 @@ from core.discovery_recall import (
     load_reference,
 )
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
-from core.entity_store import STATUS_UNSCREENED, Entity, EntityRef, iter_entities
+from core.entity_store import (
+    STATUS_UNSCREENED,
+    Entity,
+    EntityRef,
+    count_entities_by_status,
+    iter_entities,
+    undecided_line,
+)
 from core.eval_metrics import OVERALL, CriterionMetrics, compute_metrics
 from core.eval_thresholds import (
     UNGATED,
@@ -257,6 +264,7 @@ from core.screen import ScreenError, ScreenResult, screen_entity
 from core.screen_store import (
     DEFAULT_MAX_CHARS,
     STATUS_IN_SCOPE,
+    STATUS_OUT_OF_SCOPE,
     is_screen_owed,
     latest_screen_segments,
     latest_screen_segments_many,
@@ -4257,6 +4265,17 @@ def _run_attribute_unit(
     return None if summary.skipped else outcome
 
 
+def _echo_undecided(engine: Engine, scope_id: str, advice: str) -> None:
+    """SC-05: one stderr line counting the entities an ``in_scope`` reader leaves out, if any."""
+    line = undecided_line(
+        count_entities_by_status(engine, scope_id),
+        decided=(STATUS_IN_SCOPE, STATUS_OUT_OF_SCOPE),
+        advice=advice,
+    )
+    if line is not None:
+        typer.echo(line, err=True)
+
+
 def run_attributes_candidates(scope: Path, attribute_id: str, limit: int, k: int) -> None:
     """AT-13: print in-scope entities ranked by best BM25 chunk score for one attribute.
 
@@ -4265,7 +4284,8 @@ def run_attributes_candidates(scope: Path, attribute_id: str, limit: int, k: int
     hits for :func:`attribute_query` (the attributes-extract retrieval path) and the best hit is
     kept in a min-heap bounded at ``limit``. Entities with no hit are omitted. Prints ``entity E
     score X chunk C`` (score desc, ties by entity id asc) then ``entities K``. Exit 2 on an
-    unknown attribute, ``--limit < 1`` or ``--k < 1``.
+    unknown attribute, ``--limit < 1`` or ``--k < 1``. SC-05: undecided entities of the scope are
+    not ranked; one stderr line counts them per status.
     """
     settings = _load(scope)
     if limit < 1:
@@ -4281,6 +4301,7 @@ def run_attributes_candidates(scope: Path, attribute_id: str, limit: int, k: int
         raise typer.Exit(2)
     query = attribute_query(attribute)
     engine = _open_engine(settings)
+    _echo_undecided(engine, pack.scope.id, "screen them again or use attributes-extract --entity")
     # heap key (score, -entity_id): the root is the worst kept (lowest score, highest id)
     heap: list[tuple[float, int, int]] = []
     for entity in iter_entities(
@@ -4326,7 +4347,8 @@ def run_attributes_extract(
     ``AttributeExtractError``/``LlmError`` is recorded and the batch continues. Batch prints one
     ``entity E attribute A value V checks pass|fail chunks N attribute_value ID|-`` (or ``entity E
     attribute A error <Class>: msg``) line per pair then ``pairs P stored S null U failed F errors
-    X skipped K``.
+    X skipped K``. SC-05: undecided entities of the scope are not extracted; one stderr line
+    counts them per status before the batch starts.
 
     Single mode prints ``value V checks pass|fail chunks N``, ``quote ...``, ``failure ...`` and
     ``attribute_value ID|-``. Exit 0 when checks pass (single) / no pair failed checks or errored
@@ -4392,6 +4414,7 @@ def run_attributes_extract(
         if all_entities:
             attributes = [attribute] if attribute is not None else list(pack.attributes.attributes)
             try:
+                _echo_undecided(engine, pack.scope.id, "screen them again or use --entity")
                 pairs, stored, null, failed, errors, skipped = _run_attributes_extract_batch(
                     engine, llm, run_id, pack, attributes, n, limit, skip_existing=skip_existing
                 )
