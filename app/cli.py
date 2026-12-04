@@ -284,7 +284,7 @@ from core.silent_breakdown import CAUSES, Breakdown, silent_breakdown
 from core.snapshot_diff import SnapshotDiffError, diff_entity_runs, stale_assessments
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 from core.source_catalogue import SeedSummary, Source, seed_sources
-from core.source_tier import chunk_pages, chunk_sources
+from core.source_tier import SOURCE_TIERS, chunk_pages, chunk_sources
 from core.understand import UnderstandError, store_understanding, understand_entity
 from core.verify import route, verify_extraction
 
@@ -3045,6 +3045,8 @@ def _export_object(row: CurrentAssessment) -> dict[str, object]:
                 "snapshot_id": ev.snapshot_id,
                 "url": ev.url,
                 "fetched_at": ev.fetched_at.isoformat() if ev.fetched_at else None,
+                "source_tier": ev.source_tier,
+                "page_kind": ev.page_kind,
             }
             for ev in row.evidence
         ],
@@ -3075,7 +3077,18 @@ EXPORT_CSV_HEADER = (
     "first_url",
     "first_fetched_at",
     "abstain_reason",
+    "evidence_tiers",
 )
+
+
+def _evidence_tiers(row: CurrentAssessment) -> str:
+    """Distinct tiers of the row's evidence in ``SOURCE_TIERS`` order, joined by ``;`` (SO-04).
+
+    ``unknown`` comes last when any evidence has no stored tier; empty without evidence.
+    """
+    stored = {ev.source_tier for ev in row.evidence}
+    tiers = [tier for tier in SOURCE_TIERS if tier in stored]
+    return ";".join([*tiers, "unknown"] if None in stored else tiers)
 
 
 def _export_csv_row(row: CurrentAssessment) -> list[str]:
@@ -3089,6 +3102,7 @@ def _export_csv_row(row: CurrentAssessment) -> list[str]:
         first.url if first else None,
         first.fetched_at.isoformat() if first and first.fetched_at else None,
         row.abstain_reason,
+        _evidence_tiers(row),
     ]
     return [_csv_cell(value) for value in values]
 
@@ -3107,11 +3121,12 @@ def run_export(
     ``format`` ``json`` writes JSON Lines; ``csv`` (XP-04) writes one RFC 4180 row per current
     assessment under ``EXPORT_CSV_HEADER`` (always written), evidence summarised as counts plus
     the first evidence row's url/fetched_at, every cell via :func:`_csv_cell`. Both carry
-    ``abstain_reason`` (XP-307; null or empty when none is stored). Any other format
-    exits 2 before setup. Rows go one at a time to ``<out>.tmp``, renamed to ``out`` on success,
-    so a failed export leaves no ``PATH``. Bad input or an unwritable output directory exits 2;
-    an empty view writes an empty file (CSV: header only) and prints
-    ``exported 0 assessments to PATH``.
+    ``abstain_reason`` (XP-307; null or empty when none is stored). Each JSON evidence object has
+    the stored ``source_tier`` and ``page_kind`` (null when unknown) and CSV summarises the tiers
+    in ``evidence_tiers`` (SO-04, :func:`_evidence_tiers`). Any other format exits 2 before setup.
+    Rows go one at a time to ``<out>.tmp``, renamed to ``out`` on success, so a failed export
+    leaves no ``PATH``. Bad input or an unwritable output directory exits 2; an empty view
+    writes an empty file (CSV: header only) and prints ``exported 0 assessments to PATH``.
 
     EV-04 ``gate_report_path``: loaded (:func:`core.eval_thresholds.load_gate_report`) before
     any output; each JSON object gains ``release`` and CSV a trailing ``release`` column (the
