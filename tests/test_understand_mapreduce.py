@@ -347,7 +347,7 @@ def test_cli_map_reduce_verifies_and_lowers_relation(engine) -> None:
     v = MRVerifier("mention")
     result, seam = invoke_v(fake, v, "--entity", str(eid))
     assert result.exit_code == 0, result.output
-    assert seam.call_args.kwargs == {"cloud": False}
+    assert seam.call_args.kwargs == {"cloud": False, "spend": mock.ANY}
     assert len(v.prompts) == 1
     (row,) = offerings(engine, eid)
     assert row.relation == "mentioned_only" and row.confidence == "low"
@@ -361,7 +361,7 @@ def test_cli_map_reduce_cloud_verifier_flag(engine) -> None:
     fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
     result, seam = invoke_v(fake, MRVerifier("self"), "--entity", str(eid), "--cloud-verifier")
     assert result.exit_code == 0, result.output
-    assert seam.call_args.kwargs == {"cloud": True}
+    assert seam.call_args.kwargs == {"cloud": True, "spend": mock.ANY}
 
 
 def test_cli_map_reduce_no_inventory_no_verifier_call(engine) -> None:

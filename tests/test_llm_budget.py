@@ -14,6 +14,7 @@ from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
+import adapters.llm as llm_module
 from adapters.llm import (
     AnthropicLLM,
     BudgetedLLM,
@@ -21,6 +22,7 @@ from adapters.llm import (
     LlmBudgetExceeded,
     LlmError,
     LlmResult,
+    LlmSchemaError,
     OpenAICompatibleLLM,
     build_llm,
 )
@@ -253,4 +255,227 @@ def test_concurrent_calls_sum_spent_exactly() -> None:  # LM-04
     for t in threads:
         t.join()
     assert math.isclose(wrapper.spent, 400 * 0.001)
-    assert hasattr(wrapper, "_lock")
+    assert hasattr(wrapper.spend, "_lock")
+
+
+# --- LB-03: billed calls that raise count, and wrappers can share one counter ------------------
+
+SCHEMA: dict[str, object] = {"type": "object", "properties": {"a": {"type": "integer"}}}
+TOOL_USE = [{"type": "tool_use", "input": {"a": 1}}]
+TEXT_ONLY = [{"type": "text", "text": "no tool"}]
+
+
+def cloud_reply(stop_reason: str, content: object) -> HttpResponse:
+    """A billed cloud reply: 0.4 USD at 1.0/1.0 USD per million tokens."""
+    payload = {
+        "stop_reason": stop_reason,
+        "content": content,
+        "usage": {"input_tokens": 200_000, "output_tokens": 200_000},
+    }
+    return HttpResponse(status=200, body=json.dumps(payload).encode("utf-8"))
+
+
+def local_reply(choices: object) -> HttpResponse:
+    """A billed local reply: 0.4 USD at 1.0/1.0 USD per million tokens."""
+    payload = {
+        "choices": choices,
+        "usage": {"prompt_tokens": 200_000, "completion_tokens": 200_000},
+    }
+    return HttpResponse(status=200, body=json.dumps(payload).encode("utf-8"))
+
+
+TRUNCATED = cloud_reply("max_tokens", TOOL_USE)
+REFUSED = cloud_reply("refusal", [])
+NO_TOOL = cloud_reply("end_turn", TEXT_ONLY)
+GOOD = cloud_reply("tool_use", TOOL_USE)
+
+
+class ScriptedTransport:
+    """Plays replies in order (the last one repeats); an exception in the script is raised."""
+
+    def __init__(self, *script: HttpResponse | Exception) -> None:
+        self.script = list(script)
+        self.calls = 0
+
+    def __call__(
+        self, url: str, *, headers: Mapping[str, str], body: bytes, timeout: float
+    ) -> HttpResponse:
+        step = self.script[min(self.calls, len(self.script) - 1)]
+        self.calls += 1
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+def budgeted(
+    engine: Engine, backend: str, transport: ScriptedTransport, **kwargs: Any
+) -> BudgetedLLM:
+    settings = Settings(
+        cloud_api_key="test-key",
+        cloud_spend_ledger=os.devnull,
+        cloud_cost_per_mtok_in=1.0,
+        cloud_cost_per_mtok_out=1.0,
+        local_cost_per_mtok_in=1.0,
+        local_cost_per_mtok_out=1.0,
+    )
+    llm = build_llm(settings, backend, db=engine, transport=transport, budget_usd=1.0, **kwargs)
+    assert isinstance(llm, BudgetedLLM)
+    return llm
+
+
+def ask(llm: BudgetedLLM) -> LlmResult:
+    return llm.complete(PROMPT, purpose="understand", run_id=1, json_schema=SCHEMA)
+
+
+def logged_cost(engine: Engine) -> float:
+    return sum(row.cost for row in call_rows(engine))
+
+
+@pytest.mark.parametrize(
+    ("backend", "reply", "attempts", "completes"),
+    [
+        ("cloud", TRUNCATED, 1, 3),
+        ("cloud", REFUSED, 1, 3),
+        ("cloud", cloud_reply("end_turn", None), 1, 3),
+        ("cloud", cloud_reply("end_turn", ["bad"]), 1, 3),
+        ("cloud", cloud_reply("end_turn", [{"type": "tool_use", "input": "{"}]), 1, 3),
+        ("cloud", NO_TOOL, 2, 2),
+        ("local", local_reply([{"finish_reason": "length", "message": {"content": "{"}}]), 1, 3),
+        ("local", local_reply([]), 1, 3),
+        ("local", local_reply([{"message": {"content": "not json"}}]), 1, 3),
+    ],
+    ids=[
+        "cloud-truncated",
+        "cloud-refused",
+        "cloud-no-content",
+        "cloud-bad-block",
+        "cloud-bad-tool-json",
+        "cloud-no-tool-use-twice",
+        "local-truncated",
+        "local-no-choices",
+        "local-bad-json",
+    ],
+)
+def test_billed_calls_that_raise_reach_the_stop(
+    engine: Engine, backend: str, reply: HttpResponse, attempts: int, completes: int
+) -> None:
+    transport = ScriptedTransport(reply)
+    llm = budgeted(engine, backend, transport)
+    for _ in range(completes):
+        with pytest.raises(LlmError) as info:
+            ask(llm)
+        assert not isinstance(info.value, LlmBudgetExceeded)
+        raised = info.value
+    for _ in range(3):
+        with pytest.raises(LlmBudgetExceeded):
+            ask(llm)
+    assert transport.calls == completes * attempts
+    assert llm.spent == pytest.approx(logged_cost(engine))
+    assert llm.spent == pytest.approx(0.4 * attempts * completes)
+    assert raised.cost == pytest.approx(0.4 * attempts)
+
+
+@pytest.mark.parametrize(
+    ("second", "expected"),
+    [
+        (LlmError("transport failed: TimeoutError"), 0.4),
+        (HttpResponse(status=400), 0.4),
+        (REFUSED, 0.8),
+        (TRUNCATED, 0.8),
+    ],
+    ids=["transport", "http-400", "refused", "truncated"],
+)
+def test_retry_that_fails_otherwise_counts_the_first_attempt(
+    engine: Engine, second: HttpResponse | Exception, expected: float
+) -> None:
+    llm = budgeted(engine, "cloud", ScriptedTransport(NO_TOOL, second))
+    with pytest.raises(LlmError) as info:
+        ask(llm)
+    if isinstance(second, Exception):
+        assert info.value is second  # the same exception is re-raised
+    assert llm.spent == pytest.approx(expected)
+    assert llm.spent == pytest.approx(logged_cost(engine))
+
+
+def test_successful_retry_is_counted_once(engine: Engine) -> None:
+    llm = budgeted(engine, "cloud", ScriptedTransport(NO_TOOL, GOOD))
+    assert ask(llm).cost == pytest.approx(0.8)
+    assert llm.spent == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("backend", ["cloud", "local"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        LlmError("transport failed: TimeoutError"),
+        HttpResponse(status=400),
+        HttpResponse(status=200, body=b"not json"),
+        HttpResponse(status=200, body=b"{}"),
+    ],
+    ids=["transport", "http-400", "not-json", "no-usage"],
+)
+def test_error_without_usage_adds_nothing(
+    engine: Engine, backend: str, reply: HttpResponse | Exception
+) -> None:
+    transport = ScriptedTransport(reply)
+    llm = budgeted(engine, backend, transport)
+    for _ in range(5):
+        with pytest.raises(LlmError) as info:
+            ask(llm)
+        assert not isinstance(info.value, LlmBudgetExceeded)
+    assert transport.calls == 5
+    assert llm.spent == 0.0
+
+
+def test_wrappers_with_one_counter_stop_together(engine: Engine) -> None:
+    spend = llm_module.RunSpend()
+    first_transport, second_transport = ScriptedTransport(GOOD), ScriptedTransport(TRUNCATED)
+    first = budgeted(engine, "cloud", first_transport, spend=spend)
+    second = budgeted(engine, "cloud", second_transport, spend=spend)
+    ask(first)
+    with pytest.raises(LlmSchemaError):
+        ask(second)
+    ask(first)
+    for llm in (first, second):
+        with pytest.raises(LlmBudgetExceeded):
+            ask(llm)
+        assert llm.spent == pytest.approx(1.2)
+    assert (first_transport.calls, second_transport.calls) == (2, 1)
+
+
+def test_wrappers_without_a_counter_stay_separate(engine: Engine) -> None:
+    first = budgeted(engine, "cloud", ScriptedTransport(GOOD))
+    second = budgeted(engine, "cloud", ScriptedTransport(GOOD))
+    ask(first)
+    assert first.spent == pytest.approx(0.4)
+    assert second.spent == 0.0
+
+
+def test_counter_without_a_budget_is_rejected(engine: Engine) -> None:
+    with pytest.raises(ValueError, match="budget_usd"):
+        build_llm(Settings(), "local", db=engine, spend=llm_module.RunSpend())
+
+
+def test_shared_counter_sums_concurrent_raised_calls_exactly() -> None:
+    import threading
+
+    class Raising(CostLLM):
+        def complete(self, prompt: str, **kwargs: Any) -> LlmResult:  # type: ignore[override]
+            exc = LlmError("billed failure")
+            exc.cost = self.cost
+            raise exc
+
+    spend = llm_module.RunSpend()
+    wrappers = [BudgetedLLM(Raising(0.001), 1000.0, spend=spend) for _ in range(8)]
+
+    def drive(llm: BudgetedLLM) -> None:
+        for _ in range(50):
+            with pytest.raises(LlmError):
+                call(llm)
+
+    threads = [threading.Thread(target=drive, args=(w,)) for w in wrappers]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert math.isclose(spend.total, 400 * 0.001)
