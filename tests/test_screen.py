@@ -112,6 +112,16 @@ def test_valid_output(scope: ScopePack) -> None:
     assert "Acme" in prompt and "acme.example" in prompt and SECRET_TEXT in prompt
 
 
+def test_prompt_asks_for_enough_text_independently_of_the_scope(scope: ScopePack) -> None:
+    llm = FakeLLM(valid(scope))
+    run(llm, scope)
+    prompt = str(llm.calls[0]["prompt"])
+    assert "whatever the scope is" in prompt
+    assert "in_scope is false and enough_text is true" in prompt
+    assert "neither answer is supported" not in prompt
+    assert "Missing evidence" not in prompt
+
+
 def test_truncates_text(scope: ScopePack) -> None:
     llm = FakeLLM(valid(scope))
     run(llm, scope, text="a" * 50 + "TAIL", max_chars=50)
