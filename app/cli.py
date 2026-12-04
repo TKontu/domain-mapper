@@ -5819,7 +5819,7 @@ def snapshot_diff(
     base_run: Annotated[int | None, typer.Option("--base-run", help="Base run id.")] = None,
     head_run: Annotated[int | None, typer.Option("--head-run", help="Head run id.")] = None,
 ) -> None:
-    """Classify URLs as changed/unchanged/added/removed by sha256 (SD-01)."""
+    """Classify URLs as changed/unchanged/added/removed by page text, else sha256 (SD-05)."""
     run_snapshot_diff(entity_id, base_run, head_run)
 
 
@@ -5846,7 +5846,7 @@ def run_reassess_plan(entity_id: int, base_run_id: int | None, head_run_id: int 
     typer.echo(f"total stale {len(plan.stale)} current {plan.current}")
 
 
-@app.command(name="reassess-plan", help="List current assessments citing changed/removed URLs.")
+@app.command(name="reassess-plan", help="List current assessments a re-crawl makes stale.")
 def reassess_plan(
     entity_id: Annotated[int, typer.Option("--entity", help="Entity id.")],
     base_run: Annotated[int | None, typer.Option("--base-run", help="Base run id.")] = None,
