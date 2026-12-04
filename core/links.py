@@ -242,8 +242,8 @@ def fold_link_term(term: str) -> str | None:
 
     A term is literal: its words (letters and digits, folded by ``_fold``) must follow each other.
     Whole words match, unless the term ends in ``*``: then its last word may be the start of a
-    longer one. Unusable: no letter or digit, or a ``*`` elsewhere. Terms with equal results match
-    the same links. Production callers: ``CrawlPolicy`` in ``core/scope_pack.py``;
+    longer one. Unusable: no letter or digit, or a ``*`` elsewhere. Equal results match the same
+    links. Production callers: ``CrawlPolicy`` in ``core/scope_pack.py``;
     ``_crawl_entity`` in ``app/cli.py``.
     """
     literal = term.strip().removesuffix("*")
@@ -253,13 +253,13 @@ def fold_link_term(term: str) -> str | None:
     return f" {words}" if literal != term.strip() else f" {words} "
 
 
-def matches_link_terms(url: str, text: str, terms: tuple[str, ...]) -> bool:
-    """Whether the path of ``url`` or its anchor ``text`` holds one of ``terms`` (SO-05).
+def matches_link_terms(url: str, text: str, folded: tuple[str, ...]) -> bool:
+    """Whether the path of ``url`` or its anchor ``text`` holds a ``folded`` term (SO-05).
 
-    ``terms`` come from :func:`fold_link_term`. The path is percent-decoded; a term must lie within
+    ``folded`` is from :func:`fold_link_term`. The path is percent-decoded; a term must lie within
     one path segment or within the text. Production caller: ``_crawl_entity`` in ``app/cli.py``.
     """
-    if not terms:
+    if not folded:
         return False
     try:
         path = urlsplit(url).path
@@ -267,7 +267,7 @@ def matches_link_terms(url: str, text: str, terms: tuple[str, ...]) -> bool:
         path = ""
     parts = (*unquote(path).split("/"), text)
     words = " / ".join(_fold_words(part) for part in parts)  # "/" is in no term
-    return any(term in f" {words} " for term in terms)
+    return any(term in f" {words} " for term in folded)
 
 
 def names_deferred_subject(text: str) -> bool:
