@@ -5983,6 +5983,19 @@ def _unit_done(engine: Engine, stage: str, key: str, input_hash: str) -> bool:
     return status == DONE
 
 
+def _brief_has_content(engine: Engine, brief: CurrentBrief, digest: SiteDigest, cap: int) -> bool:
+    """SD-06: whether ``brief`` was built from today's content; ``digest`` is today's at ``cap``.
+
+    The rule of the staged staleness check (:func:`_current_digest_sha`), at the brief's own cap.
+    A brief from before that column is read at ``cap``."""
+    if brief.digest_sha256 == digest.sha256:
+        return True
+    own = brief.digest_cap or cap
+    if own != cap:
+        digest = build_digest(engine, digest.entity_id, cap=own)
+    return same_content_as_built(engine, digest, brief.digest_sha256, brief.created_at, cap=own)
+
+
 def run_understand(
     scope: Path,
     entity_id: int | None,
@@ -6001,8 +6014,11 @@ def run_understand(
 
     ``--entity ID`` or ``--all`` (digests streamed one at a time). Each entity is one StageRunner
     unit of stage ``understand`` keyed by entity id with :func:`core.understand.cache_hash`
-    (digest hash, pack offering hash, prompt version, model) as input hash: an unchanged entity
-    is skipped with no call. Pre-flight (§4.3 rule 1, per run; BG-02): the planned cost of every
+    (digest content hash, pack offering hash, prompt version, model) as input hash: an unchanged
+    entity is skipped with no call, also after an identical re-crawl (SD-06). A done unit counts
+    only while the entity's current brief is from today's content, so a text that went A, B and
+    back to A runs again; a unit done before SD-06 is found through that brief.
+    Pre-flight (§4.3 rule 1, per run; BG-02): the planned cost of every
     uncached call, measured on stored calls of the same model and purpose or else the worst case
     (BG-03, :mod:`core.cost_estimate`), must stay within ``DM_LLM_BUDGET_USD`` (prior DB
     spend does not count; the CS-01 ledger caps across runs), and budget and cloud rates must be
@@ -6073,22 +6089,37 @@ def run_understand(
                 raise typer.Exit(2) from None
         vmodel = verifier.model if verifier is not None else None
 
-        def hash_fn(d: SiteDigest) -> str:
+        def hash_fn(eid: int, digest_hash: str) -> str:
             if mr:
                 return mapreduce_mod.cache_hash(
-                    d.entity_id, d.sha256, offer_hash, model, verifier_model=vmodel
+                    eid, digest_hash, offer_hash, model, verifier_model=vmodel
                 )
             return understand_mod.cache_hash(
-                d.entity_id, d.sha256, offer_hash, model, verifier_model=vmodel, checklist=checklist
+                eid, digest_hash, offer_hash, model, verifier_model=vmodel, checklist=checklist
             )
 
-        def pending(d: SiteDigest) -> str | None:
-            h = hash_fn(d)
-            if d.pages_included == 0 or _unit_done(
-                engine, understand_mod.STAGE, str(d.entity_id), h
-            ):
-                return None
-            return h
+        # One small entry per entity, so the run does not repeat the pre-flight's digest build.
+        has_content: dict[tuple[int, str], bool] = {}
+
+        def unit_state(d: SiteDigest) -> tuple[str, bool]:
+            """The unit's input hash and whether a model call is owed (SD-06); read-only."""
+            eid = d.entity_id
+            h = hash_fn(eid, d.content_sha256)
+            if d.pages_included == 0:
+                return h, False
+            brief = next(iter(current_briefs(engine, [eid])), None)
+            if brief is None:
+                return h, True
+            # The last two are the keys of before SD-06: today's chunk ids, then the brief's.
+            for digest_hash in (d.content_sha256, d.sha256, brief.digest_sha256):
+                done = hash_fn(eid, digest_hash)
+                if not _unit_done(engine, understand_mod.STAGE, str(eid), done):
+                    continue
+                key = (brief.id, d.sha256)
+                if key not in has_content:
+                    has_content[key] = _brief_has_content(engine, brief, d, cap)
+                return (done, False) if has_content[key] else (h, True)
+            return h, True
 
         # BG-03: measured figures of earlier calls, else the worst case; read once per run.
         profile = cost_estimate.load_profile(engine, model, understand_mod.PURPOSE)
@@ -6111,7 +6142,7 @@ def run_understand(
 
         projected = 0.0
         for d in digests():
-            if pending(d) is None:
+            if not unit_state(d)[1]:
                 continue
             if mr:
                 projected += mapreduce_mod.plan_cost(
@@ -6143,7 +6174,21 @@ def run_understand(
             for d in digests():
                 current.clear()
                 current[str(d.entity_id)] = d
-                yield (str(d.entity_id), hash_fn(d))
+                key = str(d.entity_id)
+                input_hash, owed = unit_state(d)
+                if owed:  # done for this content, but the current brief is from another
+                    with Session(engine) as session, session.begin():
+                        session.execute(
+                            update(WorkUnit)
+                            .where(
+                                WorkUnit.stage == understand_mod.STAGE,
+                                WorkUnit.unit_key == key,
+                                WorkUnit.input_hash == input_hash,
+                                WorkUnit.status == DONE,
+                            )
+                            .values(status=PENDING)
+                        )
+                yield key, input_hash
 
         def handler(key: str) -> None:
             d = current[key]

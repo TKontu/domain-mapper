@@ -6,13 +6,14 @@ homepage first, then by path depth, then path, with PDFs (content type or ``.pdf
 last. Each page opens with ``[page P] <final_url>`` and each chunk with the assessment
 ``chunk_header``. Over the character cap whole pages are dropped from the end of the order;
 a chunk is never cut. ``content_sha256`` hashes the same text with each chunk id replaced by
-the chunk's place in the page, so it survives an identical re-crawl (SD-04). No model call; no
+the chunk's place in the page, so it survives an identical re-crawl (SD-04). ``pages`` holds the
+same for each page without its number (SD-06, the map step's note key). No model call; no
 neutralisation or untrusted-block wrapping, which the later caller (CV-05 convergence) applies.
 
 Production callers: ``landscape digest``; the CV-05 convergence step later.
 
-Memory bound: ``build_digest`` holds one entity's pages and chunks plus one digest text
-(at most ``cap`` characters); ``iter_digests`` reads entity ids in batches of
+Memory bound: ``build_digest`` holds one entity's pages and chunks plus the digest text twice,
+whole and by page (at most ``cap`` characters each); ``iter_digests`` reads entity ids in batches of
 ``batch_size`` and yields one digest at a time, so at most one digest is held.
 """
 
@@ -37,6 +38,16 @@ DEFAULT_BATCH = 500
 
 
 @dataclass(frozen=True)
+class DigestPage:
+    """One included page: its block of the digest text, the hash of that block with chunk places
+    for chunk ids and without the page number, and its chunk ids by place."""
+
+    text: str
+    content_sha256: str
+    chunk_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class SiteDigest:
     """One entity's digest text, its sha256 and page/character counts."""
 
@@ -47,6 +58,7 @@ class SiteDigest:
     pages_omitted: int
     chars: int
     content_sha256: str
+    pages: tuple[DigestPage, ...]
 
 
 def _page_key(final_url: str, content_type: str) -> tuple[bool, bool, int, str, str]:
@@ -79,7 +91,7 @@ def build_digest(
     for sid, cid, heading, text in chunks:
         by_snap.setdefault(sid, []).append((cid, heading or [], text))
     ordered = sorted(snaps, key=lambda s: (*_page_key(s.final_url, s.content_type), s.id))
-    blocks: list[str] = []
+    pages: list[DigestPage] = []
     content = hashlib.sha256()
     used = 0
     for n, snap in enumerate(ordered, start=1):
@@ -92,18 +104,27 @@ def build_digest(
         block = "".join(parts)
         if used + len(block) > cap:
             break
-        blocks.append(block)
-        content.update("".join(by_place).encode())
+        placed = "".join(by_place)
+        content.update(placed.encode())
+        unnumbered = placed.removeprefix(f"[page {n}] ")
+        pages.append(
+            DigestPage(
+                text=block,
+                content_sha256=hashlib.sha256(unnumbered.encode()).hexdigest(),
+                chunk_ids=tuple(cid for cid, _, _ in by_snap.get(snap.id, [])),
+            )
+        )
         used += len(block)
-    text = "".join(blocks)
+    text = "".join(p.text for p in pages)
     return SiteDigest(
         entity_id=entity_id,
         text=text,
         sha256=hashlib.sha256(text.encode()).hexdigest(),
-        pages_included=len(blocks),
-        pages_omitted=len(ordered) - len(blocks),
+        pages_included=len(pages),
+        pages_omitted=len(ordered) - len(pages),
         chars=len(text),
         content_sha256=content.hexdigest(),
+        pages=tuple(pages),
     )
 
 
@@ -114,8 +135,8 @@ def same_content_as_built(
 
     A re-crawl gives every chunk a new id and so another ``sha256``. The stored digest is rebuilt
     from the snapshots current at ``built_at``. When that does not give ``sha256`` (a text edited
-    in place, a re-chunk), its content is unknown and the answer is False. Caller: the brief
-    staleness check of ``landscape assess --staged``.
+    in place, a re-chunk), its content is unknown and the answer is False. Callers: the brief
+    staleness check of ``landscape assess --staged`` and the skip of ``landscape understand``.
     """
     if digest.sha256 == sha256:
         return True

@@ -424,7 +424,7 @@ def test_cli_map_reduce_no_verify_keeps_hash_and_builds_nothing(engine) -> None:
     seam.assert_not_called()
     d = build_digest(engine, eid)
     # the pre-CV-06 key: positional args only, unchanged from main
-    assert _stage_hashes(engine) == {mr.cache_hash(eid, d.sha256, OHASH, "fake-cloud")}
+    assert _stage_hashes(engine) == {mr.cache_hash(eid, d.content_sha256, OHASH, "fake-cloud")}
     assert offerings(engine, eid)[0].verifier_json == "[]"
 
 
@@ -442,7 +442,7 @@ def test_cli_map_reduce_verify_hash_differs(engine) -> None:
     invoke_v(fake, MRVerifier("self"), "--entity", str(eid))
     d = build_digest(engine, eid)
     assert _stage_hashes(engine) == {
-        mr.cache_hash(eid, d.sha256, OHASH, "fake-cloud", verifier_model="fake-verifier")
+        mr.cache_hash(eid, d.content_sha256, OHASH, "fake-cloud", verifier_model="fake-verifier")
     }
 
 
