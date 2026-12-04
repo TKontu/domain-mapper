@@ -140,7 +140,12 @@ def _not_known_empty(row: type[SnapshotRow]) -> sa.ColumnElement[bool]:
     return sa.or_(row.parsed_chunks.is_(None), row.parsed_chunks != 0)
 
 
-def _page_has_text(of: type[SnapshotRow]) -> sa.ColumnElement[bool]:
+def _fetched_by(row: type[SnapshotRow], as_of: datetime | None) -> sa.ColumnElement[bool]:
+    """Whether ``row`` was fetched at or before ``as_of``; always true without one."""
+    return sa.true() if as_of is None else row.fetched_at <= as_of
+
+
+def _page_has_text(of: type[SnapshotRow], as_of: datetime | None) -> sa.ColumnElement[bool]:
     """Whether a snapshot of ``of``'s page is not known to be empty and still has a chunk."""
     other = aliased(SnapshotRow)
     return (
@@ -149,20 +154,24 @@ def _page_has_text(of: type[SnapshotRow]) -> sa.ColumnElement[bool]:
             other.final_url == of.final_url,
             other.entity_id.is_not_distinct_from(of.entity_id),
             _not_known_empty(other),
+            _fetched_by(other, as_of),
             sa.exists().where(_CHUNK.c.snapshot_id == other.id).correlate(other),
         )
         .correlate(of)
     )
 
 
-def latest_snapshot_ids(entity_id: int | None = None) -> sa.Select[int]:
+def latest_snapshot_ids(
+    entity_id: int | None = None, *, as_of: datetime | None = None
+) -> sa.Select[int]:
     """Select the id of the current snapshot per page (EQ-03 rank 2, CR-346).
 
     A page is ``(entity_id, final_url)``, NULL entity_id its own group; current is the
     greatest ``fetched_at``, ties broken by the greatest id. A snapshot that parsed to no
     chunks (``parsed_chunks`` 0) is passed over when another snapshot of the page has text. One
     whose chunks the boilerplate strip deleted is not, and NULL (unknown) is not. With
-    ``entity_id`` given, only that entity's snapshots are selected. One portable SQL
+    ``entity_id`` given, only that entity's snapshots are selected. With ``as_of`` (SD-04)
+    snapshots fetched later are ignored: what was current at that time. One portable SQL
     statement (NOT EXISTS), one id per page.
     """
     newer = aliased(SnapshotRow)
@@ -173,10 +182,13 @@ def latest_snapshot_ids(entity_id: int | None = None) -> sa.Select[int]:
             newer.fetched_at > SnapshotRow.fetched_at,
             sa.and_(newer.fetched_at == SnapshotRow.fetched_at, newer.id > SnapshotRow.id),
         ),
-        sa.or_(_not_known_empty(newer), ~_page_has_text(newer)),
+        sa.or_(_not_known_empty(newer), ~_page_has_text(newer, as_of)),
+        _fetched_by(newer, as_of),
     )
     stmt = sa.select(SnapshotRow.id).where(
-        ~beaten, sa.or_(_not_known_empty(SnapshotRow), ~_page_has_text(SnapshotRow))
+        ~beaten,
+        sa.or_(_not_known_empty(SnapshotRow), ~_page_has_text(SnapshotRow, as_of)),
+        _fetched_by(SnapshotRow, as_of),
     )
     if entity_id is not None:
         stmt = stmt.where(SnapshotRow.entity_id == entity_id)
