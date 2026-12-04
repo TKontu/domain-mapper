@@ -4,8 +4,8 @@ ARCHITECTURE.md §4 (Parse & chunk) keeps ``snapshot_id``, page, heading path an
 character offsets on every chunk; §5 lists the ``chunk`` table columns.
 :func:`store_chunks` writes one snapshot's :class:`~core.chunking.Chunk`
 iterator to that table so a retry replaces the snapshot's rows instead of
-duplicating them. It is **unwired by design**: the CLI ``parse`` stage wires it
-once snapshot rows exist (that row also supplies the snapshot table).
+duplicating them. Callers: :func:`core.ingest.ingest_page` (``landscape crawl``) and
+:func:`core.rechunk.rechunk_entity` (``landscape rechunk``).
 
 Semantics:
 
@@ -17,8 +17,9 @@ Semantics:
 * ``chunks`` is consumed lazily in batches of ``batch_size`` records, so at
   most one batch plus the current chunk is held in memory; the input is never
   materialised as a list.
-* ``lang`` is written NULL until language detection runs; ``heading_path`` is
-  stored as a JSON list of strings, matching the ``Chunk`` tuple on read.
+* ``lang`` is the code :func:`~core.language.detect_language` finds in the heading path and text,
+  or NULL when they do not decide one (CH-05). Nothing reads it yet.
+* ``heading_path`` is stored as a JSON list of strings, matching the ``Chunk`` tuple on read.
 * ``batch_size < 1`` raises :class:`ValueError` before the transaction opens,
   so a bad argument cannot delete or write anything.
 * The return value is the number of rows written for the snapshot (0 when the
@@ -42,6 +43,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from core.chunking import Chunk
+from core.language import detect_language
 from core.runs import Base
 from core.snapshot_store import SnapshotRow
 
@@ -103,7 +105,7 @@ def _row(snapshot_id: int, chunk: Chunk) -> ChunkRow:
         snapshot_id=snapshot_id,
         seq=chunk.seq,
         text=chunk.text,
-        lang=None,
+        lang=detect_language("\n".join((*chunk.heading_path, chunk.text))),
         page=chunk.page,
         heading_path=list(chunk.heading_path),
         char_start=chunk.char_start,
