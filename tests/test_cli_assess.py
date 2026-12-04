@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
-from adapters.llm import LlmError, LlmResult
+from adapters.llm import LlmError, LlmResult, RunSpend
 from app import cli
 from core.assessment_store import AssessmentRow, EvidenceRow
 from core.chunk_store import store_chunks
@@ -697,6 +697,9 @@ def test_cloud_flag_selects_the_backend_of_both_seams(
         )
     assert result.exit_code == 0, result.output
     # CV-10-DT: --temperature reaches both seams; unset passes None (no payload change).
-    expected = {"cloud": "--cloud" in flag, "temperature": temperature}
+    # LB-04: both seams get the same run counter.
+    spend = a.call_args.kwargs["spend"]
+    assert isinstance(spend, RunSpend)
+    expected = {"cloud": "--cloud" in flag, "temperature": temperature, "spend": spend}
     assert a.call_args.kwargs == expected
     assert v.call_args.kwargs == expected

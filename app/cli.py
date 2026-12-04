@@ -3075,14 +3075,28 @@ def run_export(
 
 
 def _make_assess_llm(
-    settings: Settings, db: DbTarget, *, cloud: bool = False, temperature: float | None = None
+    settings: Settings,
+    db: DbTarget,
+    *,
+    cloud: bool = False,
+    temperature: float | None = None,
+    spend: RunSpend | None = None,
 ) -> LLM:
     """Build the assess extractor; ``cloud`` (``assess --cloud``, CV-10) uses the cloud model.
 
     ``temperature`` (``assess --temperature``, CV-10-DT, local-only) is sent when set.
+    ``spend`` (LB-04) is the run's shared counter; without it the extractor has its own.
     """
     if cloud:
-        return _make_cloud_llm(settings, db, temperature=temperature)
+        return build_llm(
+            settings,
+            "cloud",
+            db=db,
+            budget_usd=settings.llm_budget_usd,
+            timeout=settings.llm_timeout_s,
+            temperature=temperature,
+            spend=spend,
+        )
     return build_llm(
         settings,
         "local",
@@ -3091,6 +3105,7 @@ def _make_assess_llm(
         timeout=settings.llm_timeout_s,
         max_tokens=settings.local_max_tokens,
         temperature=temperature,
+        spend=spend,
     )
 
 
@@ -3808,6 +3823,9 @@ def run_assess(
     ``finished``). ``limit`` (>= 1) needs ``--all`` and caps the entities processed.
     ``temperature`` (CV-10-DT, 0.0..1.0, opt-in) is sent by the extractor and verifier LLMs
     (local and ``--cloud``); unset sends none. It joins the unit hash only when set.
+    The extractor and the verifier share one spend counter on every path (LB-04): once their
+    billed calls, failed ones included, reach ``DM_LLM_BUDGET_USD``, neither makes another call
+    and each remaining unit that needs one fails.
     """
     if cloud and temperature is not None:  # CV-10-DT r322: cloud model returns HTTP 400
         typer.echo(
@@ -3910,8 +3928,13 @@ def run_assess(
                 )
                 raise typer.Exit(2)
         try:
-            llm = _make_assess_llm(settings, engine, cloud=cloud, temperature=temperature)
-            verify_llm = _make_verify_llm(settings, engine, cloud=cloud, temperature=temperature)
+            spend = RunSpend()  # LB-04: one budget for the extractor and the verifier
+            llm = _make_assess_llm(
+                settings, engine, cloud=cloud, temperature=temperature, spend=spend
+            )
+            verify_llm = _make_verify_llm(
+                settings, engine, cloud=cloud, temperature=temperature, spend=spend
+            )
             embedder = (
                 _make_embedder(settings, embedding_model) if embedding_model is not None else None
             )
