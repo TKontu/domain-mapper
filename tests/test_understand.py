@@ -17,7 +17,8 @@ from core.llm_calls import LlmCall
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
-from adapters.llm import LlmResult
+import adapters.llm as llm_module
+from adapters.llm import BudgetedLLM, HttpResponse, LlmResult
 from app import cli
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.brief_store import EntityBriefRow, OfferingRow
@@ -428,7 +429,9 @@ class LocalFakeVerifier(FakeLLM):
 def invoke_seam(*args: str) -> tuple[Any, mock.MagicMock]:
     """Run ``understand`` with a verifier seam whose model follows its ``cloud`` argument."""
 
-    def build(settings: object, db: object, *, cloud: bool = False) -> FakeLLM:
+    def build(
+        settings: object, db: object, *, cloud: bool = False, spend: object = None
+    ) -> FakeLLM:
         return (FakeLLM if cloud else LocalFakeVerifier)({"quotes": []})
 
     extractor = FakeLLM(response([]))
@@ -468,7 +471,7 @@ def test_cli_cloud_verifier_uses_cloud_model_and_rekeys(engine) -> None:
     result, seam = invoke_seam("--entity", str(eid), "--cloud-verifier")
     assert result.exit_code == 0, result.output
     seam.assert_called_once()
-    assert seam.call_args.kwargs == {"cloud": True}
+    assert seam.call_args.kwargs == {"cloud": True, "spend": mock.ANY}
     assert "understood 1 skipped 0" in result.output  # not served by the local-verifier key
     assert unit_hashes(engine) == {
         expected_hash(engine, eid, model) for model in ("fake-local-verifier", "fake-cloud")
@@ -598,3 +601,96 @@ def test_cli_budget_refuses_when_planned_worst_case_exceeds(engine, monkeypatch)
     assert "5.0000" not in result.output  # prior spend is not counted or shown
     assert fake.prompts == []
     assert _runs(engine) == runs_before
+
+
+# --- LB-03: one in-run budget for extractor and verifier, counting billed calls that raise -----
+
+CALL_USD = 0.4
+
+
+def _billed(stop_reason: str, answer: object) -> HttpResponse:
+    """A cloud reply billed at CALL_USD (200k + 200k tokens at 1 USD per million)."""
+    payload = {
+        "stop_reason": stop_reason,
+        "content": [{"type": "tool_use", "input": answer}],
+        "usage": {"input_tokens": 200_000, "output_tokens": 200_000},
+    }
+    return HttpResponse(status=200, body=json.dumps(payload).encode())
+
+
+def _cloud_env(monkeypatch, replies) -> list[int]:
+    """Real factories over a fake transport; ``replies(n)`` answers the n-th POST (from 0)."""
+    for key, value in {
+        "DM_LLM_BUDGET_USD": "1",
+        "DM_CLOUD_COST_PER_MTOK_IN": "1",
+        "DM_CLOUD_COST_PER_MTOK_OUT": "1",
+        "DM_CLOUD_LLM_API_KEY": "test-key",
+        "DM_CLOUD_TOTAL_BUDGET_USD": "1000",
+        "DM_CLOUD_SPEND_LEDGER": str(Path.cwd() / "ledger.jsonl"),  # tmp_path (engine fixture)
+    }.items():
+        monkeypatch.setenv(key, value)
+    posts: list[int] = []
+
+    def transport(url, *, headers, body, timeout) -> HttpResponse:
+        posts.append(len(posts))
+        return replies(posts[-1])
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    return posts
+
+
+def _logged_usd(engine) -> float:
+    with Session(engine) as session:
+        return float(session.scalar(sa.select(sa.func.sum(LlmCall.cost))) or 0.0)
+
+
+def _understand(*args: str) -> Any:
+    return CliRunner().invoke(
+        cli.app, ["understand", "--scope", str(EXAMPLE_SCOPE), "--all", *args]
+    )
+
+
+def test_cli_all_stops_after_billed_truncated_answers(engine, monkeypatch) -> None:
+    for i in range(8):
+        seed(engine, f"site{i}", {"/": [HOME]})
+    posts = _cloud_env(monkeypatch, lambda n: _billed("max_tokens", response([])))
+    result = _understand()
+    assert result.exit_code == 1, result.output
+    assert "understood 0 skipped 0 failed 8" in result.output
+    assert len(posts) == 3
+    assert _logged_usd(engine) == pytest.approx(3 * CALL_USD)
+    assert _logged_usd(engine) <= 1.0 + CALL_USD
+
+
+def test_cli_extractor_and_cloud_verifier_share_one_budget(engine, monkeypatch) -> None:
+    ids = [seed(engine, f"site{i}", {"/": [HOME]})[1]["/"][0] for i in range(8)]
+
+    def replies(n: int) -> HttpResponse:
+        if n % 2:  # the verifier's turn
+            return _billed("max_tokens", {"quotes": []})
+        return _billed("tool_use", response([item([(ids[n // 2], HOME, [])])]))
+
+    posts = _cloud_env(monkeypatch, replies)
+    result = _understand("--cloud-verifier")
+    assert result.exit_code == 1, result.output
+    assert len(posts) == 3  # extractor, verifier, extractor; then both are refused
+    assert _logged_usd(engine) <= 1.0 + CALL_USD
+
+
+@pytest.mark.parametrize("extra", [[], ["--cloud-verifier"]], ids=["local", "cloud"])
+def test_cli_gives_both_wrappers_the_same_counter(engine, monkeypatch, extra: list[str]) -> None:
+    seed(engine, "acme", {"/": [HOME]})
+    _cloud_env(monkeypatch, lambda n: _billed("tool_use", response([])))
+    built: list[Any] = []
+
+    def build(*args: Any, **kwargs: Any) -> Any:
+        built.append(llm_module.build_llm(*args, **kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(cli, "build_llm", build)
+    result = _understand(*extra)
+    assert result.exit_code == 0, result.output
+    extractor, verifier = built
+    assert isinstance(extractor, BudgetedLLM) and isinstance(verifier, BudgetedLLM)
+    assert extractor.spend is verifier.spend
+    assert verifier.spent == pytest.approx(CALL_USD)

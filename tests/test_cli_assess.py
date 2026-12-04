@@ -279,7 +279,15 @@ def test_verifier_built_from_verifier_model(engine, monkeypatch) -> None:
     verifier = FakeLLM(AGREE)
 
     def fake_build(
-        settings, backend, *, db, budget_usd=None, timeout=None, max_tokens=None, temperature=None
+        settings,
+        backend,
+        *,
+        db,
+        budget_usd=None,
+        timeout=None,
+        max_tokens=None,
+        temperature=None,
+        spend=None,
     ):  # type: ignore[no-untyped-def]
         built.append((backend, settings.local_model))
         return verifier

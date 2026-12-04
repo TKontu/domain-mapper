@@ -109,6 +109,7 @@ from adapters.llm import (
     DbTarget,
     LlmBudgetExceeded,
     LlmError,
+    RunSpend,
     Transport,
     build_llm,
     read_ledger_total,
@@ -3074,11 +3075,27 @@ def _make_cloud_llm(settings: Settings, db: DbTarget, *, temperature: float | No
 
 
 def _make_verify_llm(
-    settings: Settings, db: DbTarget, *, cloud: bool = False, temperature: float | None = None
+    settings: Settings,
+    db: DbTarget,
+    *,
+    cloud: bool = False,
+    temperature: float | None = None,
+    spend: RunSpend | None = None,
 ) -> LLM:
-    """Build the local verifier from ``settings.verifier_model`` (§6 routing); the test seam."""
+    """Build the local verifier from ``settings.verifier_model`` (§6 routing); the test seam.
+
+    ``spend`` (LB-03) is the run's shared counter; without it the verifier has its own.
+    """
     if cloud:  # CV-10: same cloud model as the extractor (residual: not a different family)
-        return _make_cloud_llm(settings, db, temperature=temperature)
+        return build_llm(
+            settings,
+            "cloud",
+            db=db,
+            budget_usd=settings.llm_budget_usd,
+            timeout=settings.llm_timeout_s,
+            temperature=temperature,
+            spend=spend,
+        )
     verifier_settings = dataclasses.replace(settings, local_model=settings.verifier_model)
     return build_llm(
         verifier_settings,
@@ -3092,6 +3109,7 @@ def _make_verify_llm(
             else settings.local_max_tokens
         ),
         temperature=temperature,
+        spend=spend,
     )
 
 
@@ -5795,7 +5813,7 @@ def digest(
         engine.dispose()
 
 
-def _make_understand_llm(settings: Settings, db: DbTarget) -> LLM:
+def _make_understand_llm(settings: Settings, db: DbTarget, *, spend: RunSpend | None = None) -> LLM:
     """Build the cloud model for ``landscape understand`` (CV-05 long path); the test seam."""
     return build_llm(
         settings,
@@ -5803,6 +5821,7 @@ def _make_understand_llm(settings: Settings, db: DbTarget) -> LLM:
         db=db,
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
+        spend=spend,
     )
 
 
@@ -5840,7 +5859,9 @@ def run_understand(
     is skipped with no call. Pre-flight (§4.3 rule 1, per run; BG-02): the worst-case
     cost of every uncached call must stay within ``DM_LLM_BUDGET_USD`` (prior DB spend does not
     count; the CS-01 ledger caps across runs), and budget and cloud rates must be above zero;
-    otherwise exit 2 before any call or run row. Per entity: one ``entity_brief`` and its
+    otherwise exit 2 before any call or run row. During the run the extractor and the verifier
+    share one spend counter (LB-03): once their billed calls, failed ones included, reach the
+    budget, neither makes another call. Per entity: one ``entity_brief`` and its
     ``offering`` rows in one transaction. Prints ``entity N brief B items I roles R site_kind K
     abstain A`` per stored entity and ``understood X skipped Y failed Z``; any failed unit exits 1.
 
@@ -5885,8 +5906,9 @@ def run_understand(
             yield from iter_digests(engine, cap=cap)
 
     try:
+        spend = RunSpend()  # LB-03: one budget for the extractor and the verifier
         try:
-            llm = _make_understand_llm(settings, engine)
+            llm = _make_understand_llm(settings, engine, spend=spend)
         except (ValueError, LlmError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -5895,7 +5917,7 @@ def run_understand(
         verifier: LLM | None = None
         if verify:  # CV-06 verifier, both paths
             try:
-                verifier = _make_verify_llm(settings, engine, cloud=cloud_verifier)
+                verifier = _make_verify_llm(settings, engine, cloud=cloud_verifier, spend=spend)
             except (ValueError, LlmError) as exc:
                 typer.echo(f"error: {exc}", err=True)
                 raise typer.Exit(2) from None

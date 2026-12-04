@@ -35,8 +35,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http.client import responses as _HTTP_REASONS
@@ -87,11 +87,16 @@ class Transport(Protocol):
 
 
 class LlmError(RuntimeError):
-    """A failed model call; the message never contains prompt/response text."""
+    """A failed model call; the message never contains prompt/response text.
+
+    ``cost`` is the billed USD of the whole ``complete`` call that raised (LB-03), summed over
+    the AD-17 retry; 0 when no reply carried usage. :class:`BudgetedLLM` adds it to the spend.
+    """
 
     def __init__(self, message: str, *, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+        self.cost = 0.0
 
 
 class LlmSchemaError(LlmError):
@@ -349,20 +354,27 @@ class _BaseHttpLLM:
         _raise_for_status(response)
         return _decode_body(response)
 
+    @contextmanager
     def _log(
         self,
         prompt: str,
         *,
         purpose: str,
         run_id: int,
-    ) -> AbstractContextManager[LlmCallUsage]:
-        return log_llm_call(
+    ) -> Iterator[LlmCallUsage]:
+        """Log one attempt; an :class:`LlmError` leaves with that attempt's cost (LB-03)."""
+        with log_llm_call(
             self._db,
             run_id=run_id,
             model=self.model,
             purpose=purpose,
             prompt=prompt,
-        )
+        ) as usage:
+            try:
+                yield usage
+            except LlmError as exc:
+                exc.cost = usage.cost
+                raise
 
 
 class OpenAICompatibleLLM(_BaseHttpLLM):
@@ -509,7 +521,6 @@ class _MissingToolUse(LlmSchemaError):
 
     tokens_in: int = 0
     tokens_out: int = 0
-    cost: float = 0.0
 
 
 class AnthropicLLM(_BaseHttpLLM):
@@ -587,8 +598,8 @@ class AnthropicLLM(_BaseHttpLLM):
 
         Each attempt is logged and passed to ``on_cost`` as its own billed call. A successful
         retry returns tokens and cost summed over both attempts, so :class:`BudgetedLLM`
-        (which adds ``LlmResult.cost``) sees the extra spend. If both attempts miss, the error
-        propagates and, as for any raised call, only ``on_cost`` and the log carry the spend.
+        (which adds ``LlmResult.cost``) sees the extra spend. If the call raises, whatever the
+        second attempt's failure, ``LlmError.cost`` carries the same sum (LB-03).
         """
         prior_in = prior_out = 0
         prior_cost = 0.0
@@ -599,15 +610,20 @@ class AnthropicLLM(_BaseHttpLLM):
                     prompt, purpose=purpose, run_id=run_id, json_schema=json_schema
                 )
             except _MissingToolUse as exc:
-                if attempt >= SCHEMA_RETRIES:
-                    raise LlmSchemaError(
-                        f"response has no tool_use block after {attempt + 1} attempts"
-                    ) from exc
                 prior_in += exc.tokens_in
                 prior_out += exc.tokens_out
                 prior_cost += exc.cost
                 attempt += 1
+                if attempt > SCHEMA_RETRIES:
+                    error = LlmSchemaError(
+                        f"response has no tool_use block after {attempt} attempts"
+                    )
+                    error.cost = prior_cost
+                    raise error from exc
                 continue
+            except LlmError as exc:
+                exc.cost += prior_cost
+                raise
             if attempt == 0:
                 return result
             return replace(
@@ -658,7 +674,7 @@ class AnthropicLLM(_BaseHttpLLM):
             try:
                 parsed = self._tool_input(blocks) if json_schema is not None else None
             except _MissingToolUse as exc:
-                exc.tokens_in, exc.tokens_out, exc.cost = tokens_in, tokens_out, cost
+                exc.tokens_in, exc.tokens_out = tokens_in, tokens_out
                 raise
             return LlmResult(
                 text=text,
@@ -694,22 +710,48 @@ class AnthropicLLM(_BaseHttpLLM):
         raise _MissingToolUse("response has no tool_use block")
 
 
+class RunSpend:
+    """Thread-safe USD counter that several :class:`BudgetedLLM` of one run can share (LB-03).
+
+    Production caller: ``landscape understand`` (extractor and verifier), via :func:`build_llm`.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._total = 0.0
+
+    @property
+    def total(self) -> float:
+        with self._lock:
+            return self._total
+
+    def add(self, cost: float) -> None:
+        with self._lock:
+            self._total += cost
+
+
 class BudgetedLLM:
     """Wrap an :class:`LLM` and refuse calls once a run's spend reaches ``budget_usd``.
 
-    ``spent`` sums :attr:`LlmResult.cost` of calls completed through this wrapper. Costs are
-    known only after a call, so the last allowed call may overshoot the budget once. Zero-cost
-    calls are never refused. Built by :func:`build_llm` (``budget_usd``) for ``landscape
-    screen``; one instance per run. Safe to share across threads: ``spent`` is read and summed
-    under a lock (LM-04); concurrent calls that pass the check together may each overshoot.
+    ``spent`` is the total of ``spend``: the billed cost of every call made through this wrapper,
+    returned (:attr:`LlmResult.cost`) or raised (:attr:`LlmError.cost`, LB-03), and through any
+    other wrapper given the same :class:`RunSpend`. Without ``spend`` the wrapper has its own
+    counter. Costs are known only after a call, so the last allowed call may overshoot the budget
+    once. Calls are never refused while nothing has been spent, so a run of zero-cost calls never
+    stops. Built by :func:`build_llm` (``budget_usd``). Safe to share across threads: the counter
+    is read and summed under its lock (LM-04); concurrent calls that pass the check together may
+    each overshoot.
     """
 
-    def __init__(self, inner: LLM, budget_usd: float) -> None:
+    def __init__(self, inner: LLM, budget_usd: float, *, spend: RunSpend | None = None) -> None:
         self.inner = inner
         self.budget_usd = _validate_rate(budget_usd, "budget_usd")
-        self.spent = 0.0
-        self._lock = threading.Lock()
+        self.spend = RunSpend() if spend is None else spend
         self.model: str = inner.model
+
+    @property
+    def spent(self) -> float:
+        return self.spend.total
 
     def complete(
         self,
@@ -719,18 +761,20 @@ class BudgetedLLM:
         run_id: int,
         json_schema: Mapping[str, object] | None = None,
     ) -> LlmResult:
-        with self._lock:
-            spent = self.spent
+        spent = self.spent
         if spent > 0 and spent >= self.budget_usd:
             # Numbers only: the prompt never reaches an exception message.
             raise LlmBudgetExceeded(
                 f"run spent {spent:.4f} USD of budget {self.budget_usd:.4f} USD"
             )
-        result = self.inner.complete(
-            prompt, purpose=purpose, run_id=run_id, json_schema=json_schema
-        )
-        with self._lock:
-            self.spent += result.cost
+        try:
+            result = self.inner.complete(
+                prompt, purpose=purpose, run_id=run_id, json_schema=json_schema
+            )
+        except LlmError as exc:
+            self.spend.add(exc.cost)
+            raise
+        self.spend.add(result.cost)
         return result
 
 
@@ -749,6 +793,7 @@ def build_llm(
     budget_usd: float | None = None,
     max_tokens: int | None = None,
     temperature: float | None = None,
+    spend: RunSpend | None = None,
 ) -> LLM:
     """Build the adapter named by ``backend`` from :class:`core.config.Settings`.
 
@@ -760,10 +805,14 @@ def build_llm(
     (``DM_CLOUD_MAX_TOKENS``, default 1024).
     ``temperature`` (CV-10-DT, 0.0..1.0) is local-only: the cloud model rejects sampling
     parameters (HTTP 400), so a cloud backend with a temperature raises ``ValueError``.
-    With ``budget_usd`` the adapter is wrapped in :class:`BudgetedLLM` (one budget per run).
+    With ``budget_usd`` the adapter is wrapped in :class:`BudgetedLLM`; wrappers built with the
+    same ``spend`` count against one total (LB-03), otherwise each has its own counter. ``spend``
+    without ``budget_usd`` raises ``ValueError``: nothing would count it.
     A cloud backend first passes the CS-01 cumulative guard (:class:`CloudSpendRefused`, before
     any call) and records its spend for one ledger line per process.
     """
+    if spend is not None and budget_usd is None:
+        raise ValueError("spend needs budget_usd")
     inner = _build_inner(
         settings,
         backend,
@@ -775,7 +824,7 @@ def build_llm(
         temperature=temperature,
         budget_usd=budget_usd,
     )
-    return inner if budget_usd is None else BudgetedLLM(inner, budget_usd)
+    return inner if budget_usd is None else BudgetedLLM(inner, budget_usd, spend=spend)
 
 
 # --- CS-01: cumulative cloud-spend ledger -------------------------------------------------
