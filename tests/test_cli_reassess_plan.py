@@ -1,4 +1,4 @@
-"""Tests for ``landscape reassess-plan`` (SD-02) and the SD-01 run-selection nits in both
+"""Tests for ``landscape reassess-plan`` (SD-02, SD-05) and the SD-01 run-selection nits in both
 subcommands; SQLite under a temp dir, CLI via CliRunner."""
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ def add_run(engine: Engine) -> int:
         return run.id
 
 
-def snap_chunk(engine: Engine, run_id: int, url: str, body: bytes) -> int:
+def snap_chunk(engine: Engine, run_id: int, url: str, body: bytes, text: str | None = None) -> int:
     result = FetchResult(
         final_url=url,
         status=200,
@@ -49,7 +49,7 @@ def snap_chunk(engine: Engine, run_id: int, url: str, body: bytes) -> int:
         row = ChunkRow(
             snapshot_id=sid,
             seq=0,
-            text="t",
+            text=body.decode() if text is None else text,
             lang=None,
             page=None,
             heading_path=[],
@@ -61,9 +61,11 @@ def snap_chunk(engine: Engine, run_id: int, url: str, body: bytes) -> int:
         return row.id
 
 
-def assess(engine: Engine, run_id: int, criterion: str, chunk_ids: list[int]) -> int:
+def assess(
+    engine: Engine, run_id: int, criterion: str, chunk_ids: list[int], status="strong"
+) -> int:
     quotes = tuple(Quote(c, "q", True, "exact", (0, 1)) for c in chunk_ids)
-    ext = Extraction(status="strong", quotes=quotes, rationale="r", checks_passed=True, failures=())
+    ext = Extraction(status=status, quotes=quotes, rationale="r", checks_passed=True, failures=())
     return record_assessment(
         engine,
         entity_id=1,
@@ -125,6 +127,21 @@ def test_prints_stale_lines_and_total(engine):
         "reassess-plan", "--entity", "1", "--base-run", str(base), "--head-run", str(head)
     )
     assert explicit.stdout == result.stdout
+
+
+def test_prints_silent_cell_for_added_page_and_skips_same_text(engine):
+    base, head = add_run(engine), add_run(engine)
+    same = snap_chunk(engine, base, "https://e/s", b"1", text="t")
+    snap_chunk(engine, head, "https://e/s", b"2", text="t")
+    snap_chunk(engine, head, "https://e/new", b"n")
+    silent = assess(engine, base, "c1", [], status="silent")
+    assess(engine, base, "c2", [same])
+    result = invoke("reassess-plan", "--entity", "1")
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        f"c1\tv1\t{silent}\tadded:https://e/new",
+        "total stale 1 current 2",
+    ]
 
 
 @pytest.mark.parametrize("command", ["snapshot-diff", "reassess-plan"])
