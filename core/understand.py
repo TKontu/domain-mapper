@@ -183,6 +183,7 @@ def cache_hash(
     *,
     verifier_model: str | None = None,
     checklist: bool = False,
+    formal_documents: Sequence[str] = (),
 ) -> str:
     """StageRunner input hash: (entity, digest hash, pack offering hash, prompt version, model).
 
@@ -190,12 +191,16 @@ def cache_hash(
     ``SiteDigest.sha256`` in its place, which holds chunk ids.
 
     With ``verifier_model`` (CV-06) the verifier model and prompt version join the key, so an
-    unchanged entity and inventory makes no extractor or verifier call on rerun."""
+    unchanged entity and inventory makes no extractor or verifier call on rerun.
+    ``formal_documents`` (SO-06): :func:`core.source_tier.formal_documents` of the digest's pages;
+    without one the key is unchanged."""
     parts: list[object] = [entity_id, digest_hash, offer_hash, PROMPT_VERSION, model]
     if verifier_model is not None:
         parts += [verifier_model, inventory_verify.PROMPT_VERSION]
     if checklist:  # off: key unchanged, so default caches stay valid
         parts.append(CHECKLIST_PROMPT_VERSION)
+    if formal_documents:
+        parts.append(["formal_documents", *formal_documents])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -376,13 +381,14 @@ def understand_entity(
     *,
     verifier: LLM | None = None,
     checklist: bool = False,
+    formal_terms: Sequence[str] = (),
 ) -> Understanding:
     """One model call over ``digest``; parse, ground, and decide confidence by rule.
 
     With ``verifier`` one more call (:func:`core.inventory_verify.verify_inventory`) checks all
     inventory quotes blind; an unparseable verifier answer is retried once with the same inputs
     (the extractor call is never repeated), and a second bad answer raises
-    :class:`UnderstandError`."""
+    :class:`UnderstandError`. ``formal_terms`` is the pack's ``formal_documents`` (SO-06)."""
     prompt = build_prompt(digest.text, offerings, checklist=checklist)
     result = llm.complete(
         prompt,
@@ -394,7 +400,7 @@ def understand_entity(
     if not isinstance(parsed, Mapping):
         raise UnderstandError("response is not a JSON object")
     chunks = _digest_chunks(engine, digest)
-    sources = chunk_sources(engine, chunks)
+    sources = chunk_sources(engine, chunks, formal_terms)
     maps: dict[int, ContentMaps] = {}
     dropped_quotes = 0
 

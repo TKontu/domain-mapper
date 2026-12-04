@@ -6,7 +6,7 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
-from core.scope_pack import CrawlPolicy, ScopePack, ScopePackError, load_scope_pack
+from core.scope_pack import CrawlPolicy, Scope, ScopePack, ScopePackError, load_scope_pack
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
 
@@ -188,15 +188,29 @@ class CrawlPolicyTest(unittest.TestCase):
         policy = load_scope_pack(self.dir).scope.crawl
         self.assertEqual(policy.priority_links, ["price list", "certif*"])
 
-    def test_priority_links_reject_unusable_terms(self) -> None:
+    def test_formal_documents_default_to_off_and_parse(self) -> None:
+        path = self.dir / "scope.yaml"
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data.pop("formal_documents", None)
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        self.assertEqual(load_scope_pack(self.dir).scope.formal_documents, [])
+        self.with_crawl('formal_documents: ["price list", "certif*"]')
+        scope = load_scope_pack(self.dir).scope
+        self.assertEqual(scope.formal_documents, ["price list", "certif*"])
+
+    def test_term_lists_reject_unusable_terms(self) -> None:
+        scope = yaml.safe_load((self.dir / "scope.yaml").read_text(encoding="utf-8"))
         too_many = ", ".join(f"t{i}" for i in range(101))
         for terms in (
             '""', '"  "', '"*"', '"--"', '"a*b"', "price, Price", '"price-list", "price list"',
             "précis, precis", "x" * 61, too_many, "1",
         ):  # fmt: skip
-            with self.subTest(terms=terms[:20]), self.assertRaises(ValidationError) as ctx:
-                CrawlPolicy.model_validate(yaml.safe_load(f"{{priority_links: [{terms}]}}"))
-            self.assertIn("priority_links", str(ctx.exception))
+            value = yaml.safe_load(f"[{terms}]")
+            with self.subTest(terms=terms[:20]):
+                with self.assertRaisesRegex(ValidationError, "priority_links"):
+                    CrawlPolicy.model_validate({"priority_links": value})
+                with self.assertRaisesRegex(ValidationError, "formal_documents"):
+                    Scope.model_validate(scope | {"formal_documents": value})
 
     def test_invalid_priority_links_name_the_option(self) -> None:
         self.assert_policy_fails('crawl: {priority_links: [" "]}', "crawl.priority_links")

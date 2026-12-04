@@ -472,6 +472,14 @@ Page type within the own site is derived by code from the URL path, heading path
 the page, extending `page_type` in `core/evidence_audit.py:37`. Pack-declared path patterns can
 refine it; the engine holds none.
 
+Note, 2026-12-04 (SO-06): this implements "Pack-declared path patterns can refine it; the engine holds none"
+for the `formal_document` row. The scope pack may list literal terms in `formal_documents`. An own-site
+PDF (content type `application/pdf`) has the tier `formal_document` and no page kind when a term is in
+its file name (the last path segment) or in its title (the first heading of the document, on page 1).
+Every other own-site PDF and every HTML page stays `marketing_page`, and so does all else in doubt: a
+term in a directory name, in a later heading or in the text does not count, because the tier lifts the
+ceiling to `high`. Without terms nothing changes. Details: [SO-06](../items/SO-06.md).
+
 "Other sources about the company" in the operator's direction means, in engine terms: register
 records and formal third-party notices already named by the architecture (stages 2 and 9), plus
 PDFs. None of these is stored for real entities today. The design accepts them through the same

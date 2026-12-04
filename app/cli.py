@@ -287,7 +287,13 @@ from core.silent_breakdown import CAUSES, Breakdown, silent_breakdown
 from core.snapshot_diff import SnapshotDiffError, diff_entity_runs, stale_assessments
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 from core.source_catalogue import SeedSummary, Source, seed_sources
-from core.source_tier import SOURCE_TIERS, chunk_pages, chunk_sources
+from core.source_tier import (
+    SOURCE_TIERS,
+    chunk_pages,
+    chunk_sources,
+    formal_documents,
+    labels_changed,
+)
 from core.understand import UnderstandError, store_understanding, understand_entity
 from core.verify import route, verify_extraction
 
@@ -3469,8 +3475,48 @@ def _assess_unit_hash(
         parts.append(["verify_prompt_version", verify_mod.PROMPT_VERSION])
     if pack.rubric.version is not None:  # PV-03: hash unchanged when unset
         parts.append(["rubric_version", pack.rubric.version])
+    formal = _entity_formal_documents(engine, entity_id, pack.scope.formal_documents)
+    if formal:  # SO-06: hash unchanged for an entity without a formal document
+        parts.append(["formal_documents", *formal])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
+
+
+def _entity_formal_documents(engine: Engine, entity_id: int, terms: Sequence[str]) -> list[str]:
+    """URLs of the entity's current formal documents with chunks (SO-06); no query without terms."""
+    if not terms:
+        return []
+    stmt = (
+        select(func.min(ChunkRow.id))
+        .where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)))
+        .group_by(ChunkRow.snapshot_id)
+    )
+    with Session(engine) as session:
+        first = list(session.scalars(stmt))
+    return formal_documents(engine, first, terms)
+
+
+def _assessment_labels_changed(
+    engine: Engine, pack: ScopePack, entity_id: int, criterion_id: str
+) -> bool:
+    """SO-06: whether the pair's current assessment has a label that its quotes lost or gained."""
+    current = current_assessments(
+        engine,
+        entity_id=entity_id,
+        criterion_id=criterion_id,
+        rubric_version=pack.scope.version,
+    )
+    stored = {e.chunk_id: e.source_tier for row in current for e in row.evidence}
+    return labels_changed(engine, stored, pack.scope.formal_documents)
+
+
+def _brief_labels_changed(engine: Engine, brief: CurrentBrief, terms: Sequence[str]) -> bool:
+    """SO-06: whether the brief has a label that its quotes lost or gained."""
+    quotes = json.loads(brief.roles_json)
+    for row in brief.offerings:
+        quotes += json.loads(row.markers_json)
+    stored = {q["chunk_id"]: q.get("source_tier") for q in quotes if "chunk_id" in q}
+    return labels_changed(engine, stored, terms)
 
 
 def _screen_unit_digest(scope_id: str, text: str) -> str:
@@ -3585,7 +3631,12 @@ def _run_assess_unit(
             conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
             partial_support=partial_support,
         )  # fmt: skip
-        _reopen_reverted_unit(engine, "assess", key, digest, entity_id)
+        _reopen_reverted_unit(
+            engine, "assess", key, digest, entity_id,
+            relabelled=functools.partial(
+                _assessment_labels_changed, engine, pack, entity_id, criterion.id
+            ),
+        )  # fmt: skip
         yield key, digest
 
     def retrieve() -> list[Any]:
@@ -3637,7 +3688,11 @@ def _run_assess_unit(
             verifier_model=verify_llm.model,
             run_id=run_id,
             retrieved_chunk_ids=[chunk_id for chunk_id, _ in chunks],
-            evidence_sources=chunk_sources(engine, [q.chunk_id for q in result.extraction.quotes]),
+            evidence_sources=chunk_sources(
+                engine,
+                [q.chunk_id for q in result.extraction.quotes],
+                pack.scope.formal_documents,
+            ),
             pipeline=PIPELINE_STAGED,
             abstain_reason=result.abstain_reason,
             entity_brief_id=None if brief is None else brief.id,
@@ -3689,7 +3744,9 @@ def _run_assess_unit(
                 verifier_model=verify_llm.model,
                 run_id=run_id,
                 retrieved_chunk_ids=[chunk_id for chunk_id, _ in chunks],
-                evidence_sources=chunk_sources(engine, [q.chunk_id for q in extraction.quotes]),
+                evidence_sources=chunk_sources(
+                    engine, [q.chunk_id for q in extraction.quotes], pack.scope.formal_documents
+                ),
             )
         except (AssessError, LlmError, EmbeddingError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
@@ -3758,7 +3815,12 @@ def _run_assess_batch(
             partial_support=partial_support,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
-        _reopen_reverted_unit(engine, "assess", key, digest, entity_id)
+        _reopen_reverted_unit(
+            engine, "assess", key, digest, entity_id,
+            relabelled=functools.partial(
+                _assessment_labels_changed, engine, pack, entity_id, criterion.id
+            ),
+        )  # fmt: skip
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
             todo.append((criterion, gated))
     results: dict[str, Any] = {}
@@ -4361,13 +4423,21 @@ def _run_attributes_extract_batch(
 
 
 def _reopen_reverted_unit(
-    engine: Engine, stage: str, key: str, input_hash: str, entity_id: int
+    engine: Engine,
+    stage: str,
+    key: str,
+    input_hash: str,
+    entity_id: int,
+    *,
+    relabelled: Callable[[], bool] = lambda: False,
 ) -> None:
     """SD-04: set a ``done`` unit back to ``pending`` when the text went A, B and back to A.
 
     The hash of A is then done, but the latest result was given on B. That is the case when the
     unit last done for ``key`` has another hash and the entity's chunks were others at that time.
-    Other chunks, not another option: an option set back keeps skipping, as before.
+    Other chunks, not another option: an option set back keeps skipping, as before. With the same
+    chunks ``relabelled`` decides (SO-06): whether the latest result has a source label that is no
+    longer right.
     """
     ours = (WorkUnit.stage == stage, WorkUnit.unit_key == key, WorkUnit.status == DONE)
     with Session(engine) as session:
@@ -4382,9 +4452,10 @@ def _reopen_reverted_unit(
         return
     at = done[0].updated_at
     at = at if at.tzinfo is not None else at.replace(tzinfo=UTC)  # SQLite drops the zone
-    if _chunk_fingerprints(engine, [entity_id], as_of=at) == _chunk_fingerprints(
+    same_chunks = _chunk_fingerprints(engine, [entity_id], as_of=at) == _chunk_fingerprints(
         engine, [entity_id]
-    ):
+    )
+    if same_chunks and not relabelled():
         return
     with Session(engine) as session, session.begin():
         session.execute(
@@ -6198,6 +6269,7 @@ def run_understand(
         raise typer.Exit(2)
     offerings = pack.rubric.offerings
     offer_hash = understand_mod.offering_hash(offerings)
+    formal_terms = pack.scope.formal_documents
     engine = _open_engine(settings)
     run_id: int | None = None
 
@@ -6225,22 +6297,36 @@ def run_understand(
                 raise typer.Exit(2) from None
         vmodel = verifier.model if verifier is not None else None
 
-        def hash_fn(eid: int, digest_hash: str) -> str:
+        def hash_fn(eid: int, digest_hash: str, formal: Sequence[str]) -> str:
             if mr:
                 return mapreduce_mod.cache_hash(
-                    eid, digest_hash, offer_hash, model, verifier_model=vmodel
+                    eid,
+                    digest_hash,
+                    offer_hash,
+                    model,
+                    verifier_model=vmodel,
+                    formal_documents=formal,
                 )
             return understand_mod.cache_hash(
-                eid, digest_hash, offer_hash, model, verifier_model=vmodel, checklist=checklist
+                eid,
+                digest_hash,
+                offer_hash,
+                model,
+                verifier_model=vmodel,
+                checklist=checklist,
+                formal_documents=formal,
             )
 
         # One small entry per entity, so the run does not repeat the pre-flight's digest build.
-        has_content: dict[tuple[int, str], bool] = {}
+        reusable: dict[tuple[int, str], bool] = {}
 
         def unit_state(d: SiteDigest) -> tuple[str, bool]:
             """The unit's input hash and whether a model call is owed (SD-06); read-only."""
             eid = d.entity_id
-            h = hash_fn(eid, d.content_sha256)
+            # SO-06: of the pages the model reads; a page cut off by the cap has no say.
+            first = [page.chunk_ids[0] for page in d.pages if page.chunk_ids]
+            formal = formal_documents(engine, first, formal_terms)
+            h = hash_fn(eid, d.content_sha256, formal)
             if d.pages_included == 0:
                 return h, False
             brief = next(iter(current_briefs(engine, [eid])), None)
@@ -6248,13 +6334,15 @@ def run_understand(
                 return h, True
             # The last two are the keys of before SD-06: today's chunk ids, then the brief's.
             for digest_hash in (d.content_sha256, d.sha256, brief.digest_sha256):
-                done = hash_fn(eid, digest_hash)
+                done = hash_fn(eid, digest_hash, formal)
                 if not _unit_done(engine, understand_mod.STAGE, str(eid), done):
                     continue
                 key = (brief.id, d.sha256)
-                if key not in has_content:
-                    has_content[key] = _brief_has_content(engine, brief, d, cap)
-                return (done, False) if has_content[key] else (h, True)
+                if key not in reusable:
+                    reusable[key] = _brief_has_content(
+                        engine, brief, d, cap
+                    ) and not _brief_labels_changed(engine, brief, formal_terms)
+                return (done, False) if reusable[key] else (h, True)
             return h, True
 
         # BG-03: measured figures of earlier calls, else the worst case; read once per run.
@@ -6312,7 +6400,8 @@ def run_understand(
                 current[str(d.entity_id)] = d
                 key = str(d.entity_id)
                 input_hash, owed = unit_state(d)
-                if owed:  # done for this content, but the current brief is from another
+                # A done unit is owed when the current brief has other content or other labels.
+                if owed:
                     with Session(engine) as session, session.begin():
                         session.execute(
                             update(WorkUnit)
@@ -6334,7 +6423,15 @@ def run_understand(
             assert run_id is not None
             if mr:
                 u = mapreduce_mod.understand_entity_mapreduce(
-                    engine, llm, run_id, d, offerings, offer_hash, model, verifier=verifier
+                    engine,
+                    llm,
+                    run_id,
+                    d,
+                    offerings,
+                    offer_hash,
+                    model,
+                    verifier=verifier,
+                    formal_terms=formal_terms,
                 ).understanding
                 brief_id = mapreduce_mod.store_understanding(
                     engine,
@@ -6347,7 +6444,14 @@ def run_understand(
                 )
             else:
                 u = understand_entity(
-                    engine, llm, run_id, d, offerings, verifier=verifier, checklist=checklist
+                    engine,
+                    llm,
+                    run_id,
+                    d,
+                    offerings,
+                    verifier=verifier,
+                    checklist=checklist,
+                    formal_terms=formal_terms,
                 )
                 version = (
                     understand_mod.CHECKLIST_PROMPT_VERSION
