@@ -74,9 +74,9 @@ def test_jsonl_text_is_escaped(page: str) -> None:
     assert "register &lt;b&gt;entry&lt;/b&gt;" in page
 
 
-def test_unassessed_criterion_is_empty_cell(page: str) -> None:
+def test_unassessed_criterion_has_no_status(page: str) -> None:
     row9 = page.split('data-entity="9"')[1].split("</tr>")[0]
-    assert row9.count('<td class="cell empty"></td>') == 2
+    assert row9.count('<td class="cell empty" data-why="unassessed_not_recorded">') == 2
     assert "data-status" not in row9
 
 

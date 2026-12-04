@@ -40,6 +40,7 @@ HEADER = [
     "grounded_count",
     "first_url",
     "first_fetched_at",
+    "abstain_reason",
 ]
 
 
@@ -138,9 +139,9 @@ def test_csv_rows_with_counts_first_source_and_escaping(engine, tmp_path) -> Non
     assert first[:12] == [str(a), "5", "c1", "strong", "", "'=SUM(1)", "1", "e", "v", "auto",
                           "accept", str(rid)]  # fmt: skip
     datetime.fromisoformat(first[12])
-    assert first[13:] == ["2", "1", "https://example.org/final", "2026-01-02T03:04:05+00:00"]
+    assert first[13:] == ["2", "1", "https://example.org/final", "2026-01-02T03:04:05+00:00", ""]
     assert second[0] == str(b)
-    assert second[13:] == ["0", "0", "", ""]
+    assert second[13:] == ["0", "0", "", "", ""]
 
 
 def test_csv_first_source_empty_when_snapshot_missing(engine, tmp_path) -> None:
@@ -149,7 +150,7 @@ def test_csv_first_source_empty_when_snapshot_missing(engine, tmp_path) -> None:
     out = tmp_path / "current.csv"
     assert invoke(out, "csv").exit_code == 0
     [_, row] = read_rows(out)
-    assert row[13:] == ["1", "1", "", ""]
+    assert row[13:] == ["1", "1", "", "", ""]
     data = out.read_bytes()
     assert b"\r\n" not in data and data.endswith(b"\n") and data.count(b"\n") == 2
 

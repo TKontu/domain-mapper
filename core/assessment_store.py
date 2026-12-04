@@ -286,6 +286,7 @@ class CurrentAssessment:
     created_at: datetime
     evidence: tuple[CurrentEvidence, ...]
     route_confidence: str | None = None
+    abstain_reason: str | None = None
 
 
 def current_assessments(
@@ -392,6 +393,7 @@ def _iter_current(
                     created_at=row.created_at,
                     evidence=tuple(evidence.get(row.id, ())),
                     route_confidence=row.route_confidence,
+                    abstain_reason=row.abstain_reason,
                 )
 
 

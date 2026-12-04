@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from core.aggregate import TopicScore, score_topics
+from core.aggregate import TopicScore, criterion_applies, score_topics
 from core.assessment_store import CurrentAssessment, CurrentEvidence
 from core.scope_pack import Criterion, Rubric, Status, Topic, load_scope_pack
 
@@ -212,3 +212,15 @@ def test_example_pack_rubric_scores_agency() -> None:
     assert scores[0].score == 3.0
     assert scores[1].score == 2.0
     assert all(s.coverage == 1.0 for s in scores)
+
+
+def test_criterion_applies_is_the_rule_score_topics_counts() -> None:
+    crits = [criterion("a", "agency"), criterion("b", "network"), criterion("c", "agency", "other")]
+    topics = [topic("open", *crits), topic("limited", *crits, segments=("network",))]
+    for segments in ([], ["agency"], ["network"], ["agency", "network"], ["other"]):
+        scores = score_topics(rubric(*topics), [], segments)
+        assert [s.applicable for s in scores] == [
+            sum(criterion_applies(t, c, segments) for c in t.criteria) for t in topics
+        ]
+    assert criterion_applies(topics[0], crits[0], ["agency"])
+    assert not criterion_applies(topics[1], crits[0], ["agency"])
