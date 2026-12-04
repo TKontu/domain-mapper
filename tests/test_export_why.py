@@ -79,7 +79,7 @@ def test_export_csv_column(engine, tmp_path) -> None:  # noqa: F811
     with out.open(encoding="utf-8", newline="") as handle:
         rows = list(csv.DictReader(handle))
     assert [r["abstain_reason"] for r in rows] == ["", "not_addressed"]
-    assert list(rows[0])[-2:] == ["first_fetched_at", "abstain_reason"]
+    assert list(rows[0])[-3:] == ["first_fetched_at", "abstain_reason", "evidence_tiers"]
 
 
 @pytest.mark.parametrize("status", ["in_scope", "out_of_scope", "borderline"])
