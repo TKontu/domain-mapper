@@ -58,6 +58,9 @@ class CrawlPolicy(_Model):
     priority_paths: list[str] = Field(default_factory=list)
     # CR-06: fill the rest of ``max_pages`` with same-host links from fetched pages, breadth-first.
     discover_links: bool = False
+    # SO-01: same-site PDF links found on the fetched pages, a budget beside ``max_pages``; 0 = off.
+    # Needs ``MINERU_URL``. Independent of ``discover_links``.
+    max_documents: int = Field(default=0, ge=0, le=50)
 
     @field_validator("priority_paths")
     @classmethod

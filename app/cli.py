@@ -21,9 +21,13 @@ at a time. A fetched response whose status is outside 200-299 writes nothing; it
 A transient fetcher transport error prints ``retry <url> <ErrorName>: <detail>``, sleeps
 :data:`CRAWL_RETRY_BACKOFF_S`, waits on the per-host limiter and fetches the URL once more; the
 second outcome is handled as above (or as an error).
+With ``crawl.max_documents`` above 0 (SO-01) each entity's same-site PDF links are then fetched by
+:class:`~adapters.document_fetcher.DocumentFetcher` and parsed by
+:class:`~adapters.mineru.MineruParser` (``MINERU_URL``; unset exits 2 before any fetch).
 
-``rechunk`` (EQ-06) re-chunks an entity's stored snapshots from their raw blobs (no network) with
-the current chunker via :func:`~core.rechunk.rechunk_entity`, then strips boilerplate, printing
+``rechunk`` (EQ-06) re-chunks an entity's stored snapshots from their raw blobs (no fetch; stored
+PDFs go to the parser service when ``MINERU_URL`` is set) with the current chunker via
+:func:`~core.rechunk.rechunk_entity`, then strips boilerplate, printing
 ``entity <id> snapshots S chunks_before B chunks_after A stripped K`` per entity and a total line;
 an entity with referenced chunks is refused and a missing blob is reported (exit 1 for either).
 
@@ -100,6 +104,7 @@ from sqlalchemy.orm import Session, aliased
 
 from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
 from adapters.crawl_policy import HostRateLimiter, RobotsPolicy
+from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
 from adapters.fetcher import DEFAULT_MAX_BYTES, Fetcher, FetchError, TransientFetchError
 from adapters.firecrawl import FirecrawlFetcher
@@ -115,7 +120,8 @@ from adapters.llm import (
     build_llm,
     read_ledger_total,
 )
-from adapters.parser import ParseError
+from adapters.mineru import MineruError, MineruParser
+from adapters.parser import ParsedDocument, ParseError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from app.compare import CompareError, render_compare
@@ -218,6 +224,7 @@ from core.links import (
     extract_links,
     is_deferred_link,
     is_homepage_version,
+    is_on_host,
     www_counterpart,
 )
 from core.llm_calls import CostSummaryRow, summarise_llm_calls
@@ -382,6 +389,7 @@ CRAWL_RETRY_BACKOFF_S = 5.0
 """Seconds slept before the single retry of a transient fetcher transport error."""
 _HTTP_TIMEOUT_S = 60.0
 _ROBOTS_TIMEOUT_S = 15.0
+_MINERU_TIMEOUT_S = 600.0  # the server answers only when the whole document is parsed
 _SOURCE_KIND = "web"
 
 
@@ -469,6 +477,13 @@ def _make_fetcher() -> FirecrawlFetcher:
         raise typer.Exit(2) from None
 
 
+def _make_document_parser() -> MineruParser:
+    """Build the PDF parser client from the environment; ``ValueError`` without ``MINERU_URL``."""
+    return MineruParser.from_env(
+        make_post_transport(max_bytes=DEFAULT_MAX_BYTES, timeout_s=_MINERU_TIMEOUT_S)
+    )
+
+
 def _open_engine(settings: Settings) -> Engine:
     """Create the schema on the configured database; any failure exits 2, URL never echoed."""
     try:
@@ -530,8 +545,15 @@ def _crawl_entities(
         # (CR-14); the run row is opened before the crawler is constructed, so the snapshots the
         # crawler writes carry the run id (CR-15).
         fetcher = _make_fetcher()
+        document_parser: MineruParser | None = None
+        if policy.max_documents:
+            try:
+                document_parser = _make_document_parser()
+            except ValueError as exc:  # message names MINERU_URL, never its value
+                typer.echo(f"error: {exc}", err=True)
+                raise typer.Exit(2) from None
         run_id = _open_run(engine, "crawl")
-        crawler = _Crawler(engine, fetcher, run_id=run_id)
+        crawler = _Crawler(engine, fetcher, run_id=run_id, document_parser=document_parser)
         try:
             skipped = _run_crawl_entity_units(
                 engine, crawler, chain((first,), entities), pack.scope.id, policy, scheme, run_id
@@ -571,12 +593,16 @@ def _run_crawl_entity_units(
     """RT-01: one :class:`core.runs.StageRunner` unit per entity under the crawl run ``run_id``.
 
     Stage ``crawl``, unit key ``"<entity_id>"``, input hash = sha256 over the scope id, the
-    entity's primary domain, the URL scheme and the canonical JSON of the crawl policy. A unit
+    entity's primary domain, the URL scheme and the canonical JSON of the crawl policy (without
+    ``max_documents`` when it is 0, so units done before SO-01 stay done). A unit
     already ``done`` for the same hash is skipped (nothing fetched). An entity with any failed
     URL marks its unit failed (retried next time) and sets ``crawler.failed``; the rest
     continue. Entities stream one at a time. Returns the skipped count.
     """
-    policy_json = json.dumps(policy.model_dump(mode="json"), sort_keys=True)
+    policy_json = json.dumps(
+        policy.model_dump(mode="json", exclude=None if policy.max_documents else {"max_documents"}),
+        sort_keys=True,
+    )
     current: dict[str, EntityRef] = {}
 
     def units() -> Iterator[tuple[str, str]]:
@@ -638,14 +664,19 @@ def _crawl_entity(
     other page widens them (EQ-02). The two names of the primary domain share one seen key, so a
     page is attempted under the first name met only, even if that attempt fails. The URL fetched
     is the one discovered.
+    With ``max_documents`` above 0 (SO-01) the first that many PDF links on the accepted hosts, in
+    the order the pages were fetched and their links appear, are fetched after the pages. They
+    have their own budget, counted the same way, and do not need ``discover_links``.
     State held: at most ``max_pages`` URLs in the seen set/frontier and as many in each
-    postponed tier, plus one page's links (at most ``MAX_HREFS_PER_PAGE``).
+    postponed tier, ``max_documents`` PDF links, plus one page's links (at most
+    ``MAX_HREFS_PER_PAGE``).
     """
     seen: set[str] = set()  # keys of URLs attempted or in the frontier: the budget used
     frontier: deque[str] = deque()
     # Postponed tiers: key -> URL in discovery order; outside the budget until taken.
     versions: dict[str, str] = {}
     deferred: dict[str, str] = {}
+    documents: dict[str, str] = {}  # key -> PDF link in discovery order
     for url, _ in _entity_targets(entity, policy, scheme):
         key = entity_crawl_key(url, entity.primary_domain) or url
         if key not in seen:
@@ -666,11 +697,20 @@ def _crawl_entity(
             final_host = urlsplit(result.final_url).netloc.lower()
             if final_host and final_host not in hosts:
                 hosts = (*hosts, final_host)
-        if not policy.discover_links or result is None or len(seen) >= policy.max_pages:
+        want_links = policy.discover_links and len(seen) < policy.max_pages
+        want_documents = len(documents) < policy.max_documents
+        if result is None or not (want_links or want_documents):
             continue
         if "html" not in result.content_type.lower():
             continue
         html = result.body_bytes.decode("utf-8", errors="replace")
+        if want_documents:
+            for link in extract_links(html, base_url=result.final_url, host=hosts, pdf=True):
+                if len(documents) >= policy.max_documents:
+                    break
+                documents.setdefault(entity_crawl_key(link, entity.primary_domain) or link, link)
+        if not want_links:
+            continue
         for link in extract_links(html, base_url=result.final_url, host=hosts):
             if len(seen) >= policy.max_pages:
                 break
@@ -684,6 +724,13 @@ def _crawl_entity(
                 continue
             seen.add(key)
             frontier.append(link)
+    if documents:
+        document_fetcher = DocumentFetcher(
+            user_agent=USER_AGENT,
+            accept_redirect=lambda target: is_on_host(target, hosts) and crawler.admit(target),
+        )
+        for url in documents.values():
+            crawler.crawl(url, entity.id, document_fetcher)
     removed = strip_entity_boilerplate(crawler.engine, entity.id)
     if removed:
         typer.echo(f"boilerplate entity={entity.id} removed={removed}")
@@ -707,6 +754,19 @@ def _crawl_targets(
     return crawler.failed
 
 
+class _ParserByType:
+    """A :class:`~adapters.parser.Parser`: PDFs to ``documents`` when given, the rest to HTML."""
+
+    def __init__(self, documents: MineruParser | None) -> None:
+        self._documents = documents
+        self._html = HtmlParser()
+
+    def parse(self, body: bytes, *, content_type: str, url: str) -> ParsedDocument:
+        is_pdf = content_type.split(";")[0].strip().lower() == "application/pdf"
+        parser = self._documents if is_pdf and self._documents else self._html
+        return parser.parse(body, content_type=content_type, url=url)
+
+
 class _Crawler:
     """Sequential fetches sharing one robots policy, per-host limiter, raw store and parser.
 
@@ -721,6 +781,10 @@ class _Crawler:
     fresh limiter wait; a second failure takes the normal error path. ``sleep`` is injected so
     tests never wait. A ``SQLAlchemyError`` (e.g. from the snapshot write) is not a target
     failure: it propagates so the caller exits 2 and closes the run ``failed`` (CR-20).
+
+    ``document_parser`` (SO-01) parses PDF bodies, HtmlParser all others. A document that cannot
+    be used (not a PDF, over the byte cap, a refused redirect) is printed as a skip; one the parser
+    service fails on keeps its raw bytes and snapshot and is recorded in :attr:`failed`.
     """
 
     def __init__(
@@ -730,6 +794,7 @@ class _Crawler:
         *,
         sleep: Callable[[float], None] = time.sleep,
         run_id: int | None = None,
+        document_parser: MineruParser | None = None,
     ) -> None:
         self.engine = engine
         self.fetcher = fetcher
@@ -746,35 +811,48 @@ class _Crawler:
 
         self.robots = RobotsPolicy(fetch_robots, USER_AGENT)
         self.blob_store = FilesystemBlobStore(raw_store_root(os.environ))
-        self.parser = HtmlParser()
+        self.parser = _ParserByType(document_parser)
         self.failed = False
 
-    def crawl(self, url: str, entity_id: int | None) -> IngestResult | None:
-        """Fetch and ingest ``url``; None if robots-skipped, non-2xx or failed."""
+    def admit(self, url: str) -> bool:
+        """Whether robots.txt allows ``url``; if so, wait for its host's turn first."""
+        if not self.robots.allowed(url):
+            return False
+        delay = self.robots.crawl_delay(url)
+        if delay is not None:
+            self.limiter.set_interval(urlsplit(url).hostname or "", delay)
+        self.limiter.wait(url)
+        return True
+
+    def crawl(
+        self, url: str, entity_id: int | None, fetcher: Fetcher | None = None
+    ) -> IngestResult | None:
+        """Fetch and ingest ``url``; None if robots-skipped, non-2xx or failed.
+
+        ``fetcher`` replaces the page fetcher for this URL (documents)."""
+        fetcher = fetcher or self.fetcher
         try:
-            host = urlsplit(url).hostname or ""
-            if not self.robots.allowed(url):
+            if not self.admit(url):
                 typer.echo(f"skipped {url} robots")
                 return None
-            delay = self.robots.crawl_delay(url)
-            if delay is not None:
-                self.limiter.set_interval(host, delay)
-            self.limiter.wait(url)
             try:
-                result = self._ingest(url, entity_id)
+                result = self._ingest(url, entity_id, fetcher)
             except TransientFetchError as exc:
                 typer.echo(f"retry {url} {type(exc).__name__}: {exc}")
                 self._sleep(CRAWL_RETRY_BACKOFF_S)
                 self.limiter.wait(url)
-                result = self._ingest(url, entity_id)
+                result = self._ingest(url, entity_id, fetcher)
         except NonSuccessStatusError as exc:
             typer.echo(f"skipped {url} status={exc.status}")
+            return None
+        except DocumentSkippedError as exc:
+            typer.echo(f"skipped {url} {exc.reason}")
             return None
         except SQLAlchemyError:  # CR-20: the database is gone, not this target; stop the crawl
             raise
         except Exception as exc:  # noqa: BLE001 - report and continue with the next URL
             self.failed = True
-            detail = str(exc) if isinstance(exc, FetchError) else ""
+            detail = str(exc) if isinstance(exc, (FetchError, MineruError)) else ""
             typer.echo(f"error {url} {type(exc).__name__}{': ' + detail if detail else ''}")
             return None
         typer.echo(
@@ -783,10 +861,10 @@ class _Crawler:
         )
         return result
 
-    def _ingest(self, url: str, entity_id: int | None) -> IngestResult:
+    def _ingest(self, url: str, entity_id: int | None, fetcher: Fetcher) -> IngestResult:
         return ingest_page(
             self.engine,
-            fetcher=self.fetcher,
+            fetcher=fetcher,
             parser=self.parser,
             url=url,
             entity_id=entity_id,
@@ -1926,13 +2004,20 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
     missing raw`` / ``... parse error`` lines then the counts line; finally ``total entities E
     snapshots S chunks_before B chunks_after A stripped K``. ``--dry-run`` prints ``dry-run: no
     writes`` first and writes nothing (``stripped`` is 0). Exit 1 if any entity was refused or any
-    blob was missing.
+    blob was missing. With ``MINERU_URL`` set, stored PDFs are parsed by that service (SO-01), also
+    in a dry run; without it they are parse errors and keep their chunks.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
+    try:
+        parser = _ParserByType(
+            _make_document_parser() if os.environ.get("MINERU_URL", "").strip() else None
+        )
+    except ValueError as exc:  # message names MINERU_URL, never its value
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
     engine = _open_engine(settings)
     blob_store = FilesystemBlobStore(raw_store_root(os.environ))
-    parser = HtmlParser()
 
     def read_raw(digest: str) -> bytes | None:
         try:
@@ -4953,7 +5038,7 @@ def presence_set(
     run_presence_set(scope, entity_id, country, presence_type, evidence_id)
 
 
-@app.command(name="rechunk", help="Re-chunk stored snapshots from raw blobs (no network).")
+@app.command(name="rechunk", help="Re-chunk stored snapshots from raw blobs (no fetch).")
 def rechunk(
     scope: ScopeOpt,
     entity_ids: Annotated[

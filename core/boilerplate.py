@@ -5,8 +5,10 @@ After an entity's crawl, chunk rows whose normalised text AND normalised heading
 ``min_share`` of the entity's pages are deleted, keeping one copy (the lowest
 chunk id), so repeated menus and banners stop competing for retrieval slots. Pages counted are
 the entity's latest snapshot per URL that has chunks or an HTML media type (so a page emptied by
-an earlier pass still counts). A chunk referenced by ``evidence.chunk_id`` or
-``assessment_retrieval.chunk_id`` is never deleted. Fewer than ``min_pages`` pages strip nothing.
+an earlier pass still counts). PDF documents are not pages here (SO-01): they carry no site menu,
+so counting them would lower the share of one that is on every page. A chunk referenced by
+``evidence.chunk_id`` or ``assessment_retrieval.chunk_id`` is never deleted. Fewer than
+``min_pages`` pages strip nothing.
 
 Section-level fingerprints (EQ-04; ported from the operator's TKontu/raappa
 ``src/services/extraction/domain_dedup.py``): pages are also grouped by URL path prefix (the first
@@ -81,7 +83,11 @@ def _page_ids(session: Session, entity_id: int) -> dict[int, str]:
     is_html = sa.or_(*(media.like(f"{t}%") for t in _CHUNKABLE_TYPES))
     stmt = (
         sa.select(sa.func.max(SnapshotRow.id), SnapshotRow.url)
-        .where(SnapshotRow.entity_id == entity_id, sa.or_(has_chunks, is_html))
+        .where(
+            SnapshotRow.entity_id == entity_id,
+            sa.or_(has_chunks, is_html),
+            ~media.like("application/pdf%"),
+        )
         .group_by(SnapshotRow.url)
     )
     return {int(i): url for i, url in session.execute(stmt)}

@@ -311,3 +311,15 @@ def test_homepage_version_reads_the_path_only() -> None:
     assert is_homepage_version("https://example.com/en?next=/services#services")
     assert not is_homepage_version("https://en.example.com/services?lang=/en#/en")
     assert not is_homepage_version("http://[bad/en")
+
+
+def test_pdf_links_are_a_separate_result_in_document_order() -> None:
+    html = (
+        '<a href="/b.pdf">b</a><a href="/page">p</a><a href="a.PDF#page=2">a</a>'
+        '<a href="/b.pdf?v=2">b</a><a href="https://other.invalid/c.pdf">c</a><a href="/d.zip">d</a>'
+    )
+    assert extract_links(html, base_url=BASE, host=HOST) == ["https://alpha.example.com/page"]
+    assert extract_links(html, base_url=BASE, host=HOST, pdf=True) == [
+        "https://alpha.example.com/b.pdf",
+        "https://alpha.example.com/dir/a.PDF",
+    ]

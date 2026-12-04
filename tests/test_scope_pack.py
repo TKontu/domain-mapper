@@ -176,6 +176,11 @@ class CrawlPolicyTest(unittest.TestCase):
     def test_discover_links_rejects_non_bool(self) -> None:
         self.assert_policy_fails("crawl: {discover_links: maybe}", "crawl.discover_links")
 
+    def test_max_documents_defaults_to_off_and_is_bounded(self) -> None:
+        self.assertEqual(load_scope_pack(self.dir).scope.crawl.max_documents, 0)
+        self.assert_policy_fails("crawl: {max_documents: -1}", "crawl.max_documents")
+        self.assert_policy_fails("crawl: {max_documents: 51}", "crawl.max_documents")
+
     def test_max_pages_zero_rejected(self) -> None:
         self.assert_policy_fails("crawl: {max_pages: 0}", "crawl.max_pages")
 
