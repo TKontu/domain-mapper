@@ -160,6 +160,31 @@ def test_evidence_order_items_first() -> None:
     assert got == [(7, "a"), (3, "b"), (4, "c")]
 
 
+def test_evidence_order_drops_repeated_text() -> None:
+    """IX-09: a text stays once, under the first id, so an item chunk wins over a retrieved one."""
+    items = [(7, "Item text"), (8, "other item")]
+    got = assess_staged.order_evidence(items, [(3, "item  TEXT"), (4, "c"), (5, "c"), (6, "d")])
+    assert got == [(7, "Item text"), (8, "other item"), (4, "c"), (6, "d")]
+    assert assess_staged.order_evidence([(7, "a"), (9, "A "), (8, "b")], []) == [(7, "a"), (8, "b")]
+
+
+def test_quote_of_a_text_shared_by_two_item_chunks_still_counts_as_inventory_quote() -> None:
+    """IX-09: dropping the repeat is safe whichever of the two chunks the item cites first."""
+    text = "We deliver certified translation."
+    for cited in ([1, 2], [2, 1]):
+        it = dataclasses.replace(
+            item(), markers_json=json.dumps([{"chunk_id": c, "quote": text} for c in cited])
+        )
+        first = [(c, text) for c in assess_staged.item_chunk_ids([it])]
+        kept = assess_staged.order_evidence(first, [(3, text)])
+        assert kept == [(cited[0], text)]
+        quote = Quote(kept[0][0], text, True, "exact", (0, len(text)))
+        extraction = Extraction("standard", (quote,), "r", True, ())
+        verdict = CriterionVerdict("standard", (), "ok")  # no self quote: the citation decides
+        stored, routed, reason = assess_staged.staged_route(RUBRIC, ISO, extraction, verdict, [it])
+        assert (stored.status, routed.kind, reason) == ("standard", "accept", None)
+
+
 # --- prompt -----------------------------------------------------------------------------------
 
 
