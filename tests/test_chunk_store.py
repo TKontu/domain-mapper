@@ -99,7 +99,7 @@ class TestRoundTrip(StoreFixture):
         assert rows[0].snapshot_id == 7
         assert rows[0].text == "first chunk"
         assert rows[0].page is None
-        assert rows[0].lang is None  # language detection has not run yet
+        assert rows[0].lang is None  # too short to decide (CH-05)
         assert rows[0].heading_path == ["Alpha", "Beta"]
         assert rows[0].char_start == 3
         assert rows[0].char_end == 14
@@ -107,6 +107,28 @@ class TestRoundTrip(StoreFixture):
         assert rows[1].heading_path == []
         assert rows[1].char_start == 20
         assert rows[1].char_end == 32
+
+    def test_lang_is_detected_and_recomputed_on_restore(self) -> None:
+        english = "The book is very old, but the children still read it with us."
+        german = "Das Buch ist alt, aber die Kinder lesen es noch, wenn sie nicht im Garten sind."
+
+        store_chunks(self.engine, 7, [make_chunk(0, text=english), make_chunk(1, text="2024")])
+        assert [row.lang for row in rows_for(self.engine, 7)] == ["en", None]
+
+        store_chunks(self.engine, 7, [make_chunk(0, text=german), make_chunk(1, text=english)])
+        assert [row.lang for row in rows_for(self.engine, 7)] == ["de", "en"]
+
+    def test_lang_counts_the_heading_path(self) -> None:
+        heading = ("What we do for you", "Where this is and how it was")
+        store_chunks(
+            self.engine,
+            7,
+            [
+                make_chunk(0, text="Garden, table", heading_path=heading),
+                make_chunk(1, text="Garden"),
+            ],
+        )
+        assert [row.lang for row in rows_for(self.engine, 7)] == ["en", None]
 
     def test_create_all_creates_the_chunk_table(self) -> None:
         inspector = sa.inspect(self.engine)
