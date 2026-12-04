@@ -45,7 +45,8 @@ text. One ``screen_result`` row is written and the entity status moved to ``in_s
 ``error <id> <ErrorName>: <message>`` for invalid model output or a failed call (the entity stays
 ``unscreened`` and the run exits 1). Spend is capped per run by ``DM_LLM_BUDGET_USD`` (LB-01):
 ``LlmBudgetExceeded`` stops screening, leaving that and later entities ``unscreened``; the last
-line is ``screened S skipped K errors E``.
+line is ``screened S skipped K errors E``. ``--rescreen-changed`` (SC-03) also takes screened
+entities whose sampled text changed since their last verdict, and prints ``unchanged U`` before it.
 
 ``index`` (IX-02, IX-05) embeds pending chunks: settings load, the embedder builds through the
 test seam :func:`_make_embedder` (``build_embedder(settings, model)``), a ``run`` row (stage
@@ -256,10 +257,12 @@ from core.screen import ScreenError, ScreenResult, screen_entity
 from core.screen_store import (
     DEFAULT_MAX_CHARS,
     STATUS_IN_SCOPE,
+    is_screen_owed,
     latest_screen_segments,
     latest_screen_segments_many,
     load_entity_text,
     record_screen_result,
+    reopen_owed_unit,
 )
 from core.silent_breakdown import CAUSES, Breakdown, silent_breakdown
 from core.snapshot_diff import SnapshotDiffError, diff_entity_runs, stale_assessments
@@ -1063,7 +1066,12 @@ class _ScreenBudgetStop(Exception):
 
 
 def run_screen(
-    scope: Path, layer: str | None, limit: int | None, dry_run: bool, jobs: int = 1
+    scope: Path,
+    layer: str | None,
+    limit: int | None,
+    dry_run: bool,
+    jobs: int = 1,
+    rescreen_changed: bool = False,
 ) -> None:
     """Screen each ``unscreened`` entity of ``scope``'s id with the small local model.
 
@@ -1074,6 +1082,11 @@ def run_screen(
     prefetched at most ``jobs`` units ahead of the StageRunner; results, output lines and unit
     records stay on the main thread in id order. A budget stop cancels not-yet-started calls;
     running ones finish and their results are discarded (those entities stay unscreened).
+
+    ``rescreen_changed`` (SC-03) reads every entity of the scope and also screens those whose
+    current text is not the text of their last verdict. ``limit`` then counts the entities sent to
+    the model, so unchanged ones do not use it up. A failed call keeps the old verdict and status.
+    The flag is removed, and this becomes the default, after a live run has been read.
     """
     settings = _load(scope)
     if dry_run:
@@ -1095,7 +1108,7 @@ def run_screen(
             raise typer.Exit(2) from None
 
         run_id = _open_run(engine, "screen")
-        screened = skipped = errors = 0
+        screened = skipped = errors = unchanged = 0
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs) if jobs > 1 else None
         # Units handed to the StageRunner, keyed by unit key: entity and a result getter.
         current: dict[str, tuple[EntityRef, Callable[[], ScreenResult]]] = {}
@@ -1118,12 +1131,20 @@ def run_screen(
 
         def units() -> Iterator[tuple[str, str]]:
             nonlocal skipped
-            source = iter_entities(engine, pack.scope.id, limit=limit, status=STATUS_UNSCREENED)
+            source = (
+                iter_entities(engine, pack.scope.id)
+                if rescreen_changed
+                else iter_entities(engine, pack.scope.id, limit=limit, status=STATUS_UNSCREENED)
+            )
             exhausted = False
+            sent = 0
 
             def fill() -> None:
-                nonlocal exhausted
+                nonlocal exhausted, sent, unchanged
                 while not exhausted and sum(1 for _, u in window if u) < max(jobs, 1):
+                    if limit is not None and sent >= limit:
+                        exhausted = True
+                        return
                     entity = next(source, None)
                     if entity is None:
                         exhausted = True
@@ -1133,6 +1154,10 @@ def run_screen(
                         window.append((entity, None))
                         continue
                     digest = _screen_unit_digest(pack.scope.id, text)
+                    if rescreen_changed and not is_screen_owed(engine, entity.id, digest):
+                        unchanged += 1
+                        continue
+                    sent += 1
                     getter: Callable[[], ScreenResult]
                     if pool is None:
                         getter = functools.partial(call, entity, text)
@@ -1155,6 +1180,7 @@ def run_screen(
                 key, digest, getter = unit
                 current.clear()
                 current[key] = (entity, getter)
+                reopen_owed_unit(engine, entity.id, digest)
                 yield key, digest
 
         def handle(key: str) -> None:
@@ -1168,7 +1194,7 @@ def run_screen(
                 errors += 1
                 raise _ScreenBudgetStop from exc
             except (ScreenError, LlmError) as exc:
-                # Invalid output or a failed call leaves the entity unscreened for a retry.
+                # Invalid output or a failed call keeps the entity's status, for a retry.
                 typer.echo(f"error {entity.id} {type(exc).__name__}: {exc}")
                 errors += 1
                 raise
@@ -1201,6 +1227,8 @@ def run_screen(
     finally:
         engine.dispose()
 
+    if rescreen_changed:
+        typer.echo(f"unchanged {unchanged}")
     typer.echo(f"screened {screened} skipped {skipped} errors {errors}")
     if errors:
         raise typer.Exit(1)
@@ -4496,9 +4524,17 @@ def screen(
     limit: LimitOpt = None,
     dry_run: DryRunOpt = False,
     jobs: JobsOpt = 1,
+    rescreen_changed: Annotated[
+        bool,
+        typer.Option(
+            "--rescreen-changed",
+            help="Also screen entities whose stored text changed since their last verdict"
+            " (opt-in until a live run has been read, then the default).",
+        ),
+    ] = False,
 ) -> None:
     """Classify each ``unscreened`` entity of the scope from its stored chunk text."""
-    run_screen(scope, layer, limit, dry_run, jobs)
+    run_screen(scope, layer, limit, dry_run, jobs, rescreen_changed)
 
 
 @app.command(name="assess", help="Assess one entity against one rubric criterion.")

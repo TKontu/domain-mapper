@@ -66,33 +66,38 @@ def seed_entity(
         session.add(entity)
         session.flush()
         entity_id = entity.id
-    for group in groups or []:
-        with Session(engine) as session, session.begin():
-            snapshot = SnapshotRow(
-                entity_id=entity_id,
-                url="https://acme.example/",
-                final_url="https://acme.example/",
-                content_type="text/html",
-                sha256="0" * 64,
-                fetched_at=datetime.now(UTC),
-                source_kind="web",
-            )
-            session.add(snapshot)
-            session.flush()
-            for seq, text in group:
-                session.add(
-                    ChunkRow(
-                        snapshot_id=snapshot.id,
-                        seq=seq,
-                        text=text,
-                        lang=None,
-                        page=None,
-                        heading_path=[],
-                        char_start=0,
-                        char_end=len(text),
-                    )
-                )
+    for index, group in enumerate(groups or []):
+        add_page(engine, entity_id, f"page-{index}", group)
     return entity_id
+
+
+def add_page(engine, entity_id: int, path: str, group: list[tuple[int, str]]) -> None:
+    """Insert one snapshot of ``path`` with its chunks; a later one supersedes an earlier one."""
+    with Session(engine) as session, session.begin():
+        snapshot = SnapshotRow(
+            entity_id=entity_id,
+            url=f"https://acme.example/{path}",
+            final_url=f"https://acme.example/{path}",
+            content_type="text/html",
+            sha256="0" * 64,
+            fetched_at=datetime.now(UTC),
+            source_kind="web",
+        )
+        session.add(snapshot)
+        session.flush()
+        for seq, text in group:
+            session.add(
+                ChunkRow(
+                    snapshot_id=snapshot.id,
+                    seq=seq,
+                    text=text,
+                    lang=None,
+                    page=None,
+                    heading_path=[],
+                    char_start=0,
+                    char_end=len(text),
+                )
+            )
 
 
 def answer(
@@ -702,3 +707,185 @@ def dataclasses_replace(result: LlmResult, **changes: Any) -> LlmResult:
     import dataclasses
 
     return dataclasses.replace(result, **changes)
+
+
+# --- SC-03: screen again when the sampled text changed -----------------------------
+
+
+def _set_status(engine, entity_id: int, status: str) -> None:
+    with Session(engine) as session, session.begin():
+        session.execute(sa.update(Entity).where(Entity.id == entity_id).values(status=status))
+
+
+def _screened(engine, monkeypatch, *names: str) -> tuple[list[int], FakeLLM]:
+    """Seed and screen ``names`` in scope; return their ids and a fresh fake (out of scope)."""
+    ids = [seed_entity(engine, name, [[(0, f"{name} text A")]]) for name in names]
+    use_llm(monkeypatch, FakeLLM({name: answer() for name in names}))
+    assert invoke().exit_code == 0
+    fake = FakeLLM({name: answer(in_scope=False, segments=[]) for name in names})
+    use_llm(monkeypatch, fake)
+    return ids, fake
+
+
+def test_rescreen_changed_screens_changed_entity_only(engine, monkeypatch) -> None:
+    (same, changed), fake = _screened(engine, monkeypatch, "Acme", "Beta")
+    add_page(engine, changed, "more", [(0, "more text")])
+
+    result = invoke("--rescreen-changed")
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        f"ok {changed} out_of_scope 0.90 -",
+        "unchanged 1",
+        "screened 1 skipped 0 errors 0",
+    ]
+    assert len(fake.calls) == 1 and "more text" in fake.calls[0]["prompt"]
+    assert [(r[0], r[2]) for r in result_rows(engine)] == [
+        (same, True),
+        (changed, True),
+        (changed, False),
+    ]
+    assert entity_status(engine, same) == "in_scope"
+    assert entity_status(engine, changed) == "out_of_scope"
+
+    again = invoke("--rescreen-changed")
+
+    assert again.exit_code == 0, again.output
+    assert "screened 0 skipped 0 errors 0" in again.output
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize("status", ["in_scope", "out_of_scope", "borderline"])
+def test_rescreen_changed_takes_every_screened_status(engine, monkeypatch, status: str) -> None:
+    (entity_id,), fake = _screened(engine, monkeypatch, "Acme")
+    _set_status(engine, entity_id, status)
+    add_page(engine, entity_id, "more", [(0, "more text")])
+
+    assert invoke("--rescreen-changed").exit_code == 0
+    assert len(fake.calls) == 1
+
+
+def test_rescreen_changed_follows_text_a_b_a(engine, monkeypatch) -> None:
+    (entity_id,), fake = _screened(engine, monkeypatch, "Acme")
+    for calls, text in enumerate(("Acme text B", "Acme text A", "Acme text B"), start=1):
+        add_page(engine, entity_id, "page-0", [(0, text)])
+        result = invoke("--rescreen-changed")
+        assert result.exit_code == 0, result.output
+        assert len(fake.calls) == calls
+        assert text in fake.calls[-1]["prompt"]
+        assert invoke("--rescreen-changed").exit_code == 0
+        assert len(fake.calls) == calls  # unchanged since
+    assert len(result_rows(engine)) == 4
+
+
+def test_without_the_flag_changed_entities_are_not_selected(engine, monkeypatch) -> None:
+    (entity_id,), fake = _screened(engine, monkeypatch, "Acme")
+    add_page(engine, entity_id, "more", [(0, "more text")])
+
+    result = invoke()
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ["screened 0 skipped 0 errors 0"]
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("args", [[], ["--rescreen-changed"], ["--jobs", "2"]])
+def test_unscreened_with_a_done_unit_is_screened(engine, monkeypatch, args: list[str]) -> None:
+    (entity_id,), fake = _screened(engine, monkeypatch, "Acme")
+    _set_status(engine, entity_id, STATUS_UNSCREENED)
+
+    result = invoke(*args)
+
+    assert result.exit_code == 0, result.output
+    assert "screened 1 skipped 0 errors 0" in result.output
+    assert entity_status(engine, entity_id) == "out_of_scope"
+    assert len(result_rows(engine)) == 2
+    assert [u[:3] for u in _work_units(engine)] == [(str(entity_id), "done", 2)]
+    assert "screened 0" in invoke(*args).output
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize("outcome", [LlmError("down"), answer(segments=["not-a-segment"])])
+def test_failed_rescreen_keeps_the_old_verdict_and_is_retried(engine, monkeypatch, outcome) -> None:
+    (entity_id,), _ = _screened(engine, monkeypatch, "Acme")
+    before = result_rows(engine)
+    add_page(engine, entity_id, "more", [(0, "more text")])
+    use_llm(monkeypatch, FakeLLM({"Acme": outcome}))
+
+    result = invoke("--rescreen-changed")
+
+    assert result.exit_code == 1, result.output
+    assert "screened 0 skipped 0 errors 1" in result.output
+    assert result_rows(engine) == before
+    assert entity_status(engine, entity_id) == "in_scope"
+
+    use_llm(monkeypatch, FakeLLM({"Acme": answer(in_scope=False, segments=[])}))
+    assert invoke("--rescreen-changed").exit_code == 0
+    assert entity_status(engine, entity_id) == "out_of_scope"
+
+
+def test_rescreen_changed_limit_counts_model_calls_not_unchanged(engine, monkeypatch) -> None:
+    names = ("Acme", "Beta", "Gamma", "Delta")
+    ids, fake = _screened(engine, monkeypatch, *names)
+    for entity_id in ids[1:]:
+        add_page(engine, entity_id, "more", [(0, "more text")])
+
+    result = invoke("--rescreen-changed", "--limit", "2")
+
+    assert result.exit_code == 0, result.output
+    assert [r[0] for r in result_rows(engine)[4:]] == ids[1:3]
+    assert len(fake.calls) == 2
+    assert invoke("--rescreen-changed", "--limit", "2").exit_code == 0
+    assert [r[0] for r in result_rows(engine)[4:]] == ids[1:]
+
+
+def test_rescreen_changed_with_jobs_is_id_ordered(engine, monkeypatch) -> None:
+    names = [f"E{i}" for i in range(6)]
+    ids, _ = _screened(engine, monkeypatch, *names)
+    changed = [i for i in ids if i != ids[2]]
+    for entity_id in changed:
+        add_page(engine, entity_id, "more", [(0, "more text")])
+    fake = SlowLLM({name: answer(in_scope=False, segments=[]) for name in names}, delay=0.1)
+    use_llm(monkeypatch, fake)
+
+    result = invoke("--rescreen-changed", "--jobs", "3")
+
+    assert result.exit_code == 0, result.output
+    assert 1 < fake.peak <= 3
+    assert [r[0] for r in result_rows(engine)[6:]] == changed
+    assert "unchanged 1" in result.output.splitlines()
+
+
+def test_rescreen_changed_screens_once_when_the_old_input_is_unknown(engine, monkeypatch) -> None:
+    from core.runs import WorkUnit
+
+    (entity_id,), fake = _screened(engine, monkeypatch, "Acme")
+    with Session(engine) as session, session.begin():
+        session.execute(sa.delete(WorkUnit))  # a verdict older than the work units
+
+    assert invoke("--rescreen-changed").exit_code == 0
+    assert invoke("--rescreen-changed").exit_code == 0
+    assert len(fake.calls) == 1
+
+
+def test_rescreen_changed_leaves_a_status_without_a_verdict_alone(engine, monkeypatch) -> None:
+    entity_id = seed_entity(engine, "Acme", [[(0, "text")]], status="out_of_scope")
+    fake = FakeLLM({"Acme": answer()})
+    use_llm(monkeypatch, fake)
+
+    assert invoke("--rescreen-changed").exit_code == 0
+    assert fake.calls == []
+    assert entity_status(engine, entity_id) == "out_of_scope"
+
+
+def test_rescreen_changed_keeps_the_verdict_when_the_text_is_gone(engine, monkeypatch) -> None:
+    (entity_id,), fake = _screened(engine, monkeypatch, "Acme")
+    with Session(engine) as session, session.begin():
+        session.execute(sa.delete(ChunkRow))
+
+    result = invoke("--rescreen-changed")
+
+    assert result.exit_code == 0, result.output
+    assert f"skipped {entity_id} no-text" in result.output.splitlines()
+    assert fake.calls == []
+    assert entity_status(engine, entity_id) == "in_scope"
