@@ -216,6 +216,20 @@ def test_screens_entities_and_records_results(engine, monkeypatch) -> None:
     assert [call["run_id"] for call in fake.calls] == [run_id, run_id, run_id]
 
 
+def test_very_low_confidence_is_stored_as_borderline(engine, monkeypatch) -> None:
+    entity_id = seed_entity(engine, "Acme", [[(0, "page text")]])
+    use_llm(monkeypatch, FakeLLM({"Acme": answer(segments=["agency"], confidence=0.15)}))
+
+    result = invoke()
+
+    assert result.exit_code == 0, result.output
+    assert f"ok {entity_id} borderline 0.15 agency" in result.output.splitlines()
+    assert [(r[0], r[2], r[3], r[4], r[5]) for r in result_rows(engine)] == [
+        (entity_id, True, ["agency"], 0.15, True)
+    ]
+    assert entity_status(engine, entity_id) == "borderline"
+
+
 def test_entity_without_chunks_is_skipped_not_failed(engine, monkeypatch) -> None:
     entity_id = seed_entity(engine, "NoText")
     fake = FakeLLM({})

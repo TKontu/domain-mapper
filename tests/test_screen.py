@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 from core.screen import (
     BORDERLINE_HIGH,
-    BORDERLINE_LOW,
     ScreenError,
     ScreenResult,
     screen_entity,
@@ -170,19 +169,24 @@ def test_out_of_scope_drops_segments(scope: ScopePack) -> None:
     assert not r.borderline
 
 
+@pytest.mark.parametrize("in_scope", [True, False])
 @pytest.mark.parametrize(
     ("conf", "border"),
     [
-        (0.3499, False),
-        (BORDERLINE_LOW, True),
-        (0.5, True),
+        (0.0, True),
+        (0.15, True),
+        (0.35, True),
         (0.6499, True),
         (BORDERLINE_HIGH, False),
     ],
 )
-def test_borderline_bounds(scope: ScopePack, conf: float, border: bool) -> None:
-    assert (BORDERLINE_LOW, BORDERLINE_HIGH) == (0.35, 0.65)
-    assert run(FakeLLM(valid(scope, confidence=conf)), scope).borderline is border
+def test_borderline_below_the_bound(
+    scope: ScopePack, conf: float, border: bool, in_scope: bool
+) -> None:
+    assert BORDERLINE_HIGH == 0.65
+    r = run(FakeLLM(valid(scope, in_scope=in_scope, confidence=conf)), scope)
+    assert r.in_scope is in_scope
+    assert r.borderline is border
 
 
 def test_in_scope_without_segments_is_borderline(scope: ScopePack) -> None:
