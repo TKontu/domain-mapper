@@ -24,6 +24,7 @@ from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.brief_store import EntityBriefRow, OfferingRow
 from core.chunk_store import store_chunks
 from core.chunking import Chunk
+from core.config import load_settings
 from core.digest import build_digest
 from core.entity_store import Entity
 from core.runs import Run, WorkUnit, create_all
@@ -694,3 +695,85 @@ def test_cli_gives_both_wrappers_the_same_counter(engine, monkeypatch, extra: li
     assert isinstance(extractor, BudgetedLLM) and isinstance(verifier, BudgetedLLM)
     assert extractor.spend is verifier.spend
     assert verifier.spent == pytest.approx(CALL_USD)
+
+
+# --- BG-03: pre-flight from measured calls, the in-run stop stays the hard limit ---------------
+
+
+def seed_calls(engine, n: int, *, model: str, purpose: str = "understand") -> None:
+    """``n`` stored ok calls: 0.25 tokens per prompt byte, 50 output tokens, cost 0."""
+    with Session(engine) as session, session.begin():
+        prior = Run(stage="prior", status="finished", started_at=datetime.now(UTC))
+        session.add(prior)
+        session.flush()
+        session.add_all(
+            LlmCall(
+                run_id=prior.id,
+                model=model,
+                purpose=purpose,
+                prompt_hash="0" * 64,
+                prompt_bytes=4000,
+                tokens_in=1000,
+                tokens_out=50,
+            )
+            for _ in range(n)
+        )
+
+
+def _cost_line(output: str) -> tuple[float, float]:
+    found = re.search(r"cost planned (\d+\.\d{4}) USD actual (\d+\.\d{4}) USD", output)
+    assert found, output
+    return float(found[1]), float(found[2])
+
+
+def test_cli_prints_planned_and_actual_with_basis(engine, monkeypatch) -> None:
+    seed(engine, "acme", {"/": [HOME]})
+    _cloud_env(monkeypatch, lambda n: _billed("tool_use", response([])))
+    result = _understand("--no-verify")
+    assert result.exit_code == 0, result.output
+    planned, actual = _cost_line(result.output)
+    assert planned > 0 and actual == pytest.approx(CALL_USD)
+    assert "extractor input worst case, output worst case" in result.output
+    assert "verifier" not in result.output
+
+
+def test_cli_measured_run_proceeds_and_still_stops_at_the_budget(engine, monkeypatch) -> None:
+    for i in range(8):
+        seed(engine, f"site{i}", {"/": [HOME]})
+    posts = _cloud_env(monkeypatch, lambda n: _billed("tool_use", response([])))
+    monkeypatch.setenv("DM_CLOUD_MAX_TOKENS", "200000")  # 8 x 0.2 USD output > 1 USD
+    refused = _understand("--no-verify")
+    assert refused.exit_code == 2 and posts == []
+    assert "planned worst case for this run" in refused.output
+    assert "basis: extractor input worst case, output worst case" in refused.output
+
+    seed_calls(engine, 30, model=load_settings().cloud_llm_model)
+    result = _understand("--no-verify")
+    assert result.exit_code == 1, result.output
+    assert "understood 3 skipped 0 failed 5" in result.output
+    assert len(posts) == 3  # 1.2 USD: the budget plus at most one call
+    planned, actual = _cost_line(result.output)
+    assert planned < 1.0 and actual == pytest.approx(3 * CALL_USD)
+    assert "extractor input measured (30 rows), output measured (30 rows)" in result.output
+
+
+def test_cli_refusal_names_a_measured_basis(engine, monkeypatch) -> None:
+    eid, _ = standard_site(engine)
+    seed_calls(engine, 30, model=FakeLLM.model)
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", "0.0001")
+    fake = FakeLLM(response([]))
+    result = invoke(fake, "--entity", str(eid))
+    assert result.exit_code == 2 and fake.prompts == []
+    assert "planned cost for this run" in result.output
+    assert "planned worst case" not in result.output
+    assert "extractor input measured (30 rows), output measured (30 rows)" in result.output
+    assert "verifier input worst case, output worst case" in result.output
+
+
+def test_cli_verifier_has_its_own_model_and_purpose(engine, monkeypatch) -> None:
+    eid, _ = standard_site(engine)
+    seed_calls(engine, 31, model=LocalFakeVerifier.model, purpose="understand_verify")
+    result, _ = invoke_seam("--entity", str(eid))
+    assert result.exit_code == 0, result.output
+    assert "extractor input worst case, output worst case" in result.output
+    assert "verifier input measured (31 rows), output measured (31 rows)" in result.output

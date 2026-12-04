@@ -129,7 +129,7 @@ from app.mosaic import (
     render_mosaic,
 )
 from core import assess as assess_mod
-from core import assess_staged, inventory_verify
+from core import assess_staged, cost_estimate, inventory_verify
 from core import attribute_extract as attribute_extract_mod
 from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
@@ -981,17 +981,24 @@ def _make_screen_llm(settings: Settings, db: DbTarget) -> LLM:
     )
 
 
-def _refuse_run_budget(projected: float, budget: float, model: str) -> NoReturn:
+def _refuse_run_budget(
+    projected: float, budget: float, model: str, *, basis: str | None = None, measured: bool = False
+) -> NoReturn:
     """Exit 2 explaining a per-run pre-flight refusal (understand, silent-audit; BG-02).
 
-    Only this invocation's spend counts (zero before any call), so the planned worst case alone
-    exceeds the budget. Cross-run protection is the CS-01 cumulative ledger cap.
+    Only this invocation's spend counts (zero before any call), so the planned figure alone
+    exceeds the budget. Cross-run protection is the CS-01 cumulative ledger cap. ``basis`` (BG-03,
+    understand) adds a line naming where the figure comes from; ``measured`` says that it is not
+    purely the worst case.
     """
+    figure = "planned cost" if measured else "planned worst case"
+    basis_line = "" if basis is None else f"  basis: {basis}\n"
     minimum = math.ceil(round(projected * 100, 6)) / 100
     typer.echo(
         f"error: budget: planned calls up to {projected:.4f} USD"
         f" exceed DM_LLM_BUDGET_USD {budget:.4f} (per-run cap)\n"
-        f"  planned worst case for this run on model {model}: {projected:.4f} USD\n"
+        f"  {figure} for this run on model {model}: {projected:.4f} USD\n"
+        f"{basis_line}"
         f"  minimum DM_LLM_BUDGET_USD that would pass: {minimum:.2f}\n"
         "  note: this pre-flight is per-run (prior spend in this database does not count);"
         " the cross-run cap is DM_CLOUD_TOTAL_BUDGET_USD (CS-01 ledger)",
@@ -5856,21 +5863,25 @@ def run_understand(
     ``--entity ID`` or ``--all`` (digests streamed one at a time). Each entity is one StageRunner
     unit of stage ``understand`` keyed by entity id with :func:`core.understand.cache_hash`
     (digest hash, pack offering hash, prompt version, model) as input hash: an unchanged entity
-    is skipped with no call. Pre-flight (§4.3 rule 1, per run; BG-02): the worst-case
-    cost of every uncached call must stay within ``DM_LLM_BUDGET_USD`` (prior DB spend does not
-    count; the CS-01 ledger caps across runs), and budget and cloud rates must be above zero;
-    otherwise exit 2 before any call or run row. During the run the extractor and the verifier
-    share one spend counter (LB-03): once their billed calls, failed ones included, reach the
-    budget, neither makes another call. Per entity: one ``entity_brief`` and its
+    is skipped with no call. Pre-flight (§4.3 rule 1, per run; BG-02): the planned cost of every
+    uncached call, measured on stored calls of the same model and purpose or else the worst case
+    (BG-03, :mod:`core.cost_estimate`), must stay within ``DM_LLM_BUDGET_USD`` (prior DB
+    spend does not count; the CS-01 ledger caps across runs), and budget and cloud rates must be
+    above zero; otherwise exit 2 before any call or run row. During the run the extractor and
+    the verifier share one spend counter (LB-03): once their billed calls, failed ones included,
+    reach the budget, neither makes another call. Per entity: one ``entity_brief`` and its
     ``offering`` rows in one transaction. Prints ``entity N brief B items I roles R site_kind K
-    abstain A`` per stored entity and ``understood X skipped Y failed Z``; any failed unit exits 1.
+    abstain A`` per stored entity, ``cost planned P USD actual A USD (basis: ...)``
+    (actual from this run's ``llm_call`` rows) and ``understood X skipped Y failed Z``; any
+    failed unit exits 1.
 
     ``verify`` (default on; ``--no-verify`` turns it off) adds the CV-06 blind inventory
     verifier: one call per entity with a nonempty inventory on the local verifier model
-    (``_make_verify_llm``, ``DM_VERIFIER_MODEL``). Its model joins the cache key and its worst
-    case (:func:`core.inventory_verify.preflight_prompt`, priced at the cloud rates) joins the
-    pre-flight. Both paths: on ``path="map-reduce"`` it runs on the reduced inventory exactly as
-    on the long path and joins the map-reduce cache key and pre-flight the same way.
+    (``_make_verify_llm``, ``DM_VERIFIER_MODEL``). Its model joins the cache key and its planned
+    cost (:func:`core.inventory_verify.preflight_prompt`, its own measured profile, priced at the
+    cloud rates) joins the pre-flight. Both paths: on ``path="map-reduce"`` it runs on the reduced
+    inventory exactly as on the long path and joins the map-reduce cache key and pre-flight the
+    same way.
     ``cloud_verifier`` (``--cloud-verifier``, CV-10) builds that verifier on the cloud model
     instead; its model joins the cache key the same way. No effect when no verifier is built.
     ``checklist`` (``--checklist``, CV-10, off by default) adds the per-offering present/absent
@@ -5940,9 +5951,30 @@ def run_understand(
                 return None
             return h
 
+        # BG-03: measured figures of earlier calls, else the worst case; read once per run.
+        profile = cost_estimate.load_profile(engine, model, understand_mod.PURPOSE)
+        basis = f"extractor {profile.basis}"
+        measured = profile.measured
+        vprofile = cost_estimate.UNMEASURED
+        if vmodel is not None:
+            vprofile = cost_estimate.load_profile(engine, vmodel, inventory_verify.PURPOSE)
+            basis += f"; verifier {vprofile.basis}"
+            measured = measured or vprofile.measured
+
+        def planned(prompt: str, prof: cost_estimate.CostProfile) -> float:
+            return cost_estimate.estimate_cost(
+                len(prompt.encode("utf-8")),
+                prof,
+                rate_in=settings.cloud_cost_per_mtok_in,
+                rate_out=settings.cloud_cost_per_mtok_out,
+                max_tokens=settings.cloud_max_tokens,
+            )
+
         projected = 0.0
         for d in digests():
-            if pending(d) is not None and mr:
+            if pending(d) is None:
+                continue
+            if mr:
                 projected += mapreduce_mod.plan_cost(
                     engine,
                     d,
@@ -5952,23 +5984,18 @@ def run_understand(
                     rate_in=settings.cloud_cost_per_mtok_in,
                     rate_out=settings.cloud_cost_per_mtok_out,
                     max_tokens=settings.cloud_max_tokens,
+                    profile=profile,
                 )
-            elif pending(d) is not None:
-                projected += understand_mod.worst_case_cost(
-                    understand_mod.build_prompt(d.text, offerings, checklist=checklist),
-                    rate_in=settings.cloud_cost_per_mtok_in,
-                    rate_out=settings.cloud_cost_per_mtok_out,
-                    max_tokens=settings.cloud_max_tokens,
+            else:
+                projected += planned(
+                    understand_mod.build_prompt(d.text, offerings, checklist=checklist), profile
                 )
-            if pending(d) is not None and verifier is not None:
-                projected += understand_mod.worst_case_cost(
-                    inventory_verify.preflight_prompt(d.text, offerings),
-                    rate_in=settings.cloud_cost_per_mtok_in,
-                    rate_out=settings.cloud_cost_per_mtok_out,
-                    max_tokens=settings.cloud_max_tokens,
-                )
+            if verifier is not None:
+                projected += planned(inventory_verify.preflight_prompt(d.text, offerings), vprofile)
         if projected > settings.llm_budget_usd:  # per-run: this run has spent 0 (BG-02)
-            _refuse_run_budget(projected, settings.llm_budget_usd, model)
+            _refuse_run_budget(
+                projected, settings.llm_budget_usd, model, basis=basis, measured=measured
+            )
 
         run_id = _open_run(engine, understand_mod.STAGE)
         current: dict[str, SiteDigest] = {}
@@ -6037,10 +6064,12 @@ def run_understand(
             _close_run_aborting(engine, run_id, exc)
             raise
         _close_run(engine, run_id, FAILED if summary.failed else FINISHED)
+        actual = cost_estimate.run_cost(engine, run_id)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, run_id, exc)
     finally:
         engine.dispose()
+    typer.echo(f"cost planned {projected:.4f} USD actual {actual:.4f} USD (basis: {basis})")
     typer.echo(
         f"understood {summary.executed - summary.failed} skipped {summary.skipped}"
         f" failed {summary.failed}"

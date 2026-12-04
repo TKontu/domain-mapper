@@ -26,9 +26,12 @@ Pages are split from the digest text at its ``[page N] `` header lines, searched
 (``N`` = 1..``pages_included``). A forged header line inside page text can only change how text
 is grouped into map calls; grounding still checks every quote against the digest's own chunks.
 
-Budget (§4.3 rule 1): :func:`plan_cost` bounds every uncached map call with
-:func:`core.gold_pick.worst_case_cost` and the reduce call by its instructions plus the stored
-notes, with ``max_tokens * NOTE_BYTES_PER_TOKEN`` bytes for each page still to map.
+Budget (§4.3 rule 1): :func:`plan_cost` prices every uncached map call with
+:func:`core.cost_estimate.estimate_cost` (by default the worst case) and the reduce call by
+its instructions plus the stored notes, with ``max_tokens * NOTE_BYTES_PER_TOKEN`` bytes for
+each page still to map. With a measured :class:`core.cost_estimate.CostProfile` (BG-03)
+the same sum uses its figures, the output figure also for the notes still to come; it never
+exceeds the worst case.
 
 Production caller: ``landscape understand --path map-reduce`` (:func:`app.cli.run_understand`).
 """
@@ -49,8 +52,8 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from core import inventory_verify
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.brief_store import RELATIONS, BriefInput, OfferingInput, record_entity_brief
+from core.cost_estimate import UNMEASURED, CostProfile, estimate_cost
 from core.digest import SiteDigest
-from core.gold_pick import worst_case_cost
 from core.runs import Base
 from core.scope_pack import Offering
 from core.understand import (
@@ -310,8 +313,18 @@ def plan_cost(
     rate_in: float,
     rate_out: float,
     max_tokens: int,
+    profile: CostProfile = UNMEASURED,
 ) -> float:
-    """Worst-case USD of the map calls still needed plus the reduce call (module doc)."""
+    """Planned USD of the map calls still needed plus the reduce call (module doc).
+
+    Without a measured ``profile`` this is the worst case."""
+
+    def planned(prompt_bytes: int) -> float:
+        return estimate_cost(
+            prompt_bytes, profile, rate_in=rate_in, rate_out=rate_out, max_tokens=max_tokens
+        )
+
+    note_bytes = profile.output_tokens(max_tokens) * NOTE_BYTES_PER_TOKEN
     pages = split_pages(digest)
     keys = [page_note_key(digest.entity_id, p, offer_hash, model) for p in pages]
     cached = _cached_notes(engine, keys)
@@ -321,17 +334,9 @@ def plan_cost(
         if k in cached and _cached_note(cached[k]) is not None:
             reduce_bytes += len(cached[k].encode()) + 16
         else:
-            total += worst_case_cost(
-                build_map_prompt(p.text, offerings),
-                rate_in=rate_in,
-                rate_out=rate_out,
-                max_tokens=max_tokens,
-            )
-            reduce_bytes += max_tokens * NOTE_BYTES_PER_TOKEN
-    total += worst_case_cost(
-        "x" * reduce_bytes, rate_in=rate_in, rate_out=rate_out, max_tokens=max_tokens
-    )
-    return total
+            total += planned(len(build_map_prompt(p.text, offerings).encode()))
+            reduce_bytes += note_bytes
+    return total + planned(reduce_bytes)
 
 
 @dataclass
