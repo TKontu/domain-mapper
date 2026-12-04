@@ -981,6 +981,7 @@ def _make_screen_llm(settings: Settings, db: DbTarget) -> LLM:
     """Build the small local model used for screening; the test seam for a fake adapter.
 
     One budget per invocation (= per run): ``settings.llm_budget_usd`` caps the run's spend.
+    Calls are sent at ``screen.SCREEN_TEMPERATURE`` (SC-08).
     """
     return build_llm(
         settings,
@@ -989,6 +990,7 @@ def _make_screen_llm(settings: Settings, db: DbTarget) -> LLM:
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
         max_tokens=settings.local_max_tokens,
+        temperature=screen_mod.SCREEN_TEMPERATURE,
     )
 
 
@@ -3327,8 +3329,12 @@ def _assess_unit_hash(
 
 
 def _screen_unit_digest(scope_id: str, text: str) -> str:
-    """Screen skip-state digest; joins ``screen.PROMPT_VERSION`` only when != "v1" (PV-02)."""
-    key = f"{scope_id}\0{text}"
+    """Screen skip-state digest; joins ``screen.PROMPT_VERSION`` only when != "v1" (PV-02).
+
+    ``screen.SCREEN_TEMPERATURE`` always joins (SC-08), so a verdict taken with the server's
+    default sampling is owed again under ``--rescreen-changed``.
+    """
+    key = f"{scope_id}\0{text}\0temperature={screen_mod.SCREEN_TEMPERATURE}"
     if screen_mod.PROMPT_VERSION != "v1":
         key += f"\0{screen_mod.PROMPT_VERSION}"
     return hashlib.sha256(key.encode()).hexdigest()
