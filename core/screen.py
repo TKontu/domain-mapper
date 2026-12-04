@@ -2,7 +2,8 @@
 
 ``screen_entity`` asks the small local model, through the single ``LLM`` protocol, whether
 an entity is in scope, which scope segments it belongs to, how confident it is and why.
-Out-of-scope entities keep only their reason; borderline results are flagged for review.
+Out-of-scope entities keep only their reason. Every verdict with a confidence under
+``BORDERLINE_HIGH``, in scope or not, is borderline and flagged for review (SC-04).
 
 Unwired by design: the production caller is the SC-02 row (``landscape screen``).
 """
@@ -17,7 +18,6 @@ from adapters.llm import LLM
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.scope_pack import ScopePack
 
-BORDERLINE_LOW = 0.35
 BORDERLINE_HIGH = 0.65
 MAX_REASON_CHARS = 500
 PURPOSE = "screen"
@@ -127,7 +127,7 @@ def _validate(parsed: object, segment_ids: list[str]) -> ScreenResult:
 
     chosen = set(raw_segments)
     segments = tuple(s for s in segment_ids if s in chosen) if in_scope else ()
-    borderline = BORDERLINE_LOW <= confidence < BORDERLINE_HIGH or (in_scope and not segments)
+    borderline = confidence < BORDERLINE_HIGH or (in_scope and not segments)
     return ScreenResult(
         in_scope=in_scope,
         segments=segments,
