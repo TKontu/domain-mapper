@@ -11,10 +11,12 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from core.links import fold_link_term
 
 
 class ScopePackError(ValueError):
@@ -61,6 +63,26 @@ class CrawlPolicy(_Model):
     # SO-01: same-site PDF links found on the fetched pages, a budget beside ``max_pages``; 0 = off.
     # Needs ``MINERU_URL``. Independent of ``discover_links``.
     max_documents: int = Field(default=0, ge=0, le=50)
+
+    # SO-05: terms; a discovered link with one in its path or anchor text is fetched before the
+    # others, for at most half of the discovered-link budget while others wait. Empty = off. Needs
+    # ``discover_links``. Matching rules: ``core.links.fold_link_term``.
+    priority_links: list[Annotated[str, Field(max_length=60)]] = Field(
+        default_factory=list, max_length=100
+    )
+
+    @field_validator("priority_links")
+    @classmethod
+    def _valid_link_terms(cls, terms: list[str]) -> list[str]:
+        seen: set[str] = set()
+        for term in terms:
+            folded = fold_link_term(term)
+            if folded is None:
+                raise ValueError(f"priority link needs a word, and '*' only at its end: {term!r}")
+            if folded in seen:
+                raise ValueError(f"duplicate priority link: {term!r}")
+            seen.add(folded)
+        return terms
 
     @field_validator("priority_paths")
     @classmethod

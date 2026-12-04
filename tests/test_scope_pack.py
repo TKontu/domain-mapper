@@ -4,8 +4,9 @@ import unittest
 from pathlib import Path
 
 import yaml
+from pydantic import ValidationError
 
-from core.scope_pack import ScopePack, ScopePackError, load_scope_pack
+from core.scope_pack import CrawlPolicy, ScopePack, ScopePackError, load_scope_pack
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
 
@@ -180,6 +181,25 @@ class CrawlPolicyTest(unittest.TestCase):
         self.assertEqual(load_scope_pack(self.dir).scope.crawl.max_documents, 0)
         self.assert_policy_fails("crawl: {max_documents: -1}", "crawl.max_documents")
         self.assert_policy_fails("crawl: {max_documents: 51}", "crawl.max_documents")
+
+    def test_priority_links_default_to_off_and_parse(self) -> None:
+        self.assertEqual(load_scope_pack(self.dir).scope.crawl.priority_links, [])
+        self.with_crawl('crawl: {priority_links: ["price list", "certif*"]}')
+        policy = load_scope_pack(self.dir).scope.crawl
+        self.assertEqual(policy.priority_links, ["price list", "certif*"])
+
+    def test_priority_links_reject_unusable_terms(self) -> None:
+        too_many = ", ".join(f"t{i}" for i in range(101))
+        for terms in (
+            '""', '"  "', '"*"', '"--"', '"a*b"', "price, Price", '"price-list", "price list"',
+            "précis, precis", "x" * 61, too_many, "1",
+        ):  # fmt: skip
+            with self.subTest(terms=terms[:20]), self.assertRaises(ValidationError) as ctx:
+                CrawlPolicy.model_validate(yaml.safe_load(f"{{priority_links: [{terms}]}}"))
+            self.assertIn("priority_links", str(ctx.exception))
+
+    def test_invalid_priority_links_name_the_option(self) -> None:
+        self.assert_policy_fails('crawl: {priority_links: [" "]}', "crawl.priority_links")
 
     def test_max_pages_zero_rejected(self) -> None:
         self.assert_policy_fails("crawl: {max_pages: 0}", "crawl.max_pages")

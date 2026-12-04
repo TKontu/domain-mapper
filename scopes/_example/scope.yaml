@@ -27,6 +27,8 @@ crawl:
   max_pages: 3
   priority_paths: [/about, /services]
   discover_links: true
+  # Discovered links with one of these in path or anchor text come first (SO-05); * = word start.
+  priority_links: [price list, certif*]
 
 # Illustrative presence terms (MP-03): invented place names matched in stored chunks.
 presence_terms:

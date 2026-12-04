@@ -5,12 +5,16 @@ from __future__ import annotations
 import pytest
 
 from core.links import (
+    MAX_ANCHOR_TEXT,
     MAX_HREFS_PER_PAGE,
     crawl_key,
     entity_crawl_key,
+    extract_anchors,
     extract_links,
+    fold_link_term,
     is_deferred_link,
     is_homepage_version,
+    matches_link_terms,
     names_deferred_subject,
     normalise_url,
     www_counterpart,
@@ -323,3 +327,79 @@ def test_pdf_links_are_a_separate_result_in_document_order() -> None:
         "https://alpha.example.com/b.pdf",
         "https://alpha.example.com/dir/a.PDF",
     ]
+
+
+# --- SO-05: anchor text and link terms ---
+
+
+def anchors_of(body: str) -> list[tuple[str, str]]:
+    return extract_anchors(f"<html><body>{body}</body></html>", base_url=BASE, host=HOST)
+
+
+def test_anchor_text_includes_nested_elements_and_skips_code() -> None:
+    body = (
+        'before <a href="/a"> Our\n <span>price</span><b>list</b><style>.x{}</style>'
+        "<script>var y</script> now</a> after"
+        '<a href="/b"><img src="x.png"></a><a href="/c">wo<wbr>rd &amp; co'
+        '<a name="n">named</a> tail <a href="/a">again</a>'
+    )
+    assert anchors_of(body) == [
+        ("https://alpha.example.com/a", "Our price list now"),
+        ("https://alpha.example.com/b", ""),
+        ("https://alpha.example.com/c", "word & co"),
+        ("https://alpha.example.com/a", "again"),
+    ]
+
+
+def test_anchor_text_is_bounded_per_link() -> None:
+    ((_, text),) = anchors_of(f'<a href="/a">{"word " * 5000}<b>{"x" * 5000}</b></a>')
+    assert len(text) <= MAX_ANCHOR_TEXT
+    ((_, text),) = anchors_of(f'<a href="/a">{" " * 5000}<b>{" " * 5000}late</b></a>')
+    assert text == "late"
+
+
+def test_text_after_the_last_counted_anchor_is_not_added_to_it() -> None:
+    html = '<a href="/a">one</a><a href="/b">two<a href="/c">three</a>'
+    got = extract_anchors(html, base_url=BASE, host=HOST, cap=2)
+    assert [text for _, text in got] == ["one", "two"]
+
+
+def test_extract_links_is_the_distinct_urls_of_the_anchors() -> None:
+    body = '<a href="/a">1</a><a href="/b">2</a><a href="/a#x">3</a><a href="/c.pdf">4</a>'
+    assert links(body) == list(dict.fromkeys(url for url, _ in anchors_of(body)))
+
+
+@pytest.mark.parametrize(
+    ("term", "path", "text", "expected"),
+    [
+        ("price", "/price", "", True),
+        ("price", "/our_price.html", "", True),
+        ("price", "/prices", "", False),  # whole word
+        ("price*", "/prices", "", True),  # word start
+        ("price*", "/x", "reprice", False),
+        ("price list", "/price-list", "", True),
+        ("price-list", "/x", "The Price  List", True),
+        ("price list", "/price/list", "", False),  # one path segment
+        ("price list", "/price", "list", False),  # never across path and text
+        ("price li*", "/x", "price lists", True),
+        ("list", "/x", "price\u00adlist", False),  # a soft hyphen does not end a word
+        ("pricelist", "/x", "price\u00adlist", True),
+        ("Größe", "/groesse", "GROSSE", True),
+        ("a.c", "/abc", "", False),  # literal, not a regular expression
+        ("price", "/x?price=1", "", False),
+    ],
+)
+def test_matches_link_terms(term: str, path: str, text: str, expected: bool) -> None:
+    folded = fold_link_term(term)
+    assert folded is not None
+    assert matches_link_terms(f"https://alpha.example.com{path}", text, (folded,)) is expected
+
+
+def test_no_terms_match_nothing_and_the_host_is_not_read() -> None:
+    assert not matches_link_terms("https://alpha.example.com/price", "price", ())
+    assert not matches_link_terms("https://alpha.example.com/x", "", (" alpha ",))
+
+
+@pytest.mark.parametrize("term", ["", "  ", "*", "--", "a*b", "**"])
+def test_unusable_link_terms(term: str) -> None:
+    assert fold_link_term(term) is None

@@ -40,7 +40,9 @@ one). Optional: `purpose`, `languages`, `crawl`, `presence_terms`.
 - Layer (`Layer`): `id`, `countries` (at least one), `discovery_target`
   (`exhaustive` | `near_exhaustive` | `notable`), `rubric_depth` (`full` | `core`); optional `label`.
 - `crawl` (`CrawlPolicy`): `max_pages` (1–50, default 1), `priority_paths` (absolute paths),
-  `discover_links` (default false), `max_documents` (0–50, default 0 = off: same-site PDF links
+  `discover_links` (default false), `priority_links` (up to 100 literal terms, default none =
+  off: discovered links with a term in path or anchor text are fetched first, for at most half of the
+  discovered-link budget while others wait; `term*` also matches longer words), `max_documents` (0–50, default 0 = off: same-site PDF links
   fetched beside the page budget; needs `MINERU_URL`).
 - `presence_terms`: uppercase two-letter country code → non-empty list of terms.
 

@@ -12,6 +12,8 @@ chunks evidence retrieval ranks last unless :func:`names_deferred_subject` (CR-3
 plays no part in retrieval.
 :func:`www_counterpart` and :func:`entity_crawl_key` (CR-345) let an entity crawl treat the bare and
 ``www.`` names of its primary domain as one host.
+:func:`extract_anchors`, :func:`fold_link_term` and :func:`matches_link_terms` (SO-05) let an entity
+crawl prefer links whose path or anchor text holds a term the scope pack declares.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from html.parser import HTMLParser
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 MAX_HREFS_PER_PAGE = 500
+MAX_ANCHOR_TEXT = 200  # characters kept of one link's text (SO-05)
 _SKIP_EXTENSIONS = frozenset(
     {
         ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico", ".zip", ".gz",
@@ -110,18 +113,51 @@ _PAGE_EXTENSION = re.compile(r"\.(?:x?html?|shtml|php|aspx?|jspx?|cfm)$")
 
 
 class _HrefCollector(HTMLParser):
+    """The first ``cap`` hrefs and, at the same index, the text inside each anchor.
+
+    Text is whitespace-collapsed and cut at :data:`MAX_ANCHOR_TEXT`. Nested elements count, script
+    and style do not; a nested tag other than ``wbr`` ends a word. An anchor ends at its end tag or
+    at the next ``a`` start tag."""
+
     def __init__(self, cap: int) -> None:
         super().__init__(convert_charrefs=True)
         self.cap = cap
         self.hrefs: list[str] = []
+        self.texts: list[str] = []
+        self._open = False  # inside the anchor of the last href
+        self._code = False  # inside script or style
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag != "a" or len(self.hrefs) >= self.cap:
+        self._code = tag in ("script", "style")
+        if tag != "a":
+            self._break(tag)
+            return
+        self._open = False
+        if len(self.hrefs) >= self.cap:
             return
         for name, value in attrs:
             if name == "href" and value is not None:
                 self.hrefs.append(value)
+                self.texts.append("")
+                self._open = True
                 return
+
+    def handle_endtag(self, tag: str) -> None:
+        self._code = False
+        if tag == "a":
+            self._open = False
+        else:
+            self._break(tag)
+
+    def handle_data(self, data: str) -> None:
+        if self._open and not self._code and len(self.texts[-1]) < MAX_ANCHOR_TEXT:
+            # Whitespace at either end survives as one space: the next piece may continue a word.
+            text = re.sub(r"\s+", " ", self.texts[-1] + data)
+            self.texts[-1] = text.lstrip()[:MAX_ANCHOR_TEXT]
+
+    def _break(self, tag: str) -> None:
+        if tag != "wbr":
+            self.handle_data(" ")
 
 
 def normalise_url(url: str) -> str | None:
@@ -194,6 +230,44 @@ def _has_deferred_words(words: list[str]) -> bool:
         return True
     joined = f"-{'-'.join(words)}-"
     return any(f"-{slug}-" in joined for slug in _DEFERRED_SLUGS)
+
+
+def _fold_words(text: str) -> str:
+    """Folded words of ``text`` joined by single spaces; soft hyphens do not end a word."""
+    return " ".join(_TEXT_WORD.findall(_fold(text.replace("\u00ad", ""))))
+
+
+def fold_link_term(term: str) -> str | None:
+    """``term`` in the form :func:`matches_link_terms` takes; None if it is unusable (SO-05).
+
+    A term is literal: its words (letters and digits, folded by ``_fold``) must follow each other.
+    Whole words match, unless the term ends in ``*``: then its last word may be the start of a
+    longer one. Unusable: no letter or digit, or a ``*`` elsewhere. Equal results match the same
+    links. Production callers: ``CrawlPolicy`` in ``core/scope_pack.py``;
+    ``_crawl_entity`` in ``app/cli.py``.
+    """
+    literal = term.strip().removesuffix("*")
+    words = _fold_words(literal)
+    if not words or "*" in literal:
+        return None
+    return f" {words}" if literal != term.strip() else f" {words} "
+
+
+def matches_link_terms(url: str, text: str, folded: tuple[str, ...]) -> bool:
+    """Whether the path of ``url`` or its anchor ``text`` holds a ``folded`` term (SO-05).
+
+    ``folded`` is from :func:`fold_link_term`. The path is percent-decoded; a term must lie within
+    one path segment or within the text. Production caller: ``_crawl_entity`` in ``app/cli.py``.
+    """
+    if not folded:
+        return False
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        path = ""
+    parts = (*unquote(path).split("/"), text)
+    words = " / ".join(_fold_words(part) for part in parts)  # "/" is in no term
+    return any(term in f" {words} " for term in folded)
 
 
 def names_deferred_subject(text: str) -> bool:
@@ -272,7 +346,7 @@ def _host_parts(host: str) -> tuple[str, int | None]:
 def is_on_host(url: str, host: str | tuple[str, ...]) -> bool:
     """Whether ``url`` is on ``host``: one ``host[:port]`` or a tuple of them, any may match.
 
-    Production callers: :func:`extract_links`; the document redirects of ``app/cli.py``."""
+    Production callers: :func:`extract_anchors`; the document redirects of ``app/cli.py``."""
     try:
         parts = urlsplit(url)
         port = parts.port
@@ -294,15 +368,30 @@ def extract_links(
 
     ``host`` is one ``host[:port]`` or a tuple of them; a link matching any one is kept. With
     ``pdf`` only the links whose path ends in ``.pdf`` are returned, which are never page links."""
+    anchors = extract_anchors(html, base_url=base_url, host=host, cap=cap, pdf=pdf)
+    return list(dict.fromkeys(url for url, _ in anchors))
+
+
+def extract_anchors(
+    html: str,
+    *,
+    base_url: str,
+    host: str | tuple[str, ...],
+    cap: int = MAX_HREFS_PER_PAGE,
+    pdf: bool = False,
+) -> list[tuple[str, str]]:
+    """``(url, text)`` of each anchor behind :func:`extract_links`, repeated URLs included (SO-05).
+
+    ``text`` is that of the anchor and its nested elements, at most :data:`MAX_ANCHOR_TEXT`
+    characters. Production caller: ``_crawl_entity`` in ``app/cli.py``."""
     collector = _HrefCollector(cap)
     try:
         collector.feed(html)
         collector.close()
     except Exception:  # noqa: BLE001 - malformed markup: keep what was collected
         pass
-    seen: set[str] = set()
-    links: list[str] = []
-    for href in collector.hrefs:
+    anchors: list[tuple[str, str]] = []
+    for href, text in zip(collector.hrefs, collector.texts, strict=True):
         try:
             absolute = urljoin(base_url, href.strip())
         except ValueError:
@@ -314,7 +403,5 @@ def extract_links(
         extension = last[last.rindex(".") :] if "." in last else ""
         if extension != ".pdf" if pdf else extension in _SKIP_EXTENSIONS:
             continue
-        if url not in seen:
-            seen.add(url)
-            links.append(url)
-    return links
+        anchors.append((url, text.strip()))
+    return anchors

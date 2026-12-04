@@ -221,10 +221,13 @@ from core.ingest import IngestResult, NonSuccessStatusError, ingest_page
 from core.keyword_search import search_chunks
 from core.links import (
     entity_crawl_key,
+    extract_anchors,
     extract_links,
+    fold_link_term,
     is_deferred_link,
     is_homepage_version,
     is_on_host,
+    matches_link_terms,
     www_counterpart,
 )
 from core.llm_calls import CostSummaryRow, summarise_llm_calls
@@ -594,15 +597,14 @@ def _run_crawl_entity_units(
 
     Stage ``crawl``, unit key ``"<entity_id>"``, input hash = sha256 over the scope id, the
     entity's primary domain, the URL scheme and the canonical JSON of the crawl policy (without
-    ``max_documents`` when it is 0, so units done before SO-01 stay done). A unit
+    ``max_documents`` when it is 0 and ``priority_links`` when it is empty, so units done before
+    SO-01 and SO-05 stay done). A unit
     already ``done`` for the same hash is skipped (nothing fetched). An entity with any failed
     URL marks its unit failed (retried next time) and sets ``crawler.failed``; the rest
     continue. Entities stream one at a time. Returns the skipped count.
     """
-    policy_json = json.dumps(
-        policy.model_dump(mode="json", exclude=None if policy.max_documents else {"max_documents"}),
-        sort_keys=True,
-    )
+    off = {name for name in ("max_documents", "priority_links") if not getattr(policy, name)}
+    policy_json = json.dumps(policy.model_dump(mode="json", exclude=off), sort_keys=True)
     current: dict[str, EntityRef] = {}
 
     def units() -> Iterator[tuple[str, str]]:
@@ -658,6 +660,13 @@ def _crawl_entity(
     then consent/privacy, login/account and job links (``is_deferred_link``, CR-344). Ordinary
     links found on a postponed page are taken before the next postponed one. The homepage and
     priority paths are never postponed.
+    With ``priority_links`` (SO-05) ordinary links whose path or anchor text holds a term (ranked)
+    are taken before the other ordinary links (unranked), each group in discovery order. The choice
+    is made anew before each fetch, so a ranked link on a later page passes unranked links still
+    waiting, and a waiting link becomes ranked when a later anchor of it matches. Share rule: of
+    the D pages ``max_pages`` leaves after the homepage and priority paths, ranked links get at most
+    D // 2 (D = 5: 2; D = 1: 0) while an unranked link waits. A group with no link waiting leaves
+    its pages to the other. Postponed links stay postponed even when they match.
     Every URL counts against the budget once, fetched or not, and none is attempted twice.
     Accepted link hosts are the primary domain, its ``www.``/bare counterpart (CR-345) and the
     host the homepage fetch finally answered on (a redirect target, without its counterpart); no
@@ -667,13 +676,15 @@ def _crawl_entity(
     With ``max_documents`` above 0 (SO-01) the first that many PDF links on the accepted hosts, in
     the order the pages were fetched and their links appear, are fetched after the pages. They
     have their own budget, counted the same way, and do not need ``discover_links``.
-    State held: at most ``max_pages`` URLs in the seen set/frontier and as many in each
-    postponed tier, ``max_documents`` PDF links, plus one page's links (at most
-    ``MAX_HREFS_PER_PAGE``).
+    State held: at most ``max_pages`` URLs in the seen set/frontier, as many ranked links and as
+    many in each postponed tier, twice as many unranked links, ``max_documents`` PDF links, plus
+    one page's links (at most ``MAX_HREFS_PER_PAGE``, each with ``MAX_ANCHOR_TEXT`` characters).
     """
     seen: set[str] = set()  # keys of URLs attempted or in the frontier: the budget used
     frontier: deque[str] = deque()
-    # Postponed tiers: key -> URL in discovery order; outside the budget until taken.
+    # Waiting links: key -> URL in discovery order; outside the budget until taken.
+    ranked: dict[str, str] = {}
+    unranked: dict[str, str] = {}
     versions: dict[str, str] = {}
     deferred: dict[str, str] = {}
     documents: dict[str, str] = {}  # key -> PDF link in discovery order
@@ -685,9 +696,17 @@ def _crawl_entity(
     homepage = _homepage(entity, scheme)
     primary = entity.primary_domain.lower()
     hosts: tuple[str, ...] = (primary, www_counterpart(primary))
-    while frontier or ((versions or deferred) and len(seen) < policy.max_pages):
+    terms = tuple(filter(None, map(fold_link_term, policy.priority_links)))
+    ranked_share = (policy.max_pages - len(seen)) // 2
+    while frontier or (
+        (ranked or unranked or versions or deferred) and len(seen) < policy.max_pages
+    ):
         if not frontier:
-            tier = versions or deferred
+            if ranked and (ranked_share > 0 or not unranked):
+                tier = ranked
+                ranked_share -= 1
+            else:
+                tier = unranked or versions or deferred
             key = next(iter(tier))
             frontier.append(tier.pop(key))
             seen.add(key)
@@ -711,19 +730,26 @@ def _crawl_entity(
                 documents.setdefault(entity_crawl_key(link, entity.primary_domain) or link, link)
         if not want_links:
             continue
-        for link in extract_links(html, base_url=result.final_url, host=hosts):
-            if len(seen) >= policy.max_pages:
-                break
+        for link, text in extract_anchors(html, base_url=result.final_url, host=hosts):
             key = entity_crawl_key(link, entity.primary_domain) or link
             if key in seen:
                 continue
-            if is_deferred_link(link) or is_homepage_version(link):
-                tier = deferred if is_deferred_link(link) else versions
-                if len(tier) < policy.max_pages:
-                    tier.setdefault(key, link)
+            cap = policy.max_pages
+            if is_deferred_link(link):
+                tier = deferred
+            elif is_homepage_version(link):
+                tier = versions
+            elif key in ranked:
                 continue
-            seen.add(key)
-            frontier.append(link)
+            elif matches_link_terms(link, text, terms):
+                tier = ranked
+                if len(ranked) < cap:
+                    link = unranked.pop(key, link)  # the URL first met
+            else:
+                tier = unranked
+                cap *= 2  # enough for the unranked share after up to 1.5 * cap become ranked
+            if len(tier) < cap:
+                tier.setdefault(key, link)
     if documents:
         document_fetcher = DocumentFetcher(
             user_agent=USER_AGENT,
