@@ -93,10 +93,10 @@ from typing import Annotated, Any, NoReturn
 from urllib.parse import urlsplit
 
 import typer
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
 from adapters.crawl_policy import HostRateLimiter, RobotsPolicy
@@ -167,7 +167,7 @@ from core.chunk_store import ChunkRow
 from core.chunking import Chunk
 from core.config import Settings, load_settings
 from core.digest import DEFAULT_CAP as DIGEST_DEFAULT_CAP
-from core.digest import SiteDigest, build_digest, iter_digests
+from core.digest import SiteDigest, build_digest, iter_digests, same_content_as_built
 from core.discovery_recall import (
     ReferenceFileError,
     discovery_recall,
@@ -243,6 +243,7 @@ from core.runs import (
     DONE,
     FAILED,
     FINISHED,
+    PENDING,
     RUNNING,
     Run,
     StageRunner,
@@ -274,7 +275,7 @@ from core.screen_store import (
 )
 from core.silent_breakdown import CAUSES, Breakdown, silent_breakdown
 from core.snapshot_diff import SnapshotDiffError, diff_entity_runs, stale_assessments
-from core.snapshot_store import SnapshotRow
+from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 from core.source_catalogue import SeedSummary, Source, seed_sources
 from core.source_tier import chunk_pages, chunk_sources
 from core.understand import UnderstandError, store_understanding, understand_entity
@@ -3191,14 +3192,22 @@ _AssessOutcome = tuple[list[Any], Any, Any, int, str | None]
 _STALE_WARNED: set[int] = set()
 """Brief ids already warned about in this process (BO-10: one warning per entity brief)."""
 
-_DIGEST_SHA: dict[tuple[int, int], str] = {}
-"""BO-15: current site digest sha256 per (entity, cap), built at most once per process."""
+_DIGEST_SHA: dict[tuple[int, int, int | None], str] = {}
+"""BO-15: current site digest sha256 per (entity, cap, brief id), built at most once per process."""
 
 
-def _current_digest_sha(engine: Engine, entity_id: int, cap: int = DIGEST_DEFAULT_CAP) -> str:
-    key = (entity_id, cap)
+def _current_digest_sha(
+    engine: Engine, entity_id: int, cap: int = DIGEST_DEFAULT_CAP, brief: Any = None
+) -> str:
+    """The entity's current digest sha256; the one ``brief`` stores when only chunk ids differ
+    from the digest it was built from (an identical re-crawl, SD-04)."""
+    key = (entity_id, cap, None if brief is None else brief.id)
     if key not in _DIGEST_SHA:
-        _DIGEST_SHA[key] = build_digest(engine, entity_id, cap=cap).sha256
+        digest = build_digest(engine, entity_id, cap=cap)
+        same = brief is not None and same_content_as_built(
+            engine, digest, brief.digest_sha256, brief.created_at, cap=cap
+        )
+        _DIGEST_SHA[key] = brief.digest_sha256 if same else digest.sha256
     return _DIGEST_SHA[key]
 
 
@@ -3280,7 +3289,7 @@ def _assess_unit_hash(
                 stale=_brief_stale_warn(
                     pack,
                     brief,
-                    _current_digest_sha(engine, entity_id, _brief_digest_cap(brief)),
+                    _current_digest_sha(engine, entity_id, _brief_digest_cap(brief), brief),
                 ),
             )
         )
@@ -3440,6 +3449,7 @@ def _run_assess_unit(
             conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
             partial_support=partial_support,
         )  # fmt: skip
+        _reopen_reverted_unit(engine, "assess", key, digest, entity_id)
         yield key, digest
 
     def retrieve() -> list[Any]:
@@ -3612,6 +3622,7 @@ def _run_assess_batch(
             partial_support=partial_support,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
+        _reopen_reverted_unit(engine, "assess", key, digest, entity_id)
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
             todo.append((criterion, gated))
     results: dict[str, Any] = {}
@@ -4127,7 +4138,7 @@ def _run_attributes_extract_batch(
 
     RT-01: every non-skipped pair runs through :class:`core.runs.StageRunner` under ``run_id``
     (unit key ``"<entity_id>:<attribute_id>"``; input hash over the scope id, the attribute's
-    canonical JSON, ``n`` and a sha256 over the entity's chunk ids and texts, streamed per page).
+    canonical JSON, ``n`` and the entity's :func:`_chunk_fingerprints` value, one query per page).
     A pair already ``done`` for the same hash is skipped silently and counted in ``skipped``; a
     pair whose checks fail is still ``done``; an errored pair is a ``failed`` unit, retried later.
     """
@@ -4163,6 +4174,7 @@ def _run_attributes_extract_batch(
                 )
                 in_flight.clear()
                 in_flight[key] = (entity.id, attribute)
+                _reopen_reverted_unit(engine, "attributes_extract", key, digest, entity.id)
                 yield key, digest
 
     def handle(key: str) -> None:
@@ -4212,30 +4224,67 @@ def _run_attributes_extract_batch(
     return pairs, stored, null, failed, errors, skipped
 
 
-def _chunk_fingerprints(engine: Engine, entity_ids: list[int]) -> dict[int, str]:
-    """``entity_id -> sha256 over its chunks' (id, text)`` for one page (RT-01).
+def _reopen_reverted_unit(
+    engine: Engine, stage: str, key: str, input_hash: str, entity_id: int
+) -> None:
+    """SD-04: set a ``done`` unit back to ``pending`` when the text went A, B and back to A.
 
-    Rows stream ordered by entity id, chunk id (one row in memory at a time), so a chunk whose
-    text is edited in place without its id changing still changes the entity's fingerprint.
+    The hash of A is then done, but the latest result was given on B. That is the case when the
+    unit last done for ``key`` has another hash and the entity's chunks were others at that time.
+    Other chunks, not another option: an option set back keeps skipping, as before.
     """
+    ours = (WorkUnit.stage == stage, WorkUnit.unit_key == key, WorkUnit.status == DONE)
+    with Session(engine) as session:
+        done = session.execute(
+            select(WorkUnit.input_hash, WorkUnit.updated_at)
+            .where(*ours)
+            .order_by(WorkUnit.updated_at.desc(), WorkUnit.id.desc())
+        ).all()
+    if not done or done[0].input_hash == input_hash:
+        return
+    if all(unit.input_hash != input_hash for unit in done):
+        return
+    at = done[0].updated_at
+    at = at if at.tzinfo is not None else at.replace(tzinfo=UTC)  # SQLite drops the zone
+    if _chunk_fingerprints(engine, [entity_id], as_of=at) == _chunk_fingerprints(
+        engine, [entity_id]
+    ):
+        return
+    with Session(engine) as session, session.begin():
+        session.execute(
+            update(WorkUnit).where(*ours, WorkUnit.input_hash == input_hash).values(status=PENDING)
+        )
+
+
+def _chunk_fingerprints(
+    engine: Engine, entity_ids: list[int], *, as_of: datetime | None = None
+) -> dict[int, str]:
+    """``entity_id -> sha256 over its current chunks`` for one page of entities (RT-01, SD-04).
+
+    Only chunks of current snapshots count (:func:`core.snapshot_store.latest_snapshot_ids`, the
+    rule retrieval uses). A chunk is its page (``final_url``), its position there, its heading
+    path (shown to the model and searched) and its text, never a database id, so an identical
+    re-crawl keeps the value. An entity without current chunks is absent. With ``as_of``, the
+    snapshots current at that time. Rows stream in that order, one at a time.
+    """
+    page = aliased(SnapshotRow)  # so the subquery does not correlate to this join
+    current = latest_snapshot_ids(as_of=as_of).where(SnapshotRow.entity_id.in_(entity_ids))
     stmt = (
-        select(SnapshotRow.entity_id, ChunkRow.id, ChunkRow.text)
-        .join(ChunkRow, ChunkRow.snapshot_id == SnapshotRow.id)
-        .where(SnapshotRow.entity_id.in_(entity_ids))
-        .order_by(SnapshotRow.entity_id, ChunkRow.id)
+        select(page.entity_id, page.final_url, ChunkRow.seq, ChunkRow.heading_path, ChunkRow.text)
+        .join(ChunkRow, ChunkRow.snapshot_id == page.id)
+        .where(page.id.in_(current))
+        .order_by(page.entity_id, page.final_url, ChunkRow.seq)
         .execution_options(yield_per=500)
     )
     digests: dict[int, Any] = {}
     with engine.connect() as conn:
-        for eid, chunk_id, text in conn.execute(stmt):
+        for eid, url, seq, heading_path, text in conn.execute(stmt):
             if eid is None:
                 continue
             h = digests.get(eid)
             if h is None:
                 h = digests[eid] = hashlib.sha256()
-            body = (text or "").encode()
-            h.update(f"{chunk_id}\0{len(body)}\0".encode())
-            h.update(body)
+            h.update(json.dumps([url, seq, heading_path or [], text or ""]).encode() + b"\n")
     return {eid: h.hexdigest() for eid, h in digests.items()}
 
 
@@ -4278,7 +4327,9 @@ def _run_attribute_unit(
 
     def units() -> Iterator[tuple[str, str]]:
         chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
-        yield key, _attribute_unit_hash(pack.scope.id, _attribute_definition(attribute), n, chunks)
+        digest = _attribute_unit_hash(pack.scope.id, _attribute_definition(attribute), n, chunks)
+        _reopen_reverted_unit(engine, "attributes_extract", key, digest, entity_id)
+        yield key, digest
 
     def handle(_key: str) -> None:
         nonlocal outcome
