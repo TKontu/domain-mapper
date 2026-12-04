@@ -466,3 +466,55 @@ def test_jobs_passed_to_screen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     screen = [c for c in fake.calls if "screen" in c]
     assert len(screen) == 1
     assert screen[0][screen[0].index("--jobs") + 1] == jobs
+
+
+def _set_statuses(db_url: str, scope_id: str, statuses: list[str]) -> list[int]:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from core.entity_store import Entity
+    from core.runs import create_all
+
+    engine = create_engine(db_url)
+    try:
+        create_all(engine)
+        with Session(engine) as session, session.begin():
+            rows = [
+                Entity(scope_id=scope_id, name="x", primary_domain=f"h{i}.example", status=status)
+                for i, status in enumerate(statuses)
+            ]
+            session.add_all(rows)
+            session.flush()
+            return [row.id for row in rows]
+    finally:
+        engine.dispose()
+
+
+def test_assess_pairs_counts_undecided_on_stderr(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:  # SC-05
+    mod = _load_script()
+    db_url = f"sqlite:///{tmp_path / 'm1.sqlite'}"
+    statuses = ["unscreened", "in_scope", "new_status", "borderline", "out_of_scope", "borderline"]
+    ids = _set_statuses(db_url, "scope-x", statuses)
+    _set_statuses(db_url, "scope-y", ["borderline"])
+    pairs = mod.assess_pairs(db_url, ids, [("c1", frozenset())])  # type: ignore[attr-defined]
+    assert pairs == [(ids[1], "c1")]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "skipped 4 undecided entities (borderline: 2, new_status: 1, unscreened: 1); "
+        "screen them again or use landscape assess --entity\n"
+    )
+
+
+def test_assess_pairs_silent_when_all_decided(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:  # SC-05
+    mod = _load_script()
+    db_url = f"sqlite:///{tmp_path / 'm1.sqlite'}"
+    ids = _set_statuses(db_url, "scope-x", ["in_scope", "out_of_scope"])
+    _set_statuses(db_url, "scope-y", ["borderline"])
+    pairs = mod.assess_pairs(db_url, ids, [("c1", frozenset())])  # type: ignore[attr-defined]
+    assert pairs == [(ids[0], "c1")]
+    assert capsys.readouterr() == ("", "")

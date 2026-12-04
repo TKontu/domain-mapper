@@ -13,7 +13,7 @@ Migrations remain a separate item; ``core.runs.create_all`` creates the table.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
 
 import sqlalchemy as sa
@@ -74,6 +74,37 @@ def iter_entities(
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be >= 1, got {limit}")
     return _iter_entities(engine, scope_id, batch=batch, limit=limit, status=status)
+
+
+def count_entities_by_status(engine: Engine, scope_id: str) -> dict[str, int]:
+    """Entities of ``scope_id`` per status, in status order (one read-only ``GROUP BY`` query).
+
+    Production callers (SC-05): ``landscape attributes-extract --all``, ``landscape
+    attributes-candidates`` and ``assess_pairs`` in ``scripts/live_m1_run.py``.
+    """
+    stmt = (
+        sa.select(Entity.status, sa.func.count())
+        .where(Entity.scope_id == scope_id)
+        .group_by(Entity.status)
+    )
+    with Session(engine) as session:
+        # Sorted here, not in SQL: the order must not depend on the database collation.
+        return dict(sorted((status, count) for status, count in session.execute(stmt)))
+
+
+def undecided_line(
+    counts: Mapping[str, int], *, decided: Collection[str], advice: str
+) -> str | None:
+    """The SC-05 line for entities whose status is not in ``decided``; ``None`` without any.
+
+    Undecided is computed by exclusion, so a status added later is counted too. Same callers as
+    :func:`count_entities_by_status`; ``advice`` says what that caller offers instead.
+    """
+    undecided = {s: n for s, n in sorted(counts.items()) if n and s not in decided}
+    if not undecided:
+        return None
+    parts = ", ".join(f"{status}: {n}" for status, n in undecided.items())
+    return f"skipped {sum(undecided.values())} undecided entities ({parts}); {advice}"
 
 
 def _iter_entities(

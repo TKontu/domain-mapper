@@ -12,7 +12,13 @@ import unittest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from core.entity_store import STATUS_UNSCREENED, Entity, iter_entities
+from core.entity_store import (
+    STATUS_UNSCREENED,
+    Entity,
+    count_entities_by_status,
+    iter_entities,
+    undecided_line,
+)
 from core.runs import create_all
 
 
@@ -92,6 +98,46 @@ class IterEntitiesTest(unittest.TestCase):
         for kwargs in ({"batch": 0}, {"batch": -1}, {"limit": 0}, {"limit": -2}):
             with self.subTest(**kwargs), self.assertRaises(ValueError):
                 iter_entities(self.engine, "example", **kwargs)
+
+    def test_count_by_status_is_one_aggregate_query_for_one_scope(self) -> None:  # SC-05
+        statuses = ["unscreened", "in_scope", "borderline", "new_status", "borderline"]
+        with Session(self.engine) as session, session.begin():
+            for scope_id in ("example", "other"):
+                for i, status in enumerate(statuses if scope_id == "example" else ["borderline"]):
+                    domain = f"h{i}.example.com"
+                    session.add(
+                        Entity(scope_id=scope_id, name=domain, primary_domain=domain, status=status)
+                    )
+        statements: list[str] = []
+        sa.event.listen(
+            self.engine,
+            "before_cursor_execute",
+            lambda conn, cur, statement, *rest: statements.append(statement),
+        )
+        counts = count_entities_by_status(self.engine, "example")
+        self.assertEqual(
+            list(counts.items()),
+            [("borderline", 2), ("in_scope", 1), ("new_status", 1), ("unscreened", 1)],
+        )
+        self.assertEqual(len(statements), 1)
+        self.assertIn("GROUP BY", statements[0])
+        self.assertEqual(count_entities_by_status(self.engine, "no-such-scope"), {})
+
+
+class UndecidedLineTest(unittest.TestCase):  # SC-05
+    def test_every_status_but_the_decided_ones_in_name_order(self) -> None:
+        counts = {"unscreened": 3, "in_scope": 9, "new_status": 1, "out_of_scope": 4}
+        self.assertEqual(
+            undecided_line(counts, decided={"in_scope", "out_of_scope"}, advice="do this"),
+            "skipped 4 undecided entities (new_status: 1, unscreened: 3); do this",
+        )
+
+    def test_none_when_everything_is_decided(self) -> None:
+        for counts in ({}, {"in_scope": 2, "out_of_scope": 1}):
+            with self.subTest(counts=counts):
+                self.assertIsNone(
+                    undecided_line(counts, decided={"in_scope", "out_of_scope"}, advice="x")
+                )
 
 
 if __name__ == "__main__":
