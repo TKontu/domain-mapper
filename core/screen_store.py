@@ -3,8 +3,8 @@
 ARCHITECTURE.md §4 stage 3 (Screen & classify) and §5: one ``screen_result`` row records the
 small local model's verdict for one entity — in scope, its scope segments, confidence, reason and
 whether it needs review. :func:`record_screen_result` also moves the entity's status
-(``in_scope``/``out_of_scope``/``borderline``) in the same transaction, so a result and its status
-never disagree.
+(``in_scope``/``out_of_scope``/``borderline``/``insufficient_text``) in the same transaction, so a
+result and its status never disagree.
 
 :func:`load_entity_text` samples the entity's current pages within ``max_chars`` (SC-03), reading
 a few chunks of a page at a time, so one entity's whole chunk set is never held in memory.
@@ -44,8 +44,12 @@ DEFAULT_MAX_CHARS: Final = 8000
 STATUS_IN_SCOPE: Final = "in_scope"
 STATUS_OUT_OF_SCOPE: Final = "out_of_scope"
 STATUS_BORDERLINE: Final = "borderline"
+STATUS_INSUFFICIENT_TEXT: Final = "insufficient_text"
+"""The stored text is too thin to decide (SC-06); not a "no"."""
 
-SCREENED_STATUSES: Final = frozenset({STATUS_IN_SCOPE, STATUS_OUT_OF_SCOPE, STATUS_BORDERLINE})
+SCREENED_STATUSES: Final = frozenset(
+    {STATUS_IN_SCOPE, STATUS_OUT_OF_SCOPE, STATUS_BORDERLINE, STATUS_INSUFFICIENT_TEXT}
+)
 
 PAGE_TURN_CHARS: Final = 500
 """Characters one page adds per round-robin turn: at the default bound, 16 long pages fit."""
@@ -100,11 +104,15 @@ class ScreenResultRow(Base):
     confidence: Mapped[float] = mapped_column()
     reason: Mapped[str] = mapped_column(sa.Text)
     borderline: Mapped[bool] = mapped_column()
+    # SC-06: NULL on rows older than the column, whose prompt did not ask.
+    enough_text: Mapped[bool | None] = mapped_column()
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=_utcnow)
 
 
 def status_for_result(result: ScreenResult) -> str:
     """Map a screening verdict to the entity status stored in ``entity.status``."""
+    if not result.enough_text:
+        return STATUS_INSUFFICIENT_TEXT
     if result.borderline:
         return STATUS_BORDERLINE
     return STATUS_IN_SCOPE if result.in_scope else STATUS_OUT_OF_SCOPE
@@ -137,6 +145,7 @@ def record_screen_result(
                 confidence=result.confidence,
                 reason=result.reason,
                 borderline=result.borderline,
+                enough_text=result.enough_text,
             )
         )
     return status

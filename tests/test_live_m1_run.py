@@ -28,6 +28,7 @@ def _answer(payload: dict[str, object]) -> dict[str, object]:
     prompt = payload["messages"][0]["content"]  # type: ignore[index]
     if "in_scope" in props:
         answer: dict[str, object] = {
+            "enough_text": True,
             "in_scope": "furniture" not in prompt,
             "segments": [] if "furniture" in prompt else ["agency"],
             "confidence": 0.9,

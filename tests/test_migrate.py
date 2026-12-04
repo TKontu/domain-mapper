@@ -16,6 +16,7 @@ from core.assessment_store import current_assessments
 from core.llm_calls import LlmCall
 from core.migrate import MigrationRefused, migrate_additive, plan_additive
 from core.runs import Base, create_all
+from core.screen_store import ScreenResultRow
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 from core.verify import Route
 from tests.test_assessment_store import CRIT, add_entity, add_run, extraction, record
@@ -202,6 +203,31 @@ def test_llm_call_prompt_bytes_added_to_old_db(tmp_path) -> None:
         assert any("llm_call" in s and "prompt_bytes" in s for s in plan.statements)
         with Session(engine) as session:
             assert session.scalars(sa.select(LlmCall.prompt_bytes)).all() == [None]
+        assert migrate_additive(engine).statements == []
+    finally:
+        engine.dispose()
+
+
+def test_screen_result_enough_text_added_to_old_db(tmp_path) -> None:
+    """SC-06: a screen_result table from before enough_text gains it; old rows read NULL."""
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    try:
+        Base.metadata.create_all(engine)
+        add_run(engine)
+        with engine.begin() as conn:
+            conn.execute(sa.text("ALTER TABLE screen_result DROP COLUMN enough_text"))
+            conn.execute(
+                sa.text(
+                    "INSERT INTO screen_result (entity_id, run_id, in_scope, segments, confidence,"
+                    " reason, borderline, created_at) VALUES"
+                    " (1, 1, 0, '[]', 0.9, 'r', 0, '2026-01-01 00:00:00.000000')"
+                )
+            )
+        plan = migrate_additive(engine)
+        assert any("screen_result" in s and "enough_text" in s for s in plan.statements)
+        with Session(engine) as session:
+            row = session.scalars(sa.select(ScreenResultRow)).one()
+            assert (row.enough_text, row.in_scope, row.confidence) == (None, False, 0.9)
         assert migrate_additive(engine).statements == []
     finally:
         engine.dispose()

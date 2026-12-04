@@ -106,8 +106,10 @@ def answer(
     segments: list[str] | None = None,
     confidence: float = 0.9,
     reason: str = "because",
+    enough_text: bool = True,
 ) -> dict[str, object]:
     return {
+        "enough_text": enough_text,
         "in_scope": in_scope,
         "segments": list(SEGMENTS[:1]) if segments is None else segments,
         "confidence": confidence,
@@ -755,7 +757,7 @@ def test_rescreen_changed_screens_changed_entity_only(engine, monkeypatch) -> No
     assert len(fake.calls) == 1
 
 
-@pytest.mark.parametrize("status", ["in_scope", "out_of_scope", "borderline"])
+@pytest.mark.parametrize("status", ["in_scope", "out_of_scope", "borderline", "insufficient_text"])
 def test_rescreen_changed_takes_every_screened_status(engine, monkeypatch, status: str) -> None:
     (entity_id,), fake = _screened(engine, monkeypatch, "Acme")
     _set_status(engine, entity_id, status)
@@ -889,3 +891,52 @@ def test_rescreen_changed_keeps_the_verdict_when_the_text_is_gone(engine, monkey
     assert f"skipped {entity_id} no-text" in result.output.splitlines()
     assert fake.calls == []
     assert entity_status(engine, entity_id) == "in_scope"
+
+
+# --- SC-06: too little text to decide ----------------------------------------------
+
+
+@pytest.mark.parametrize("in_scope", [True, False])
+@pytest.mark.parametrize("confidence", [0.2, 0.95])
+def test_too_little_text_is_stored_apart_and_owed_only_on_change(
+    engine, monkeypatch, in_scope: bool, confidence: float
+) -> None:
+    entity_id = seed_entity(engine, "Acme", [[(0, "welcome")]])
+    thin = answer(enough_text=False, in_scope=in_scope, confidence=confidence)
+    use_llm(monkeypatch, FakeLLM({"Acme": thin}))
+
+    result = invoke()
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        f"ok {entity_id} insufficient_text {confidence:.2f} -",
+        "screened 1 skipped 0 errors 0",
+    ]
+    assert [r[2:] for r in result_rows(engine)] == [(in_scope, [], confidence, False)]
+    assert entity_status(engine, entity_id) == "insufficient_text"
+
+    fake = FakeLLM({"Acme": answer()})
+    use_llm(monkeypatch, fake)
+    unchanged = invoke("--rescreen-changed")
+    assert unchanged.output.splitlines() == ["unchanged 1", "screened 0 skipped 0 errors 0"]
+    assert fake.calls == []
+
+    add_page(engine, entity_id, "more", [(0, "what the entity does")])
+    assert invoke("--rescreen-changed").exit_code == 0
+    assert len(fake.calls) == 1
+    assert entity_status(engine, entity_id) == "in_scope"
+
+
+def test_verdict_of_the_old_prompt_is_asked_again_once_with_the_flag(engine, monkeypatch) -> None:
+    with monkeypatch.context() as old:
+        old.setattr(cli.screen_mod, "PROMPT_VERSION", "v1")
+        (entity_id,), fake = _screened(engine, old, "Acme")
+    use_llm(monkeypatch, fake)
+
+    assert invoke().output.splitlines() == ["screened 0 skipped 0 errors 0"]
+    assert fake.calls == []  # a plain run takes unscreened entities only
+
+    assert "screened 1 skipped 0 errors 0" in invoke("--rescreen-changed").output
+    assert "unchanged 1" in invoke("--rescreen-changed").output
+    assert len(fake.calls) == 1
+    assert entity_status(engine, entity_id) == "out_of_scope"
