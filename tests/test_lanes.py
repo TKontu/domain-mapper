@@ -179,6 +179,16 @@ class StartTests(LaneTestCase):
         wrapper = (self.root / ".agent-runs/lanes/a1/live_runner.sh").read_text()
         self.assertIn(f"export RAW_STORE_DIR={outside}", wrapper)
 
+    def test_a_relative_raw_store_dir_is_refused_before_anything_starts(self):
+        for value in ("data/raw", "./store", "~/store"):
+            with self.subTest(value=value):
+                self.env["RAW_STORE_DIR"] = value
+                with self.assertRaisesRegex(lanes.LaneError, "RAW_STORE_DIR must be absolute"):
+                    self.start(skip_preflight="the check is not preflight's")
+                self.assertFalse(any(c[1:3] == ["tab", "create"] for c in self.world.calls))
+                self.assertFalse(self.world.spawned)
+                self.assertFalse((self.root / ".agent-runs/lanes/a1/lane.json").exists())
+
     def test_a_failed_preflight_spawns_nothing_and_records_nothing(self):
         self.env["RAW_STORE_DIR"] = str(self.lane_dir / "data" / "raw")
         with self.assertRaisesRegex(lanes.LaneError, "pre-flight refused.*RAW_STORE_DIR"):
@@ -383,6 +393,14 @@ class CleanupTests(LaneTestCase):
             (self.lane_dir / cache / "blob").write_text("x")
         (self.lane_dir / "pkg" / "__pycache__").mkdir(parents=True)
         (self.lane_dir / "pkg" / "__pycache__" / "m.pyc").write_bytes(b"c")
+        self.assertIn(f"removed {path} (lane/a1)", self.cleanup())
+
+    def test_a_held_dir_with_only_empty_files_is_removed(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        (self.lane_dir / "out" / "sub").mkdir(parents=True)
+        (self.lane_dir / "out" / "sub" / "empty.log").write_bytes(b"")
+        (self.lane_dir / "empty.txt").write_bytes(b"")
         self.assertIn(f"removed {path} (lane/a1)", self.cleanup())
 
     def test_a_worktree_with_an_empty_data_dir_is_removed(self):
