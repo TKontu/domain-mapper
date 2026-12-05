@@ -3806,11 +3806,13 @@ def _run_assess_unit(
             )
         if gated.ceiling is not None:  # CV-10 --gate-ceiling: cap and keep the gate reason
             result = assess_staged.apply_ceiling(pack.rubric, result, gated.ceiling)
+        # AS-20/AS-21: the pack's omission count rides on the extraction to output and store
+        shown = dataclasses.replace(result.extraction, omitted=result.omitted)
         assessment_id = record_assessment(
             engine,
             entity_id=entity_id,
             criterion_id=criterion.id,
-            extraction=result.extraction,
+            extraction=shown,
             route=result.route,
             rubric_version=pack.scope.version,
             extractor_model=llm.model,
@@ -3826,8 +3828,6 @@ def _run_assess_unit(
             abstain_reason=result.abstain_reason,
             entity_brief_id=None if brief is None else brief.id,
         )
-        # AS-20: the pack's omission count reaches the run output on the extraction
-        shown = dataclasses.replace(result.extraction, omitted=result.omitted)
         return (chunks, shown, result.route, assessment_id, result.subject)
 
     def handle(_key: str) -> None:

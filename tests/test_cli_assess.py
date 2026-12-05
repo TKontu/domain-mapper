@@ -714,3 +714,13 @@ def test_status_line_reports_chunks_left_out_of_the_pack(engine) -> None:  # AS-
     [first] = [x for x in result.output.splitlines() if x.startswith("status ")]
     assert first.startswith("status silent checks pass chunks 4 omitted ")
     assert int(first.rsplit(" ", 1)[1]) == 2  # 12000-char pack holds two of the four
+
+
+def test_stored_row_keeps_the_omitted_chunk_count(engine) -> None:  # AS-21
+    long = "Our general terms and conditions are published here. " * 100
+    eid, _ = seed(engine, "acme", [f"{i} {long}" for i in range(4)])
+    silent = {"status": "silent", "quotes": [], "rationale": "r"}
+    result = invoke(FakeLLM(silent), "--entity", str(eid), "--criterion", CRIT)
+    assert result.exit_code == 0, result.output
+    [row] = assessments(engine)
+    assert row.omitted_chunks == 2  # 12000-char pack holds two of the four

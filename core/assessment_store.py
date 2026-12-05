@@ -130,6 +130,9 @@ class AssessmentRow(Base):
     entity_brief_id: Mapped[int | None] = mapped_column(
         sa.ForeignKey("entity_brief.id"), index=True
     )
+    # AS-21: retrieved chunks the context pack dropped (``Extraction.omitted``); NULL for rows
+    # written before the column. Consumer: stored data / later audits, unwired by design.
+    omitted_chunks: Mapped[int | None] = mapped_column()
     run_id: Mapped[int] = mapped_column(sa.ForeignKey("run.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=_utcnow)
 
@@ -212,7 +215,8 @@ def record_assessment(
     ``evidence_sources`` (CV-08) maps a quote's chunk id to ``(source_tier, page_kind)``
     (:func:`core.source_tier.chunk_sources`); chunks absent from it are stored NULL.
     ``pipeline``/``abstain_reason``/``entity_brief_id`` (CV-07) are set by ``--staged``; the flat
-    chain leaves them at their defaults (``flat``, NULL, NULL).
+    chain leaves them at their defaults (``flat``, NULL, NULL). ``extraction.omitted`` (AS-20) is
+    stored as ``omitted_chunks`` (AS-21).
     """
     sources = evidence_sources or {}
     with Session(engine) as session, session.begin():
@@ -231,6 +235,7 @@ def record_assessment(
             pipeline=pipeline,
             abstain_reason=abstain_reason,
             entity_brief_id=entity_brief_id,
+            omitted_chunks=extraction.omitted,
             run_id=run_id,
         )
         session.add(row)
