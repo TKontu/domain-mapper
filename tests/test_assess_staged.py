@@ -739,3 +739,17 @@ def test_subject_gate_opt_out_reaches_verifier(criterion, reason, verifier_calls
     out = _run(FakeLLM(SG_EXT), ver, criterion, subject_match=True)
     assert out.abstain_reason == reason
     assert len(ver.prompts) == verifier_calls
+
+
+def test_staged_outcome_reports_omitted_count() -> None:  # AS-20
+    silent = {"status": SILENT, "quotes": [], "rationale": "r"}
+    args = (RUBRIC, TERMS)
+    chunks = [(1, "a" * 30), (2, "b" * 30), (3, "c" * 10)]
+    over = assess_staged.assess_staged(
+        FakeLLM(silent), FakeLLM(silent), *args, chunks, brief(), [], run_id=1, max_chars=45
+    )  # type: ignore[arg-type]
+    assert over.omitted == 2
+    within = assess_staged.assess_staged(
+        FakeLLM(silent), FakeLLM(silent), *args, chunks, brief(), [], run_id=1
+    )  # type: ignore[arg-type]
+    assert within.omitted == 0

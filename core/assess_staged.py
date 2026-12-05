@@ -36,7 +36,7 @@ from core.assess import (
     Extraction,
     Headings,
     _neutralise,
-    _pack_logged,
+    _pack_counted,
     _scale_ids,
     _validate,
     extraction_schema,
@@ -100,6 +100,8 @@ class StagedOutcome:
     chunks: tuple[tuple[int, str], ...]
     subject: str | None = None
     """Parsed ``subject_match`` label (``--subject-match`` only), also on silent answers."""
+    omitted: int = 0
+    """Ordered evidence chunks left out of the pack by ``max_chars`` (AS-20); an output only."""
 
 
 def brief_abstain_reason(brief: CurrentBrief) -> str | None:
@@ -610,7 +612,7 @@ def assess_staged(
         extraction = Extraction(SILENT, (), "No evidence chunks.", True, ())
         stored, routed, reason = staged_route(rubric, criterion, extraction, None, items)
         return StagedOutcome(stored, routed, reason, None, ())
-    used = _pack_logged(chunks, max_chars, PURPOSE, headings)
+    used, omitted = _pack_counted(chunks, max_chars, PURPOSE, headings)
     prompt = build_staged_prompt(
         rubric,
         criterion,
@@ -629,10 +631,11 @@ def assess_staged(
         subject = parse_subject(result.parsed) if subject_match else None
         samples.append((_validate(result.parsed, rubric, criterion, dict(used)), subject))
     extraction, subject = samples[vote(rubric, [e for e, _ in samples])]
-    return _finish(
+    outcome = _finish(
         verify_llm, rubric, criterion, extraction, used, items, run_id, headings, subject,
         conjunct_cap=conjunct_cap,
     )  # fmt: skip
+    return replace(outcome, omitted=omitted)
 
 
 def _schema(rubric: Rubric, chunk_ids: Sequence[int], subject_match: bool) -> dict[str, object]:
@@ -869,6 +872,7 @@ def assess_staged_batch(
         raise ValueError("max_batch_chars must be >= 1")
     out: dict[str, StagedOutcome] = {}
     packed: list[tuple[BatchUnit, list[tuple[int, str]]]] = []
+    dropped: dict[str, int] = {}
     for unit in units:
         if not unit.chunks:  # no model call, exactly as the single path
             out[unit.criterion.id] = assess_staged(
@@ -879,7 +883,8 @@ def assess_staged_batch(
                 partial_support=partial_support,
             )  # fmt: skip
             continue
-        used = _pack_logged(unit.chunks, max_chars, PURPOSE, headings)
+        used, omitted = _pack_counted(unit.chunks, max_chars, PURPOSE, headings)
+        dropped[unit.criterion.id] = omitted
         packed.append((unit, used))
     skip = set(calibrate_weak_skip) if calibrate_weak else set()
     kept = [e for e in packed if e[0].criterion.id not in skip]
@@ -930,8 +935,9 @@ def assess_staged_batch(
                     partial_support=partial_support,
                 )  # fmt: skip
                 continue
-            out[c.id] = _finish(
+            done = _finish(
                 verify_llm, rubric, c, extraction, used, unit.items, run_id, headings, subject,
                 conjunct_cap=conjunct_cap,
             )  # fmt: skip
+            out[c.id] = replace(done, omitted=dropped[c.id])
     return out
