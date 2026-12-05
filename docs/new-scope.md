@@ -106,13 +106,53 @@ With these two files the pack validates. Add optional files as you need them.
 
 - `vocabulary.yaml` — `entries`: each `id`, `terms` (language → list of terms), optional `segments`.
 - `sources.yaml` — `sources`: each `id`, `role` (`discovery` | `register` | `verification`),
-  `adapter`; optional `countries`, `access`, `licence`, `params`.
+  `adapter`; optional `countries`, `access`, `licence`, `params`. See "Verification source" below.
 - `attributes.yaml` — `attributes`: each `id`, `label`, `type`; optional `unit`, `values` (for
   enum), `applies_to`, `query_terms`.
 - `profiles.yaml` — `profiles`: each `id`, `label`, `weights` (topic or criterion id → number).
 - `views.yaml` — `views`: each `id`, `label`, `kind`; optional `options`.
 
 Copy the shape from the matching file in `scopes/_example/`, then replace its content with yours.
+
+### Verification source
+
+`landscape verify-claims --scope <dir> [--check-date YYYY-MM-DD]` checks the current assessments of
+each criterion with `verify_with` against a register file in the pack and stores one `claim_check`
+row per check. It uses no network and changes no status. The source entry in `sources.yaml`:
+
+- `id`: the criterion's `verify_with`. `role`: `verification`. `adapter`: `accreditation_csv`.
+- `access` and `licence`: both required. Record the source's terms first; without them the file is
+  not opened and every claim is `not_checkable`.
+- `params.path`: the CSV file, relative to the pack directory; absolute paths, `..` and links that leave
+  the pack are refused.
+- `params.complete` (default false): true only if the file holds every entry for all of the source's
+  `countries` (`"*"` is every country), withdrawn and suspended ones too. Only then can a missing name be `not_found`.
+
+The file is UTF-8 CSV with exactly this header, one entry per row:
+
+| Column | Content |
+| --- | --- |
+| `register` | Name of the register; required. |
+| `register_id` | Entry id, unique in the file; required. |
+| `organisation` | Full name as registered; required. |
+| `country` | Two-letter code, or empty. |
+| `status` | `active`, `suspended` or `withdrawn`. |
+| `scope_text` | Scope of the entry, or empty. |
+| `valid_from`, `valid_until` | `YYYY-MM-DD`, both days included, or empty for no bound. |
+| `source_url` | Public page of the entry; required. |
+
+A wrong header, a bad cell, a repeated id or a blank line stops the command with the row number.
+
+| Outcome | When |
+| --- | --- |
+| `confirmed` | An entry with the same full name is active and valid on the check date. |
+| `contradicted` | Entries with the same name exist; all are withdrawn, suspended or expired. |
+| `not_found` | No such entry, and the file is complete for a country where the entity has an `hq` or `site` presence. |
+| `not_checkable` | Everything else; `details_json` holds the reason. |
+
+Names are equal after folding case, accents, punctuation and spaces. `X` and `X Ltd` are different names.
+An entry in another country than the entity's known ones does not count. Countries come from
+`landscape presence-set` and `landscape presence-extract`.
 
 ## 3. Check it offline
 

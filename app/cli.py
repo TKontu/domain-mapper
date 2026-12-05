@@ -89,7 +89,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from itertools import chain, islice
 from pathlib import Path
@@ -102,6 +102,7 @@ from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
+from adapters.accreditation_csv import CsvAccreditationRegister
 from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
 from adapters.crawl_policy import HostRateLimiter, RobotsPolicy
 from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
@@ -122,6 +123,7 @@ from adapters.llm import (
 )
 from adapters.mineru import MineruError, MineruParser
 from adapters.parser import ParsedDocument, ParseError
+from adapters.registers import RegisterError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from app.compare import CompareError, render_compare
@@ -171,6 +173,14 @@ from core.brief_store import CurrentBrief, EntityBriefRow, current_briefs
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.chunk_store import ChunkRow
 from core.chunking import Chunk
+from core.claim_check import (
+    OUTCOMES,
+    RegisterCheck,
+    find_source,
+    normalise_name,
+    register_params,
+    verify_claims,
+)
 from core.config import Settings, load_settings
 from core.digest import DEFAULT_CAP as DIGEST_DEFAULT_CAP
 from core.digest import SiteDigest, build_digest, iter_digests, same_content_as_built
@@ -1923,6 +1933,52 @@ def _run_sources_unit(engine: Engine, pack: ScopePack) -> tuple[SeedSummary, int
         raise
     _close_run(engine, run_id, FINISHED)
     return seeded, summary.skipped
+
+
+def _open_claim_register(pack: ScopePack, source_id: str) -> RegisterCheck:
+    """Open the register file of one ``verify_with`` id, or carry the reason it is refused."""
+    source = find_source(pack.sources.sources, source_id, adapter="accreditation_csv")
+    if isinstance(source, str):
+        return RegisterCheck(refused=source)
+    path, complete_for = register_params(pack.path, source)
+    register = CsvAccreditationRegister(path, name=source_id, fold=normalise_name)
+    return RegisterCheck(register=register, sha256=register.sha256, complete_for=complete_for)
+
+
+def run_verify_claims(scope: Path, check_date: date) -> None:
+    """Check claims against the pack's register files (SO-02) and print one line of counts.
+
+    Reads the current assessments of criteria with ``verify_with`` for the pack's version and
+    appends ``claim_check`` rows via :func:`core.claim_check.verify_claims` under one
+    ``verify-claims`` run row; assessments are not changed. Every register is read before the
+    database is opened and all stay in memory: a bad path or a malformed file exits 2 with one
+    line and writes nothing. A source that is missing or lacks ``access`` or ``licence`` is not
+    opened; its claims are ``not_checkable``. Outcomes do not change the exit code (0).
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    ids = {c.verify_with for t in pack.rubric.topics for c in t.criteria if c.verify_with}
+    try:
+        registers = {source_id: _open_claim_register(pack, source_id) for source_id in sorted(ids)}
+    except (RegisterError, ScopePackError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    engine = _open_engine(settings)
+    run_id: int | None = None
+    try:
+        run_id = _open_run(engine, "verify-claims")
+        counts = verify_claims(engine, pack, registers, check_date)
+        _close_run(engine, run_id, FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    except BaseException as exc:
+        _close_run_aborting(engine, run_id, exc)
+        raise
+    finally:
+        engine.dispose()
+    total = counts["skipped"] + sum(counts[outcome] for outcome in OUTCOMES)
+    parts = [f"{key} {counts[key]}" for key in (*OUTCOMES, "skipped", "stored")]
+    typer.echo(f"assessments {total} {' '.join(parts)}")
 
 
 def run_attribute_set(scope: Path, entity_id: int, attribute_id: str, text: str) -> None:
@@ -5142,6 +5198,20 @@ def attribute_set(
 def sources(scope: ScopeOpt) -> None:
     """Upsert the pack's sources into the ``source`` table and print the counts."""
     run_sources(scope)
+
+
+@app.command(name="verify-claims", help="Check claims against the pack's register files.")
+def verify_claims_cmd(
+    scope: ScopeOpt,
+    check_date: Annotated[
+        datetime | None,
+        typer.Option(
+            "--check-date", formats=["%Y-%m-%d"], help="Date validity is judged at (default today)."
+        ),
+    ] = None,
+) -> None:
+    """Store one ``claim_check`` row per checked assessment and print the counts."""
+    run_verify_claims(scope, (check_date or datetime.now(UTC)).date())
 
 
 @app.command(name="presence-set", help="Record one manual market presence for an entity.")
