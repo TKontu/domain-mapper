@@ -24,7 +24,7 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
-from core.assessment_store import CurrentEvidence, EvidenceRow
+from core.assessment_store import CurrentEvidence, EvidenceRow, check_basis
 from core.runs import Base
 from core.scope_pack import Attribute
 
@@ -42,6 +42,8 @@ class AttributeValueRow(Base):
     unit: Mapped[str | None] = mapped_column(sa.String(64))
     confidence: Mapped[float | None] = mapped_column()
     run_id: Mapped[int | None] = mapped_column(sa.ForeignKey("run.id"), index=True)
+    # SO-04: stated / asserted (inferred later); NULL = not recorded.
+    basis: Mapped[str | None] = mapped_column(sa.String(16))
 
 
 def _checked_value(attribute: Attribute, value: object) -> Any:
@@ -115,6 +117,7 @@ def record_attribute_value(
     run_id: int | None = None,
     evidence: Sequence[tuple[int, str, bool]] = (),
     evidence_sources: Mapping[int, tuple[str | None, str | None]] | None = None,
+    basis: str | None = None,
 ) -> int:
     """Validate ``value`` and append one ``attribute_value`` row; return its id.
 
@@ -125,7 +128,9 @@ def record_attribute_value(
     ``attribute_value_id`` (``assessment_id`` NULL) in the same session. ``evidence_sources``
     (SO-04) maps a chunk id to ``(source_tier, page_kind)``, as in
     :func:`core.assessment_store.record_assessment`; chunks absent from it are stored NULL.
+    ``basis`` (SO-04) is checked by :func:`core.assessment_store.check_basis` first.
     """
+    check_basis(basis)
     stored = _checked_value(attribute, value)
     row = AttributeValueRow(
         entity_id=entity_id,
@@ -134,6 +139,7 @@ def record_attribute_value(
         unit=attribute.unit,
         confidence=confidence,
         run_id=run_id,
+        basis=basis,
     )
     session.add(row)
     session.flush()
@@ -213,13 +219,14 @@ def current_attribute_values(session: Session, entity_id: int) -> dict[str, Any]
 
 def current_attribute_value_rows_many(
     session: Session, entity_ids: Sequence[int]
-) -> dict[int, dict[str, tuple[int, Any, str | None]]]:
-    """Return ``(attribute_value id, decoded value, unit)`` of the latest row per attribute per
-    entity.
+) -> dict[int, dict[str, tuple[int, Any, str | None, str | None]]]:
+    """Return ``(attribute_value id, decoded value, unit, basis)`` of the latest row per attribute
+    per entity.
 
     Read-only (AT-10, AT-11). One query for all ids (callers bound the ``IN`` list); latest is the
-    highest ``id``; ``unit`` is the stored row's unit (``None`` when it has none); entities without
-    values are absent; empty input returns ``{}`` without querying.
+    highest ``id``; ``unit`` is the stored row's unit (``None`` when it has none); ``basis`` is the
+    stored SO-04 mark (``None`` when not recorded); entities without values are absent; empty
+    input returns ``{}`` without querying.
     Production caller: ``app.cli.run_attributes_export`` (to look up current-value evidence
     and unit).
     """
@@ -238,13 +245,14 @@ def current_attribute_value_rows_many(
             AttributeValueRow.id,
             AttributeValueRow.value_json,
             AttributeValueRow.unit,
+            AttributeValueRow.basis,
         )
         .join(latest_ids, AttributeValueRow.id == latest_ids.c.id)
         .order_by(AttributeValueRow.entity_id, AttributeValueRow.attribute_id)
     )
-    result: dict[int, dict[str, tuple[int, Any, str | None]]] = {}
-    for entity_id, attribute_id, row_id, value, unit in session.execute(stmt):
-        result.setdefault(entity_id, {})[attribute_id] = (row_id, value, unit)
+    result: dict[int, dict[str, tuple[int, Any, str | None, str | None]]] = {}
+    for entity_id, attribute_id, row_id, value, unit, basis in session.execute(stmt):
+        result.setdefault(entity_id, {})[attribute_id] = (row_id, value, unit, basis)
     return result
 
 
@@ -258,6 +266,6 @@ def current_attribute_values_many(
     without querying. Delegates to :func:`current_attribute_value_rows_many`.
     """
     return {
-        entity_id: {attribute_id: value for attribute_id, (_, value, _unit) in values.items()}
+        entity_id: {attribute_id: value for attribute_id, (_, value, _u, _b) in values.items()}
         for entity_id, values in current_attribute_value_rows_many(session, entity_ids).items()
     }

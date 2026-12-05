@@ -82,12 +82,14 @@ def test_entities_with_values_one_skipped_and_keys_sorted(engine, tmp_path) -> N
             "attributes": {"headcount": 42, "pricing_model": "per_word"},
             "evidence": {"headcount": [], "pricing_model": []},
             "units": {"headcount": None, "pricing_model": None},
+            "basis": {"headcount": None, "pricing_model": None},
         },
         {
             "entity_id": b,
             "attributes": {"headcount": 7},
             "evidence": {"headcount": []},
             "units": {"headcount": None},
+            "basis": {"headcount": None},
         },
     ]
     # The attributes object is written with attribute ids sorted, not in insertion order.
@@ -108,6 +110,7 @@ def test_latest_value_wins(engine, tmp_path) -> None:
         "attributes": {"headcount": 12},
         "evidence": {"headcount": []},
         "units": {"headcount": None},
+        "basis": {"headcount": None},
     }
 
 
@@ -124,6 +127,7 @@ def test_values_are_written_json_decoded(engine, tmp_path) -> None:
         "attributes": {"certified": True, "founded": "2001-05-17", "revenue": 1.5},
         "evidence": {"certified": [], "founded": [], "revenue": []},
         "units": {"certified": None, "founded": None, "revenue": "MEUR"},
+        "basis": {"certified": None, "founded": None, "revenue": None},
     }
 
 
@@ -171,6 +175,7 @@ def test_export_in_batches_same_lines_one_query_per_batch(engine, tmp_path, monk
             "attributes": {"headcount": i * 10, "pricing_model": "per_page"},
             "evidence": {"headcount": [], "pricing_model": []},
             "units": {"headcount": None, "pricing_model": None},
+            "basis": {"headcount": None, "pricing_model": None},
         }
         for i in (0, 1, 3, 4)
     ]
@@ -194,7 +199,7 @@ def test_evidence_of_current_value_only_in_id_order(engine, tmp_path) -> None:
     assert result.exit_code == 0, result.output
     (line,) = out.read_text(encoding="utf-8").splitlines()
     obj = json.loads(line)
-    assert list(obj) == ["entity_id", "attributes", "evidence", "units"]
+    assert list(obj) == ["entity_id", "attributes", "evidence", "units", "basis"]
     unlabelled = {"source_tier": None, "page_kind": None}
     assert obj["evidence"] == {
         "headcount": [
@@ -258,7 +263,7 @@ def test_units_map_each_attribute_to_current_row_unit(engine, tmp_path) -> None:
     obj = json.loads(line)
     assert obj["units"] == {"headcount": None, "revenue": "MEUR"}
     assert list(obj["units"]) == sorted(obj["units"])
-    assert list(obj) == ["entity_id", "attributes", "evidence", "units"]
+    assert list(obj) == ["entity_id", "attributes", "evidence", "units", "basis"]
 
 
 def test_unit_less_attribute_has_null_unit(engine, tmp_path) -> None:

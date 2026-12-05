@@ -149,6 +149,8 @@ from core import verify as verify_mod
 from core.aggregate import TopicScore, score_topics
 from core.assess import SILENT, AssessError, extract_criterion
 from core.assessment_store import (
+    BASIS_ASSERTED,
+    BASIS_STATED,
     PIPELINE_STAGED,
     CurrentAssessment,
     current_assessments,
@@ -2052,7 +2054,9 @@ def run_attribute_set(scope: Path, entity_id: int, attribute_id: str, text: str)
     engine = _open_engine(settings)
     try:
         with Session(engine) as session, session.begin():
-            row_id = record_attribute_value(session, entity_id, attribute, value)
+            row_id = record_attribute_value(
+                session, entity_id, attribute, value, basis=BASIS_ASSERTED
+            )
     except ValueError as exc:  # validation runs before the session is touched; nothing written
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
@@ -2102,7 +2106,9 @@ def run_presence_set(
                         err=True,
                     )
                     raise typer.Exit(2)
-            row_id = record_presence(session, entity_id, country, presence_type, evidence_id)
+            row_id = record_presence(
+                session, entity_id, country, presence_type, evidence_id, basis=BASIS_ASSERTED
+            )
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
     finally:
@@ -2332,7 +2338,9 @@ def _run_presence_extract_units(
         with Session(engine) as session, session.begin():
             matches = extract_presence(session, compiled, [entity_id])
             for m in matches:
-                record_presence(session, m.entity_id, m.country, presence_type, m.chunk_id)
+                record_presence(
+                    session, m.entity_id, m.country, presence_type, m.chunk_id, basis=BASIS_STATED
+                )
         for m in matches:
             typer.echo(f"entity {m.entity_id} country {m.country} chunk {m.chunk_id}")
         extracted += len(matches)
@@ -2424,7 +2432,7 @@ def run_attributes_export(scope: Path, out: Path, format: str = "jsonl") -> None
                         many = current_attribute_value_rows_many(session, batch)
                         evidence = attribute_evidence_many(
                             session,
-                            [row_id for rows in many.values() for row_id, _, _ in rows.values()],
+                            [row[0] for rows in many.values() for row in rows.values()],
                         )
                     for entity_id in batch:
                         values = many.get(entity_id)
@@ -2449,6 +2457,7 @@ def run_attributes_export(scope: Path, out: Path, format: str = "jsonl") -> None
                                 for key in keys
                             },
                             "units": {key: values[key][2] for key in keys},
+                            "basis": {key: values[key][3] for key in keys},
                         }
                         if writer is None:
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
@@ -3192,6 +3201,7 @@ def _export_object(row: CurrentAssessment) -> dict[str, object]:
             for ev in row.evidence
         ],
         "abstain_reason": row.abstain_reason,
+        "basis": row.basis,
     }
 
 
@@ -3219,6 +3229,7 @@ EXPORT_CSV_HEADER = (
     "first_fetched_at",
     "abstain_reason",
     "evidence_tiers",
+    "basis",
 )
 
 
@@ -3244,6 +3255,7 @@ def _export_csv_row(row: CurrentAssessment) -> list[str]:
         first.fetched_at.isoformat() if first and first.fetched_at else None,
         row.abstain_reason,
         _evidence_tiers(row),
+        row.basis,
     ]
     return [_csv_cell(value) for value in values]
 
@@ -3827,6 +3839,7 @@ def _run_assess_unit(
             pipeline=PIPELINE_STAGED,
             abstain_reason=result.abstain_reason,
             entity_brief_id=None if brief is None else brief.id,
+            basis=BASIS_STATED,
         )
         return (chunks, shown, result.route, assessment_id, result.subject)
 
@@ -3878,6 +3891,7 @@ def _run_assess_unit(
                 evidence_sources=chunk_sources(
                     engine, [q.chunk_id for q in extraction.quotes], pack.scope.formal_documents
                 ),
+                basis=BASIS_STATED,
             )
         except (AssessError, LlmError, EmbeddingError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
