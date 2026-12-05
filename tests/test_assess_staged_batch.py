@@ -385,3 +385,22 @@ def test_temperature_joins_the_unit_hash_only_when_set(engine) -> None:  # noqa:
     zero, _ = cli._assess_unit_hash(engine, PACK, ISO, eid, 6, 24, None, None, temperature=0.0)
     assert base == unset
     assert zero != base
+
+
+def test_batch_outcome_reports_omitted_count() -> None:  # AS-20
+    units = [
+        assess_staged.BatchUnit(TERMS, ((1, "a" * 30), (2, "b" * 30), (3, "c" * 10))),
+        assess_staged.BatchUnit(ISO, ((4, "d" * 10),)),
+    ]
+    llm = FakeLLM(
+        {
+            "answers": [
+                answer("public_terms", SILENT, 1, "x") | {"quotes": []},
+                answer("iso17100", SILENT, 4, "x") | {"quotes": []},
+            ]
+        }
+    )
+    out = assess_staged.assess_staged_batch(
+        llm, FakeLLM(VERDICT), RUBRIC, units, brief(), run_id=1, max_chars=45
+    )
+    assert (out["public_terms"].omitted, out["iso17100"].omitted) == (2, 0)
