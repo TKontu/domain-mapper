@@ -267,7 +267,8 @@ def start(
     """Launch the lane outside the caller's session and return its saved record.
 
     The lane gets ``LANE_RUN_DIR`` (its absolute record dir in the main checkout) and
-    ``RAW_STORE_DIR`` (as set, else the shared ``<root>/.agent-runs/raw-store``), and
+    ``RAW_STORE_DIR`` (as set, which must be absolute, else the shared
+    ``<root>/.agent-runs/raw-store``), and
     :func:`lane_preflight.preflight` must pass before anything is spawned or recorded (LR-01,
     LR-02) unless ``skip_preflight`` names a reason, which the record keeps.
     """
@@ -294,10 +295,13 @@ def start(
         raise LaneError(f"launcher script not found: {cmd}")
     if not cwd.is_dir():
         raise LaneError(f"lane worktree not found: {cwd}")
+    raw_store = (env.get("RAW_STORE_DIR") or "").strip()
+    if raw_store and not Path(raw_store).is_absolute():
+        # resolved against the lane's cwd it would land inside the removable worktree (LR-06)
+        raise LaneError("RAW_STORE_DIR must be absolute; unset it to use the shared store")
     exports = {
         "LANE_RUN_DIR": str(out.resolve()),
-        "RAW_STORE_DIR": (env.get("RAW_STORE_DIR") or "").strip()
-        or str((root / ".agent-runs" / "raw-store").resolve()),
+        "RAW_STORE_DIR": raw_store or str((root / ".agent-runs" / "raw-store").resolve()),
     }
     if skip_preflight.strip():
         checked = f"skipped: {skip_preflight.strip()}"
@@ -488,7 +492,9 @@ def _holds_raw(path: str, seams: Seams) -> str | None:
 
     ``git status`` never reports ignored files and ``git worktree remove`` deletes them, so a
     tree holding any non-empty ignored path that is not :func:`disposable` (raw bodies under
-    ``data/``, a run database, an output dir) is kept for an operator to move it out.
+    ``data/``, a run database, an output dir) is kept for an operator to move it out. The same
+    rule applies inside an ignored directory: it holds the tree only through a non-empty,
+    non-symlink, non-disposable file; empty files and empty directories never hold it (LR-06).
     """
     cmd = ["git", "-C", path, "ls-files", "--others", "--ignored", "--exclude-standard"]
     rc, out = seams.run([*cmd, "--directory"], 60)
@@ -504,7 +510,9 @@ def _holds_raw(path: str, seams: Seams) -> str | None:
                 return rel
         elif target.is_dir() and not target.is_symlink():
             for p in target.rglob("*"):
-                if p.is_file() and not disposable(p.relative_to(tree).as_posix()):
+                if p.is_symlink() or not p.is_file() or not p.stat().st_size:
+                    continue
+                if not disposable(p.relative_to(tree).as_posix()):
                     return rel
     return None
 
