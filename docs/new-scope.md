@@ -34,7 +34,7 @@ Every model forbids unknown keys, and ids must be unique within their file.
 ### `scope.yaml` (model `Scope`)
 
 Required: `id`, `version`, `title`, `perspective`, `segments` (at least one), `layers` (at least
-one). Optional: `purpose`, `languages`, `crawl`, `presence_terms`.
+one). Optional: `purpose`, `languages`, `crawl`, `presence_terms`, `formal_documents`.
 
 - Segment (`Segment`): `id`, `label`, `definition`; optional `subtypes`.
 - Layer (`Layer`): `id`, `countries` (at least one), `discovery_target`
@@ -45,6 +45,12 @@ one). Optional: `purpose`, `languages`, `crawl`, `presence_terms`.
   discovered-link budget while others wait; `term*` also matches longer words), `max_documents` (0–50, default 0 = off: same-site PDF links
   fetched beside the page budget; needs `MINERU_URL`).
 - `presence_terms`: uppercase two-letter country code → non-empty list of terms.
+- `formal_documents`: up to 100 literal terms, same rules as `priority_links`, default none = off. An
+  own-site PDF with a term in its file name or its title (first heading, on page 1) is stored as
+  evidence of tier `formal_document`, which can establish `high` confidence on its own; other PDFs stay
+  `marketing_page`. Use terms that name the kind of document (terms, price list, certificate), not
+  words a brochure title may hold. A term that gives or takes a label runs `understand` and `assess`
+  again for the entities with such a document; run `understand` first.
 
 Minimal file:
 

@@ -163,17 +163,21 @@ def cache_hash(
     model: str,
     *,
     verifier_model: str | None = None,
+    formal_documents: Sequence[str] = (),
 ) -> str:
     """StageRunner input hash for the map-reduce path; differs from the long path's.
 
     ``digest_hash`` as in :func:`core.understand.cache_hash`.
     With ``verifier_model`` (CV-06) the verifier model and prompt version join the key, as on
-    the long path; without it the key is unchanged, so ``--no-verify`` caches stay valid."""
+    the long path; without it the key is unchanged, so ``--no-verify`` caches stay valid.
+    ``formal_documents`` (SO-06) as on the long path."""
     parts: list[object] = [
         PATH, entity_id, digest_hash, offer_hash, MAP_PROMPT_VERSION, PROMPT_VERSION, model
     ]  # fmt: skip
     if verifier_model is not None:
         parts += [verifier_model, inventory_verify.PROMPT_VERSION]
+    if formal_documents:
+        parts.append(["formal_documents", *formal_documents])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -412,6 +416,7 @@ def understand_entity_mapreduce(
     model: str,
     *,
     verifier: LLM | None = None,
+    formal_terms: Sequence[str] = (),
 ) -> MapReduceResult:
     """Map each uncached page to notes (one call each), reduce once, decide by the long rules.
 
@@ -462,7 +467,9 @@ def understand_entity_mapreduce(
             cached[k] = notes_json
         notes.append((p.number, note))
     reducer = _ReduceLLM(llm, build_reduce_prompt(notes, offerings), response_schema(offerings))
-    u = understand_entity(engine, reducer, run_id, digest, offerings, verifier=verifier)
+    u = understand_entity(
+        engine, reducer, run_id, digest, offerings, verifier=verifier, formal_terms=formal_terms
+    )
     u = replace(
         u,
         items=tuple(replace(i, confidence=_cap(i.confidence)) for i in u.items),
