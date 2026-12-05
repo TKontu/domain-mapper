@@ -321,3 +321,12 @@ def test_chunk_header_all_whitespace_path_has_no_separator() -> None:
     from core.assess import chunk_header
 
     assert chunk_header(5, {5: [" \n", "\t\r"]}) == "[chunk 5]\n"
+
+
+def test_extraction_reports_omitted_count() -> None:  # AS-20
+    rubric, crit = _rubric()
+    llm = FakeLLM(_out(status="silent", quotes=[]))
+    chunks = [(1, "a" * 30), (2, "b" * 30), (3, "c" * 10)]
+    got = extract_criterion(llm, rubric, crit, chunks, run_id=1, max_chars=45)
+    assert got.omitted == 2
+    assert _run(_out()).omitted == 0  # within the cap

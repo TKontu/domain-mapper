@@ -3807,7 +3807,9 @@ def _run_assess_unit(
             abstain_reason=result.abstain_reason,
             entity_brief_id=None if brief is None else brief.id,
         )
-        return (chunks, result.extraction, result.route, assessment_id, result.subject)
+        # AS-20: the pack's omission count reaches the run output on the extraction
+        shown = dataclasses.replace(result.extraction, omitted=result.omitted)
+        return (chunks, shown, result.route, assessment_id, result.subject)
 
     def handle(_key: str) -> None:
         nonlocal outcome
@@ -3998,7 +4000,7 @@ def _run_assess_batch(
             adjudicated += 1
         typer.echo(
             f"criterion {criterion.id} status {extraction.status} route {routed.kind} "
-            f"assessment {assessment_id}"
+            f"assessment {assessment_id} omitted {extraction.omitted}"
         )
     typer.echo(f"skipped {skipped}")
     return failed, adjudicated
@@ -4381,7 +4383,10 @@ def run_assess(
         return
     chunks, extraction, routed, assessment_id, subject = outcome
     checks = "pass" if extraction.checks_passed else "fail"
-    typer.echo(f"status {extraction.status} checks {checks} chunks {len(chunks)}")
+    typer.echo(
+        f"status {extraction.status} checks {checks} chunks {len(chunks)} "
+        f"omitted {extraction.omitted}"
+    )
     for quote in extraction.quotes:
         grounded = "grounded" if quote.grounded else "ungrounded"
         typer.echo(f'quote chunk {quote.chunk_id} {grounded} {quote.method or "-"} "{quote.text}"')
