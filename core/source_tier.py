@@ -7,10 +7,10 @@ path and ``heading_path`` with conservative defaults (an own-site page is ``mark
 unrecognised page kind is ``None``). :func:`tier_ceiling` is the pure cap.
 
 Formal documents (SO-06): an own-site PDF is a ``formal_document`` when a term of the pack's
-``formal_documents`` is in its file name or in its title, else a ``marketing_page``. Terms match as
-in ``core.links.fold_link_term``. That tier lifts the confidence ceiling to ``high``, so whatever is
-in doubt does not count: directory names, body text, and any heading not known to be the first of
-the document (:func:`_title`). Without terms nothing is looked up.
+``formal_documents`` is in its file name or in its title, else a ``marketing_page``. A term matches
+as in ``core.links.fold_link_term``. That tier lifts the confidence ceiling to ``high``, so whatever
+is in doubt does not count: directory names, body text, and any heading not known to be the first of
+the document (:func:`_title`). With an empty list nothing is looked up.
 
 Connections: :func:`derive_source` / :func:`chunk_sources` are called by ``landscape assess``
 (:func:`app.cli.run_assess`, through ``record_assessment``) and ``landscape understand``
@@ -145,13 +145,13 @@ def _title(heading_path: Sequence[str] | None, char_start: int) -> str:
 def _formal_snapshots(
     session: Session,
     snapshots: Iterable[_Snapshot],
-    terms: Sequence[str],
+    formal_terms: Sequence[str],
 ) -> dict[int, str]:
     """``id -> URL`` of the formal documents among ``snapshots``, rows of :data:`_SNAPSHOT`.
 
     The first chunk is read in ``IN`` batches, for PDFs whose file name does not decide.
     """
-    folded = tuple(filter(None, map(fold_link_term, terms)))
+    folded = tuple(filter(None, map(fold_link_term, formal_terms)))
     if not folded:
         return {}
     formal: dict[int, str] = {}
