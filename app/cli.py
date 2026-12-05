@@ -2331,7 +2331,8 @@ def run_attributes_export(scope: Path, out: Path, format: str = "jsonl") -> None
     :func:`core.attribute_store.attribute_evidence_many` query per batch (AT-04, AT-10, AT-11).
     Entities without values are skipped and counted; the rest are written one line at a time,
     attribute ids sorted, with an ``evidence`` object (attribute id -> current value's evidence
-    in id order) and a ``units`` object (attribute id -> current row's stored unit, JSON null
+    in id order, with the stored ``source_tier`` and ``page_kind``, null when unknown: SO-04)
+    and a ``units`` object (attribute id -> current row's stored unit, JSON null
     when it has none) to ``<out>.tmp``, renamed to ``out`` on success so a failure leaves no
     ``PATH``. Setup errors or an unwritable output directory exit 2. Production caller: the
     ``attributes-export`` command; consumer is the later static-site row.
@@ -2390,6 +2391,8 @@ def run_attributes_export(scope: Path, out: Path, format: str = "jsonl") -> None
                                         "chunk_id": e.chunk_id,
                                         "quote": e.quote,
                                         "grounded": e.grounded,
+                                        "source_tier": e.source_tier,
+                                        "page_kind": e.page_kind,
                                     }
                                     for e in evidence.get(values[key][0], [])
                                 ]
@@ -4341,22 +4344,36 @@ class _PairExtraction:
 
 
 def _extract_pair(
-    engine: Engine, llm: LLM, run_id: int, entity_id: int, attribute: Attribute, n: int
+    engine: Engine,
+    llm: LLM,
+    run_id: int,
+    entity_id: int,
+    attribute: Attribute,
+    n: int,
+    formal_terms: Sequence[str],
 ) -> _PairExtraction:
     """Per-pair work shared by single and batch modes (one code path).
 
     BM25 retrieves up to ``n`` of the entity's chunks for :func:`attribute_query`; the extractor
     runs via :func:`extract_attribute`; the value plus its evidence is stored by
     :func:`store_attribute_extraction` in its own committed transaction (null or failed
-    extractions write nothing). ``AttributeExtractError``/``LlmError`` propagate; a pair's
-    transaction never rolls back an earlier pair. ``SQLAlchemyError`` propagates.
+    extractions write nothing). The evidence gets its source tier and page kind from one
+    :func:`chunk_sources` call with the pack's ``formal_terms`` (SO-04).
+    ``AttributeExtractError``/``LlmError`` propagate; a pair's transaction never rolls back an
+    earlier pair. ``SQLAlchemyError`` propagates.
     """
     hits = search_chunks(engine, attribute_query(attribute), limit=n, entity_id=entity_id)
     chunks = _with_texts(engine, [hit.chunk_id for hit in hits])
     extraction = extract_attribute(llm, attribute, chunks, run_id=run_id)
+    sources = chunk_sources(engine, [q.chunk_id for q in extraction.quotes], formal_terms)
     with Session(engine) as session, session.begin():
         value_id = store_attribute_extraction(
-            session, entity_id, attribute, extraction, run_id=run_id
+            session,
+            entity_id,
+            attribute,
+            extraction,
+            run_id=run_id,
+            evidence_sources=sources,
         )
     return _PairExtraction(entity_id, attribute.id, extraction, len(chunks), value_id)
 
@@ -4435,7 +4452,9 @@ def _run_attributes_extract_batch(
         nonlocal stored, null, failed, errors
         entity_id, attribute = in_flight.pop(key)
         try:
-            result = _extract_pair(engine, llm, run_id, entity_id, attribute, n)
+            result = _extract_pair(
+                engine, llm, run_id, entity_id, attribute, n, pack.scope.formal_documents
+            )
         except (AttributeExtractError, LlmError) as exc:
             errors += 1
             typer.echo(
@@ -4597,7 +4616,9 @@ def _run_attribute_unit(
     def handle(_key: str) -> None:
         nonlocal outcome
         try:
-            outcome = _extract_pair(engine, llm, run_id, entity_id, attribute, n)
+            outcome = _extract_pair(
+                engine, llm, run_id, entity_id, attribute, n, pack.scope.formal_documents
+            )
         except (AttributeExtractError, LlmError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
             raise _AttributeUnitFailed(str(exc)) from exc

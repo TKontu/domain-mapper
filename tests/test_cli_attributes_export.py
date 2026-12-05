@@ -195,10 +195,11 @@ def test_evidence_of_current_value_only_in_id_order(engine, tmp_path) -> None:
     (line,) = out.read_text(encoding="utf-8").splitlines()
     obj = json.loads(line)
     assert list(obj) == ["entity_id", "attributes", "evidence", "units"]
+    unlabelled = {"source_tier": None, "page_kind": None}
     assert obj["evidence"] == {
         "headcount": [
-            {"chunk_id": 9, "quote": "twelve staff", "grounded": True},
-            {"chunk_id": 4, "quote": "about a dozen", "grounded": False},
+            {"chunk_id": 9, "quote": "twelve staff", "grounded": True, **unlabelled},
+            {"chunk_id": 4, "quote": "about a dozen", "grounded": False, **unlabelled},
         ],
         "pricing_model": [],
     }
