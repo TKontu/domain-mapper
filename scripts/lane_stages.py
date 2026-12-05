@@ -51,11 +51,16 @@ def _validate(spec: Any) -> list[dict[str, str]]:
         raise ValueError("spec has no stages")
     seen: dict[str, dict[str, str]] = {}
     for stage in stages:
+        if not isinstance(stage, dict):
+            raise ValueError(f"stage entry must be an object: {stage!r}")
         name, cmd = stage.get("name"), stage.get("cmd")
         if not isinstance(name, str) or not name or not isinstance(cmd, str) or not cmd:
             raise ValueError(f"stage needs non-empty 'name' and 'cmd': {stage!r}")
         if name in seen:
             raise ValueError(f"duplicate stage name {name!r}")
+        for field in ("input", "output", "newer_than"):
+            if field in stage and not isinstance(stage[field], str):
+                raise ValueError(f"stage {name!r}: {field!r} must be a string")
         prior = stage.get("newer_than")
         if prior is not None:
             if "input" not in stage:

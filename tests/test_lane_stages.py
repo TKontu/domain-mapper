@@ -160,3 +160,25 @@ def test_unset_run_dir_refused(tmp_path: Path) -> None:
     assert proc.returncode != 0
     assert not marker.exists()
     assert "LANE_RUN_DIR" in proc.stderr
+
+
+def test_non_object_stage_entry_rejected_before_any_stage(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    marker = tmp_path / "ran"
+    spec = {"stages": [_stage("a", f"touch {marker}"), "x"]}
+    result = _run(spec, run_dir, tmp_path)
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr
+    assert "stage" in result.stderr
+    assert not marker.exists()
+
+
+def test_non_string_input_or_output_rejected(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    for field in ("input", "output"):
+        spec = {"stages": [{"name": "a", "cmd": f"touch {marker}", field: 1}]}
+        result = _run(spec, tmp_path / f"run-{field}", tmp_path)
+        assert result.returncode == 2, field
+        assert "Traceback" not in result.stderr
+        assert field in result.stderr
+        assert not marker.exists()
