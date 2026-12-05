@@ -44,13 +44,15 @@ and prints ``created C linked L skipped K``.
 ``screen`` (SC-02) streams the scope's ``unscreened`` entities in id order and classifies each
 with the small local model via :func:`~core.screen.screen_entity` over that entity's stored chunk
 text. One ``screen_result`` row is written and the entity status moved to ``in_scope``,
-``out_of_scope`` or ``borderline`` in one transaction per entity. It prints ``ok <id> <status>
-<confidence> <segments>``, ``skipped <id> no-text`` for an entity without chunk text, and
+``out_of_scope``, ``borderline`` or ``insufficient_text`` (SC-06: too little text to decide) in one
+transaction per entity. It prints ``ok <id> <status> <confidence> <segments>``,
+``skipped <id> no-text`` for an entity without chunk text, and
 ``error <id> <ErrorName>: <message>`` for invalid model output or a failed call (the entity stays
 ``unscreened`` and the run exits 1). Spend is capped per run by ``DM_LLM_BUDGET_USD`` (LB-01):
 ``LlmBudgetExceeded`` stops screening, leaving that and later entities ``unscreened``; the last
 line is ``screened S skipped K errors E``. ``--rescreen-changed`` (SC-03) also takes screened
-entities whose sampled text changed since their last verdict, and prints ``unchanged U`` before it.
+entities whose sampled text or prompt version changed since their last verdict, and prints
+``unchanged U`` before it.
 
 ``index`` (IX-02, IX-05) embeds pending chunks: settings load, the embedder builds through the
 test seam :func:`_make_embedder` (``build_embedder(settings, model)``), a ``run`` row (stage
@@ -1215,9 +1217,10 @@ def run_screen(
     running ones finish and their results are discarded (those entities stay unscreened).
 
     ``rescreen_changed`` (SC-03) reads every entity of the scope and also screens those whose
-    current text is not the text of their last verdict. ``limit`` then counts the entities sent to
-    the model, so unchanged ones do not use it up. A failed call keeps the old verdict and status.
-    The flag is removed, and this becomes the default, after a live run has been read.
+    current text, or the prompt version, is not that of their last verdict. ``limit`` then counts
+    the entities sent to the model, so unchanged ones do not use it up. A failed call keeps the
+    old verdict and status. The flag is removed, and this becomes the default, after a live run has
+    been read.
     """
     settings = _load(scope)
     if dry_run:
