@@ -63,7 +63,7 @@ python3 $L cleanup           # dry run; --go acts
 | Transcript silent (subagents included) | 45 min | Nudge |
 | No change in default branch, PR heads or round ledgers | 3 h | Nudge |
 | Approval dialog unanswered | 30 min | Notify, refuse with Esc, tell the agent. Never approves |
-| Usage limit on screen | up to 6 h | Wait, no nudge spent |
+| Usage limit on screen | unbounded; re-report every 6 h | Wait, no nudge or recycle; one dashboard issue + notify per limit episode |
 | 3 nudges with no outward progress | | Recycle: new session; takeoff rebuilds from Git |
 | Round older than | 12 h | Recycle |
 | 2 consecutive recycles | | HALT and notify |
