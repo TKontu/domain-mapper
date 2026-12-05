@@ -307,6 +307,25 @@ class CleanupTests(LaneTestCase):
                 self.assertIn(f"hold {path} (lane/a1): {reason}", self.cleanup())
                 self.assertIn(path, self.world.trees)
 
+    def test_a_worktree_holding_raw_blobs_is_held_never_removed(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        blob = self.lane_dir / "data" / "raw" / "ab" / "cd" / "abcd"
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(b"%PDF")
+        for go in (False, True):
+            with self.subTest(go=go):
+                self.assertIn(f"hold {path} (lane/a1): raw-store", self.cleanup(go=go))
+                self.assertIn(path, self.world.trees)
+        self.assertFalse(any(c[:3] == ["git", "worktree", "remove"] for c in self.world.calls))
+        self.assertTrue(blob.is_file())
+
+    def test_a_worktree_with_an_empty_data_dir_is_removed(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        (self.lane_dir / "data" / "raw").mkdir(parents=True)
+        self.assertIn(f"removed {path} (lane/a1)", self.cleanup())
+
     def recorded_lane(self, branch="lane/a1"):
         """A finished, written-up command lane whose worktree has no tab left."""
         record = self.start(cwd=self.lane_dir, branch=branch)

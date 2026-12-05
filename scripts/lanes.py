@@ -451,6 +451,18 @@ def _dirty(path: str, seams: Seams) -> bool:
     return any(not (ln.startswith("?? ") and disposable(ln[3:])) for ln in out.splitlines() if ln)
 
 
+def _holds_raw(path: str) -> bool:
+    """Any file under the tree's gitignored ``data/`` (raw bodies live in ``data/raw``).
+
+    ``git status`` never reports ignored files and ``git worktree remove`` deletes them, so a
+    tree holding blobs is kept for an operator to move them out (RS-01).
+    """
+    data = Path(path) / "data"
+    if not data.is_dir():
+        return False
+    return any(p.is_file() for p in data.rglob("*"))
+
+
 def _clear_disposable(path: str, seams: Seams) -> tuple[int, str]:
     """Delete untracked disposable files, which make plain ``git worktree remove`` refuse."""
     rc, out = seams.run(["git", "-C", path, "status", "--porcelain"], 60)
@@ -544,6 +556,8 @@ def cleanup(
             holds[path] = "carried"
         else:
             holds[path] = record_hold(record) or _tree_hold(path, branch, seams, recorded)
+        if not holds[path] and _holds_raw(path):
+            holds[path] = "raw-store"
 
     tabs_result = _herdr(seams, "tab", "list")
     panes_result = _herdr(seams, "pane", "list") if _ok(tabs_result) else None
