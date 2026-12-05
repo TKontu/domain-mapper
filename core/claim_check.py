@@ -1,0 +1,332 @@
+"""Claim verification against a register file (SO-02): matching, outcome rule and store.
+
+ARCHITECTURE.md §4 stage 9 and §5 ``claim_check``. :func:`verify_claims` checks the current
+assessments of every criterion with ``verify_with`` against the register the pack names and
+appends one ``claim_check`` row per check. Assessments are not changed.
+
+The rule (:func:`check_claim`) prefers ``not_checkable`` when in doubt. Only a name that is equal
+after :func:`normalise_name` matches; legal-form suffixes are kept, so ``X`` and ``X Ltd`` differ.
+Where an entity is comes from ``market_presence``: ``hq`` and ``site`` rows place it in a country,
+the other presence types only say that it works there.
+
+Registers come in through :class:`Register`, a structural subset of the accreditation register
+adapter, because core does not import adapters (D-006); ``app.cli.run_verify_claims`` is the
+production caller and opens them.
+"""
+
+from __future__ import annotations
+
+import unicodedata
+from collections import Counter
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from itertools import batched
+from pathlib import Path, PurePosixPath
+from typing import Any, Final, Protocol
+
+import sqlalchemy as sa
+from sqlalchemy import Engine
+from sqlalchemy.orm import Mapped, Session, mapped_column
+
+from core.assessment_store import UtcDateTime, iter_current_assessments
+from core.entity_store import iter_entities
+from core.presence_store import presences_many
+from core.runs import Base
+from core.scope_pack import ScopePack, ScopePackError, Source
+
+CONFIRMED: Final = "confirmed"
+NOT_FOUND: Final = "not_found"
+CONTRADICTED: Final = "contradicted"
+NOT_CHECKABLE: Final = "not_checkable"
+OUTCOMES: Final = (CONFIRMED, NOT_FOUND, CONTRADICTED, NOT_CHECKABLE)
+
+BATCH: Final = 500
+"""Entities per page; a page holds at most as many assessments of one criterion."""
+
+_LOCATED = frozenset({"hq", "site"})
+_FIRST_LIMIT = 500
+
+
+class ClaimCheckRow(Base):
+    """One check of one assessment against one register; append-only."""
+
+    __tablename__ = "claim_check"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "outcome IN (" + ", ".join(f"'{o}'" for o in OUTCOMES) + ")",
+            name="ck_claim_check_outcome",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    assessment_id: Mapped[int] = mapped_column(sa.ForeignKey("assessment.id"), index=True)
+    # Column ``registry`` of ARCHITECTURE.md §5; SQLAlchemy reserves that attribute name.
+    source_id: Mapped[str] = mapped_column("registry", sa.String(128))
+    outcome: Mapped[str] = mapped_column(sa.String(16))
+    details_json: Mapped[dict[str, Any]] = mapped_column(sa.JSON)
+    checked_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=lambda: datetime.now(UTC))
+
+
+class Entry(Protocol):
+    """What the rule reads of one register entry."""
+
+    @property
+    def register(self) -> str: ...
+    @property
+    def register_id(self) -> str: ...
+    @property
+    def organisation(self) -> str: ...
+    @property
+    def country(self) -> str | None: ...
+    @property
+    def status(self) -> str: ...
+    @property
+    def valid_from(self) -> date | None: ...
+    @property
+    def valid_until(self) -> date | None: ...
+    @property
+    def source_url(self) -> str: ...
+
+
+class Register(Protocol):
+    """A register searched by name; returns entries whose name contains ``organisation``."""
+
+    def entries_for(self, organisation: str, *, limit: int) -> Sequence[Entry]: ...
+
+
+@dataclass(frozen=True)
+class RegisterCheck:
+    """One ``verify_with`` source, opened, or the reason it was ``refused``.
+
+    ``complete_for``: countries whose entries the pack declares complete; ``*`` is every country.
+    """
+
+    register: Register | None = None
+    sha256: str | None = None
+    complete_for: frozenset[str] = frozenset()
+    refused: str | None = None
+
+
+# --- names ----------------------------------------------------------------------
+
+_DROPPED = frozenset(".'’‘`´")
+
+
+def normalise_name(name: str) -> str:
+    """Fold case, Unicode forms, Latin accents, punctuation and whitespace of a full name.
+
+    Dots, apostrophes, invisible characters and marks such as ® vanish (``A.B.`` is ``ab``); other
+    punctuation separates words. ``+`` and other mathematical signs stay: they tell names apart.
+    Letters without a decomposition (``ø``, ``ł``) stay too.
+    """
+    kept = "".join(
+        c for c in name if c not in _DROPPED and unicodedata.category(c) not in ("Cf", "So")
+    )
+    folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFKD", kept).casefold())
+    return " ".join(
+        "".join(
+            " " if unicodedata.category(c)[0] in "PZC" else c for c in folded if not "̀" <= c <= "ͯ"
+        ).split()
+    )
+
+
+def exact_entries(register: Register, name: str) -> list[Entry]:
+    """Return every entry whose full name equals ``name`` after :func:`normalise_name`.
+
+    ``entries_for`` cuts its substring matches at ``limit``, so the search is repeated with a
+    higher one until nothing was cut.
+    """
+    wanted = normalise_name(name)
+    limit = _FIRST_LIMIT
+    while len(found := register.entries_for(name, limit=limit)) >= limit:
+        limit *= 4
+    return [entry for entry in found if normalise_name(entry.organisation) == wanted]
+
+
+# --- the rule -------------------------------------------------------------------
+
+
+def check_claim(
+    check: RegisterCheck, name: str, presences: Iterable[tuple[str, str]], check_date: date
+) -> tuple[str, dict[str, Any]]:
+    """Return ``(outcome, details)`` for one entity; ``presences`` are ``(country, type)`` pairs.
+
+    An entry in another country than every known presence is not a match, but only when the
+    entity's own location is known.
+    """
+    matches: list[Entry] = []
+    elsewhere: list[Entry] = []
+
+    def result(outcome: str, reason: str) -> tuple[str, dict[str, Any]]:
+        return outcome, {
+            "reason": reason,
+            "check_date": check_date.isoformat(),
+            "register_sha256": check.sha256,
+            "matches": [_entry_details(entry) for entry in matches],
+            "other_country_ids": [entry.register_id for entry in elsewhere],
+        }
+
+    if check.register is None:
+        return result(NOT_CHECKABLE, check.refused or "no_source")
+    if not normalise_name(name):
+        return result(NOT_CHECKABLE, "name_unusable")
+    known = list(presences)
+    anywhere = {country for country, _ in known}
+    located = {country for country, kind in known if kind in _LOCATED}
+    for entry in exact_entries(check.register, name):
+        foreign = located and entry.country and entry.country.upper() not in anywhere
+        (elsewhere if foreign else matches).append(entry)
+
+    if matches:
+        active = [
+            e
+            for e in matches
+            if e.status == "active" and (e.valid_until is None or e.valid_until >= check_date)
+        ]
+        if any(e.valid_from is None or e.valid_from <= check_date for e in active):
+            return result(CONFIRMED, "active_entry")
+        if active:
+            return result(NOT_CHECKABLE, "entry_not_valid_yet")
+        return result(CONTRADICTED, "no_active_entry")
+    if not check.complete_for:
+        return result(NOT_CHECKABLE, "register_not_complete")
+    if not located:
+        return result(NOT_CHECKABLE, "country_unknown")
+    if "*" not in check.complete_for and not located & check.complete_for:
+        return result(NOT_CHECKABLE, "country_not_covered")
+    return result(NOT_FOUND, "not_in_complete_register")
+
+
+def _entry_details(entry: Entry) -> dict[str, str | None]:
+    return {
+        "register": entry.register,
+        "register_id": entry.register_id,
+        "status": entry.status,
+        "country": entry.country,
+        "valid_from": entry.valid_from.isoformat() if entry.valid_from else None,
+        "valid_until": entry.valid_until.isoformat() if entry.valid_until else None,
+        "source_url": entry.source_url,
+    }
+
+
+# --- the pack's source entry ----------------------------------------------------
+
+
+def find_source(sources: Iterable[Source], source_id: str, *, adapter: str) -> Source | str:
+    """Return the usable source ``source_id``, or the ``not_checkable`` reason it is refused.
+
+    ``access`` and ``licence`` must both be recorded before a register is opened.
+    """
+    source = next((s for s in sources if s.id == source_id), None)
+    if source is None:
+        return "no_source"
+    if source.role != "verification":
+        return "source_role"
+    if source.adapter != adapter:
+        return "adapter_unsupported"
+    if not (source.access or "").strip() or not (source.licence or "").strip():
+        return "terms_missing"
+    return source
+
+
+def register_params(pack_dir: Path, source: Source) -> tuple[Path, frozenset[str]]:
+    """Return the register file and the countries it is complete for, from ``source.params``.
+
+    ``path`` is relative to the pack directory and stays in it, symbolic links included;
+    ``complete`` (default false) speaks for the source's ``countries``. Raises
+    :class:`~core.scope_pack.ScopePackError` otherwise.
+    """
+    where = f"sources.{source.id}.params"
+    text = source.params.get("path")
+    if not isinstance(text, str) or not text.strip():
+        raise ScopePackError("sources.yaml", f"{where}.path must name the register file")
+    relative = PurePosixPath(text)
+    root = pack_dir.resolve()
+    path = (root / relative).resolve()
+    if relative.is_absolute() or ".." in relative.parts or not path.is_relative_to(root):
+        raise ScopePackError("sources.yaml", f"{where}.path must stay inside the pack directory")
+    complete = source.params.get("complete", False)
+    if not isinstance(complete, bool):
+        raise ScopePackError("sources.yaml", f"{where}.complete must be true or false")
+    return path, frozenset(c.upper() for c in source.countries) if complete else frozenset()
+
+
+# --- store and loop -------------------------------------------------------------
+
+
+def record_checks(
+    session: Session, registry: str, found: Mapping[int, tuple[str, dict[str, Any]]]
+) -> int:
+    """Append one row per assessment id in ``found`` and return how many were new.
+
+    All of ``found`` has one check date. A check equal to the newest stored one of the same
+    assessment, registry, register content and check date is not repeated. Callers bound ``found``
+    (at most :data:`BATCH`) and own the transaction.
+    """
+    if not found:
+        return 0
+    row = ClaimCheckRow
+    check_date = next(iter(found.values()))[1]["check_date"]
+    stored = {
+        (r.assessment_id, r.details_json["register_sha256"]): (r.outcome, r.details_json)
+        for r in session.execute(
+            sa.select(row.assessment_id, row.outcome, row.details_json)
+            .where(
+                row.assessment_id.in_(list(found)),
+                row.source_id == registry,
+                row.details_json["check_date"].as_string() == check_date,
+            )
+            .order_by(row.id)
+        )
+    }
+    new = [
+        row(assessment_id=aid, source_id=registry, outcome=outcome, details_json=details)
+        for aid, (outcome, details) in found.items()
+        if stored.get((aid, details["register_sha256"])) != (outcome, details)
+    ]
+    session.add_all(new)
+    return len(new)
+
+
+def verify_claims(
+    engine: Engine, pack: ScopePack, registers: Mapping[str, RegisterCheck], check_date: date
+) -> Counter[str]:
+    """Check the scope's current assessments; return counts per outcome, ``skipped``, ``stored``.
+
+    ``registers`` has one entry per ``verify_with`` id of the pack. Entities are read in pages of
+    :data:`BATCH`; per page and criterion the assessments of the pack's rubric version are read,
+    checked and stored in one transaction. A status without a value on the pack's scale makes no
+    claim and is skipped.
+    """
+    no_claim: Collection[str] = {s.id for s in pack.rubric.status_scale if s.value is None}
+    criteria = [
+        (c.id, c.verify_with) for t in pack.rubric.topics for c in t.criteria if c.verify_with
+    ]
+    counts: Counter[str] = Counter()
+    if not criteria:
+        return counts
+    for page in batched(iter_entities(engine, pack.scope.id, batch=BATCH), BATCH):
+        names = {entity.id: entity.name for entity in page}
+        presences = presences_many(engine, list(names))
+        for criterion_id, registry in criteria:
+            found: dict[int, tuple[str, dict[str, Any]]] = {}
+            for row in iter_current_assessments(
+                engine,
+                entity_ids=list(names),
+                criterion_id=criterion_id,
+                rubric_version=pack.scope.version,
+            ):
+                if row.status in no_claim:
+                    counts["skipped"] += 1
+                    continue
+                found[row.id] = check_claim(
+                    registers[registry],
+                    names[row.entity_id],
+                    presences.get(row.entity_id, ()),
+                    check_date,
+                )
+            counts.update(outcome for outcome, _ in found.values())
+            with Session(engine) as session, session.begin():
+                counts["stored"] += record_checks(session, registry, found)
+    return counts
