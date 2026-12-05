@@ -23,6 +23,17 @@ Semantics:
 :func:`raw_store_root` resolves ``RAW_STORE_DIR`` for this module only (default
 ``data/raw``); settings stay out of ``core/config.py`` until the wiring row.
 
+Location guard (RS-01, after raw bodies were lost with a removed lane worktree):
+the root is always returned absolute (a relative value is resolved against the
+current directory). It is refused with :class:`RawStoreLocationError` when the
+resolved path lies inside a *linked* git worktree, detected without git by
+walking up from the path to the nearest ancestor holding ``.git``: a ``.git``
+*file* marks a linked worktree (refused), a ``.git`` *directory* the main
+checkout (allowed, so the main checkout's ``data/raw`` keeps working). A
+relative value used from inside a linked worktree resolves inside it and is
+therefore refused too. The fixed shared location for lanes is the main
+checkout's absolute ``.agent-runs/raw-store``.
+
 The module is **unwired by design**: the follow-up row that wires raw bytes into
 :func:`core.ingest.ingest_page` is its production caller. Scale: one blob is
 held in memory per call, bounded by the fetcher's byte cap; a streaming API is
@@ -48,6 +59,10 @@ class BlobStoreError(RuntimeError):
     """A failed blob operation or an invalid digest."""
 
 
+class RawStoreLocationError(BlobStoreError):
+    """``RAW_STORE_DIR`` resolves inside a linked git worktree, which may be removed."""
+
+
 class BlobNotFound(BlobStoreError):
     """The requested digest is valid but no blob is stored for it."""
 
@@ -69,12 +84,39 @@ class BlobStore(Protocol):
         ...
 
 
-def raw_store_root(env: Mapping[str, str]) -> Path:
-    """Return ``RAW_STORE_DIR`` from ``env``, or ``data/raw`` when unset/blank."""
+def _linked_worktree(path: Path) -> Path | None:
+    """The linked worktree containing ``path`` (nearest ``.git`` is a file), else None."""
+    for candidate in (path, *path.parents):
+        marker = candidate / ".git"
+        if marker.is_file():
+            return candidate
+        if marker.is_dir():
+            return None
+    return None
+
+
+def raw_store_root(env: Mapping[str, str], cwd: Path | None = None) -> Path:
+    """Return the absolute ``RAW_STORE_DIR`` from ``env`` (``data/raw`` when unset/blank).
+
+    A relative value resolves against ``cwd`` (default: the current directory).
+    Raises :class:`RawStoreLocationError` when the result lies inside a linked
+    git worktree, whose removal would delete the stored bodies.
+    """
     value = env.get("RAW_STORE_DIR")
-    if value is None or not value.strip():
-        return DEFAULT_RAW_STORE_DIR
-    return Path(value)
+    configured = (
+        DEFAULT_RAW_STORE_DIR if value is None or not value.strip() else Path(value.strip())
+    )
+    base = Path.cwd() if cwd is None else Path(cwd)
+    root = (base / configured.expanduser()).resolve()
+    tree = _linked_worktree(root)
+    if tree is not None:
+        raise RawStoreLocationError(
+            f"RAW_STORE_DIR resolves to {root}, inside the linked git worktree {tree}; "
+            "removing the worktree would delete the raw bodies. Set RAW_STORE_DIR to an "
+            "absolute path outside any linked worktree, e.g. the main checkout's "
+            ".agent-runs/raw-store."
+        )
+    return root
 
 
 def _check_digest(digest: str) -> None:
