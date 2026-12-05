@@ -1,0 +1,205 @@
+"""Direct GET of one PDF document's own bytes (SO-01), a :class:`~adapters.fetcher.Fetcher`.
+
+The Firecrawl adapter returns ``rawHtml`` as text and cannot carry a PDF, so ``landscape crawl``
+fetches document links with this stdlib client. One :meth:`DocumentFetcher.fetch`:
+
+* sends a GET with the crawler's user agent; a redirect is followed by hand, at most
+  :data:`_MAX_REDIRECTS` times, and only when ``accept_redirect(url)`` says so (the crawl passes
+  the accepted hosts, the robots check and the per-host limiter);
+* connects only to public addresses, on the first request and on each redirect. The name is
+  resolved once and the checked address is the one connected to, so a second DNS answer cannot
+  differ. System proxy settings are not used;
+* reads in blocks and stops at ``max_bytes``, or when :data:`_TOTAL_TIMEOUT_S` is over;
+* returns a non-2xx status without its body, for the caller to skip.
+
+A body counts as a PDF when ``%PDF-`` is in its first 1024 bytes (where readers look for it) and
+its declared type is a PDF type, a generic binary type or absent; the result's ``content_type`` is
+then ``application/pdf``, which is what selects the parser later.
+
+Errors: :class:`DocumentSkippedError` carries a ``reason`` a new attempt would not change
+(``not_pdf``, ``too_large``, ``redirect_refused``, ``private_address``);
+:class:`~adapters.fetcher.TransientFetchError` is a transport failure worth one retry.
+
+Memory bound: one body of at most ``max_bytes``. Production caller: ``landscape crawl``
+(:mod:`app.cli`) with ``crawl.max_documents`` above 0.
+"""
+
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import socket
+import ssl
+import time
+from collections.abc import Callable
+from typing import Final
+from urllib.parse import quote, urldefrag, urljoin, urlsplit
+
+from adapters.fetcher import (
+    DEFAULT_MAX_BYTES,
+    Fetcher,
+    FetchError,
+    FetchResult,
+    TransientFetchError,
+)
+
+__all__ = ["DocumentFetcher", "DocumentSkippedError"]
+
+_MAX_REDIRECTS: Final = 5
+_READ_TIMEOUT_S: Final = 30.0
+_TOTAL_TIMEOUT_S: Final = 120.0
+_BLOCK_BYTES: Final = 64 * 1024
+_MAGIC_WINDOW: Final = 1024
+_REDIRECT_STATUSES: Final = frozenset({301, 302, 303, 307, 308})
+_PDF_TYPES: Final = frozenset(
+    {"application/pdf", "application/x-pdf", "application/octet-stream", "binary/octet-stream", ""}
+)
+
+
+class DocumentSkippedError(FetchError):
+    """The address gives no usable document, and a retry would not change that."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _check_public(address: str) -> None:
+    ip = ipaddress.ip_address(address.partition("%")[0])
+    mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+    ip = mapped or ip
+    if not ip.is_global or ip.is_multicast:
+        raise DocumentSkippedError("private_address")
+
+
+def _public_addresses(host: str, port: int) -> list[tuple[str, int]]:
+    """Resolve ``host``; refuse it when any of its addresses is not public."""
+    found = [
+        (str(info[4][0]), port) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    ]
+    for address, _ in found:
+        _check_public(address)
+    return found
+
+
+def _connect(address: tuple[str, int], timeout: float, *_: object) -> socket.socket:
+    """``socket.create_connection`` over checked addresses only."""
+    error: OSError = OSError("no address")
+    for target in _public_addresses(*address):
+        try:
+            return socket.create_connection(target, timeout)
+        except OSError as exc:
+            error = exc
+    raise error
+
+
+def _connection(scheme: str, host: str, port: int | None) -> http.client.HTTPConnection:
+    connection: http.client.HTTPConnection
+    if scheme == "https":
+        connection = http.client.HTTPSConnection(
+            host, port, timeout=_READ_TIMEOUT_S, context=ssl.create_default_context()
+        )
+    else:
+        connection = http.client.HTTPConnection(host, port, timeout=_READ_TIMEOUT_S)
+    # The stdlib's own hook for the TCP connect; TLS still verifies the host name.
+    connection._create_connection = _connect  # type: ignore[attr-defined]
+    return connection
+
+
+class DocumentFetcher:
+    """Fetch PDF documents directly; see the module docstring for the rules."""
+
+    def __init__(
+        self,
+        *,
+        user_agent: str,
+        accept_redirect: Callable[[str], bool],
+        max_bytes: int = DEFAULT_MAX_BYTES,
+    ) -> None:
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be positive")
+        self._headers = {
+            "User-Agent": user_agent,
+            "Accept": "application/pdf",
+            "Accept-Encoding": "identity",
+        }
+        self._accept_redirect = accept_redirect
+        self._max_bytes = max_bytes
+
+    def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
+        """GET ``url``; ``render_js`` is accepted for the protocol and changes nothing."""
+        deadline = time.monotonic() + _TOTAL_TIMEOUT_S
+        for _ in range(_MAX_REDIRECTS + 1):
+            try:
+                outcome = self._get(url, deadline)
+            except FetchError:
+                raise
+            except (OSError, http.client.HTTPException) as exc:
+                raise TransientFetchError(f"transport failed: {type(exc).__name__}") from None
+            except ValueError as exc:  # a port or host name that cannot be used
+                raise FetchError(f"unusable address: {type(exc).__name__}") from None
+            if isinstance(outcome, FetchResult):
+                return outcome
+            if not self._accept_redirect(outcome):
+                break
+            url = outcome
+        raise DocumentSkippedError("redirect_refused")
+
+    def _get(self, url: str, deadline: float) -> FetchResult | str:
+        """One request: the response, or the absolute address it redirects to."""
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise FetchError("not an http(s) URL")
+        target = quote(parts.path or "/", safe="/%:@!$&'()*+,;=~")
+        if parts.query:
+            target += "?" + quote(parts.query, safe="/%:@!$&'()*+,;=~?")
+        connection = _connection(parts.scheme, parts.hostname, parts.port)
+        try:
+            connection.request("GET", target, headers=self._headers)
+            response = connection.getresponse()
+            if response.status in _REDIRECT_STATUSES:
+                return self._redirect_target(url, response.getheader("Location"))
+            if not 200 <= response.status <= 299:
+                return FetchResult(url, response.status, "", b"")
+            declared = (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
+            if declared not in _PDF_TYPES:
+                raise DocumentSkippedError("not_pdf")
+            body = self._read(response, deadline)
+            return FetchResult(url, response.status, "application/pdf", body)
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _redirect_target(url: str, location: str | None) -> str:
+        try:
+            target = urldefrag(urljoin(url, (location or "").strip())).url
+            parts = urlsplit(target)
+        except ValueError:
+            raise DocumentSkippedError("redirect_refused") from None
+        usable = parts.scheme in ("http", "https") and parts.hostname and "@" not in parts.netloc
+        if not location or not usable or target == url:
+            raise DocumentSkippedError("redirect_refused")
+        return target
+
+    def _read(self, response: http.client.HTTPResponse, deadline: float) -> bytes:
+        if response.length is not None and response.length > self._max_bytes:
+            raise DocumentSkippedError("too_large")
+        body = bytearray()
+        while block := response.read1(_BLOCK_BYTES):
+            body += block
+            if len(body) > self._max_bytes:
+                raise DocumentSkippedError("too_large")
+            if time.monotonic() > deadline:
+                raise TransientFetchError("document took too long")
+            if len(body) >= _MAGIC_WINDOW and b"%PDF-" not in body[:_MAGIC_WINDOW]:
+                break  # not a PDF: read no more of it
+        if b"%PDF-" not in body[:_MAGIC_WINDOW]:
+            raise DocumentSkippedError("not_pdf")
+        if response.length:
+            raise TransientFetchError("document ended early")
+        return bytes(body)
+
+
+def _conforms() -> Fetcher:
+    """Static check: mypy rejects this if the adapter drifts from the protocol."""
+    return DocumentFetcher(user_agent="agent", accept_redirect=lambda url: False)

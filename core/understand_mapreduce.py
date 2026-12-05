@@ -16,15 +16,16 @@ The same records as the long path (:mod:`core.understand`): one ``entity_brief``
   is then capped at ``medium`` (§4.2: a quote seen only through notes is weaker evidence).
 
 Page-notes storage: the smaller of the two packet options, a cache table ``page_note`` keyed by
-:func:`page_note_key` (sha256 over entity, the page block text without its ``[page N]`` number,
-pack offering hash, map prompt version and model). It is a new table on ``core.runs.Base``, so
+:func:`page_note_key` (sha256 over entity, the page's content hash without its number and chunk
+ids, pack offering hash, map prompt version and model). Stored notes cite a chunk by its place in
+the page; reading them gives the chunk's id of today, so they survive a re-crawl (SD-06).
+It is a new table on ``core.runs.Base``, so
 ``core.runs.create_all`` (the CV-04b additive migration) creates it on an existing database. A
 changed page re-runs one map call plus the reduce; pages re-numbered by an insertion keep their
 notes. Notes are written as each map call returns, so a failed reduce resumes without re-mapping.
 
-Pages are split from the digest text at its ``[page N] `` header lines, searched in order
-(``N`` = 1..``pages_included``). A forged header line inside page text can only change how text
-is grouped into map calls; grounding still checks every quote against the digest's own chunks.
+Pages are the digest's own (``SiteDigest.pages``), so a forged ``[page N] `` line inside page text
+cannot move text between map calls or away from the note key that covers it.
 
 Budget (§4.3 rule 1): :func:`plan_cost` prices every uncached map call with
 :func:`core.cost_estimate.estimate_cost` (by default the worst case) and the reduce call by
@@ -43,7 +44,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Final
+from typing import Any, Final
 
 import sqlalchemy as sa
 from sqlalchemy import Engine
@@ -127,15 +128,13 @@ class PageNoteRow(Base):
 
 @dataclass(frozen=True)
 class Page:
-    """One digest page: its number and block text (header line included)."""
+    """One digest page: its number, block text (header line included), content hash (stable under
+    re-numbering and re-crawl) and chunk ids by place."""
 
     number: int
     text: str
-
-    @property
-    def body(self) -> str:
-        """Block text without the ``[page N] `` prefix (stable under re-numbering)."""
-        return self.text[len(f"[page {self.number}] ") :]
+    content_sha256: str
+    chunk_ids: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -146,49 +145,39 @@ class MapReduceResult:
 
 
 def split_pages(digest: SiteDigest) -> list[Page]:
-    """Split the digest text at its ``[page N] `` header lines, in order (see module doc)."""
-    text = digest.text
-    starts: list[int] = []
-    pos = 0
-    for n in range(1, digest.pages_included + 1):
-        tag = f"[page {n}] "
-        if n == 1:
-            if not text.startswith(tag):
-                raise UnderstandError("digest page 1 header not found")
-            i = 0
-        else:
-            i = text.find("\n" + tag, pos)
-            if i < 0:
-                raise UnderstandError(f"digest page {n} header not found")
-            i += 1
-        starts.append(i)
-        pos = i + len(tag)
-    ends = starts[1:] + [len(text)]
-    return [Page(n, text[s:e]) for n, (s, e) in enumerate(zip(starts, ends, strict=True), 1)]
+    """The digest's pages, numbered from 1 as in its text."""
+    return [
+        Page(n, p.text, p.content_sha256, p.chunk_ids) for n, p in enumerate(digest.pages, start=1)
+    ]
 
 
 def page_note_key(entity_id: int, page: Page, offer_hash: str, model: str) -> str:
-    payload = json.dumps([entity_id, page.body, offer_hash, MAP_PROMPT_VERSION, model])
+    payload = json.dumps([entity_id, page.content_sha256, offer_hash, MAP_PROMPT_VERSION, model])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def cache_hash(
     entity_id: int,
-    digest_sha256: str,
+    digest_hash: str,
     offer_hash: str,
     model: str,
     *,
     verifier_model: str | None = None,
+    formal_documents: Sequence[str] = (),
 ) -> str:
     """StageRunner input hash for the map-reduce path; differs from the long path's.
 
+    ``digest_hash`` as in :func:`core.understand.cache_hash`.
     With ``verifier_model`` (CV-06) the verifier model and prompt version join the key, as on
-    the long path; without it the key is unchanged, so ``--no-verify`` caches stay valid."""
+    the long path; without it the key is unchanged, so ``--no-verify`` caches stay valid.
+    ``formal_documents`` (SO-06) as on the long path."""
     parts: list[object] = [
-        PATH, entity_id, digest_sha256, offer_hash, MAP_PROMPT_VERSION, PROMPT_VERSION, model
+        PATH, entity_id, digest_hash, offer_hash, MAP_PROMPT_VERSION, PROMPT_VERSION, model
     ]  # fmt: skip
     if verifier_model is not None:
         parts += [verifier_model, inventory_verify.PROMPT_VERSION]
+    if formal_documents:
+        parts.append(["formal_documents", *formal_documents])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -331,8 +320,9 @@ def plan_cost(
     total = 0.0
     reduce_bytes = len(_reduce_head(offerings).encode()) + 64
     for p, k in zip(pages, keys, strict=True):
-        if k in cached and _cached_note(cached[k]) is not None:
-            reduce_bytes += len(cached[k].encode()) + 16
+        note = _cached_note(cached[k], p) if k in cached else None
+        if note is not None:
+            reduce_bytes += len(json.dumps(note, sort_keys=True).encode()) + 16
         else:
             total += planned(len(build_map_prompt(p.text, offerings).encode()))
             reduce_bytes += note_bytes
@@ -386,13 +376,30 @@ def _note_problem(note: object) -> str | None:
     return None
 
 
-def _cached_note(raw: str) -> Mapping[str, object] | None:
-    """A cached note that parses and passes :func:`_note_problem`, else ``None`` (re-map)."""
+def _map_chunk_ids(value: Any, ids: Mapping[int, int]) -> Any:
+    """``value`` with every ``chunk_id`` replaced through ``ids``; -1 (no chunk) when not in it."""
+    if isinstance(value, Mapping):
+        return {
+            k: ids.get(v, -1) if k == "chunk_id" and isinstance(v, int) else _map_chunk_ids(v, ids)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_map_chunk_ids(v, ids) for v in value]
+    return value
+
+
+def _cached_note(raw: str, page: Page) -> Mapping[str, object] | None:
+    """A cached note that parses and passes :func:`_note_problem`, else ``None`` (re-map).
+
+    Its stored chunk places become ``page``'s chunk ids."""
     try:
         note = json.loads(raw)
     except ValueError:
         return None
-    return note if _note_problem(note) is None else None
+    if _note_problem(note) is not None:
+        return None
+    mapped: Mapping[str, object] = _map_chunk_ids(note, dict(enumerate(page.chunk_ids)))
+    return mapped
 
 
 def _cap(confidence: str) -> str:
@@ -409,6 +416,7 @@ def understand_entity_mapreduce(
     model: str,
     *,
     verifier: LLM | None = None,
+    formal_terms: Sequence[str] = (),
 ) -> MapReduceResult:
     """Map each uncached page to notes (one call each), reduce once, decide by the long rules.
 
@@ -422,7 +430,7 @@ def understand_entity_mapreduce(
     notes: list[tuple[int, Mapping[str, object]]] = []
     calls = 0
     for p, k in zip(pages, keys, strict=True):
-        hit = _cached_note(cached[k]) if k in cached else None
+        hit = _cached_note(cached[k], p) if k in cached else None
         if hit is not None:
             note = hit
         else:
@@ -438,7 +446,8 @@ def understand_entity_mapreduce(
                 raise UnderstandError(f"page {p.number} {problem}")
             assert isinstance(result.parsed, Mapping)
             note = dict(result.parsed)
-            notes_json = json.dumps(note, sort_keys=True)
+            places = {cid: place for place, cid in enumerate(p.chunk_ids)}
+            notes_json = json.dumps(_map_chunk_ids(note, places), sort_keys=True)
             with Session(engine) as session, session.begin():
                 stale = session.scalars(
                     sa.select(PageNoteRow).where(PageNoteRow.note_key == k)
@@ -458,7 +467,9 @@ def understand_entity_mapreduce(
             cached[k] = notes_json
         notes.append((p.number, note))
     reducer = _ReduceLLM(llm, build_reduce_prompt(notes, offerings), response_schema(offerings))
-    u = understand_entity(engine, reducer, run_id, digest, offerings, verifier=verifier)
+    u = understand_entity(
+        engine, reducer, run_id, digest, offerings, verifier=verifier, formal_terms=formal_terms
+    )
     u = replace(
         u,
         items=tuple(replace(i, confidence=_cap(i.confidence)) for i in u.items),

@@ -4,8 +4,9 @@ import unittest
 from pathlib import Path
 
 import yaml
+from pydantic import ValidationError
 
-from core.scope_pack import ScopePack, ScopePackError, load_scope_pack
+from core.scope_pack import CrawlPolicy, Scope, ScopePack, ScopePackError, load_scope_pack
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
 
@@ -175,6 +176,44 @@ class CrawlPolicyTest(unittest.TestCase):
 
     def test_discover_links_rejects_non_bool(self) -> None:
         self.assert_policy_fails("crawl: {discover_links: maybe}", "crawl.discover_links")
+
+    def test_max_documents_defaults_to_off_and_is_bounded(self) -> None:
+        self.assertEqual(load_scope_pack(self.dir).scope.crawl.max_documents, 0)
+        self.assert_policy_fails("crawl: {max_documents: -1}", "crawl.max_documents")
+        self.assert_policy_fails("crawl: {max_documents: 51}", "crawl.max_documents")
+
+    def test_priority_links_default_to_off_and_parse(self) -> None:
+        self.assertEqual(load_scope_pack(self.dir).scope.crawl.priority_links, [])
+        self.with_crawl('crawl: {priority_links: ["price list", "certif*"]}')
+        policy = load_scope_pack(self.dir).scope.crawl
+        self.assertEqual(policy.priority_links, ["price list", "certif*"])
+
+    def test_formal_documents_default_to_off_and_parse(self) -> None:
+        path = self.dir / "scope.yaml"
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data.pop("formal_documents", None)
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        self.assertEqual(load_scope_pack(self.dir).scope.formal_documents, [])
+        self.with_crawl('formal_documents: ["price list", "certif*"]')
+        scope = load_scope_pack(self.dir).scope
+        self.assertEqual(scope.formal_documents, ["price list", "certif*"])
+
+    def test_term_lists_reject_unusable_terms(self) -> None:
+        scope = yaml.safe_load((self.dir / "scope.yaml").read_text(encoding="utf-8"))
+        too_many = ", ".join(f"t{i}" for i in range(101))
+        for terms in (
+            '""', '"  "', '"*"', '"--"', '"a*b"', "price, Price", '"price-list", "price list"',
+            "précis, precis", "x" * 61, too_many, "1",
+        ):  # fmt: skip
+            value = yaml.safe_load(f"[{terms}]")
+            with self.subTest(terms=terms[:20]):
+                with self.assertRaisesRegex(ValidationError, "priority_links"):
+                    CrawlPolicy.model_validate({"priority_links": value})
+                with self.assertRaisesRegex(ValidationError, "formal_documents"):
+                    Scope.model_validate(scope | {"formal_documents": value})
+
+    def test_invalid_priority_links_name_the_option(self) -> None:
+        self.assert_policy_fails('crawl: {priority_links: [" "]}', "crawl.priority_links")
 
     def test_max_pages_zero_rejected(self) -> None:
         self.assert_policy_fails("crawl: {max_pages: 0}", "crawl.max_pages")

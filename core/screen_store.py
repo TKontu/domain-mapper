@@ -33,7 +33,7 @@ from sqlalchemy.types import TypeDecorator
 from core.chunk_store import ChunkRow
 from core.entity_store import STATUS_UNSCREENED, Entity
 from core.links import is_deferred_link
-from core.page_boilerplate import is_page_boilerplate
+from core.page_boilerplate import is_code_text, is_page_boilerplate
 from core.runs import DONE, PENDING, Base, WorkUnit
 from core.screen import ScreenResult
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
@@ -304,9 +304,9 @@ class _PageText:
 
 
 def _without_boilerplate(text: str) -> str:
-    """``text`` without its boilerplate paragraphs; unchanged when it has none."""
+    """``text`` without its boilerplate or code (script, style, data) paragraphs (SC-06)."""
     paragraphs = _BLANK_LINE.split(text)
-    kept = [p for p in paragraphs if not is_page_boilerplate(p)]
+    kept = [p for p in paragraphs if not (is_page_boilerplate(p) or is_code_text(p))]
     return text if len(kept) == len(paragraphs) else _TEXT_SEPARATOR.join(kept)
 
 
@@ -325,7 +325,8 @@ def load_entity_text(
     turns only once the other pages have run out. The excerpts are joined with blank lines in page
     order, so the same stored pages always give the same text.
 
-    Paragraphs that :func:`core.page_boilerplate.is_page_boilerplate` flags are skipped, unless
+    Paragraphs that :func:`core.page_boilerplate.is_page_boilerplate` or
+    :func:`core.page_boilerplate.is_code_text` flags are skipped, unless
     nothing else is stored. An entity with no chunk text yields ``""``.
 
     Memory: the id and URL of each current page, plus at most ``_CHUNK_BATCH`` chunks for each

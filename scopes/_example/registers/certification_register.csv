@@ -1,0 +1,4 @@
+register,register_id,organisation,country,status,scope_text,valid_from,valid_until,source_url
+Example Certification Register,EX-0001,Alpha Lingua Ltd (fictional),XA,active,Certified translation of regulated documents,2025-01-01,2030-12-31,https://certs.example/EX-0001
+Example Certification Register,EX-0002,Beta Words (fictional),XB,withdrawn,Certified translation,2023-03-01,2026-02-28,https://certs.example/EX-0002
+Example Certification Register,EX-0003,Omega Phrasing (fictional),XA,suspended,Certified translation,2024-06-01,,https://certs.example/EX-0003

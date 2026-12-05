@@ -265,6 +265,9 @@ class CurrentEvidence:
     snapshot_id: int | None = None
     url: str | None = None
     fetched_at: datetime | None = None
+    # SO-04: as stored (CV-08); None is unknown.
+    source_tier: str | None = None
+    page_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -286,6 +289,7 @@ class CurrentAssessment:
     created_at: datetime
     evidence: tuple[CurrentEvidence, ...]
     route_confidence: str | None = None
+    abstain_reason: str | None = None
 
 
 def current_assessments(
@@ -392,6 +396,7 @@ def _iter_current(
                     created_at=row.created_at,
                     evidence=tuple(evidence.get(row.id, ())),
                     route_confidence=row.route_confidence,
+                    abstain_reason=row.abstain_reason,
                 )
 
 
@@ -411,6 +416,15 @@ def _evidence_for(session: Session, ids: Sequence[int]) -> dict[int, list[Curren
             if ev.assessment_id is None:  # pragma: no cover - excluded by the IN filter
                 continue
             found.setdefault(ev.assessment_id, []).append(
-                CurrentEvidence(ev.chunk_id, ev.quote, ev.grounded, snapshot_id, url, fetched_at)
+                CurrentEvidence(
+                    ev.chunk_id,
+                    ev.quote,
+                    ev.grounded,
+                    snapshot_id,
+                    url,
+                    fetched_at,
+                    ev.source_tier,
+                    ev.page_kind,
+                )
             )
     return found

@@ -1007,3 +1007,58 @@ def test_cloud_dry_run_makes_no_llm_and_names_cloud_route(engine) -> None:
     assert runs(engine) == []
     make.assert_not_called()
     cloud_make.assert_not_called()
+
+
+# --- SC-05: undecided entities are counted on stderr ---------------------------
+
+
+def _seed_undecided(engine) -> None:
+    for name, status in [
+        ("u1", "unscreened"),
+        ("n1", "new_status"),
+        ("b1", "borderline"),
+        ("b2", "borderline"),
+    ]:
+        seed_status(engine, name, [BATCH_TEXT], status)
+
+
+def test_all_counts_undecided_entities_on_stderr(engine, tmp_path) -> None:  # SC-05
+    scope = batch_scope(tmp_path, TWO_ATTRS)
+    acme = seed_status(engine, "acme", [BATCH_TEXT], "in_scope")
+    seed_status(engine, "gamma", [BATCH_TEXT], "out_of_scope")
+    seed_status(engine, "elsewhere", [BATCH_TEXT], "borderline", scope_id="other")
+    _seed_undecided(engine)
+    fake = GroundingFake(value=42)
+    result, _ = invoke_batch(fake, scope, "--all")
+    assert result.exit_code == 0, result.output
+    assert result.stderr == (
+        "skipped 4 undecided entities (borderline: 2, new_status: 1, unscreened: 1); "
+        "screen them again or use --entity\n"
+    )
+    ids = [r.id for r in values(engine)]
+    assert result.stdout.splitlines() == [
+        f"entity {acme} attribute attr_a value 42 checks pass chunks 1 attribute_value {ids[0]}",
+        f"entity {acme} attribute attr_b value 42 checks pass chunks 1 attribute_value {ids[1]}",
+        "pairs 2 stored 2 null 0 failed 0 errors 0 skipped 0",
+    ]
+
+
+def test_all_prints_no_line_when_every_entity_is_decided(engine, tmp_path) -> None:  # SC-05
+    scope = batch_scope(tmp_path, TWO_ATTRS)
+    seed_status(engine, "acme", [BATCH_TEXT], "in_scope")
+    seed_status(engine, "gamma", [BATCH_TEXT], "out_of_scope")
+    seed_status(engine, "elsewhere", [BATCH_TEXT], "borderline", scope_id="other")
+    result, _ = invoke_batch(GroundingFake(value=42), scope, "--all")
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+
+
+def test_entity_mode_prints_no_undecided_line(engine, tmp_path) -> None:  # SC-05
+    scope = batch_scope(tmp_path, TWO_ATTRS)
+    acme = seed_status(engine, "acme", [BATCH_TEXT], "in_scope")
+    _seed_undecided(engine)
+    result, _ = invoke_batch(
+        GroundingFake(value=42), scope, "--entity", str(acme), "--attribute", "attr_a"
+    )
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""

@@ -37,6 +37,7 @@ KEYS = {
     "run_id",
     "created_at",
     "evidence",
+    "abstain_reason",
 }
 
 
@@ -131,8 +132,11 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
                 "snapshot_id": None,
                 "url": None,
                 "fetched_at": None,
+                "source_tier": None,
+                "page_kind": None,
             }
         ],
+        "abstain_reason": None,
     }
     assert second["evidence"] == [
         {
@@ -142,6 +146,8 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
             "snapshot_id": None,
             "url": None,
             "fetched_at": None,
+            "source_tier": None,
+            "page_kind": None,
         },
         {
             "chunk_id": 4,
@@ -150,6 +156,8 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
             "snapshot_id": None,
             "url": None,
             "fetched_at": None,
+            "source_tier": None,
+            "page_kind": None,
         },
     ]
     for row in rows:
@@ -177,6 +185,8 @@ def test_newer_write_supersedes_older(engine, tmp_path) -> None:
             "snapshot_id": None,
             "url": None,
             "fetched_at": None,
+            "source_tier": None,
+            "page_kind": None,
         }
     ]
 
@@ -316,6 +326,8 @@ def test_evidence_carries_snapshot_source(engine, tmp_path) -> None:
         "snapshot_id": snap_id,
         "url": "https://example.org/final",
         "fetched_at": "2026-01-02T03:04:05+00:00",
+        "source_tier": None,
+        "page_kind": None,
     }
 
 
@@ -337,5 +349,7 @@ def test_evidence_source_null_when_chunk_or_snapshot_missing(
             "snapshot_id": None,
             "url": None,
             "fetched_at": None,
+            "source_tier": None,
+            "page_kind": None,
         }
     ]

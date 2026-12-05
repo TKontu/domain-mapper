@@ -7,7 +7,8 @@ registers, public tender award notices, and publication indexes. §10 requires
 each to sit behind a reusable adapter so a scope pack selects implementations
 per country or per site without changing ``core/``.
 
-This module defines the interfaces only:
+This module defines the interfaces only (``adapters.accreditation_csv`` implements
+:class:`AccreditationRegister` over a local export file):
 
 * :class:`BusinessRegister` — lookup by register id, search by name/country.
 * :class:`AccreditationRegister` — entries for an organisation, including the
@@ -33,9 +34,10 @@ Person-level data: :class:`ListedProfessional` deliberately carries only the
 §5 ``listed_professional`` columns (minus the database surrogate id) and no
 extra personal attributes.
 
-The module is **unwired by design**. The first production callers are the
-Discover, Resolve, Enrich and Claim verification rows, which will select an
-adapter per source from the scope pack's catalogue.
+:class:`AccreditationRegister` is wired through ``landscape verify-claims``
+(SO-02). The other interfaces are **unwired by design**: their first production
+callers are the Discover, Resolve and Enrich rows, which will select an adapter
+per source from the scope pack's catalogue.
 """
 
 from __future__ import annotations

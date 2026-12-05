@@ -34,14 +34,23 @@ Every model forbids unknown keys, and ids must be unique within their file.
 ### `scope.yaml` (model `Scope`)
 
 Required: `id`, `version`, `title`, `perspective`, `segments` (at least one), `layers` (at least
-one). Optional: `purpose`, `languages`, `crawl`, `presence_terms`.
+one). Optional: `purpose`, `languages`, `crawl`, `presence_terms`, `formal_documents`.
 
 - Segment (`Segment`): `id`, `label`, `definition`; optional `subtypes`.
 - Layer (`Layer`): `id`, `countries` (at least one), `discovery_target`
   (`exhaustive` | `near_exhaustive` | `notable`), `rubric_depth` (`full` | `core`); optional `label`.
 - `crawl` (`CrawlPolicy`): `max_pages` (1–50, default 1), `priority_paths` (absolute paths),
-  `discover_links` (default false).
+  `discover_links` (default false), `priority_links` (up to 100 literal terms, default none =
+  off: discovered links with a term in path or anchor text are fetched first, for at most half of the
+  discovered-link budget while others wait; `term*` also matches longer words), `max_documents` (0–50, default 0 = off: same-site PDF links
+  fetched beside the page budget; needs `MINERU_URL`).
 - `presence_terms`: uppercase two-letter country code → non-empty list of terms.
+- `formal_documents`: up to 100 literal terms, same rules as `priority_links`, default none = off. An
+  own-site PDF with a term in its file name or its title (first heading, on page 1) is stored as
+  evidence of tier `formal_document`, which can establish `high` confidence on its own; other PDFs stay
+  `marketing_page`. Use terms that name the kind of document (terms, price list, certificate), not
+  words a brochure title may hold. A term that gives or takes a label runs `understand` and `assess`
+  again for the entities with such a document; run `understand` first.
 
 Minimal file:
 
@@ -97,13 +106,53 @@ With these two files the pack validates. Add optional files as you need them.
 
 - `vocabulary.yaml` — `entries`: each `id`, `terms` (language → list of terms), optional `segments`.
 - `sources.yaml` — `sources`: each `id`, `role` (`discovery` | `register` | `verification`),
-  `adapter`; optional `countries`, `access`, `licence`, `params`.
+  `adapter`; optional `countries`, `access`, `licence`, `params`. See "Verification source" below.
 - `attributes.yaml` — `attributes`: each `id`, `label`, `type`; optional `unit`, `values` (for
   enum), `applies_to`, `query_terms`.
 - `profiles.yaml` — `profiles`: each `id`, `label`, `weights` (topic or criterion id → number).
 - `views.yaml` — `views`: each `id`, `label`, `kind`; optional `options`.
 
 Copy the shape from the matching file in `scopes/_example/`, then replace its content with yours.
+
+### Verification source
+
+`landscape verify-claims --scope <dir> [--check-date YYYY-MM-DD]` checks the current assessments of
+each criterion with `verify_with` against a register file in the pack and stores one `claim_check`
+row per check. It uses no network and changes no status. The source entry in `sources.yaml`:
+
+- `id`: the criterion's `verify_with`. `role`: `verification`. `adapter`: `accreditation_csv`.
+- `access` and `licence`: both required. Record the source's terms first; without them the file is
+  not opened and every claim is `not_checkable`.
+- `params.path`: the CSV file, relative to the pack directory; absolute paths, `..` and links that leave
+  the pack are refused.
+- `params.complete` (default false): true only if the file holds every entry for all of the source's
+  `countries` (`"*"` is every country), withdrawn and suspended ones too. Only then can a missing name be `not_found`.
+
+The file is UTF-8 CSV with exactly this header, one entry per row:
+
+| Column | Content |
+| --- | --- |
+| `register` | Name of the register; required. |
+| `register_id` | Entry id, unique in the file; required. |
+| `organisation` | Full name as registered; required. |
+| `country` | Two-letter code, or empty. |
+| `status` | `active`, `suspended` or `withdrawn`. |
+| `scope_text` | Scope of the entry, or empty. |
+| `valid_from`, `valid_until` | `YYYY-MM-DD`, both days included, or empty for no bound. |
+| `source_url` | Public page of the entry; required. |
+
+A wrong header, a bad cell, a repeated id or a blank line stops the command with the row number.
+
+| Outcome | When |
+| --- | --- |
+| `confirmed` | An entry with the same full name is active and valid on the check date. |
+| `contradicted` | Entries with the same name exist; all are withdrawn, suspended or expired. |
+| `not_found` | No such entry, and the file is complete for a country where the entity has an `hq` or `site` presence. |
+| `not_checkable` | Everything else; `details_json` holds the reason. |
+
+Names are equal after folding case, accents, punctuation and spaces. `X` and `X Ltd` are different names.
+An entry in another country than the entity's known ones does not count. Countries come from
+`landscape presence-set` and `landscape presence-extract`.
 
 ## 3. Check it offline
 

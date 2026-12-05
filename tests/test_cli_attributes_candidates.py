@@ -143,3 +143,33 @@ def test_streams_keyset_pages_with_bounded_heap(engine, monkeypatch):
 )
 def test_bad_input_exits_2(engine, args):
     assert invoke(*args).exit_code == 2
+
+
+def test_undecided_entities_are_counted_on_stderr_only(engine):  # SC-05
+    text = ["Our headcount is 10 staff."]
+    seed(engine, "a", text)
+    seed(engine, "b", text, status="out_of_scope")
+    with Session(engine) as session, session.begin():
+        session.add(
+            Entity(scope_id="other", name="z", primary_domain="z.example", status="borderline")
+        )
+    before = invoke("--attribute", "headcount")
+    assert before.exit_code == 0, before.output
+    assert before.stderr == ""  # only decided entities in this scope
+    for name, status in [
+        ("c", "unscreened"),
+        ("d", "new_status"),
+        ("e", "borderline"),
+        ("f", "borderline"),
+    ]:
+        seed(engine, name, text, status=status)
+    after = invoke("--attribute", "headcount")
+    assert after.stderr == (
+        "skipped 4 undecided entities (borderline: 2, new_status: 1, unscreened: 1); "
+        "screen them again or use attributes-extract --entity\n"
+    )
+    # BM25 scores depend on the corpus size, so compare the listed entities, not the scores.
+    assert [r[0] for r in parse(after.stdout)] == [r[0] for r in parse(before.stdout)]
+    assert after.stdout.splitlines()[-1] == before.stdout.splitlines()[-1] == "entities 1"
+    assert len(after.stdout.splitlines()) == len(before.stdout.splitlines())
+    assert after.exit_code == before.exit_code

@@ -24,6 +24,8 @@ BORDERLINE_HIGH = 0.65
 MAX_REASON_CHARS = 500
 PURPOSE = "screen"
 PROMPT_VERSION: Final[str] = "v2"  # PV-02: bump on any prompt-template change
+# SC-08: same text, same verdict. Sent with every call and part of the CLI's screen unit digest.
+SCREEN_TEMPERATURE: Final = 0.0
 
 
 class ScreenError(ValueError):

@@ -58,11 +58,15 @@ from core.assessment_store import AssessmentRow  # noqa: E402
 from core.chunk_store import store_chunks  # noqa: E402
 from core.chunking import Chunk  # noqa: E402
 from core.config import _read_env_file  # noqa: E402
-from core.entity_store import Entity  # noqa: E402
+from core.entity_store import Entity, count_entities_by_status, undecided_line  # noqa: E402
 from core.llm_calls import LlmCall  # noqa: E402
 from core.runs import create_all  # noqa: E402
 from core.scope_pack import load_scope_pack  # noqa: E402
-from core.screen_store import ScreenResultRow  # noqa: E402
+from core.screen_store import (  # noqa: E402
+    STATUS_IN_SCOPE,
+    STATUS_OUT_OF_SCOPE,
+    ScreenResultRow,
+)
 from core.snapshot_store import record_snapshot  # noqa: E402
 
 SCOPE = ROOT / "scopes" / "_example"
@@ -355,14 +359,22 @@ def db_counts(db_url: str, scope_id: str) -> dict[str, object]:
 def assess_pairs(
     db_url: str, ids: list[int], criteria: list[tuple[str, frozenset[str]]]
 ) -> list[tuple[int, str]]:
-    """In-scope entities x criteria whose ``applies_to`` meets the entity's screened segments."""
+    """In-scope entities x criteria whose ``applies_to`` meets the entity's screened segments.
+
+    SC-05: prints one stderr line counting the undecided entities of the scope of ``ids`` (both
+    callers pass every entity of one scope); they get no pair.
+    """
     engine = create_engine(db_url)
     try:
+        scope_ids: set[str] = set()
         with Session(engine) as session:
             pairs: list[tuple[int, str]] = []
             for eid in ids:
                 ent = session.get(Entity, eid)
-                if ent is None or ent.status != "in_scope":
+                if ent is None:
+                    continue
+                scope_ids.add(ent.scope_id)
+                if ent.status != STATUS_IN_SCOPE:
                     continue
                 segs = session.scalars(
                     select(ScreenResultRow.segments)
@@ -374,7 +386,15 @@ def assess_pairs(
                 for cid, applies in criteria:
                     if not applies or applies & have:
                         pairs.append((eid, cid))
-            return pairs
+        for scope_id in sorted(scope_ids):
+            line = undecided_line(
+                count_entities_by_status(engine, scope_id),
+                decided=(STATUS_IN_SCOPE, STATUS_OUT_OF_SCOPE),
+                advice="screen them again or use landscape assess --entity",
+            )
+            if line is not None:
+                print(line, file=sys.stderr)
+        return pairs
     finally:
         engine.dispose()
 

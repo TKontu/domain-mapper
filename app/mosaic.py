@@ -4,6 +4,9 @@ Rows are entities (from ``scores-export`` lines), columns are rubric criteria gr
 topic in rubric order. Each topic header cell shows the entity's topic score and coverage; each
 criterion cell is coloured and labelled from the rubric ``status_scale`` and opens (``<details>``,
 no JavaScript) to status, confidence, rationale and evidence quotes with url and fetched_at.
+A cell without a status says why (XP-307, :func:`_why`): the stored ``abstain_reason`` of a silent
+assessment, or, without an assessment, entity out of scope, criterion not applicable or not run; a
+legend counts each class shown. Files written before those keys existed read "not recorded".
 All JSONL text is HTML-escaped. No external assets; the only ``http(s)`` references are evidence
 links. Export lines are folded into a dict keyed ``(entity_id, criterion_id)``.
 """
@@ -12,12 +15,27 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from html import escape
-from typing import Any
+from typing import Any, Final
 
+from core.aggregate import criterion_applies
+from core.assess import SILENT
+from core.assess_staged import (
+    NO_PAGES,
+    NOT_A_PROVIDER,
+    NOT_ADDRESSED,
+    NOT_IN_INVENTORY,
+    NOT_SELF_DELIVERED,
+    SUBJECT_NOT_DIRECT,
+    VERIFIER_DOWNGRADE,
+    WEAK_DELIVERY_EVIDENCE,
+)
 from core.eval_thresholds import UNGATED
-from core.scope_pack import ScopePack
+from core.scope_pack import Criterion, ScopePack, Topic
+from core.screen_store import STATUS_OUT_OF_SCOPE
 
 _STYLE = """
 body{font-family:sans-serif;font-size:13px;margin:1em}
@@ -30,6 +48,90 @@ td.cell details summary{cursor:pointer;list-style:none}
 .hatched{background:repeating-linear-gradient(45deg,#ddd 0 4px,#fff 4px 8px)}
 .pop{max-width:30em;white-space:normal}
 """
+_WHY_STYLE = ".why{font-size:11px;color:#444}\n"
+
+ABSTAIN_WORDS: Final[Mapping[str, str]] = {
+    NO_PAGES: "no pages to read",
+    NOT_A_PROVIDER: "the site does not present a provider",
+    NOT_IN_INVENTORY: "the required offering was not found",
+    NOT_SELF_DELIVERED: "the offering is named, but not as delivered by the entity itself",
+    WEAK_DELIVERY_EVIDENCE: "the evidence that the entity delivers the offering is too weak",
+    NOT_ADDRESSED: "the text read does not address the question",
+    VERIFIER_DOWNGRADE: "a claim was found, but the check did not confirm it",
+    SUBJECT_NOT_DIRECT: "the best quote is about another subject",
+}
+"""Plain words per stored ``abstain_reason`` (XP-307); a reason absent here is shown as its id."""
+
+_WHY_WORDS: Final[Mapping[str, str]] = {
+    "assessed": "has a status",
+    "silent": "silent",
+    "silent_not_recorded": "silent: reason not recorded",
+    "out_of_scope": "entity out of scope",
+    "not_applicable": "criterion not applicable to the entity's segments",
+    "not_run": "not run",
+    "unassessed_not_recorded": "no assessment: reason not recorded",
+}
+"""Cell classes (``data-why``) in legend order, with their legend words."""
+
+
+@dataclass(frozen=True)
+class _Why:
+    """Why a cell has no status: its class and, for a silent cell, the stored reason id."""
+
+    kind: str
+    reason: str | None = None
+
+    @property
+    def text(self) -> str:
+        """Words shown in the cell; empty when it has a status."""
+        if self.reason is not None:
+            return ABSTAIN_WORDS.get(self.reason, self.reason)
+        if self.kind == "silent_not_recorded":
+            return "reason not recorded"
+        return "" if self.kind == "assessed" else _WHY_WORDS[self.kind]
+
+    @property
+    def attrs(self) -> str:
+        reason = "" if self.reason is None else f' data-abstain-reason="{_e(self.reason)}"'
+        return f' data-why="{self.kind}"{reason}'
+
+
+def _why(
+    line: Mapping[str, Any], topic: Topic, criterion: Criterion, row: Mapping[str, Any] | None
+) -> _Why:
+    """Class of one cell from its scores ``line`` and its export ``row`` (``None``: no assessment).
+
+    Without ``entity_status`` (a file older than XP-307) or a ``segments`` list, nothing is claimed
+    about a missing assessment.
+    """
+    if row is not None:
+        if row.get("status") != SILENT:
+            return _Why("assessed")
+        reason = row.get("abstain_reason")
+        return _Why("silent", str(reason)) if reason else _Why("silent_not_recorded")
+    status, segments = line.get("entity_status"), line.get("segments")
+    if status == STATUS_OUT_OF_SCOPE:
+        return _Why("out_of_scope")
+    if not status or not isinstance(segments, list):
+        return _Why("unassessed_not_recorded")
+    if not criterion_applies(topic, criterion, [str(s) for s in segments]):
+        return _Why("not_applicable")
+    return _Why("not_run")
+
+
+def _legend(counts: Mapping[_Why, int]) -> str:
+    """The list of cell classes on the page with their counts; classes without cells are omitted."""
+    order = list(_WHY_WORDS)
+    items = []
+    for why in sorted(counts, key=lambda w: (order.index(w.kind), w.reason or "")):
+        attr, words = "", _WHY_WORDS[why.kind]
+        if why.reason is not None:
+            attr, words = f' data-legend-reason="{_e(why.reason)}"', f"{words}: {why.text}"
+        count = counts[why]
+        items.append(
+            f'<li data-legend="{why.kind}"{attr} data-count="{count}">{_e(words)}: {count}</li>'
+        )
+    return f'<p>Cells on this page:</p><ul class="legend">{"".join(items)}</ul>'
 
 
 def _e(value: object) -> str:
@@ -66,9 +168,16 @@ def _link(url: object) -> str:
     return text
 
 
-def _cell(row: Mapping[str, Any] | None, scale: Mapping[str, tuple[str, str]]) -> str:
+def _cell(
+    row: Mapping[str, Any] | None,
+    scale: Mapping[str, tuple[str, str]],
+    why: _Why | None = None,
+) -> str:
+    """One criterion cell; ``why`` (mosaic only, XP-307) adds its class and reason text."""
+    why_attrs = "" if why is None else why.attrs
+    why_text = "" if why is None else _e(why.text)
     if row is None:
-        return '<td class="cell empty"></td>'
+        return f'<td class="cell empty"{why_attrs}>{why_text}</td>'
     status = str(row.get("status"))
     label, color = scale.get(status, (status, ""))
     if color == "hatched":
@@ -89,9 +198,10 @@ def _cell(row: Mapping[str, Any] | None, scale: Mapping[str, tuple[str, str]]) -
                 f" <span>fetched {_e(ev.get('fetched_at'))}</span></li>"
             )
         parts.append("</ul>")
+    note = f'<br><span class="why">{why_text}</span>' if why_text else ""
     return (
-        f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}">'
-        f'<details><summary>{_e(label)}</summary><div class="pop">{"".join(parts)}</div>'
+        f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}"{why_attrs}>'
+        f'<details><summary>{_e(label)}{note}</summary><div class="pop">{"".join(parts)}</div>'
         "</details></td>"
     )
 
@@ -113,6 +223,7 @@ def render_mosaic(
     criterion id to its gate label: headers gain ``data-release`` (absent id: ``ungated``) and an
     experimental header a visible marker. Criteria in ``hidden`` get no header and no cells; a
     topic score cell that includes hidden criteria is marked (FE-07), values are not recomputed.
+    The legend (XP-307) counts only the cells rendered.
     """
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
     cells: dict[tuple[str, str], Mapping[str, Any]] = {}
@@ -125,11 +236,14 @@ def render_mosaic(
         "<!DOCTYPE html>",
         '<html><head><meta charset="utf-8">',
         f"<title>Mosaic {_e(pack.scope.id)}</title>",
-        f"<style>{_STYLE}</style></head><body>",
+        f"<style>{_STYLE}{_WHY_STYLE}</style></head><body>",
         f"<h1>{_e(pack.scope.id)} {_e(pack.scope.version)}</h1>",
         *([f'<h2 class="filter">{_e(heading)}</h2>'] if heading is not None else []),
+        "",  # the legend, known once every row is rendered
         '<table><thead><tr><th rowspan="2">entity</th>',
     ]
+    legend_at = len(out) - 2
+    counts: Counter[_Why] = Counter()
     for topic in topics:
         out.append(
             f'<th class="topic" colspan="{len(shown[topic.id]) + 1}"'
@@ -160,8 +274,12 @@ def render_mosaic(
                 f"{_ratio(ts.get('coverage'))}{mark}</td>"
             )
             for c in shown[topic.id]:
-                out.append(_cell(cells.get((entity, c.id)), scale))
+                row_or_none = cells.get((entity, c.id))
+                why = _why(line, topic, c, row_or_none)
+                counts[why] += 1
+                out.append(_cell(row_or_none, scale, why))
         out.append("</tr>")
+    out[legend_at] = _legend(counts)
     out.append("</tbody></table></body></html>\n")
     return "\n".join(out)
 
@@ -213,7 +331,7 @@ def render_entity_page(
     """Return one entity's page (FE-02): topic score/coverage, then every criterion in rubric order.
 
     ``cells_for_entity`` maps criterion id to its export line; a criterion without one is shown as
-    a "not assessed" row. ``mosaic_href`` is the relative link back to the mosaic page.
+    a row that says why (XP-307). ``mosaic_href`` is the relative link back to the mosaic page.
     Criteria in ``hidden`` (FE-06 ``--hide-experimental``) are skipped.
     """
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
@@ -223,12 +341,15 @@ def render_entity_page(
         "<!DOCTYPE html>",
         '<html><head><meta charset="utf-8">',
         f"<title>Entity {_e(entity)}</title>",
-        f"<style>{_STYLE}</style></head><body>",
+        f"<style>{_STYLE}{_WHY_STYLE}</style></head><body>",
         f'<p><a href="{_e(mosaic_href)}">back to mosaic</a></p>',
         f'<h1 data-entity="{_e(entity)}">{_e(entity)}</h1>',
+        "",  # the legend, known once every row is rendered
         "<table><thead><tr><th>topic</th><th>criterion</th><th>status</th><th>confidence</th>"
         "<th>rationale</th><th>evidence</th></tr></thead><tbody>",
     ]
+    legend_at = len(out) - 2
+    counts: Counter[_Why] = Counter()
     for topic in pack.rubric.topics:
         ts = by_topic.get(topic.id, {})
         attrs, mark = _hidden_mark(sum(1 for c in topic.criteria if c.id in hidden))
@@ -241,11 +362,13 @@ def render_entity_page(
             if c.id in hidden:
                 continue
             row = cells_for_entity.get(c.id)
+            why = _why(scores_line, topic, c, row)
+            counts[why] += 1
             first = f'<td>{_e(topic.id)}</td><td title="{_e(c.question)}">{_e(c.id)}</td>'
             if row is None:
                 out.append(
                     f'<tr data-criterion="{_e(c.id)}">{first}'
-                    '<td class="cell empty">not assessed</td><td></td><td></td><td></td></tr>'
+                    f"{_cell(None, scale, why)}<td></td><td></td><td></td></tr>"
                 )
                 continue
             status = str(row.get("status"))
@@ -261,11 +384,14 @@ def render_entity_page(
                 f" <span>fetched {_e(ev.get('fetched_at'))}</span></li>"
                 for ev in row.get("evidence") or []
             )
+            note = f'<br><span class="why">{_e(why.text)}</span>' if why.text else ""
             out.append(
                 f'<tr data-criterion="{_e(c.id)}">{first}'
-                f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}">{_e(label)}</td>'
+                f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}"{why.attrs}>'
+                f"{_e(label)}{note}</td>"
                 f"<td>{_e(row.get('confidence'))}</td><td>{_e(row.get('rationale'))}</td>"
                 f"<td>{f'<ul>{evidence}</ul>' if evidence else ''}</td></tr>"
             )
+    out[legend_at] = _legend(counts)
     out.append("</tbody></table></body></html>\n")
     return "\n".join(out)

@@ -1,0 +1,175 @@
+"""Tests for the direct document fetcher (SO-01). Local ``http.server`` on 127.0.0.1 only."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+import pytest
+
+from adapters import document_fetcher
+from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
+from adapters.fetcher import Fetcher, TransientFetchError
+
+PDF = b"%PDF-1.7\n\x00\xff\xfe binary \x80 body"
+HOST = "http://docs.example.com"
+
+
+class _Handler(BaseHTTPRequestHandler):
+    seen: list[tuple[str, str | None]] = []
+    sent = 0
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802
+        _Handler.seen.append((self.path, self.headers["User-Agent"]))
+        redirects = {
+            "/moved.pdf": "/a.pdf",
+            "/off.pdf": "http://other.invalid/a.pdf",
+            "/inside.pdf": f"http://127.0.0.1:{self.server.server_address[1]}/a.pdf",
+            "/file.pdf": "file:///etc/hostname",
+            "/loop.pdf": "/loop.pdf",
+        }
+        if self.path in redirects:
+            self.send_response(302)
+            self.send_header("Location", redirects[self.path])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path == "/html.pdf":
+            self._send(b"<html>not found</html>", "text/html")
+        elif self.path == "/lying.pdf":
+            self._send(b"<html>not found</html>", "application/pdf")
+        elif self.path == "/typed-html.pdf":
+            self._send(PDF, "text/html")
+        elif self.path == "/octet.pdf":
+            self._send(PDF, "application/octet-stream")
+        elif self.path == "/missing.pdf":
+            self.send_error(404)
+        elif self.path == "/short.pdf":
+            self._send(PDF, "application/pdf", length=len(PDF) + 10)
+        elif self.path == "/endless.pdf":  # no Content-Length: only the read cap can stop it
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.end_headers()
+            try:
+                self.wfile.write(PDF)
+                for _ in range(2000):
+                    self.wfile.write(b"x" * 65536)
+                    _Handler.sent += 65536
+            except OSError:
+                pass
+        else:
+            self._send(PDF, "application/pdf; charset=binary")
+
+    def _send(self, body: bytes, ctype: str, length: int | None = None) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body) if length is None else length))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture(autouse=True)
+def server() -> Iterator[None]:
+    """``docs.example.com`` answers from a loopback server; other names resolve for real."""
+    _Handler.seen, _Handler.sent = [], 0
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    real = document_fetcher._public_addresses
+
+    def addresses(host: str, port: int) -> list[tuple[str, int]]:
+        if host == "docs.example.com":
+            return [("127.0.0.1", httpd.server_address[1])]
+        return real(host, port)
+
+    with mock.patch.object(document_fetcher, "_public_addresses", addresses):
+        yield
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def fetcher(accept: bool = True, max_bytes: int = 1000) -> DocumentFetcher:
+    return DocumentFetcher(
+        user_agent="agent/1", accept_redirect=lambda url: accept, max_bytes=max_bytes
+    )
+
+
+def reason(path: str, **kwargs: object) -> str:
+    with pytest.raises(DocumentSkippedError) as caught:
+        fetcher(**kwargs).fetch(HOST + path)  # type: ignore[arg-type]
+    return caught.value.reason
+
+
+def test_returns_the_exact_bytes_with_the_user_agent() -> None:
+    client = fetcher()
+    assert isinstance(client, Fetcher)
+    result = client.fetch(f"{HOST}/a.pdf")
+    assert (result.body_bytes, result.status) == (PDF, 200)
+    assert result.content_type == "application/pdf"
+    assert result.final_url == f"{HOST}/a.pdf"
+    assert _Handler.seen == [("/a.pdf", "agent/1")]
+
+
+def test_path_with_spaces_and_letters_is_percent_encoded_once() -> None:
+    fetcher().fetch(f"{HOST}/my file%20ä.pdf")
+    assert _Handler.seen[0][0] == "/my%20file%20%C3%A4.pdf"
+
+
+def test_generic_binary_type_with_pdf_magic_is_stored_as_pdf() -> None:
+    assert fetcher().fetch(f"{HOST}/octet.pdf").content_type == "application/pdf"
+
+
+@pytest.mark.parametrize("path", ["/html.pdf", "/lying.pdf", "/typed-html.pdf"])
+def test_a_body_that_is_not_a_pdf_is_skipped(path: str) -> None:
+    assert reason(path) == "not_pdf"
+
+
+def test_non_2xx_is_returned_as_its_status() -> None:
+    assert fetcher().fetch(f"{HOST}/missing.pdf").status == 404
+
+
+def test_oversized_body_stops_at_the_cap() -> None:
+    assert reason("/endless.pdf", max_bytes=100_000) == "too_large"
+    assert _Handler.sent < 2000 * 65536
+
+
+def test_declared_oversize_is_skipped() -> None:
+    assert reason("/a.pdf", max_bytes=5) == "too_large"
+
+
+def test_truncated_body_is_transient() -> None:
+    with pytest.raises(TransientFetchError):
+        fetcher().fetch(f"{HOST}/short.pdf")
+
+
+def test_accepted_redirect_is_followed_and_names_the_final_url() -> None:
+    result = fetcher().fetch(f"{HOST}/moved.pdf")
+    assert (result.final_url, result.body_bytes) == (f"{HOST}/a.pdf", PDF)
+
+
+def test_refused_redirects_are_not_requested() -> None:
+    assert reason("/off.pdf", accept=False) == "redirect_refused"
+    assert reason("/file.pdf") == "redirect_refused"
+    assert reason("/loop.pdf") == "redirect_refused"
+    assert not [path for path, _ in _Handler.seen if path == "/a.pdf"]
+
+
+def test_private_address_is_never_connected() -> None:
+    # Even when the caller accepts the host: the address decides.
+    assert reason("/inside.pdf") == "private_address"
+    assert [path for path, _ in _Handler.seen] == ["/inside.pdf"]
+
+
+@pytest.mark.parametrize(
+    "address", ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "::ffff:127.0.0.1", "0.0.0.0"]
+)
+def test_non_public_addresses(address: str) -> None:
+    with pytest.raises(DocumentSkippedError):
+        document_fetcher._check_public(address)
+
+
+def test_public_address_passes() -> None:
+    document_fetcher._check_public("93.184.216.34")

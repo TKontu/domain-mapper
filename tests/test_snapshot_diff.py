@@ -1,4 +1,4 @@
-"""Tests for ``core.snapshot_diff`` (SD-01, SD-02); offline SQLite under a temp dir."""
+"""Tests for ``core.snapshot_diff`` (SD-01, SD-02, SD-05); offline SQLite under a temp dir."""
 
 from __future__ import annotations
 
@@ -58,12 +58,12 @@ def snap(engine, run_id, url, body, entity_id=1, minutes=0, final_url=None) -> i
     )
 
 
-def chunk(engine, snapshot_id: int) -> int:
+def chunk(engine, snapshot_id: int, text: str = "t", seq: int = 0) -> int:
     with Session(engine) as session, session.begin():
         row = ChunkRow(
             snapshot_id=snapshot_id,
-            seq=0,
-            text="t",
+            seq=seq,
+            text=text,
             lang=None,
             page=None,
             heading_path=[],
@@ -75,9 +75,11 @@ def chunk(engine, snapshot_id: int) -> int:
         return row.id
 
 
-def assess(engine, run_id, criterion, chunk_ids, entity_id=1, rubric="v1") -> int:
+def assess(
+    engine, run_id, criterion, chunk_ids, entity_id=1, rubric="v1", status="strong", retrieved=()
+) -> int:
     quotes = tuple(Quote(c, "q", True, "exact", (0, 1)) for c in chunk_ids)
-    ext = Extraction(status="strong", quotes=quotes, rationale="r", checks_passed=True, failures=())
+    ext = Extraction(status=status, quotes=quotes, rationale="r", checks_passed=True, failures=())
     return record_assessment(
         engine,
         entity_id=entity_id,
@@ -88,6 +90,7 @@ def assess(engine, run_id, criterion, chunk_ids, entity_id=1, rubric="v1") -> in
         extractor_model="x",
         verifier_model="y",
         run_id=run_id,
+        retrieved_chunk_ids=retrieved,
     )
 
 
@@ -289,3 +292,119 @@ def test_stale_matches_evidence_citing_final_url(engine):
         "https://e/s",
         "https://e/x",
     ]
+
+
+def page(engine, run_id, name, body, texts, **kwargs) -> list[int]:
+    """One snapshot of ``https://e/<name>`` with one chunk per text; returns the chunk ids."""
+    sid = snap(engine, run_id, f"https://e/{name}", body, **kwargs)
+    return [chunk(engine, sid, text, seq) for seq, text in enumerate(texts)]
+
+
+def test_other_body_hash_with_equal_chunk_texts_is_unchanged(engine):
+    base, head = add_run(engine), add_run(engine)
+    page(engine, base, "same", b"1", ["a", "b"])
+    page(engine, head, "same", b"2", ["a", "b"])
+    assert statuses(diff_entity_runs(engine, 1).urls) == [("unchanged", "https://e/same")]
+
+
+def test_chunk_text_difference_is_changed(engine):
+    base, head = add_run(engine), add_run(engine)
+    for name, old, new in [
+        ("boundary", ["ab", "c"], ["a", "bc"]),
+        ("longer", ["a"], ["a", "b"]),
+        ("order", ["a", "b"], ["b", "a"]),
+        ("text", ["a", "b"], ["a", "c"]),
+    ]:
+        page(engine, base, name, b"1", old)
+        page(engine, head, name, b"2", new)
+    assert diff_entity_runs(engine, 1).counts()["changed"] == 4
+
+
+def test_chunk_order_follows_seq_not_insertion(engine):
+    base, head = add_run(engine), add_run(engine)
+    page(engine, base, "a", b"1", ["a", "b"])
+    sid = snap(engine, head, "https://e/a", b"2")
+    chunk(engine, sid, "b", 1)
+    chunk(engine, sid, "a", 0)
+    assert statuses(diff_entity_runs(engine, 1).urls) == [("unchanged", "https://e/a")]
+
+
+def test_no_chunks_on_a_side_falls_back_to_body_hash(engine):
+    base, head = add_run(engine), add_run(engine)
+    for name, old, new in [("both", [], []), ("new", [], ["a"]), ("old", ["a"], [])]:
+        page(engine, base, name, b"1", old)
+        page(engine, head, name, b"2", new)
+        page(engine, base, f"{name}-eq", b"1", old)
+        page(engine, head, f"{name}-eq", b"1", new)
+    assert statuses(diff_entity_runs(engine, 1).urls) == [
+        ("changed", "https://e/both"),
+        ("unchanged", "https://e/both-eq"),
+        ("changed", "https://e/new"),
+        ("unchanged", "https://e/new-eq"),
+        ("changed", "https://e/old"),
+        ("unchanged", "https://e/old-eq"),
+    ]
+
+
+def test_text_comparison_spans_id_batches(engine, monkeypatch):
+    monkeypatch.setattr("core.snapshot_diff._IN_CHUNK", 2)
+    base, head = add_run(engine), add_run(engine)
+    for i in range(5):
+        page(engine, base, str(i), b"1", ["a", "b"])
+        page(engine, head, str(i), b"2", ["a", "b" if i % 2 else "c"])
+    assert [d.status for d in diff_entity_runs(engine, 1).urls] == [
+        "changed",
+        "unchanged",
+        "changed",
+        "unchanged",
+        "changed",
+    ]
+
+
+def test_stale_through_retrieval_rows(engine, monkeypatch):
+    monkeypatch.setattr("core.snapshot_diff._IN_CHUNK", 2)
+    base, head = add_run(engine), add_run(engine)
+    [moved] = page(engine, base, "moved", b"1", ["a"], final_url="https://e/moved2")
+    page(engine, head, "moved", b"2", ["b"], final_url="https://e/moved3")
+    [gone] = page(engine, base, "gone", b"1", ["g"])
+    [same] = page(engine, base, "same", b"1", ["s"])
+    page(engine, head, "same", b"2", ["s"])
+    a1 = assess(engine, base, "c1", [], status="silent", retrieved=[same, moved])
+    a2 = assess(engine, base, "c2", [], status="silent", retrieved=[gone])
+    assess(engine, base, "c3", [], status="silent", retrieved=[same])
+    a4 = assess(engine, base, "c4", [same], retrieved=[same, moved])  # non-silent too
+    a5 = assess(engine, base, "c5", [moved], retrieved=[moved, gone])  # both, listed once
+    assess(engine, base, "c6", [], status="silent", retrieved=[424242])  # no chunk row
+    plan = stale_assessments(engine, 1)
+    assert [(s.assessment_id, statuses(s.urls)) for s in plan.stale] == [
+        (a1, [("changed", "https://e/moved")]),
+        (a2, [("removed", "https://e/gone")]),
+        (a4, [("changed", "https://e/moved")]),
+        (a5, [("removed", "https://e/gone"), ("changed", "https://e/moved")]),
+    ]
+    assert plan.current == 6
+
+
+def test_silent_cell_stale_through_added_page_with_chunks(engine):
+    base, head = add_run(engine), add_run(engine)
+    [old] = page(engine, base, "z", b"1", ["a"])
+    page(engine, head, "z", b"2", ["b"])
+    page(engine, head, "added", b"n", ["n"])
+    page(engine, head, "empty", b"e", [])
+    silent = assess(engine, base, "c1", [], status="silent")
+    both = assess(engine, base, "c2", [], status="silent", retrieved=[old])
+    assess(engine, base, "c3", [], status="strong")
+    plan = stale_assessments(engine, 1)
+    assert [(s.assessment_id, statuses(s.urls)) for s in plan.stale] == [
+        (silent, [("added", "https://e/added")]),
+        (both, [("added", "https://e/added"), ("changed", "https://e/z")]),
+    ]
+
+
+def test_silent_cell_not_stale_through_added_page_without_chunks(engine):
+    base, head = add_run(engine), add_run(engine)
+    page(engine, base, "a", b"1", ["a"])
+    page(engine, head, "a", b"1", ["a"])
+    page(engine, head, "empty", b"e", [])
+    assess(engine, base, "c1", [], status="silent")
+    assert stale_assessments(engine, 1).stale == []

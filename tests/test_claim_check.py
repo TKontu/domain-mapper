@@ -1,0 +1,242 @@
+"""SO-02: name matching, the outcome rule and the pack's source entry; pure functions."""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+
+from adapters.registers import AccreditationRecord, InMemoryAccreditationRegister
+from core.claim_check import (
+    ClaimCheckRow,
+    RegisterCheck,
+    check_claim,
+    exact_entries,
+    find_source,
+    normalise_name,
+    register_params,
+)
+from core.runs import create_all
+from core.scope_pack import ScopePackError, Source, load_scope_pack
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "scopes" / "_example"
+TODAY = date(2026, 6, 15)
+SITE = [("XA", "site")]
+
+
+def rec(rid="1", name="Arven Ltd", status="active", country="XA", start=None, end=None):
+    return AccreditationRecord(
+        "Reg", rid, name, country, status, "", start, end, f"https://r.example/{rid}"
+    )
+
+
+def run(*records, name="Arven Ltd", presences=(), complete=("XA",), on=TODAY):
+    check = RegisterCheck(
+        register=InMemoryAccreditationRegister(records),
+        sha256="ab",
+        complete_for=frozenset(complete),
+    )
+    outcome, details = check_claim(check, name, presences, on)
+    return outcome, details["reason"], [m["register_id"] for m in details["matches"]]
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ("Ärven Wörks", "ARVEN WORKS"),
+        ("Arven-Works,  Ltd.", "arven works ltd"),
+        ("A.B.C. d'Arven", "ABC d’Arven"),
+        ("Straße", "STRASSE"),
+        ("Arven­​Works®", "ArvenWorks"),
+        ("Arvén", "Arvén"),
+        ("Ａrven", "Arven"),
+    ],
+)
+def test_names_that_are_equal(left, right):
+    assert normalise_name(left) == normalise_name(right) != ""
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [("Arven", "Arven Ltd"), ("A+ Arven", "A Arven"), ("Arven 1", "Arven 2"), ("か", "が")],
+)
+def test_names_that_differ(left, right):
+    assert normalise_name(left) != normalise_name(right)
+
+
+def test_exact_match_beyond_the_default_limit():
+    longer = [rec(str(i), f"Arven Ltd Branch {i}") for i in range(1200)]
+    register = InMemoryAccreditationRegister([*longer, rec("exact")])
+    assert [e.register_id for e in exact_entries(register, "Arven Ltd")] == ["exact"]
+
+
+def test_confirmed():
+    assert run(rec()) == ("confirmed", "active_entry", ["1"])
+    assert run(rec(country=None), presences=SITE)[0] == "confirmed"
+    assert run(rec(start=TODAY, end=TODAY))[0] == "confirmed"
+
+
+def test_one_active_and_one_withdrawn_entry_confirm():
+    got = run(rec("1", status="withdrawn"), rec("2"))
+    assert got == ("confirmed", "active_entry", ["1", "2"])
+
+
+@pytest.mark.parametrize(
+    "record",
+    [rec(status="withdrawn"), rec(status="suspended"), rec(end=date(2026, 6, 14))],
+)
+def test_contradicted(record):
+    assert run(record) == ("contradicted", "no_active_entry", ["1"])
+
+
+def test_check_date_decides_expiry():
+    record = rec(end=date(2026, 6, 14))
+    assert run(record, on=date(2026, 6, 14))[0] == "confirmed"
+
+
+def test_an_entry_that_is_not_valid_yet_is_not_checkable():
+    future = rec(start=date(2026, 6, 16))
+    assert run(future)[:2] == ("not_checkable", "entry_not_valid_yet")
+    assert run(future, rec("2", status="withdrawn"))[:2] == ("not_checkable", "entry_not_valid_yet")
+
+
+def test_not_found_needs_a_known_country_the_register_is_complete_for():
+    other = rec(name="Arven Ltd Holding")  # a short name does not match a longer one
+    assert run(other, presences=SITE) == ("not_found", "not_in_complete_register", [])
+    assert run(other, presences=[("XA", "hq")])[0] == "not_found"
+    assert run(other, presences=SITE, complete=("*",))[0] == "not_found"
+
+
+def test_no_match_reasons():
+    other = rec(name="Other")
+    assert run(other, presences=SITE, complete=())[:2] == ("not_checkable", "register_not_complete")
+    assert run(other)[:2] == ("not_checkable", "country_unknown")
+    assert run(other, presences=[("XA", "sales")])[:2] == ("not_checkable", "country_unknown")
+    assert run(other, presences=[("XB", "site")])[:2] == ("not_checkable", "country_not_covered")
+    assert run(other, name="--", presences=SITE)[:2] == ("not_checkable", "name_unusable")
+
+
+def test_a_match_in_a_known_different_country_is_not_a_match():
+    foreign = rec(country="XB")
+    assert run(foreign, presences=SITE) == ("not_found", "not_in_complete_register", [])
+    assert run(foreign, presences=SITE, complete=("XB",))[:2] == (
+        "not_checkable",
+        "country_not_covered",
+    )
+    # Not known to be different: no location known, or the entity also works there.
+    assert run(foreign)[0] == "confirmed"
+    assert run(foreign, presences=[("XC", "sales")])[0] == "confirmed"
+    assert run(foreign, presences=[*SITE, ("XB", "sales")])[0] == "confirmed"
+
+
+def test_details_hold_the_evidence():
+    check = RegisterCheck(
+        register=InMemoryAccreditationRegister([rec(end=date(2027, 1, 1)), rec("2", country="XB")]),
+        sha256="ab",
+    )
+    _, details = check_claim(check, "Arven Ltd", SITE, TODAY)
+    assert details == {
+        "reason": "active_entry",
+        "check_date": "2026-06-15",
+        "register_sha256": "ab",
+        "matches": [
+            {
+                "register": "Reg",
+                "register_id": "1",
+                "status": "active",
+                "country": "XA",
+                "valid_from": None,
+                "valid_until": "2027-01-01",
+                "source_url": "https://r.example/1",
+            }
+        ],
+        "other_country_ids": ["2"],
+    }
+
+
+def test_refused_source_is_not_checkable():
+    outcome, details = check_claim(RegisterCheck(refused="no_source"), "Arven", SITE, TODAY)
+    assert (outcome, details["reason"], details["register_sha256"]) == (
+        "not_checkable", "no_source", None,
+    )  # fmt: skip
+
+
+def source(**change):
+    data = {
+        "id": "reg", "role": "verification", "adapter": "a", "countries": ["xa"],
+        "access": "public", "licence": "open", "params": {"path": "r.csv", "complete": True},
+    }  # fmt: skip
+    return Source.model_validate(data | change)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({}, None),
+        ({"id": "other"}, "no_source"),
+        ({"role": "register"}, "source_role"),
+        ({"adapter": "b"}, "adapter_unsupported"),
+        ({"access": None}, "terms_missing"),
+        ({"licence": None}, "terms_missing"),
+        ({"licence": "  "}, "terms_missing"),
+    ],
+)
+def test_find_source(change, reason):
+    found = find_source([source(**change)], "reg", adapter="a")
+    assert found == reason if reason else isinstance(found, Source)
+
+
+def test_register_params(tmp_path):
+    root = tmp_path.resolve()
+    assert register_params(tmp_path, source()) == (root / "r.csv", frozenset({"XA"}))
+    no = source(params={"path": "sub/r.csv"})
+    assert register_params(tmp_path, no) == (root / "sub" / "r.csv", frozenset())
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {}, {"path": ""}, {"path": 3}, {"path": "/etc/x.csv"}, {"path": "../x.csv"},
+        {"path": "a/../r.csv"}, {"path": "link.csv"}, {"path": "r.csv", "complete": "yes"},
+    ],
+)  # fmt: skip
+def test_bad_params_are_refused(tmp_path, params):
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    (tmp_path / "outside.csv").write_text("x")
+    (pack / "link.csv").symlink_to(tmp_path / "outside.csv")
+    with pytest.raises(ScopePackError, match=r"sources\.yaml: sources\.reg\.params"):
+        register_params(pack, source(params=params))
+
+
+def test_example_criterion_hash_input_is_unchanged():
+    """Pinned at base 2b68153: the canonical JSON joins the paid unit hashes."""
+    criterion = load_scope_pack(EXAMPLE).rubric.topics[0].criteria[0]
+    assert criterion.canonical_json() == (
+        '{"applies_to":["agency"],"core":false,"evidence_min":1,"id":"iso17100",'
+        '"question":"Is the provider certified to ISO 17100 by an accredited certification body?",'
+        '"requires":["certified_translation"],'
+        '"retrieval_hints":["ISO 17100","certified","certificate"],'
+        '"statuses":{"red_flag":"Claims certification that cannot be found, or it is withdrawn.",'
+        '"standard":"Certified; certificate referenced but register entry not public.",'
+        '"strong":"Certified; certificate found in the certification body\'s public register.",'
+        '"weak":"Claims certification without a certificate reference."},'
+        '"verify_with":"certification_register"}'
+    )
+
+
+def test_older_database_gains_the_table(tmp_path):
+    engine = sa.create_engine(f"sqlite:///{tmp_path}/old.sqlite")
+    try:
+        create_all(engine)
+        ClaimCheckRow.__table__.drop(engine)
+        assert "claim_check" not in sa.inspect(engine).get_table_names()
+        create_all(engine)
+        names = {c["name"] for c in sa.inspect(engine).get_columns("claim_check")}
+        assert names == {
+            "id", "assessment_id", "registry", "outcome", "details_json", "checked_at",
+        }  # fmt: skip
+    finally:
+        engine.dispose()

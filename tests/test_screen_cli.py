@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 from collections.abc import Mapping
@@ -940,3 +942,69 @@ def test_verdict_of_the_old_prompt_is_asked_again_once_with_the_flag(engine, mon
     assert "unchanged 1" in invoke("--rescreen-changed").output
     assert len(fake.calls) == 1
     assert entity_status(engine, entity_id) == "out_of_scope"
+
+
+# --- SC-08: screen at temperature 0 ------------------------------------------------
+
+
+def _pre_sc08_digest(scope_id: str, text: str) -> str:
+    """The unit digest of verdicts taken with the server's default sampling."""
+    return hashlib.sha256(f"{scope_id}\0{text}".encode()).hexdigest()
+
+
+def test_screen_request_carries_temperature_zero(engine, monkeypatch) -> None:
+    import adapters.llm as llm_module
+
+    entity_id = seed_entity(engine, "Acme", [[(0, "page text")]])
+    bodies: list[dict[str, Any]] = []
+
+    def transport(url: str, *, headers: Any, body: bytes, timeout: float) -> Any:
+        bodies.append(json.loads(body))
+        reply = {
+            "choices": [{"message": {"content": json.dumps(answer())}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        }
+        return llm_module.HttpResponse(200, json.dumps(reply).encode())
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+
+    result = invoke()
+
+    assert result.exit_code == 0, result.output
+    assert entity_status(engine, entity_id) == "in_scope"
+    assert [body.get("temperature") for body in bodies] == [0.0]
+
+
+def test_screen_digest_differs_from_the_one_without_temperature(monkeypatch) -> None:
+    current = cli._screen_unit_digest("example", "some text")
+    assert current != _pre_sc08_digest("example", "some text")
+    monkeypatch.setattr(cli.screen_mod, "SCREEN_TEMPERATURE", 0.5)
+    assert cli._screen_unit_digest("example", "some text") != current
+
+
+def test_verdict_under_the_old_digest_is_screened_again_once(engine, monkeypatch) -> None:
+    with monkeypatch.context() as old:
+        old.setattr(cli, "_screen_unit_digest", _pre_sc08_digest)
+        (entity_id,), _ = _screened(engine, old, "Acme")
+    fake = FakeLLM({"Acme": answer(in_scope=False, segments=[])})
+    use_llm(monkeypatch, fake)
+
+    plain = invoke()
+
+    assert plain.exit_code == 0, plain.output
+    assert plain.output.splitlines() == ["screened 0 skipped 0 errors 0"]
+    assert fake.calls == []
+    assert entity_status(engine, entity_id) == "in_scope"
+
+    second = invoke("--rescreen-changed")
+
+    assert second.exit_code == 0, second.output
+    assert "screened 1 skipped 0 errors 0" in second.output
+    assert len(fake.calls) == 1
+    assert entity_status(engine, entity_id) == "out_of_scope"
+
+    third = invoke("--rescreen-changed")
+
+    assert third.exit_code == 0, third.output
+    assert "unchanged 1" in third.output.splitlines()
+    assert len(fake.calls) == 1

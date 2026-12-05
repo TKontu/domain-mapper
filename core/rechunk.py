@@ -1,9 +1,9 @@
 """Re-chunk stored snapshots from their raw blobs (EQ-06, ARCHITECTURE.md §4 Parse & chunk).
 
 :func:`rechunk_entity` reads each of one entity's ``snapshot`` rows, loads the raw body by its
-``sha256`` through ``read_raw`` (the CLI wraps a ``FilesystemBlobStore``, D-005; no network),
+``sha256`` through ``read_raw`` (the CLI wraps a ``FilesystemBlobStore``, D-005; no fetch),
 re-chunks it through ``chunk`` (the CLI wraps the current :func:`~core.parse_chunk.parse_and_chunk`
-with ``HtmlParser``) and replaces the snapshot's chunks with
+with the parser of the snapshot's content type) and replaces the snapshot's chunks with
 :func:`~core.chunk_store.store_chunks` (one transaction per snapshot). Afterwards
 :func:`~core.boilerplate.strip_entity_boilerplate` runs once for the entity, as after a crawl.
 

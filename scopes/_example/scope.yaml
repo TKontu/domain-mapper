@@ -27,6 +27,11 @@ crawl:
   max_pages: 3
   priority_paths: [/about, /services]
   discover_links: true
+  # Discovered links with one of these in path or anchor text come first (SO-05); * = word start.
+  priority_links: [price list, certif*]
+
+# Own-site PDFs with one of these in file name or title are formal documents (SO-06); * = word start.
+formal_documents: [price list, general terms, certificate]
 
 # Illustrative presence terms (MP-03): invented place names matched in stored chunks.
 presence_terms:

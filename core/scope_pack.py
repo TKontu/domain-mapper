@@ -11,10 +11,12 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from core.links import fold_link_term
 
 
 class ScopePackError(ValueError):
@@ -47,6 +49,23 @@ class Layer(_Model):
     rubric_depth: Literal["full", "core"]
 
 
+# SO-05, SO-06: literal terms; the rules are those of ``core.links.fold_link_term``.
+_Terms = Annotated[list[Annotated[str, Field(max_length=60)]], Field(max_length=100)]
+
+
+def _check_terms(terms: list[str], what: str) -> list[str]:
+    """Refuse a term that cannot match and two that match the same; ``what`` names one term."""
+    seen: set[str] = set()
+    for term in terms:
+        folded = fold_link_term(term)
+        if folded is None:
+            raise ValueError(f"{what} needs a word, and '*' only at its end: {term!r}")
+        if folded in seen:
+            raise ValueError(f"duplicate {what}: {term!r}")
+        seen.add(folded)
+    return terms
+
+
 class CrawlPolicy(_Model):
     """Per-entity crawl policy (ARCHITECTURE.md §4 stage 4; CR-05).
 
@@ -58,6 +77,19 @@ class CrawlPolicy(_Model):
     priority_paths: list[str] = Field(default_factory=list)
     # CR-06: fill the rest of ``max_pages`` with same-host links from fetched pages, breadth-first.
     discover_links: bool = False
+    # SO-01: same-site PDF links found on the fetched pages, a budget beside ``max_pages``; 0 = off.
+    # Needs ``MINERU_URL``. Independent of ``discover_links``.
+    max_documents: int = Field(default=0, ge=0, le=50)
+
+    # SO-05: terms; a discovered link with one in its path or anchor text is fetched before the
+    # others, for at most half of the discovered-link budget while others wait. Empty = off. Needs
+    # ``discover_links``.
+    priority_links: _Terms = Field(default_factory=list)
+
+    @field_validator("priority_links")
+    @classmethod
+    def _valid_link_terms(cls, terms: list[str]) -> list[str]:
+        return _check_terms(terms, "priority link")
 
     @field_validator("priority_paths")
     @classmethod
@@ -90,6 +122,14 @@ class Scope(_Model):
     crawl: CrawlPolicy = Field(default_factory=CrawlPolicy)
     # MP-03: optional country -> literal terms for deterministic presence extraction.
     presence_terms: dict[str, list[str]] | None = None
+    # SO-06: terms; an own-site PDF with one in its file name or title has the source tier
+    # ``formal_document`` (``core.source_tier``). Empty = off.
+    formal_documents: _Terms = Field(default_factory=list)
+
+    @field_validator("formal_documents")
+    @classmethod
+    def _valid_formal_documents(cls, terms: list[str]) -> list[str]:
+        return _check_terms(terms, "formal document term")
 
     @field_validator("presence_terms")
     @classmethod

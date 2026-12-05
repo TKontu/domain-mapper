@@ -21,9 +21,13 @@ at a time. A fetched response whose status is outside 200-299 writes nothing; it
 A transient fetcher transport error prints ``retry <url> <ErrorName>: <detail>``, sleeps
 :data:`CRAWL_RETRY_BACKOFF_S`, waits on the per-host limiter and fetches the URL once more; the
 second outcome is handled as above (or as an error).
+With ``crawl.max_documents`` above 0 (SO-01) each entity's same-site PDF links are then fetched by
+:class:`~adapters.document_fetcher.DocumentFetcher` and parsed by
+:class:`~adapters.mineru.MineruParser` (``MINERU_URL``; unset exits 2 before any fetch).
 
-``rechunk`` (EQ-06) re-chunks an entity's stored snapshots from their raw blobs (no network) with
-the current chunker via :func:`~core.rechunk.rechunk_entity`, then strips boilerplate, printing
+``rechunk`` (EQ-06) re-chunks an entity's stored snapshots from their raw blobs (no fetch; stored
+PDFs go to the parser service when ``MINERU_URL`` is set) with the current chunker via
+:func:`~core.rechunk.rechunk_entity`, then strips boilerplate, printing
 ``entity <id> snapshots S chunks_before B chunks_after A stripped K`` per entity and a total line;
 an entity with referenced chunks is refused and a missing blob is reported (exit 1 for either).
 
@@ -87,7 +91,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from itertools import chain, islice
 from pathlib import Path
@@ -95,13 +99,15 @@ from typing import Annotated, Any, NoReturn
 from urllib.parse import urlsplit
 
 import typer
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
+from adapters.accreditation_csv import CsvAccreditationRegister
 from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
 from adapters.crawl_policy import HostRateLimiter, RobotsPolicy
+from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
 from adapters.fetcher import DEFAULT_MAX_BYTES, Fetcher, FetchError, TransientFetchError
 from adapters.firecrawl import FirecrawlFetcher
@@ -117,7 +123,9 @@ from adapters.llm import (
     build_llm,
     read_ledger_total,
 )
-from adapters.parser import ParseError
+from adapters.mineru import MineruError, MineruParser
+from adapters.parser import ParsedDocument, ParseError
+from adapters.registers import RegisterError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from app.compare import CompareError, render_compare
@@ -167,9 +175,17 @@ from core.brief_store import CurrentBrief, EntityBriefRow, current_briefs
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.chunk_store import ChunkRow
 from core.chunking import Chunk
+from core.claim_check import (
+    OUTCOMES,
+    RegisterCheck,
+    find_source,
+    normalise_name,
+    register_params,
+    verify_claims,
+)
 from core.config import Settings, load_settings
 from core.digest import DEFAULT_CAP as DIGEST_DEFAULT_CAP
-from core.digest import SiteDigest, build_digest, iter_digests
+from core.digest import SiteDigest, build_digest, iter_digests, same_content_as_built
 from core.discovery_recall import (
     ReferenceFileError,
     discovery_recall,
@@ -177,7 +193,14 @@ from core.discovery_recall import (
     load_reference,
 )
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
-from core.entity_store import STATUS_UNSCREENED, Entity, EntityRef, iter_entities
+from core.entity_store import (
+    STATUS_UNSCREENED,
+    Entity,
+    EntityRef,
+    count_entities_by_status,
+    iter_entities,
+    undecided_line,
+)
 from core.eval_metrics import OVERALL, CriterionMetrics, compute_metrics
 from core.eval_thresholds import (
     UNGATED,
@@ -210,9 +233,13 @@ from core.ingest import IngestResult, NonSuccessStatusError, ingest_page
 from core.keyword_search import search_chunks
 from core.links import (
     entity_crawl_key,
+    extract_anchors,
     extract_links,
+    fold_link_term,
     is_deferred_link,
     is_homepage_version,
+    is_on_host,
+    matches_link_terms,
     www_counterpart,
 )
 from core.llm_calls import CostSummaryRow, summarise_llm_calls
@@ -238,6 +265,7 @@ from core.runs import (
     DONE,
     FAILED,
     FINISHED,
+    PENDING,
     RUNNING,
     Run,
     StageRunner,
@@ -259,6 +287,7 @@ from core.screen import ScreenError, ScreenResult, screen_entity
 from core.screen_store import (
     DEFAULT_MAX_CHARS,
     STATUS_IN_SCOPE,
+    STATUS_OUT_OF_SCOPE,
     is_screen_owed,
     latest_screen_segments,
     latest_screen_segments_many,
@@ -268,9 +297,15 @@ from core.screen_store import (
 )
 from core.silent_breakdown import CAUSES, Breakdown, silent_breakdown
 from core.snapshot_diff import SnapshotDiffError, diff_entity_runs, stale_assessments
-from core.snapshot_store import SnapshotRow
+from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 from core.source_catalogue import SeedSummary, Source, seed_sources
-from core.source_tier import chunk_pages, chunk_sources
+from core.source_tier import (
+    SOURCE_TIERS,
+    chunk_pages,
+    chunk_sources,
+    formal_documents,
+    labels_changed,
+)
 from core.understand import UnderstandError, store_understanding, understand_entity
 from core.verify import route, verify_extraction
 
@@ -375,6 +410,7 @@ CRAWL_RETRY_BACKOFF_S = 5.0
 """Seconds slept before the single retry of a transient fetcher transport error."""
 _HTTP_TIMEOUT_S = 60.0
 _ROBOTS_TIMEOUT_S = 15.0
+_MINERU_TIMEOUT_S = 600.0  # the server answers only when the whole document is parsed
 _SOURCE_KIND = "web"
 
 
@@ -462,6 +498,13 @@ def _make_fetcher() -> FirecrawlFetcher:
         raise typer.Exit(2) from None
 
 
+def _make_document_parser() -> MineruParser:
+    """Build the PDF parser client from the environment; ``ValueError`` without ``MINERU_URL``."""
+    return MineruParser.from_env(
+        make_post_transport(max_bytes=DEFAULT_MAX_BYTES, timeout_s=_MINERU_TIMEOUT_S)
+    )
+
+
 def _open_engine(settings: Settings) -> Engine:
     """Create the schema on the configured database; any failure exits 2, URL never echoed."""
     try:
@@ -523,8 +566,15 @@ def _crawl_entities(
         # (CR-14); the run row is opened before the crawler is constructed, so the snapshots the
         # crawler writes carry the run id (CR-15).
         fetcher = _make_fetcher()
+        document_parser: MineruParser | None = None
+        if policy.max_documents:
+            try:
+                document_parser = _make_document_parser()
+            except ValueError as exc:  # message names MINERU_URL, never its value
+                typer.echo(f"error: {exc}", err=True)
+                raise typer.Exit(2) from None
         run_id = _open_run(engine, "crawl")
-        crawler = _Crawler(engine, fetcher, run_id=run_id)
+        crawler = _Crawler(engine, fetcher, run_id=run_id, document_parser=document_parser)
         try:
             skipped = _run_crawl_entity_units(
                 engine, crawler, chain((first,), entities), pack.scope.id, policy, scheme, run_id
@@ -564,12 +614,15 @@ def _run_crawl_entity_units(
     """RT-01: one :class:`core.runs.StageRunner` unit per entity under the crawl run ``run_id``.
 
     Stage ``crawl``, unit key ``"<entity_id>"``, input hash = sha256 over the scope id, the
-    entity's primary domain, the URL scheme and the canonical JSON of the crawl policy. A unit
+    entity's primary domain, the URL scheme and the canonical JSON of the crawl policy (without
+    ``max_documents`` when it is 0 and ``priority_links`` when it is empty, so units done before
+    SO-01 and SO-05 stay done). A unit
     already ``done`` for the same hash is skipped (nothing fetched). An entity with any failed
     URL marks its unit failed (retried next time) and sets ``crawler.failed``; the rest
     continue. Entities stream one at a time. Returns the skipped count.
     """
-    policy_json = json.dumps(policy.model_dump(mode="json"), sort_keys=True)
+    off = {name for name in ("max_documents", "priority_links") if not getattr(policy, name)}
+    policy_json = json.dumps(policy.model_dump(mode="json", exclude=off), sort_keys=True)
     current: dict[str, EntityRef] = {}
 
     def units() -> Iterator[tuple[str, str]]:
@@ -625,20 +678,34 @@ def _crawl_entity(
     then consent/privacy, login/account and job links (``is_deferred_link``, CR-344). Ordinary
     links found on a postponed page are taken before the next postponed one. The homepage and
     priority paths are never postponed.
+    With ``priority_links`` (SO-05) ordinary links whose path or anchor text holds a term (ranked)
+    are taken before the other ordinary links (unranked), each group in discovery order. The choice
+    is made anew before each fetch, so a ranked link on a later page passes unranked links still
+    waiting, and a waiting link becomes ranked when a later anchor of it matches. Share rule: of
+    the D pages ``max_pages`` leaves after the homepage and priority paths, ranked links get at most
+    D // 2 (D = 5: 2; D = 1: 0) while an unranked link waits. A group with no link waiting leaves
+    its pages to the other. Postponed links stay postponed even when they match.
     Every URL counts against the budget once, fetched or not, and none is attempted twice.
     Accepted link hosts are the primary domain, its ``www.``/bare counterpart (CR-345) and the
     host the homepage fetch finally answered on (a redirect target, without its counterpart); no
     other page widens them (EQ-02). The two names of the primary domain share one seen key, so a
     page is attempted under the first name met only, even if that attempt fails. The URL fetched
     is the one discovered.
-    State held: at most ``max_pages`` URLs in the seen set/frontier and as many in each
-    postponed tier, plus one page's links (at most ``MAX_HREFS_PER_PAGE``).
+    With ``max_documents`` above 0 (SO-01) the first that many PDF links on the accepted hosts, in
+    the order the pages were fetched and their links appear, are fetched after the pages. They
+    have their own budget, counted the same way, and do not need ``discover_links``.
+    State held: at most ``max_pages`` URLs in the seen set/frontier, as many ranked links and as
+    many in each postponed tier, twice as many unranked links, ``max_documents`` PDF links, plus
+    one page's links (at most ``MAX_HREFS_PER_PAGE``, each with ``MAX_ANCHOR_TEXT`` characters).
     """
     seen: set[str] = set()  # keys of URLs attempted or in the frontier: the budget used
     frontier: deque[str] = deque()
-    # Postponed tiers: key -> URL in discovery order; outside the budget until taken.
+    # Waiting links: key -> URL in discovery order; outside the budget until taken.
+    ranked: dict[str, str] = {}
+    unranked: dict[str, str] = {}
     versions: dict[str, str] = {}
     deferred: dict[str, str] = {}
+    documents: dict[str, str] = {}  # key -> PDF link in discovery order
     for url, _ in _entity_targets(entity, policy, scheme):
         key = entity_crawl_key(url, entity.primary_domain) or url
         if key not in seen:
@@ -647,9 +714,17 @@ def _crawl_entity(
     homepage = _homepage(entity, scheme)
     primary = entity.primary_domain.lower()
     hosts: tuple[str, ...] = (primary, www_counterpart(primary))
-    while frontier or ((versions or deferred) and len(seen) < policy.max_pages):
+    terms = tuple(filter(None, map(fold_link_term, policy.priority_links)))
+    ranked_share = (policy.max_pages - len(seen)) // 2
+    while frontier or (
+        (ranked or unranked or versions or deferred) and len(seen) < policy.max_pages
+    ):
         if not frontier:
-            tier = versions or deferred
+            if ranked and (ranked_share > 0 or not unranked):
+                tier = ranked
+                ranked_share -= 1
+            else:
+                tier = unranked or versions or deferred
             key = next(iter(tier))
             frontier.append(tier.pop(key))
             seen.add(key)
@@ -659,24 +734,47 @@ def _crawl_entity(
             final_host = urlsplit(result.final_url).netloc.lower()
             if final_host and final_host not in hosts:
                 hosts = (*hosts, final_host)
-        if not policy.discover_links or result is None or len(seen) >= policy.max_pages:
+        want_links = policy.discover_links and len(seen) < policy.max_pages
+        want_documents = len(documents) < policy.max_documents
+        if result is None or not (want_links or want_documents):
             continue
         if "html" not in result.content_type.lower():
             continue
         html = result.body_bytes.decode("utf-8", errors="replace")
-        for link in extract_links(html, base_url=result.final_url, host=hosts):
-            if len(seen) >= policy.max_pages:
-                break
+        if want_documents:
+            for link in extract_links(html, base_url=result.final_url, host=hosts, pdf=True):
+                if len(documents) >= policy.max_documents:
+                    break
+                documents.setdefault(entity_crawl_key(link, entity.primary_domain) or link, link)
+        if not want_links:
+            continue
+        for link, text in extract_anchors(html, base_url=result.final_url, host=hosts):
             key = entity_crawl_key(link, entity.primary_domain) or link
             if key in seen:
                 continue
-            if is_deferred_link(link) or is_homepage_version(link):
-                tier = deferred if is_deferred_link(link) else versions
-                if len(tier) < policy.max_pages:
-                    tier.setdefault(key, link)
+            cap = policy.max_pages
+            if is_deferred_link(link):
+                tier = deferred
+            elif is_homepage_version(link):
+                tier = versions
+            elif key in ranked:
                 continue
-            seen.add(key)
-            frontier.append(link)
+            elif matches_link_terms(link, text, terms):
+                tier = ranked
+                if len(ranked) < cap:
+                    link = unranked.pop(key, link)  # the URL first met
+            else:
+                tier = unranked
+                cap *= 2  # enough for the unranked share after up to 1.5 * cap become ranked
+            if len(tier) < cap:
+                tier.setdefault(key, link)
+    if documents:
+        document_fetcher = DocumentFetcher(
+            user_agent=USER_AGENT,
+            accept_redirect=lambda target: is_on_host(target, hosts) and crawler.admit(target),
+        )
+        for url in documents.values():
+            crawler.crawl(url, entity.id, document_fetcher)
     removed = strip_entity_boilerplate(crawler.engine, entity.id)
     if removed:
         typer.echo(f"boilerplate entity={entity.id} removed={removed}")
@@ -700,6 +798,19 @@ def _crawl_targets(
     return crawler.failed
 
 
+class _ParserByType:
+    """A :class:`~adapters.parser.Parser`: PDFs to ``documents`` when given, the rest to HTML."""
+
+    def __init__(self, documents: MineruParser | None) -> None:
+        self._documents = documents
+        self._html = HtmlParser()
+
+    def parse(self, body: bytes, *, content_type: str, url: str) -> ParsedDocument:
+        is_pdf = content_type.split(";")[0].strip().lower() == "application/pdf"
+        parser = self._documents if is_pdf and self._documents else self._html
+        return parser.parse(body, content_type=content_type, url=url)
+
+
 class _Crawler:
     """Sequential fetches sharing one robots policy, per-host limiter, raw store and parser.
 
@@ -714,6 +825,10 @@ class _Crawler:
     fresh limiter wait; a second failure takes the normal error path. ``sleep`` is injected so
     tests never wait. A ``SQLAlchemyError`` (e.g. from the snapshot write) is not a target
     failure: it propagates so the caller exits 2 and closes the run ``failed`` (CR-20).
+
+    ``document_parser`` (SO-01) parses PDF bodies, HtmlParser all others. A document that cannot
+    be used (not a PDF, over the byte cap, a refused redirect) is printed as a skip; one the parser
+    service fails on keeps its raw bytes and snapshot and is recorded in :attr:`failed`.
     """
 
     def __init__(
@@ -723,6 +838,7 @@ class _Crawler:
         *,
         sleep: Callable[[float], None] = time.sleep,
         run_id: int | None = None,
+        document_parser: MineruParser | None = None,
     ) -> None:
         self.engine = engine
         self.fetcher = fetcher
@@ -739,35 +855,48 @@ class _Crawler:
 
         self.robots = RobotsPolicy(fetch_robots, USER_AGENT)
         self.blob_store = FilesystemBlobStore(raw_store_root(os.environ))
-        self.parser = HtmlParser()
+        self.parser = _ParserByType(document_parser)
         self.failed = False
 
-    def crawl(self, url: str, entity_id: int | None) -> IngestResult | None:
-        """Fetch and ingest ``url``; None if robots-skipped, non-2xx or failed."""
+    def admit(self, url: str) -> bool:
+        """Whether robots.txt allows ``url``; if so, wait for its host's turn first."""
+        if not self.robots.allowed(url):
+            return False
+        delay = self.robots.crawl_delay(url)
+        if delay is not None:
+            self.limiter.set_interval(urlsplit(url).hostname or "", delay)
+        self.limiter.wait(url)
+        return True
+
+    def crawl(
+        self, url: str, entity_id: int | None, fetcher: Fetcher | None = None
+    ) -> IngestResult | None:
+        """Fetch and ingest ``url``; None if robots-skipped, non-2xx or failed.
+
+        ``fetcher`` replaces the page fetcher for this URL (documents)."""
+        fetcher = fetcher or self.fetcher
         try:
-            host = urlsplit(url).hostname or ""
-            if not self.robots.allowed(url):
+            if not self.admit(url):
                 typer.echo(f"skipped {url} robots")
                 return None
-            delay = self.robots.crawl_delay(url)
-            if delay is not None:
-                self.limiter.set_interval(host, delay)
-            self.limiter.wait(url)
             try:
-                result = self._ingest(url, entity_id)
+                result = self._ingest(url, entity_id, fetcher)
             except TransientFetchError as exc:
                 typer.echo(f"retry {url} {type(exc).__name__}: {exc}")
                 self._sleep(CRAWL_RETRY_BACKOFF_S)
                 self.limiter.wait(url)
-                result = self._ingest(url, entity_id)
+                result = self._ingest(url, entity_id, fetcher)
         except NonSuccessStatusError as exc:
             typer.echo(f"skipped {url} status={exc.status}")
+            return None
+        except DocumentSkippedError as exc:
+            typer.echo(f"skipped {url} {exc.reason}")
             return None
         except SQLAlchemyError:  # CR-20: the database is gone, not this target; stop the crawl
             raise
         except Exception as exc:  # noqa: BLE001 - report and continue with the next URL
             self.failed = True
-            detail = str(exc) if isinstance(exc, FetchError) else ""
+            detail = str(exc) if isinstance(exc, (FetchError, MineruError)) else ""
             typer.echo(f"error {url} {type(exc).__name__}{': ' + detail if detail else ''}")
             return None
         typer.echo(
@@ -776,10 +905,10 @@ class _Crawler:
         )
         return result
 
-    def _ingest(self, url: str, entity_id: int | None) -> IngestResult:
+    def _ingest(self, url: str, entity_id: int | None, fetcher: Fetcher) -> IngestResult:
         return ingest_page(
             self.engine,
-            fetcher=self.fetcher,
+            fetcher=fetcher,
             parser=self.parser,
             url=url,
             entity_id=entity_id,
@@ -975,6 +1104,7 @@ def _make_screen_llm(settings: Settings, db: DbTarget) -> LLM:
     """Build the small local model used for screening; the test seam for a fake adapter.
 
     One budget per invocation (= per run): ``settings.llm_budget_usd`` caps the run's spend.
+    Calls are sent at ``screen.SCREEN_TEMPERATURE`` (SC-08).
     """
     return build_llm(
         settings,
@@ -983,6 +1113,7 @@ def _make_screen_llm(settings: Settings, db: DbTarget) -> LLM:
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
         max_tokens=settings.local_max_tokens,
+        temperature=screen_mod.SCREEN_TEMPERATURE,
     )
 
 
@@ -1807,6 +1938,52 @@ def _run_sources_unit(engine: Engine, pack: ScopePack) -> tuple[SeedSummary, int
     return seeded, summary.skipped
 
 
+def _open_claim_register(pack: ScopePack, source_id: str) -> RegisterCheck:
+    """Open the register file of one ``verify_with`` id, or carry the reason it is refused."""
+    source = find_source(pack.sources.sources, source_id, adapter="accreditation_csv")
+    if isinstance(source, str):
+        return RegisterCheck(refused=source)
+    path, complete_for = register_params(pack.path, source)
+    register = CsvAccreditationRegister(path, name=source_id, fold=normalise_name)
+    return RegisterCheck(register=register, sha256=register.sha256, complete_for=complete_for)
+
+
+def run_verify_claims(scope: Path, check_date: date) -> None:
+    """Check claims against the pack's register files (SO-02) and print one line of counts.
+
+    Reads the current assessments of criteria with ``verify_with`` for the pack's version and
+    appends ``claim_check`` rows via :func:`core.claim_check.verify_claims` under one
+    ``verify-claims`` run row; assessments are not changed. Every register is read before the
+    database is opened and all stay in memory: a bad path or a malformed file exits 2 with one
+    line and writes nothing. A source that is missing or lacks ``access`` or ``licence`` is not
+    opened; its claims are ``not_checkable``. Outcomes do not change the exit code (0).
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    ids = {c.verify_with for t in pack.rubric.topics for c in t.criteria if c.verify_with}
+    try:
+        registers = {source_id: _open_claim_register(pack, source_id) for source_id in sorted(ids)}
+    except (RegisterError, ScopePackError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    engine = _open_engine(settings)
+    run_id: int | None = None
+    try:
+        run_id = _open_run(engine, "verify-claims")
+        counts = verify_claims(engine, pack, registers, check_date)
+        _close_run(engine, run_id, FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    except BaseException as exc:
+        _close_run_aborting(engine, run_id, exc)
+        raise
+    finally:
+        engine.dispose()
+    total = counts["skipped"] + sum(counts[outcome] for outcome in OUTCOMES)
+    parts = [f"{key} {counts[key]}" for key in (*OUTCOMES, "skipped", "stored")]
+    typer.echo(f"assessments {total} {' '.join(parts)}")
+
+
 def run_attribute_set(scope: Path, entity_id: int, attribute_id: str, text: str) -> None:
     """Record one manual attribute value (AT-02) via ``record_attribute_value`` and commit.
 
@@ -1918,13 +2095,20 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
     missing raw`` / ``... parse error`` lines then the counts line; finally ``total entities E
     snapshots S chunks_before B chunks_after A stripped K``. ``--dry-run`` prints ``dry-run: no
     writes`` first and writes nothing (``stripped`` is 0). Exit 1 if any entity was refused or any
-    blob was missing.
+    blob was missing. With ``MINERU_URL`` set, stored PDFs are parsed by that service (SO-01), also
+    in a dry run; without it they are parse errors and keep their chunks.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
+    try:
+        parser = _ParserByType(
+            _make_document_parser() if os.environ.get("MINERU_URL", "").strip() else None
+        )
+    except ValueError as exc:  # message names MINERU_URL, never its value
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
     engine = _open_engine(settings)
     blob_store = FilesystemBlobStore(raw_store_root(os.environ))
-    parser = HtmlParser()
 
     def read_raw(digest: str) -> bytes | None:
         try:
@@ -2150,7 +2334,8 @@ def run_attributes_export(scope: Path, out: Path, format: str = "jsonl") -> None
     :func:`core.attribute_store.attribute_evidence_many` query per batch (AT-04, AT-10, AT-11).
     Entities without values are skipped and counted; the rest are written one line at a time,
     attribute ids sorted, with an ``evidence`` object (attribute id -> current value's evidence
-    in id order) and a ``units`` object (attribute id -> current row's stored unit, JSON null
+    in id order, with the stored ``source_tier`` and ``page_kind``, null when unknown: SO-04)
+    and a ``units`` object (attribute id -> current row's stored unit, JSON null
     when it has none) to ``<out>.tmp``, renamed to ``out`` on success so a failure leaves no
     ``PATH``. Setup errors or an unwritable output directory exit 2. Production caller: the
     ``attributes-export`` command; consumer is the later static-site row.
@@ -2209,6 +2394,8 @@ def run_attributes_export(scope: Path, out: Path, format: str = "jsonl") -> None
                                         "chunk_id": e.chunk_id,
                                         "quote": e.quote,
                                         "grounded": e.grounded,
+                                        "source_tier": e.source_tier,
+                                        "page_kind": e.page_kind,
                                     }
                                     for e in evidence.get(values[key][0], [])
                                 ]
@@ -2438,7 +2625,8 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
     :func:`core.assessment_store.iter_current_assessments` query per batch (AG-05), plus one
     :func:`core.presence_store.presences_many` query per batch whose countries give each line's
     ``layers`` (FE-04; scope layer order, ``[]`` without presence) and, in JSON Lines only,
-    ``countries`` (FE-11; sorted distinct codes, read by ``landscape market``). Entities
+    ``countries`` (FE-11; sorted distinct codes, read by ``landscape market``) and
+    ``entity_status`` (XP-307; the stored entity status, read by ``landscape mosaic``). Entities
     without a screen result are skipped and counted; the rest are scored and written one line at
     a time to ``<out>.tmp``, renamed to ``out`` on success so a failure leaves no ``PATH``. Setup
     errors or an unwritable output directory exit 2; a ``ValueError`` from ``score_topics`` exits
@@ -2474,6 +2662,7 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
             engine = _open_engine(settings)
             try:
                 batch: list[int] = []
+                statuses: dict[int, str] = {}
 
                 def flush() -> None:
                     nonlocal count, skipped
@@ -2498,15 +2687,18 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
                         countries = sorted({c for c, _ in presences.get(entity_id, ())})
                         obj["layers"] = layer_ids_for(pack.scope.layers, countries)
                         obj["countries"] = countries
+                        obj["entity_status"] = statuses[entity_id]
                         if writer is None:
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         else:
                             writer.writerow(_scores_csv_row(obj, topic_ids))
                         count += 1
                     batch.clear()
+                    statuses.clear()
 
                 for entity in iter_entities(engine, pack.scope.id):
                     batch.append(entity.id)
+                    statuses[entity.id] = entity.status
                     if len(batch) >= SCORES_EXPORT_BATCH:
                         flush()
                 if batch:
@@ -2712,6 +2904,7 @@ def run_mosaic(
     ``gate_report`` (FE-06) labels criterion headers release/experimental/ungated; with
     ``hide_experimental`` experimental criteria are omitted from mosaic and entity pages (topic
     scores stay as exported). ``hide_experimental`` without a report, or a bad report, exits 2.
+    Every page says why a cell has no status and counts each class it shows (XP-307).
     """
     pack = _load_page_pack(scope, gate_report, hide_experimental)
     heading: str | None = None
@@ -2946,9 +3139,12 @@ def _export_object(row: CurrentAssessment) -> dict[str, object]:
                 "snapshot_id": ev.snapshot_id,
                 "url": ev.url,
                 "fetched_at": ev.fetched_at.isoformat() if ev.fetched_at else None,
+                "source_tier": ev.source_tier,
+                "page_kind": ev.page_kind,
             }
             for ev in row.evidence
         ],
+        "abstain_reason": row.abstain_reason,
     }
 
 
@@ -2974,7 +3170,19 @@ EXPORT_CSV_HEADER = (
     "grounded_count",
     "first_url",
     "first_fetched_at",
+    "abstain_reason",
+    "evidence_tiers",
 )
+
+
+def _evidence_tiers(row: CurrentAssessment) -> str:
+    """Distinct tiers of the row's evidence in ``SOURCE_TIERS`` order, joined by ``;`` (SO-04).
+
+    ``unknown`` comes last when any evidence has no stored tier; empty without evidence.
+    """
+    stored = {ev.source_tier for ev in row.evidence}
+    tiers = [tier for tier in SOURCE_TIERS if tier in stored]
+    return ";".join([*tiers, "unknown"] if None in stored else tiers)
 
 
 def _export_csv_row(row: CurrentAssessment) -> list[str]:
@@ -2987,6 +3195,8 @@ def _export_csv_row(row: CurrentAssessment) -> list[str]:
         sum(1 for ev in row.evidence if ev.grounded),
         first.url if first else None,
         first.fetched_at.isoformat() if first and first.fetched_at else None,
+        row.abstain_reason,
+        _evidence_tiers(row),
     ]
     return [_csv_cell(value) for value in values]
 
@@ -3004,11 +3214,13 @@ def run_export(
 
     ``format`` ``json`` writes JSON Lines; ``csv`` (XP-04) writes one RFC 4180 row per current
     assessment under ``EXPORT_CSV_HEADER`` (always written), evidence summarised as counts plus
-    the first evidence row's url/fetched_at, every cell via :func:`_csv_cell`. Any other format
-    exits 2 before setup. Rows go one at a time to ``<out>.tmp``, renamed to ``out`` on success,
-    so a failed export leaves no ``PATH``. Bad input or an unwritable output directory exits 2;
-    an empty view writes an empty file (CSV: header only) and prints
-    ``exported 0 assessments to PATH``.
+    the first evidence row's url/fetched_at, every cell via :func:`_csv_cell`. Both carry
+    ``abstain_reason`` (XP-307; null or empty when none is stored). Each JSON evidence object has
+    the stored ``source_tier`` and ``page_kind`` (null when unknown) and CSV summarises the tiers
+    in ``evidence_tiers`` (SO-04, :func:`_evidence_tiers`). Any other format exits 2 before setup.
+    Rows go one at a time to ``<out>.tmp``, renamed to ``out`` on success, so a failed export
+    leaves no ``PATH``. Bad input or an unwritable output directory exits 2; an empty view
+    writes an empty file (CSV: header only) and prints ``exported 0 assessments to PATH``.
 
     EV-04 ``gate_report_path``: loaded (:func:`core.eval_thresholds.load_gate_report`) before
     any output; each JSON object gains ``release`` and CSV a trailing ``release`` column (the
@@ -3078,14 +3290,28 @@ def run_export(
 
 
 def _make_assess_llm(
-    settings: Settings, db: DbTarget, *, cloud: bool = False, temperature: float | None = None
+    settings: Settings,
+    db: DbTarget,
+    *,
+    cloud: bool = False,
+    temperature: float | None = None,
+    spend: RunSpend | None = None,
 ) -> LLM:
     """Build the assess extractor; ``cloud`` (``assess --cloud``, CV-10) uses the cloud model.
 
     ``temperature`` (``assess --temperature``, CV-10-DT, local-only) is sent when set.
+    ``spend`` (LB-04) is the run's shared counter; without it the extractor has its own.
     """
     if cloud:
-        return _make_cloud_llm(settings, db, temperature=temperature)
+        return build_llm(
+            settings,
+            "cloud",
+            db=db,
+            budget_usd=settings.llm_budget_usd,
+            timeout=settings.llm_timeout_s,
+            temperature=temperature,
+            spend=spend,
+        )
     return build_llm(
         settings,
         "local",
@@ -3094,6 +3320,7 @@ def _make_assess_llm(
         timeout=settings.llm_timeout_s,
         max_tokens=settings.local_max_tokens,
         temperature=temperature,
+        spend=spend,
     )
 
 
@@ -3169,14 +3396,22 @@ _AssessOutcome = tuple[list[Any], Any, Any, int, str | None]
 _STALE_WARNED: set[int] = set()
 """Brief ids already warned about in this process (BO-10: one warning per entity brief)."""
 
-_DIGEST_SHA: dict[tuple[int, int], str] = {}
-"""BO-15: current site digest sha256 per (entity, cap), built at most once per process."""
+_DIGEST_SHA: dict[tuple[int, int, int | None], str] = {}
+"""BO-15: current site digest sha256 per (entity, cap, brief id), built at most once per process."""
 
 
-def _current_digest_sha(engine: Engine, entity_id: int, cap: int = DIGEST_DEFAULT_CAP) -> str:
-    key = (entity_id, cap)
+def _current_digest_sha(
+    engine: Engine, entity_id: int, cap: int = DIGEST_DEFAULT_CAP, brief: Any = None
+) -> str:
+    """The entity's current digest sha256; the one ``brief`` stores when only chunk ids differ
+    from the digest it was built from (an identical re-crawl, SD-04)."""
+    key = (entity_id, cap, None if brief is None else brief.id)
     if key not in _DIGEST_SHA:
-        _DIGEST_SHA[key] = build_digest(engine, entity_id, cap=cap).sha256
+        digest = build_digest(engine, entity_id, cap=cap)
+        same = brief is not None and same_content_as_built(
+            engine, digest, brief.digest_sha256, brief.created_at, cap=cap
+        )
+        _DIGEST_SHA[key] = brief.digest_sha256 if same else digest.sha256
     return _DIGEST_SHA[key]
 
 
@@ -3258,7 +3493,7 @@ def _assess_unit_hash(
                 stale=_brief_stale_warn(
                     pack,
                     brief,
-                    _current_digest_sha(engine, entity_id, _brief_digest_cap(brief)),
+                    _current_digest_sha(engine, entity_id, _brief_digest_cap(brief), brief),
                 ),
             )
         )
@@ -3302,13 +3537,57 @@ def _assess_unit_hash(
         parts.append(["verify_prompt_version", verify_mod.PROMPT_VERSION])
     if pack.rubric.version is not None:  # PV-03: hash unchanged when unset
         parts.append(["rubric_version", pack.rubric.version])
+    formal = _entity_formal_documents(engine, entity_id, pack.scope.formal_documents)
+    if formal:  # SO-06: hash unchanged for an entity without a formal document
+        parts.append(["formal_documents", *formal])
     payload = json.dumps(parts)
     return hashlib.sha256(payload.encode()).hexdigest(), gated
 
 
+def _entity_formal_documents(engine: Engine, entity_id: int, terms: Sequence[str]) -> list[str]:
+    """URLs of the entity's current formal documents with chunks (SO-06); no query without terms."""
+    if not terms:
+        return []
+    stmt = (
+        select(func.min(ChunkRow.id))
+        .where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)))
+        .group_by(ChunkRow.snapshot_id)
+    )
+    with Session(engine) as session:
+        first = list(session.scalars(stmt))
+    return formal_documents(engine, first, terms)
+
+
+def _assessment_labels_changed(
+    engine: Engine, pack: ScopePack, entity_id: int, criterion_id: str
+) -> bool:
+    """SO-06: whether the pair's current assessment has a label that its quotes lost or gained."""
+    current = current_assessments(
+        engine,
+        entity_id=entity_id,
+        criterion_id=criterion_id,
+        rubric_version=pack.scope.version,
+    )
+    stored = {e.chunk_id: e.source_tier for row in current for e in row.evidence}
+    return labels_changed(engine, stored, pack.scope.formal_documents)
+
+
+def _brief_labels_changed(engine: Engine, brief: CurrentBrief, terms: Sequence[str]) -> bool:
+    """SO-06: whether the brief has a label that its quotes lost or gained."""
+    quotes = json.loads(brief.roles_json)
+    for row in brief.offerings:
+        quotes += json.loads(row.markers_json)
+    stored = {q["chunk_id"]: q.get("source_tier") for q in quotes if "chunk_id" in q}
+    return labels_changed(engine, stored, terms)
+
+
 def _screen_unit_digest(scope_id: str, text: str) -> str:
-    """Screen skip-state digest; joins ``screen.PROMPT_VERSION`` only when != "v1" (PV-02)."""
-    key = f"{scope_id}\0{text}"
+    """Screen skip-state digest; joins ``screen.PROMPT_VERSION`` only when != "v1" (PV-02).
+
+    ``screen.SCREEN_TEMPERATURE`` always joins (SC-08), so a verdict taken with the server's
+    default sampling is owed again under ``--rescreen-changed``.
+    """
+    key = f"{scope_id}\0{text}\0temperature={screen_mod.SCREEN_TEMPERATURE}"
     if screen_mod.PROMPT_VERSION != "v1":
         key += f"\0{screen_mod.PROMPT_VERSION}"
     return hashlib.sha256(key.encode()).hexdigest()
@@ -3414,6 +3693,12 @@ def _run_assess_unit(
             conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
             partial_support=partial_support,
         )  # fmt: skip
+        _reopen_reverted_unit(
+            engine, "assess", key, digest, entity_id,
+            relabelled=functools.partial(
+                _assessment_labels_changed, engine, pack, entity_id, criterion.id
+            ),
+        )  # fmt: skip
         yield key, digest
 
     def retrieve() -> list[Any]:
@@ -3465,7 +3750,11 @@ def _run_assess_unit(
             verifier_model=verify_llm.model,
             run_id=run_id,
             retrieved_chunk_ids=[chunk_id for chunk_id, _ in chunks],
-            evidence_sources=chunk_sources(engine, [q.chunk_id for q in result.extraction.quotes]),
+            evidence_sources=chunk_sources(
+                engine,
+                [q.chunk_id for q in result.extraction.quotes],
+                pack.scope.formal_documents,
+            ),
             pipeline=PIPELINE_STAGED,
             abstain_reason=result.abstain_reason,
             entity_brief_id=None if brief is None else brief.id,
@@ -3517,7 +3806,9 @@ def _run_assess_unit(
                 verifier_model=verify_llm.model,
                 run_id=run_id,
                 retrieved_chunk_ids=[chunk_id for chunk_id, _ in chunks],
-                evidence_sources=chunk_sources(engine, [q.chunk_id for q in extraction.quotes]),
+                evidence_sources=chunk_sources(
+                    engine, [q.chunk_id for q in extraction.quotes], pack.scope.formal_documents
+                ),
             )
         except (AssessError, LlmError, EmbeddingError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
@@ -3586,6 +3877,12 @@ def _run_assess_batch(
             partial_support=partial_support,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
+        _reopen_reverted_unit(
+            engine, "assess", key, digest, entity_id,
+            relabelled=functools.partial(
+                _assessment_labels_changed, engine, pack, entity_id, criterion.id
+            ),
+        )  # fmt: skip
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
             todo.append((criterion, gated))
     results: dict[str, Any] = {}
@@ -3811,6 +4108,9 @@ def run_assess(
     ``finished``). ``limit`` (>= 1) needs ``--all`` and caps the entities processed.
     ``temperature`` (CV-10-DT, 0.0..1.0, opt-in) is sent by the extractor and verifier LLMs
     (local and ``--cloud``); unset sends none. It joins the unit hash only when set.
+    The extractor and the verifier share one spend counter on every path (LB-04): once their
+    billed calls, failed ones included, reach ``DM_LLM_BUDGET_USD``, neither makes another call
+    and each remaining unit that needs one fails.
     """
     if cloud and temperature is not None:  # CV-10-DT r322: cloud model returns HTTP 400
         typer.echo(
@@ -3913,8 +4213,13 @@ def run_assess(
                 )
                 raise typer.Exit(2)
         try:
-            llm = _make_assess_llm(settings, engine, cloud=cloud, temperature=temperature)
-            verify_llm = _make_verify_llm(settings, engine, cloud=cloud, temperature=temperature)
+            spend = RunSpend()  # LB-04: one budget for the extractor and the verifier
+            llm = _make_assess_llm(
+                settings, engine, cloud=cloud, temperature=temperature, spend=spend
+            )
+            verify_llm = _make_verify_llm(
+                settings, engine, cloud=cloud, temperature=temperature, spend=spend
+            )
             embedder = (
                 _make_embedder(settings, embedding_model) if embedding_model is not None else None
             )
@@ -4042,22 +4347,36 @@ class _PairExtraction:
 
 
 def _extract_pair(
-    engine: Engine, llm: LLM, run_id: int, entity_id: int, attribute: Attribute, n: int
+    engine: Engine,
+    llm: LLM,
+    run_id: int,
+    entity_id: int,
+    attribute: Attribute,
+    n: int,
+    formal_terms: Sequence[str],
 ) -> _PairExtraction:
     """Per-pair work shared by single and batch modes (one code path).
 
     BM25 retrieves up to ``n`` of the entity's chunks for :func:`attribute_query`; the extractor
     runs via :func:`extract_attribute`; the value plus its evidence is stored by
     :func:`store_attribute_extraction` in its own committed transaction (null or failed
-    extractions write nothing). ``AttributeExtractError``/``LlmError`` propagate; a pair's
-    transaction never rolls back an earlier pair. ``SQLAlchemyError`` propagates.
+    extractions write nothing). The evidence gets its source tier and page kind from one
+    :func:`chunk_sources` call with the pack's ``formal_terms`` (SO-04).
+    ``AttributeExtractError``/``LlmError`` propagate; a pair's transaction never rolls back an
+    earlier pair. ``SQLAlchemyError`` propagates.
     """
     hits = search_chunks(engine, attribute_query(attribute), limit=n, entity_id=entity_id)
     chunks = _with_texts(engine, [hit.chunk_id for hit in hits])
     extraction = extract_attribute(llm, attribute, chunks, run_id=run_id)
+    sources = chunk_sources(engine, [q.chunk_id for q in extraction.quotes], formal_terms)
     with Session(engine) as session, session.begin():
         value_id = store_attribute_extraction(
-            session, entity_id, attribute, extraction, run_id=run_id
+            session,
+            entity_id,
+            attribute,
+            extraction,
+            run_id=run_id,
+            evidence_sources=sources,
         )
     return _PairExtraction(entity_id, attribute.id, extraction, len(chunks), value_id)
 
@@ -4093,7 +4412,7 @@ def _run_attributes_extract_batch(
 
     RT-01: every non-skipped pair runs through :class:`core.runs.StageRunner` under ``run_id``
     (unit key ``"<entity_id>:<attribute_id>"``; input hash over the scope id, the attribute's
-    canonical JSON, ``n`` and a sha256 over the entity's chunk ids and texts, streamed per page).
+    canonical JSON, ``n`` and the entity's :func:`_chunk_fingerprints` value, one query per page).
     A pair already ``done`` for the same hash is skipped silently and counted in ``skipped``; a
     pair whose checks fail is still ``done``; an errored pair is a ``failed`` unit, retried later.
     """
@@ -4129,13 +4448,16 @@ def _run_attributes_extract_batch(
                 )
                 in_flight.clear()
                 in_flight[key] = (entity.id, attribute)
+                _reopen_reverted_unit(engine, "attributes_extract", key, digest, entity.id)
                 yield key, digest
 
     def handle(key: str) -> None:
         nonlocal stored, null, failed, errors
         entity_id, attribute = in_flight.pop(key)
         try:
-            result = _extract_pair(engine, llm, run_id, entity_id, attribute, n)
+            result = _extract_pair(
+                engine, llm, run_id, entity_id, attribute, n, pack.scope.formal_documents
+            )
         except (AttributeExtractError, LlmError) as exc:
             errors += 1
             typer.echo(
@@ -4178,30 +4500,76 @@ def _run_attributes_extract_batch(
     return pairs, stored, null, failed, errors, skipped
 
 
-def _chunk_fingerprints(engine: Engine, entity_ids: list[int]) -> dict[int, str]:
-    """``entity_id -> sha256 over its chunks' (id, text)`` for one page (RT-01).
+def _reopen_reverted_unit(
+    engine: Engine,
+    stage: str,
+    key: str,
+    input_hash: str,
+    entity_id: int,
+    *,
+    relabelled: Callable[[], bool] = lambda: False,
+) -> None:
+    """SD-04: set a ``done`` unit back to ``pending`` when the text went A, B and back to A.
 
-    Rows stream ordered by entity id, chunk id (one row in memory at a time), so a chunk whose
-    text is edited in place without its id changing still changes the entity's fingerprint.
+    The hash of A is then done, but the latest result was given on B. That is the case when the
+    unit last done for ``key`` has another hash and the entity's chunks were others at that time.
+    Other chunks, not another option: an option set back keeps skipping, as before. With the same
+    chunks ``relabelled`` decides (SO-06): whether the latest result has a source label that is no
+    longer right.
     """
+    ours = (WorkUnit.stage == stage, WorkUnit.unit_key == key, WorkUnit.status == DONE)
+    with Session(engine) as session:
+        done = session.execute(
+            select(WorkUnit.input_hash, WorkUnit.updated_at)
+            .where(*ours)
+            .order_by(WorkUnit.updated_at.desc(), WorkUnit.id.desc())
+        ).all()
+    if not done or done[0].input_hash == input_hash:
+        return
+    if all(unit.input_hash != input_hash for unit in done):
+        return
+    at = done[0].updated_at
+    at = at if at.tzinfo is not None else at.replace(tzinfo=UTC)  # SQLite drops the zone
+    same_chunks = _chunk_fingerprints(engine, [entity_id], as_of=at) == _chunk_fingerprints(
+        engine, [entity_id]
+    )
+    if same_chunks and not relabelled():
+        return
+    with Session(engine) as session, session.begin():
+        session.execute(
+            update(WorkUnit).where(*ours, WorkUnit.input_hash == input_hash).values(status=PENDING)
+        )
+
+
+def _chunk_fingerprints(
+    engine: Engine, entity_ids: list[int], *, as_of: datetime | None = None
+) -> dict[int, str]:
+    """``entity_id -> sha256 over its current chunks`` for one page of entities (RT-01, SD-04).
+
+    Only chunks of current snapshots count (:func:`core.snapshot_store.latest_snapshot_ids`, the
+    rule retrieval uses). A chunk is its page (``final_url``), its position there, its heading
+    path (shown to the model and searched) and its text, never a database id, so an identical
+    re-crawl keeps the value. An entity without current chunks is absent. With ``as_of``, the
+    snapshots current at that time. Rows stream in that order, one at a time.
+    """
+    page = aliased(SnapshotRow)  # so the subquery does not correlate to this join
+    current = latest_snapshot_ids(as_of=as_of).where(SnapshotRow.entity_id.in_(entity_ids))
     stmt = (
-        select(SnapshotRow.entity_id, ChunkRow.id, ChunkRow.text)
-        .join(ChunkRow, ChunkRow.snapshot_id == SnapshotRow.id)
-        .where(SnapshotRow.entity_id.in_(entity_ids))
-        .order_by(SnapshotRow.entity_id, ChunkRow.id)
+        select(page.entity_id, page.final_url, ChunkRow.seq, ChunkRow.heading_path, ChunkRow.text)
+        .join(ChunkRow, ChunkRow.snapshot_id == page.id)
+        .where(page.id.in_(current))
+        .order_by(page.entity_id, page.final_url, ChunkRow.seq)
         .execution_options(yield_per=500)
     )
     digests: dict[int, Any] = {}
     with engine.connect() as conn:
-        for eid, chunk_id, text in conn.execute(stmt):
+        for eid, url, seq, heading_path, text in conn.execute(stmt):
             if eid is None:
                 continue
             h = digests.get(eid)
             if h is None:
                 h = digests[eid] = hashlib.sha256()
-            body = (text or "").encode()
-            h.update(f"{chunk_id}\0{len(body)}\0".encode())
-            h.update(body)
+            h.update(json.dumps([url, seq, heading_path or [], text or ""]).encode() + b"\n")
     return {eid: h.hexdigest() for eid, h in digests.items()}
 
 
@@ -4244,12 +4612,16 @@ def _run_attribute_unit(
 
     def units() -> Iterator[tuple[str, str]]:
         chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
-        yield key, _attribute_unit_hash(pack.scope.id, _attribute_definition(attribute), n, chunks)
+        digest = _attribute_unit_hash(pack.scope.id, _attribute_definition(attribute), n, chunks)
+        _reopen_reverted_unit(engine, "attributes_extract", key, digest, entity_id)
+        yield key, digest
 
     def handle(_key: str) -> None:
         nonlocal outcome
         try:
-            outcome = _extract_pair(engine, llm, run_id, entity_id, attribute, n)
+            outcome = _extract_pair(
+                engine, llm, run_id, entity_id, attribute, n, pack.scope.formal_documents
+            )
         except (AttributeExtractError, LlmError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
             raise _AttributeUnitFailed(str(exc)) from exc
@@ -4260,6 +4632,17 @@ def _run_attribute_unit(
     return None if summary.skipped else outcome
 
 
+def _echo_undecided(engine: Engine, scope_id: str, advice: str) -> None:
+    """SC-05: one stderr line counting the entities an ``in_scope`` reader leaves out, if any."""
+    line = undecided_line(
+        count_entities_by_status(engine, scope_id),
+        decided=(STATUS_IN_SCOPE, STATUS_OUT_OF_SCOPE),
+        advice=advice,
+    )
+    if line is not None:
+        typer.echo(line, err=True)
+
+
 def run_attributes_candidates(scope: Path, attribute_id: str, limit: int, k: int) -> None:
     """AT-13: print in-scope entities ranked by best BM25 chunk score for one attribute.
 
@@ -4268,7 +4651,8 @@ def run_attributes_candidates(scope: Path, attribute_id: str, limit: int, k: int
     hits for :func:`attribute_query` (the attributes-extract retrieval path) and the best hit is
     kept in a min-heap bounded at ``limit``. Entities with no hit are omitted. Prints ``entity E
     score X chunk C`` (score desc, ties by entity id asc) then ``entities K``. Exit 2 on an
-    unknown attribute, ``--limit < 1`` or ``--k < 1``.
+    unknown attribute, ``--limit < 1`` or ``--k < 1``. SC-05: undecided entities of the scope are
+    not ranked; one stderr line counts them per status.
     """
     settings = _load(scope)
     if limit < 1:
@@ -4284,6 +4668,7 @@ def run_attributes_candidates(scope: Path, attribute_id: str, limit: int, k: int
         raise typer.Exit(2)
     query = attribute_query(attribute)
     engine = _open_engine(settings)
+    _echo_undecided(engine, pack.scope.id, "screen them again or use attributes-extract --entity")
     # heap key (score, -entity_id): the root is the worst kept (lowest score, highest id)
     heap: list[tuple[float, int, int]] = []
     for entity in iter_entities(
@@ -4329,7 +4714,8 @@ def run_attributes_extract(
     ``AttributeExtractError``/``LlmError`` is recorded and the batch continues. Batch prints one
     ``entity E attribute A value V checks pass|fail chunks N attribute_value ID|-`` (or ``entity E
     attribute A error <Class>: msg``) line per pair then ``pairs P stored S null U failed F errors
-    X skipped K``.
+    X skipped K``. SC-05: undecided entities of the scope are not extracted; one stderr line
+    counts them per status before the batch starts.
 
     Single mode prints ``value V checks pass|fail chunks N``, ``quote ...``, ``failure ...`` and
     ``attribute_value ID|-``. Exit 0 when checks pass (single) / no pair failed checks or errored
@@ -4395,6 +4781,7 @@ def run_attributes_extract(
         if all_entities:
             attributes = [attribute] if attribute is not None else list(pack.attributes.attributes)
             try:
+                _echo_undecided(engine, pack.scope.id, "screen them again or use --entity")
                 pairs, stored, null, failed, errors, skipped = _run_attributes_extract_batch(
                     engine, llm, run_id, pack, attributes, n, limit, skip_existing=skip_existing
                 )
@@ -4837,6 +5224,20 @@ def sources(scope: ScopeOpt) -> None:
     run_sources(scope)
 
 
+@app.command(name="verify-claims", help="Check claims against the pack's register files.")
+def verify_claims_cmd(
+    scope: ScopeOpt,
+    check_date: Annotated[
+        datetime | None,
+        typer.Option(
+            "--check-date", formats=["%Y-%m-%d"], help="Date validity is judged at (default today)."
+        ),
+    ] = None,
+) -> None:
+    """Store one ``claim_check`` row per checked assessment and print the counts."""
+    run_verify_claims(scope, (check_date or datetime.now(UTC)).date())
+
+
 @app.command(name="presence-set", help="Record one manual market presence for an entity.")
 def presence_set(
     scope: ScopeOpt,
@@ -4853,7 +5254,7 @@ def presence_set(
     run_presence_set(scope, entity_id, country, presence_type, evidence_id)
 
 
-@app.command(name="rechunk", help="Re-chunk stored snapshots from raw blobs (no network).")
+@app.command(name="rechunk", help="Re-chunk stored snapshots from raw blobs (no fetch).")
 def rechunk(
     scope: ScopeOpt,
     entity_ids: Annotated[
@@ -5776,7 +6177,7 @@ def snapshot_diff(
     base_run: Annotated[int | None, typer.Option("--base-run", help="Base run id.")] = None,
     head_run: Annotated[int | None, typer.Option("--head-run", help="Head run id.")] = None,
 ) -> None:
-    """Classify URLs as changed/unchanged/added/removed by sha256 (SD-01)."""
+    """Classify URLs as changed/unchanged/added/removed by page text, else sha256 (SD-05)."""
     run_snapshot_diff(entity_id, base_run, head_run)
 
 
@@ -5803,7 +6204,7 @@ def run_reassess_plan(entity_id: int, base_run_id: int | None, head_run_id: int 
     typer.echo(f"total stale {len(plan.stale)} current {plan.current}")
 
 
-@app.command(name="reassess-plan", help="List current assessments citing changed/removed URLs.")
+@app.command(name="reassess-plan", help="List current assessments a re-crawl makes stale.")
 def reassess_plan(
     entity_id: Annotated[int, typer.Option("--entity", help="Entity id.")],
     base_run: Annotated[int | None, typer.Option("--base-run", help="Base run id.")] = None,
@@ -5883,6 +6284,19 @@ def _unit_done(engine: Engine, stage: str, key: str, input_hash: str) -> bool:
     return status == DONE
 
 
+def _brief_has_content(engine: Engine, brief: CurrentBrief, digest: SiteDigest, cap: int) -> bool:
+    """SD-06: whether ``brief`` was built from today's content; ``digest`` is today's at ``cap``.
+
+    The rule of the staged staleness check (:func:`_current_digest_sha`), at the brief's own cap.
+    A brief from before that column is read at ``cap``."""
+    if brief.digest_sha256 == digest.sha256:
+        return True
+    own = brief.digest_cap or cap
+    if own != cap:
+        digest = build_digest(engine, digest.entity_id, cap=own)
+    return same_content_as_built(engine, digest, brief.digest_sha256, brief.created_at, cap=own)
+
+
 def run_understand(
     scope: Path,
     entity_id: int | None,
@@ -5901,8 +6315,11 @@ def run_understand(
 
     ``--entity ID`` or ``--all`` (digests streamed one at a time). Each entity is one StageRunner
     unit of stage ``understand`` keyed by entity id with :func:`core.understand.cache_hash`
-    (digest hash, pack offering hash, prompt version, model) as input hash: an unchanged entity
-    is skipped with no call. Pre-flight (§4.3 rule 1, per run; BG-02): the planned cost of every
+    (digest content hash, pack offering hash, prompt version, model) as input hash: an unchanged
+    entity is skipped with no call, also after an identical re-crawl (SD-06). A done unit counts
+    only while the entity's current brief is from today's content, so a text that went A, B and
+    back to A runs again; a unit done before SD-06 is found through that brief.
+    Pre-flight (§4.3 rule 1, per run; BG-02): the planned cost of every
     uncached call, measured on stored calls of the same model and purpose or else the worst case
     (BG-03, :mod:`core.cost_estimate`), must stay within ``DM_LLM_BUDGET_USD`` (prior DB
     spend does not count; the CS-01 ledger caps across runs), and budget and cloud rates must be
@@ -5946,6 +6363,7 @@ def run_understand(
         raise typer.Exit(2)
     offerings = pack.rubric.offerings
     offer_hash = understand_mod.offering_hash(offerings)
+    formal_terms = pack.scope.formal_documents
     engine = _open_engine(settings)
     run_id: int | None = None
 
@@ -5973,22 +6391,53 @@ def run_understand(
                 raise typer.Exit(2) from None
         vmodel = verifier.model if verifier is not None else None
 
-        def hash_fn(d: SiteDigest) -> str:
+        def hash_fn(eid: int, digest_hash: str, formal: Sequence[str]) -> str:
             if mr:
                 return mapreduce_mod.cache_hash(
-                    d.entity_id, d.sha256, offer_hash, model, verifier_model=vmodel
+                    eid,
+                    digest_hash,
+                    offer_hash,
+                    model,
+                    verifier_model=vmodel,
+                    formal_documents=formal,
                 )
             return understand_mod.cache_hash(
-                d.entity_id, d.sha256, offer_hash, model, verifier_model=vmodel, checklist=checklist
+                eid,
+                digest_hash,
+                offer_hash,
+                model,
+                verifier_model=vmodel,
+                checklist=checklist,
+                formal_documents=formal,
             )
 
-        def pending(d: SiteDigest) -> str | None:
-            h = hash_fn(d)
-            if d.pages_included == 0 or _unit_done(
-                engine, understand_mod.STAGE, str(d.entity_id), h
-            ):
-                return None
-            return h
+        # One small entry per entity, so the run does not repeat the pre-flight's digest build.
+        reusable: dict[tuple[int, str], bool] = {}
+
+        def unit_state(d: SiteDigest) -> tuple[str, bool]:
+            """The unit's input hash and whether a model call is owed (SD-06); read-only."""
+            eid = d.entity_id
+            # SO-06: of the pages the model reads; a page cut off by the cap has no say.
+            first = [page.chunk_ids[0] for page in d.pages if page.chunk_ids]
+            formal = formal_documents(engine, first, formal_terms)
+            h = hash_fn(eid, d.content_sha256, formal)
+            if d.pages_included == 0:
+                return h, False
+            brief = next(iter(current_briefs(engine, [eid])), None)
+            if brief is None:
+                return h, True
+            # The last two are the keys of before SD-06: today's chunk ids, then the brief's.
+            for digest_hash in (d.content_sha256, d.sha256, brief.digest_sha256):
+                done = hash_fn(eid, digest_hash, formal)
+                if not _unit_done(engine, understand_mod.STAGE, str(eid), done):
+                    continue
+                key = (brief.id, d.sha256)
+                if key not in reusable:
+                    reusable[key] = _brief_has_content(
+                        engine, brief, d, cap
+                    ) and not _brief_labels_changed(engine, brief, formal_terms)
+                return (done, False) if reusable[key] else (h, True)
+            return h, True
 
         # BG-03: measured figures of earlier calls, else the worst case; read once per run.
         profile = cost_estimate.load_profile(engine, model, understand_mod.PURPOSE)
@@ -6011,7 +6460,7 @@ def run_understand(
 
         projected = 0.0
         for d in digests():
-            if pending(d) is None:
+            if not unit_state(d)[1]:
                 continue
             if mr:
                 projected += mapreduce_mod.plan_cost(
@@ -6043,7 +6492,22 @@ def run_understand(
             for d in digests():
                 current.clear()
                 current[str(d.entity_id)] = d
-                yield (str(d.entity_id), hash_fn(d))
+                key = str(d.entity_id)
+                input_hash, owed = unit_state(d)
+                # A done unit is owed when the current brief has other content or other labels.
+                if owed:
+                    with Session(engine) as session, session.begin():
+                        session.execute(
+                            update(WorkUnit)
+                            .where(
+                                WorkUnit.stage == understand_mod.STAGE,
+                                WorkUnit.unit_key == key,
+                                WorkUnit.input_hash == input_hash,
+                                WorkUnit.status == DONE,
+                            )
+                            .values(status=PENDING)
+                        )
+                yield key, input_hash
 
         def handler(key: str) -> None:
             d = current[key]
@@ -6053,7 +6517,15 @@ def run_understand(
             assert run_id is not None
             if mr:
                 u = mapreduce_mod.understand_entity_mapreduce(
-                    engine, llm, run_id, d, offerings, offer_hash, model, verifier=verifier
+                    engine,
+                    llm,
+                    run_id,
+                    d,
+                    offerings,
+                    offer_hash,
+                    model,
+                    verifier=verifier,
+                    formal_terms=formal_terms,
                 ).understanding
                 brief_id = mapreduce_mod.store_understanding(
                     engine,
@@ -6066,7 +6538,14 @@ def run_understand(
                 )
             else:
                 u = understand_entity(
-                    engine, llm, run_id, d, offerings, verifier=verifier, checklist=checklist
+                    engine,
+                    llm,
+                    run_id,
+                    d,
+                    offerings,
+                    verifier=verifier,
+                    checklist=checklist,
+                    formal_terms=formal_terms,
                 )
                 version = (
                     understand_mod.CHECKLIST_PROMPT_VERSION

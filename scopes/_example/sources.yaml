@@ -15,7 +15,12 @@ sources:
     params: {base_url: "https://register.example/"}
   - id: certification_register
     role: verification
-    adapter: web_page
-    countries: ["*"]
+    # The id is the rubric's `verify_with`; read by `landscape verify-claims` from this pack (SO-02).
+    adapter: accreditation_csv
+    countries: [XA, XB]
     access: public
-    params: {base_url: "https://certs.example/"}
+    licence: public domain (fictional)
+    params:
+      base_url: "https://certs.example/"
+      path: registers/certification_register.csv
+      complete: true # every entry of the countries above is in the file

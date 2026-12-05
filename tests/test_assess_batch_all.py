@@ -5,13 +5,19 @@ Fake model clients only; SQLite under a temp dir; ``scopes/_example`` only.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
+from typer.testing import CliRunner
 
+import adapters.llm as llm_module
+from adapters.llm import BudgetedLLM, HttpResponse
+from app import cli
 from core import assess_staged
+from core.llm_calls import LlmCall
 from core.runs import FAILED, FINISHED, Run
 from tests.test_assess_staged import FakeLLM, invoke, offering, store_brief
 from tests.test_assess_staged_batch import (
@@ -21,7 +27,8 @@ from tests.test_assess_staged_batch import (
     FailingLLM,
     answer,
 )
-from tests.test_cli_assess import assessments, engine, seed  # noqa: F401
+from tests.test_cli_assess import EXAMPLE_SCOPE, assessments, engine, seed  # noqa: F401
+from tests.test_understand import CALL_USD, _billed, _cloud_env, _logged_usd
 
 # CV-15: staged is the CLI default; these tests pin the pre-CV-15 bare staged chain.
 BARE_STAGED = (
@@ -162,3 +169,108 @@ def test_all_no_brief_line_absent_when_every_entity_has_brief(engine) -> None:  
     result = invoke(FakeLLM(good(ia), good(ib)), FakeLLM(VERDICT), *BARE_STAGED, "--batch", "--all")
     assert result.exit_code == 0, result.output
     assert "without brief" not in result.output
+
+
+# --- LB-04: one in-run budget for the assess extractor and verifier ----------------------------
+
+
+def purposes(db: sa.Engine) -> list[str]:
+    with Session(db) as session:
+        return list(session.scalars(sa.select(LlmCall.purpose).order_by(LlmCall.id)))
+
+
+def assess_cli(*args: str) -> Any:
+    """The command with its real LLM factories."""
+    return CliRunner().invoke(cli.app, ["assess", "--scope", EXAMPLE_SCOPE, *args])
+
+
+def script(*replies: HttpResponse) -> Callable[[int], HttpResponse]:
+    """The n-th reply for the n-th POST; the last one repeats."""
+    return lambda n: replies[min(n, len(replies) - 1)]
+
+
+def single(ids: list[int]) -> HttpResponse:
+    entry = answer("iso17100", "standard", ids[0], "certified translation under ISO 17100")
+    del entry["criterion_id"]
+    return _billed("tool_use", entry)
+
+
+def test_cloud_all_extractor_and_verifier_share_one_budget(engine, monkeypatch) -> None:  # noqa: F811
+    seeded = [pages(engine, f"site{i}") for i in range(4)]
+    e0, e1, e2, _ = (_billed("tool_use", good(ids)) for _, ids in seeded)
+    v = _billed("tool_use", VERDICT)
+    # Order of the calls with two separate budgets; a shared one stops after the first three.
+    posts = _cloud_env(monkeypatch, script(e0, v, v, e1, v, e2))
+    result = assess_cli(*BARE_STAGED, "--batch", "--all", "--cloud")
+    assert result.exit_code == 1, result.output
+    assert _logged_usd(engine) <= 1.0 + CALL_USD
+    assert len(posts) == 3  # the first entity; later units make no call
+    assert _logged_usd(engine) == pytest.approx(3 * CALL_USD)
+    assert "LlmBudgetExceeded" in result.output
+    assert "entities 4 failed 6 adjudicated 0" in result.output
+    assert {r.entity_id for r in assessments(engine)} == {seeded[0][0]}
+    assert [r.status for r in runs(engine)] == [FAILED]
+
+
+def test_cloud_verifier_refused_after_extractor_spend_stores_nothing(
+    engine,  # noqa: F811
+    monkeypatch,
+) -> None:
+    """Single criterion: three extractor votes reach the budget, so the verifier is refused."""
+    eid, ids = pages(engine, "acme")
+    posts = _cloud_env(monkeypatch, script(*[single(ids)] * 3, _billed("tool_use", VERDICT)))
+    flags = (*BARE_STAGED[:-1], "3", "--entity", str(eid), "--criterion", "iso17100")
+    result = assess_cli(*flags, "--cloud")
+    assert result.exit_code == 1, result.output
+    assert len(posts) == 3
+    assert "LlmBudgetExceeded" in result.output
+    assert assessments(engine) == []
+    assert [r.status for r in runs(engine)] == [FAILED]
+
+
+def test_billed_extractor_call_that_raises_counts_against_the_verifier(
+    engine,  # noqa: F811
+    monkeypatch,
+) -> None:
+    eid, ids = pages(engine, "acme")
+    truncated = _billed("max_tokens", good(ids))
+    posts = _cloud_env(monkeypatch, script(truncated, single(ids), _billed("tool_use", VERDICT)))
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", "0.8")
+    result = assess_cli(*BARE_STAGED, "--batch", "--entity", str(eid), "--cloud")
+    assert result.exit_code == 1, result.output
+    # The truncated batch call and its single-call fallback spend 0.8 USD; no verifier call.
+    assert purposes(engine) == [assess_staged.BATCH_PURPOSE, assess_staged.PURPOSE]
+    assert len(posts) == 2
+    assert assessments(engine) == []
+
+
+@pytest.mark.parametrize("extra", [[], ["--cloud"]], ids=["local", "cloud"])
+@pytest.mark.parametrize(
+    "mode", ["flat", "staged", "batch", "all"], ids=["flat", "staged", "batch", "all"]
+)
+def test_every_assess_path_gives_both_wrappers_the_same_counter(
+    engine,  # noqa: F811
+    monkeypatch,
+    mode: str,
+    extra: list[str],
+) -> None:
+    eid, _ = pages(engine, "acme")
+    _cloud_env(monkeypatch, lambda n: HttpResponse(status=400))
+    built: list[Any] = []
+
+    def build(*args: Any, **kwargs: Any) -> Any:
+        built.append(llm_module.build_llm(*args, **kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(cli, "build_llm", build)
+    one = ["--entity", str(eid)]
+    args = {
+        "flat": ["--no-staged", *one, "--criterion", "iso17100"],
+        "staged": [*BARE_STAGED, *one, "--criterion", "iso17100"],
+        "batch": [*BARE_STAGED, "--batch", *one],
+        "all": [*BARE_STAGED, "--batch", "--all"],
+    }[mode]
+    assess_cli(*args, *extra)
+    extractor, verifier = built
+    assert isinstance(extractor, BudgetedLLM) and isinstance(verifier, BudgetedLLM)
+    assert extractor.spend is verifier.spend
