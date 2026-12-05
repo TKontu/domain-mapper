@@ -3500,10 +3500,17 @@ def _assess_unit_hash(
     quote_vote: int = 1,
     temperature: float | None = None,
     partial_support: bool = False,
+    before_sd04: datetime | None = None,
 ) -> tuple[str, Any]:
-    """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
+    """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``).
+
+    With ``before_sd04`` (SD-07), the hash the code of before SD-04 gave on the chunks of that
+    time: chunk ids and texts, no formal documents."""
     gated: Any = None
-    chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
+    if before_sd04 is None:
+        chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
+    else:
+        chunks = _chunk_fingerprint_before_sd04(engine, entity_id, before_sd04)
     parts: list[Any] = [pack.scope.id, criterion.canonical_json(), n, k]
     parts += [embedding_model, rerank_model]
     parts.append(chunks)
@@ -3565,7 +3572,9 @@ def _assess_unit_hash(
         parts.append(["verify_prompt_version", verify_mod.PROMPT_VERSION])
     if pack.rubric.version is not None:  # PV-03: hash unchanged when unset
         parts.append(["rubric_version", pack.rubric.version])
-    formal = _entity_formal_documents(engine, entity_id, pack.scope.formal_documents)
+    formal = []
+    if before_sd04 is None:
+        formal = _entity_formal_documents(engine, entity_id, pack.scope.formal_documents)
     if formal:  # SO-06: hash unchanged for an entity without a formal document
         parts.append(["formal_documents", *formal])
     payload = json.dumps(parts)
@@ -3721,11 +3730,22 @@ def _run_assess_unit(
             conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
             partial_support=partial_support,
         )  # fmt: skip
-        _reopen_reverted_unit(
-            engine, "assess", key, digest, entity_id,
-            relabelled=functools.partial(
-                _assessment_labels_changed, engine, pack, entity_id, criterion.id
-            ),
+        relabelled = functools.partial(
+            _assessment_labels_changed, engine, pack, entity_id, criterion.id
+        )
+        _reopen_reverted_unit(engine, "assess", key, digest, entity_id, relabelled=relabelled)
+        digest = _done_before_sd04(
+            engine, key, digest, entity_id,
+            lambda at: _assess_unit_hash(
+                engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
+                neighbours=neighbours, staged=staged, brief=brief, batch=batch,
+                gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
+                gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
+                gate_ceiling=gate_ceiling, subject_match=subject_match,
+                conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
+                partial_support=partial_support, before_sd04=at,
+            )[0],
+            relabelled=relabelled, formal_terms=pack.scope.formal_documents,
         )  # fmt: skip
         yield key, digest
 
@@ -3905,11 +3925,24 @@ def _run_assess_batch(
             partial_support=partial_support,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
-        _reopen_reverted_unit(
-            engine, "assess", key, digest, entity_id,
-            relabelled=functools.partial(
-                _assessment_labels_changed, engine, pack, entity_id, criterion.id
+        relabelled = functools.partial(
+            _assessment_labels_changed, engine, pack, entity_id, criterion.id
+        )
+        _reopen_reverted_unit(engine, "assess", key, digest, entity_id, relabelled=relabelled)
+        digest = _done_before_sd04(
+            engine, key, digest, entity_id,
+            functools.partial(
+                lambda c, at: _assess_unit_hash(
+                    engine, pack, c, entity_id, n, k, embedding_model, rerank_model,
+                    staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
+                    calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
+                    calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
+                    subject_match=subject_match, conjunct_cap=conjunct_cap,
+                    temperature=temperature, partial_support=partial_support, before_sd04=at,
+                )[0],
+                criterion,
             ),
+            relabelled=relabelled, formal_terms=pack.scope.formal_documents,
         )  # fmt: skip
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
             todo.append((criterion, gated))
@@ -4567,6 +4600,68 @@ def _reopen_reverted_unit(
         session.execute(
             update(WorkUnit).where(*ours, WorkUnit.input_hash == input_hash).values(status=PENDING)
         )
+
+
+def _done_before_sd04(
+    engine: Engine,
+    key: str,
+    input_hash: str,
+    entity_id: int,
+    hash_at: Callable[[datetime], str],
+    *,
+    relabelled: Callable[[], bool] = lambda: False,
+    formal_terms: Sequence[str] = (),
+) -> str:
+    """SD-07: the hash of the assess unit last done for ``key`` when it stands for ``input_hash``.
+
+    A unit done before SD-04 has chunk ids in its hash, so today's hash never matches it, with or
+    without a re-crawl. ``hash_at(at)`` is the hash the code of before SD-04 gives with today's
+    options on the chunks of ``at``. When the done unit has that hash, today's text is the text of
+    then and no label changed (SO-06), the done hash is returned; else ``input_hash``. An entity
+    with a formal document today never reuses it: no such document shaped retrieval then (SO-06).
+    """
+    ours = (WorkUnit.stage == "assess", WorkUnit.unit_key == key, WorkUnit.status == DONE)
+    with Session(engine) as session:
+        done = session.execute(
+            select(WorkUnit.input_hash, WorkUnit.updated_at)
+            .where(*ours)
+            .order_by(WorkUnit.updated_at.desc(), WorkUnit.id.desc())
+            .limit(1)
+        ).first()
+    if done is None or done.input_hash == input_hash:
+        return input_hash
+    at = done.updated_at
+    at = at if at.tzinfo is not None else at.replace(tzinfo=UTC)  # SQLite drops the zone
+    if hash_at(at) != done.input_hash:
+        return input_hash
+    if _entity_formal_documents(engine, entity_id, formal_terms):
+        return input_hash
+    same_chunks = _chunk_fingerprints(engine, [entity_id], as_of=at) == _chunk_fingerprints(
+        engine, [entity_id]
+    )
+    return done.input_hash if same_chunks and not relabelled() else input_hash
+
+
+def _chunk_fingerprint_before_sd04(engine: Engine, entity_id: int, as_of: datetime) -> str:
+    """The entity's chunk fingerprint as the code of before SD-04 gave it at ``as_of`` (SD-07).
+
+    Every chunk of a snapshot fetched by then, by chunk id and text; "" without chunks."""
+    stmt = (
+        select(ChunkRow.id, ChunkRow.text)
+        .join(SnapshotRow, ChunkRow.snapshot_id == SnapshotRow.id)
+        .where(SnapshotRow.entity_id == entity_id, SnapshotRow.fetched_at <= as_of)
+        .order_by(ChunkRow.id)
+        .execution_options(yield_per=500)
+    )
+    h = hashlib.sha256()
+    found = False
+    with engine.connect() as conn:
+        for chunk_id, text in conn.execute(stmt):
+            found = True
+            body = (text or "").encode()
+            h.update(f"{chunk_id}\0{len(body)}\0".encode())
+            h.update(body)
+    return h.hexdigest() if found else ""
 
 
 def _chunk_fingerprints(
