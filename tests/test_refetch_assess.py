@@ -105,3 +105,10 @@ def test_batch_reuses_a_unit_done_before_sd04(engine) -> None:  # noqa: F811
     assert batch(eid) == []
     crawl(engine, eid, about=["A larger team."])
     assert batch(eid)
+
+
+def test_a_formal_document_today_reopens_it(engine) -> None:  # noqa: F811
+    """Before SO-06 no formal document shaped retrieval; one today must not reuse that unit."""
+    eid = done_before_sd04(engine)
+    with mock.patch.object(cli, "_entity_formal_documents", return_value=["https://x/terms.pdf"]):
+        assert len(assess(eid)[1]) == 1

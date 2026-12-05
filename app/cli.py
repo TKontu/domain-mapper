@@ -3745,7 +3745,7 @@ def _run_assess_unit(
                 conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
                 partial_support=partial_support, before_sd04=at,
             )[0],
-            relabelled=relabelled,
+            relabelled=relabelled, formal_terms=pack.scope.formal_documents,
         )  # fmt: skip
         yield key, digest
 
@@ -3942,7 +3942,7 @@ def _run_assess_batch(
                 )[0],
                 criterion,
             ),
-            relabelled=relabelled,
+            relabelled=relabelled, formal_terms=pack.scope.formal_documents,
         )  # fmt: skip
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
             todo.append((criterion, gated))
@@ -4610,13 +4610,15 @@ def _done_before_sd04(
     hash_at: Callable[[datetime], str],
     *,
     relabelled: Callable[[], bool] = lambda: False,
+    formal_terms: Sequence[str] = (),
 ) -> str:
     """SD-07: the hash of the assess unit last done for ``key`` when it stands for ``input_hash``.
 
     A unit done before SD-04 has chunk ids in its hash, so today's hash never matches it, with or
     without a re-crawl. ``hash_at(at)`` is the hash the code of before SD-04 gives with today's
     options on the chunks of ``at``. When the done unit has that hash, today's text is the text of
-    then and no label changed (SO-06), the done hash is returned; else ``input_hash``.
+    then and no label changed (SO-06), the done hash is returned; else ``input_hash``. An entity
+    with a formal document today never reuses it: no such document shaped retrieval then (SO-06).
     """
     ours = (WorkUnit.stage == "assess", WorkUnit.unit_key == key, WorkUnit.status == DONE)
     with Session(engine) as session:
@@ -4631,6 +4633,8 @@ def _done_before_sd04(
     at = done.updated_at
     at = at if at.tzinfo is not None else at.replace(tzinfo=UTC)  # SQLite drops the zone
     if hash_at(at) != done.input_hash:
+        return input_hash
+    if _entity_formal_documents(engine, entity_id, formal_terms):
         return input_hash
     same_chunks = _chunk_fingerprints(engine, [entity_id], as_of=at) == _chunk_fingerprints(
         engine, [entity_id]
