@@ -233,7 +233,6 @@ from core.keyword_search import search_chunks
 from core.links import (
     entity_crawl_key,
     extract_anchors,
-    extract_links,
     fold_link_term,
     is_deferred_link,
     is_homepage_version,
@@ -573,7 +572,10 @@ def _crawl_entities(
     run_id: int | None = None
     skipped = 0
     try:
-        entities = iter_entities(engine, pack.scope.id, limit=limit)
+        # SO-11: skip screen-excluded entities; unscreened and borderline ones are crawled.
+        entities = iter_entities(
+            engine, pack.scope.id, limit=limit, exclude_status=STATUS_OUT_OF_SCOPE
+        )
         try:
             first = next(entities)
         except StopIteration:
@@ -709,11 +711,14 @@ def _crawl_entity(
     other page widens them (EQ-02). The two names of the primary domain share one seen key, so a
     page is attempted under the first name met only, even if that attempt fails. The URL fetched
     is the one discovered.
-    With ``max_documents`` above 0 (SO-01) the first that many PDF links on the accepted hosts, in
-    the order the pages were fetched and their links appear, are fetched after the pages. They
-    have their own budget, counted the same way, and do not need ``discover_links``.
+    With ``max_documents`` above 0 (SO-01) that many PDF links on the accepted hosts are fetched
+    after the pages, in the order the pages were fetched and their links appear; with
+    ``priority_links`` (SO-11) PDF links whose path or anchor text holds a term take the slots
+    first, then the others, each group in that order (ties keep page order). They have their own
+    budget, counted the same way, and do not need ``discover_links``.
     State held: at most ``max_pages`` URLs in the seen set/frontier, as many ranked links and as
-    many in each postponed tier, twice as many unranked links, ``max_documents`` PDF links, plus
+    many in each postponed tier, twice as many unranked links, ``max_documents`` ranked and as many
+    unranked PDF links, plus
     one page's links (at most ``MAX_HREFS_PER_PAGE``, each with ``MAX_ANCHOR_TEXT`` characters).
     """
     seen: set[str] = set()  # keys of URLs attempted or in the frontier: the budget used
@@ -723,7 +728,9 @@ def _crawl_entity(
     unranked: dict[str, str] = {}
     versions: dict[str, str] = {}
     deferred: dict[str, str] = {}
-    documents: dict[str, str] = {}  # key -> PDF link in discovery order
+    # key -> PDF link in discovery order; ranked by the link terms (SO-11), unranked otherwise
+    documents: dict[str, str] = {}
+    plain_documents: dict[str, str] = {}
     for url, _ in _entity_targets(entity, policy, scheme):
         key = entity_crawl_key(url, entity.primary_domain) or url
         if key not in seen:
@@ -760,10 +767,18 @@ def _crawl_entity(
             continue
         html = result.body_bytes.decode("utf-8", errors="replace")
         if want_documents:
-            for link in extract_links(html, base_url=result.final_url, host=hosts, pdf=True):
+            for link, text in extract_anchors(
+                html, base_url=result.final_url, host=hosts, pdf=True
+            ):
                 if len(documents) >= policy.max_documents:
                     break
-                documents.setdefault(entity_crawl_key(link, entity.primary_domain) or link, link)
+                key = entity_crawl_key(link, entity.primary_domain) or link
+                if key in documents:
+                    continue
+                if matches_link_terms(link, text, terms):
+                    documents[key] = plain_documents.pop(key, link)  # the URL first met
+                elif len(plain_documents) < policy.max_documents:
+                    plain_documents.setdefault(key, link)
         if not want_links:
             continue
         for link, text in extract_anchors(html, base_url=result.final_url, host=hosts):
@@ -786,6 +801,10 @@ def _crawl_entity(
                 cap *= 2  # enough for the unranked share after up to 1.5 * cap become ranked
             if len(tier) < cap:
                 tier.setdefault(key, link)
+    for key, link in plain_documents.items():
+        if len(documents) >= policy.max_documents:
+            break
+        documents.setdefault(key, link)
     if documents:
         document_fetcher = DocumentFetcher(
             user_agent=USER_AGENT,

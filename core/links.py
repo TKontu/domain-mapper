@@ -356,22 +356,6 @@ def is_on_host(url: str, host: str | tuple[str, ...]) -> bool:
     return any(parts.hostname == name and want in (None, port) for name, want in wanted)
 
 
-def extract_links(
-    html: str,
-    *,
-    base_url: str,
-    host: str | tuple[str, ...],
-    cap: int = MAX_HREFS_PER_PAGE,
-    pdf: bool = False,
-) -> list[str]:
-    """Same-host page links in ``html`` resolved against ``base_url``, in document order.
-
-    ``host`` is one ``host[:port]`` or a tuple of them; a link matching any one is kept. With
-    ``pdf`` only the links whose path ends in ``.pdf`` are returned, which are never page links."""
-    anchors = extract_anchors(html, base_url=base_url, host=host, cap=cap, pdf=pdf)
-    return list(dict.fromkeys(url for url, _ in anchors))
-
-
 def extract_anchors(
     html: str,
     *,
@@ -380,7 +364,9 @@ def extract_anchors(
     cap: int = MAX_HREFS_PER_PAGE,
     pdf: bool = False,
 ) -> list[tuple[str, str]]:
-    """``(url, text)`` of each anchor behind :func:`extract_links`, repeated URLs included (SO-05).
+    """``(url, text)`` of each same-host anchor in ``html``, in document order, repeated URLs
+    included (SO-05); ``host`` is one ``host[:port]`` or a tuple of them. With ``pdf`` only links
+    whose path ends in ``.pdf`` are returned, which are never page links (SO-01, SO-11).
 
     ``text`` is that of the anchor and its nested elements, at most :data:`MAX_ANCHOR_TEXT`
     characters. Production caller: ``_crawl_entity`` in ``app/cli.py``."""
