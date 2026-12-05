@@ -17,7 +17,7 @@ caller.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Any
 
@@ -114,6 +114,7 @@ def record_attribute_value(
     confidence: float | None = None,
     run_id: int | None = None,
     evidence: Sequence[tuple[int, str, bool]] = (),
+    evidence_sources: Mapping[int, tuple[str | None, str | None]] | None = None,
 ) -> int:
     """Validate ``value`` and append one ``attribute_value`` row; return its id.
 
@@ -121,7 +122,9 @@ def record_attribute_value(
     writes nothing. The row stores the validated ``value_json`` and the attribute's ``unit``. The
     caller owns the transaction; this function flushes but does not commit. Each
     ``(chunk_id, quote, grounded)`` in ``evidence`` appends one ``evidence`` row linked by
-    ``attribute_value_id`` (``assessment_id`` NULL) in the same session.
+    ``attribute_value_id`` (``assessment_id`` NULL) in the same session. ``evidence_sources``
+    (SO-04) maps a chunk id to ``(source_tier, page_kind)``, as in
+    :func:`core.assessment_store.record_assessment`; chunks absent from it are stored NULL.
     """
     stored = _checked_value(attribute, value)
     row = AttributeValueRow(
@@ -134,10 +137,17 @@ def record_attribute_value(
     )
     session.add(row)
     session.flush()
+    sources = evidence_sources or {}
     for chunk_id, quote, grounded in evidence:
+        tier, kind = sources.get(chunk_id, (None, None))
         session.add(
             EvidenceRow(
-                attribute_value_id=row.id, chunk_id=chunk_id, quote=quote, grounded=grounded
+                attribute_value_id=row.id,
+                chunk_id=chunk_id,
+                quote=quote,
+                grounded=grounded,
+                source_tier=tier,
+                page_kind=kind,
             )
         )
     if evidence:
@@ -154,7 +164,7 @@ def attribute_evidence_many(
     """Return evidence per attribute value id, in evidence id order; read-only (AT-05).
 
     One query per <=500 ids; values without evidence are absent; empty input returns ``{}``
-    without querying.
+    without querying. Source tier and page kind are as stored (SO-04).
     """
     ids = list(attribute_value_ids)
     found: dict[int, list[CurrentEvidence]] = {}
@@ -170,7 +180,13 @@ def attribute_evidence_many(
             if ev.attribute_value_id is None:  # pragma: no cover - excluded by the IN filter
                 continue
             found.setdefault(ev.attribute_value_id, []).append(
-                CurrentEvidence(ev.chunk_id, ev.quote, ev.grounded)
+                CurrentEvidence(
+                    ev.chunk_id,
+                    ev.quote,
+                    ev.grounded,
+                    source_tier=ev.source_tier,
+                    page_kind=ev.page_kind,
+                )
             )
     return found
 

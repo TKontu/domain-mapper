@@ -265,7 +265,7 @@ class CurrentEvidence:
     snapshot_id: int | None = None
     url: str | None = None
     fetched_at: datetime | None = None
-    # SO-04: as stored (CV-08); None is unknown. Filled for assessment evidence only.
+    # SO-04: as stored (CV-08); None is unknown.
     source_tier: str | None = None
     page_kind: str | None = None
 

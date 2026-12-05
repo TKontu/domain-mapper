@@ -25,7 +25,7 @@ Unwired by design: the production caller is the later ``landscape attributes-ext
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -215,12 +215,14 @@ def store_attribute_extraction(
     extraction: AttributeExtraction,
     *,
     run_id: int | None = None,
+    evidence_sources: Mapping[int, tuple[str | None, str | None]] | None = None,
 ) -> int | None:
     """Append the extracted value and its evidence; return the value id, or ``None``.
 
     Writes only when the value is non-null and ``extraction.checks_passed`` is true; a null or
     failed extraction writes nothing. The caller owns the transaction; the value is flushed, not
-    committed. Evidence rows are ``(chunk_id, quote, grounded)`` for every quote.
+    committed. Evidence rows are ``(chunk_id, quote, grounded)`` for every quote;
+    ``evidence_sources`` (SO-04) labels them by chunk id (``record_attribute_value``).
     """
     if extraction.value is None or not extraction.checks_passed:
         return None
@@ -232,4 +234,5 @@ def store_attribute_extraction(
         extraction.value,
         run_id=run_id,
         evidence=evidence,
+        evidence_sources=evidence_sources,
     )
