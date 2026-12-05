@@ -123,6 +123,7 @@ from adapters.llm import (
 )
 from adapters.mineru import MineruError, MineruParser
 from adapters.parser import ParsedDocument, ParseError
+from adapters.pdf_text import TextLayerParser, TextLayerUnusable
 from adapters.registers import RegisterError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
@@ -797,14 +798,25 @@ def _crawl_targets(
 
 
 class _ParserByType:
-    """A :class:`~adapters.parser.Parser`: PDFs to ``documents`` when given, the rest to HTML."""
+    """A :class:`~adapters.parser.Parser`: PDFs to the text layer, then ``documents``; rest HTML.
+
+    A PDF is first read in process by :class:`~adapters.pdf_text.TextLayerParser` (SO-01); only
+    when its text layer is not usable (below ``MIN_CHARS_PER_PAGE`` or unreadable) does it go to
+    ``documents`` (MinerU) when given, else to HtmlParser as before.
+    """
 
     def __init__(self, documents: MineruParser | None) -> None:
         self._documents = documents
+        self._text_layer = TextLayerParser()
         self._html = HtmlParser()
 
     def parse(self, body: bytes, *, content_type: str, url: str) -> ParsedDocument:
         is_pdf = content_type.split(";")[0].strip().lower() == "application/pdf"
+        if is_pdf:
+            try:
+                return self._text_layer.parse(body, content_type=content_type, url=url)
+            except TextLayerUnusable:
+                pass
         parser = self._documents if is_pdf and self._documents else self._html
         return parser.parse(body, content_type=content_type, url=url)
 
