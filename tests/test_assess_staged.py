@@ -753,3 +753,17 @@ def test_staged_outcome_reports_omitted_count() -> None:  # AS-20
         FakeLLM(silent), FakeLLM(silent), *args, chunks, brief(), [], run_id=1
     )  # type: ignore[arg-type]
     assert within.omitted == 0
+
+
+def test_cli_staged_row_keeps_the_omitted_chunk_count(engine) -> None:  # noqa: F811  AS-21
+    long = "Our general terms and conditions are published here. " * 100
+    eid, _ = seed(engine, "acme", [f"{i} {long}" for i in range(4)])
+    store_brief(engine, eid, [])
+    silent = {"status": SILENT, "quotes": [], "rationale": "r"}
+    result = invoke(
+        FakeLLM(silent), FakeLLM(silent), "--entity", str(eid), "--criterion", "public_terms",
+        *BARE_STAGED,
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    [row] = assessments(engine)
+    assert row.pipeline == "staged" and row.omitted_chunks == 2
