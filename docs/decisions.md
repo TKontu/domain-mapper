@@ -160,3 +160,21 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
 - **Depends on:** D-011 (per-criterion subject-gate opt-out, PR #629).
 - **Ruling:** owed to the operator.
 - **Carried in:** `docs/items/CV-11.md`, `todo.md` CV-11 row.
+
+## D-014 — Op r470 rulings: M1 done criterion, SO-04, SO-09 (2026-12-05, operator via loop manager; recorded by planner)
+
+- **Ruling (a):** the private scope's discovery-terms proposal (SO-05) is merged in the scope pack.
+- **Ruling (b), M1 done criterion, no fill target:** about 20 entities in scope under the repeatable
+  screen; every non-silent cell opens a grounded quote and every silent cell opens a "searched, not
+  found" record; false-silent ≤ 0.20 on the 15 anchor cells plus a silent-audit sample; over-claim
+  ≤ 0.081.
+- **Ruling (c), SO-04:** option B: a basis mark on values plus an inference record, built in steps
+  (basis column first). Sub-questions (ceiling rule, inferred values in scores, manual mark) are
+  proposed by the planner, each with a recommended default.
+- **Ruling (d), SO-09:** Q1 = 1B: public award notices count for track record (an award, not a call;
+  names the entity; at most 5 years old). Q2 = 2C: ownership is an attribute beside the unchanged
+  independence criterion.
+- **Not ruled:** SO-07 (planner prepares a one-letter question).
+- **Priorities:** scope coverage toward about 20 entities; deeper own-site crawl with the merged
+  terms; then the award-notice channel (1B) and the register attribute.
+- **Carried in:** `HANDOFF.md` operator rulings, `todo.md` SO-04/SO-07/SO-09 rows.
