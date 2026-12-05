@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from core.links import (
@@ -10,7 +12,6 @@ from core.links import (
     crawl_key,
     entity_crawl_key,
     extract_anchors,
-    extract_links,
     fold_link_term,
     is_deferred_link,
     is_homepage_version,
@@ -22,6 +23,11 @@ from core.links import (
 
 HOST = "alpha.example.com"
 BASE = "https://alpha.example.com/dir/page"
+
+
+def extract_links(html: str, **kwargs: Any) -> list[str]:
+    """Distinct URLs of :func:`extract_anchors`, in document order."""
+    return list(dict.fromkeys(url for url, _ in extract_anchors(html, **kwargs)))
 
 
 def links(body: str, base: str = BASE) -> list[str]:

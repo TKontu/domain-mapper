@@ -60,21 +60,27 @@ def iter_entities(
     batch: int = DEFAULT_BATCH,
     limit: int | None = None,
     status: str | None = None,
+    exclude_status: str | None = None,
 ) -> Iterator[EntityRef]:
     """Yield the entities of ``scope_id`` in id order, at most ``limit`` when given.
 
     Rows are read by keyset (``id > last``, ``LIMIT batch``) in short-lived sessions, so memory
     holds one page, not the whole scope. ``batch`` and ``limit`` must be positive. ``status``
-    restricts the page to rows with that status (``None`` yields every status).
+    restricts the page to rows with that status (``None`` yields every status);
+    ``exclude_status`` leaves out rows with that status, in the query, so ``limit`` counts only
+    the rows yielded.
 
     Production caller: ``landscape crawl`` (:func:`app.cli.run_crawl`); with no ``--url`` it
-    crawls one homepage per yielded entity. ``landscape screen`` passes ``status="unscreened"``.
+    crawls one homepage per yielded entity and passes ``exclude_status="out_of_scope"`` (SO-11).
+    ``landscape screen`` passes ``status="unscreened"``.
     """
     if batch < 1:
         raise ValueError(f"batch must be >= 1, got {batch}")
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be >= 1, got {limit}")
-    return _iter_entities(engine, scope_id, batch=batch, limit=limit, status=status)
+    return _iter_entities(
+        engine, scope_id, batch=batch, limit=limit, status=status, exclude_status=exclude_status
+    )
 
 
 def count_entities_by_status(engine: Engine, scope_id: str) -> dict[str, int]:
@@ -109,7 +115,13 @@ def undecided_line(
 
 
 def _iter_entities(
-    engine: Engine, scope_id: str, *, batch: int, limit: int | None, status: str | None
+    engine: Engine,
+    scope_id: str,
+    *,
+    batch: int,
+    limit: int | None,
+    status: str | None,
+    exclude_status: str | None = None,
 ) -> Iterator[EntityRef]:
     last_id = 0
     remaining = limit
@@ -123,6 +135,8 @@ def _iter_entities(
         )
         if status is not None:
             stmt = stmt.where(Entity.status == status)
+        if exclude_status is not None:
+            stmt = stmt.where(Entity.status != exclude_status)
         with Session(engine) as session:
             rows = list(session.execute(stmt))
         if not rows:
