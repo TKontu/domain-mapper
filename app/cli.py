@@ -171,6 +171,7 @@ from core.attribute_store import (
 )
 from core.boilerplate import strip_entity_boilerplate
 from core.brief_store import CurrentBrief, EntityBriefRow, current_briefs
+from core.candidate_list import CandidateListError, load_candidate_list
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.chunk_store import ChunkRow
 from core.chunking import Chunk
@@ -257,7 +258,7 @@ from core.recall import MAX_LIMIT as RECALL_MAX_LIMIT
 from core.recall import RecallError, recall_candidates, validate_request
 from core.recapture import iter_candidate_observations, recapture_estimates
 from core.rechunk import rechunk_entity
-from core.resolve import ApplySummary, apply_resolution, group_candidates
+from core.resolve import ApplySummary, apply_resolution, group_candidates, normalize_domain
 from core.retrieve import _with_texts, chunk_labels, chunk_neighbours, retrieve_evidence
 from core.runs import (
     DONE,
@@ -1015,6 +1016,62 @@ def run_discovery_recall(reference: Path, channels: list[str], format: str) -> N
         typer.echo(f"  missed {domain}")
     if len(result.missed_domains) > len(shown):
         typer.echo(f"  +{len(result.missed_domains) - len(shown)} more")
+
+
+def run_candidates_load(list_file: Path, channel: str, apply: bool) -> None:
+    """Load a candidate list as ``candidate`` rows (SC-10); exit 2 on bad input or DB error."""
+    if not channel.strip():
+        typer.echo("error: --channel must not be blank", err=True)
+        raise typer.Exit(2)
+    try:
+        entries = load_candidate_list(list_file)
+    except OSError as exc:
+        typer.echo(f"error: cannot read list file ({type(exc).__name__})", err=True)
+        raise typer.Exit(2) from None
+    except (CandidateListError, UnicodeDecodeError) as exc:
+        typer.echo(f"error: list file: {exc}", err=True)
+        raise typer.Exit(2) from None
+    engine = _open_engine(load_settings())
+    try:
+        stored = {
+            d for url, _ in iter_candidate_urls(engine) if (d := normalize_domain(url)) is not None
+        }
+        seen: set[str] = set()
+        new: list[NewCandidate] = []
+        existing = duplicate = 0
+        now = datetime.now(UTC)
+        for e in entries:
+            if e.domain in stored:
+                existing += 1
+            elif e.domain in seen:
+                duplicate += 1
+            else:
+                seen.add(e.domain)
+                new.append(
+                    NewCandidate(
+                        name=e.name,
+                        url=e.url,
+                        channel=channel,
+                        query=None,
+                        found_at=now,
+                        country_hint=e.country_hint,
+                        segment_hint=e.segment_hint,
+                    )
+                )
+        written = record_candidates(engine, new) if apply else 0
+    except SQLAlchemyError as exc:  # URL never echoed
+        typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
+        raise typer.Exit(2) from None
+    finally:
+        engine.dispose()
+    typer.echo(
+        f"lines {len(entries)}, new {len(new)}, already a candidate {existing}, "
+        f"duplicate in list {duplicate}, invalid 0"
+    )
+    if apply:
+        typer.echo(f"written {written}")
+    else:
+        typer.echo("dry run: nothing written (use --apply)")
 
 
 def run_recall_estimate(format: str) -> None:
@@ -5030,6 +5087,19 @@ def discovery_recall_cmd(
 ) -> None:
     """Print reference size, found, missed, recall and per-channel found counts."""
     run_discovery_recall(reference, channel or [], format)
+
+
+@app.command(name="candidates-load", help="Record candidates from a list file (dry run default).")
+def candidates_load_cmd(
+    list_file: Annotated[
+        Path,
+        typer.Option("--list", help="UTF-8 file: URL or name<TAB>URL[<TAB>country[<TAB>segment]]."),
+    ],
+    channel: Annotated[str, typer.Option("--channel", help="Channel for written rows.")] = "list",
+    apply: Annotated[bool, typer.Option("--apply", help="Write the new rows.")] = False,
+) -> None:
+    """Print lines/new/already/duplicate/invalid counts; with --apply write the new rows."""
+    run_candidates_load(list_file, channel, apply)
 
 
 @app.command(
