@@ -432,7 +432,7 @@ The private scope repo is already published (initial commit `d5714f3`).
   - [ ] **LR-01** raw-data loss, rest of the guard after RS-01 (round 455/A5, PR #859): cleanup holds any ignored path that is not disposable (not only `data/`), and `lanes.py start` exports an absolute run directory outside the lane worktree
   - [ ] **LR-02** one `scripts/lane_preflight.py` called by `lanes.py start` that refuses a start when data paths lie inside a worktree, dependencies do not import, a declared service (MinerU) is unreachable, or the planned spend (plan-only estimate) exceeds the ledger headroom
   - [ ] **LR-03** a tracked lane launcher skeleton that stops and exits non-zero at the first failed stage (rounds 402, 410 spent on stale input; round 451 reported done with crawl rc 1)
-  - [ ] **LR-04** MinerU declared: a service start script, a timeout setting instead of the fixed 600 s in `app/cli.py`, and parse from the stored raw body after the crawl
+  - [ ] **[LR-04](docs/items/LR-04.md)** MinerU declared: a service start script, a timeout setting instead of the fixed 600 s in `app/cli.py`, and parse from the stored raw body after the crawl. Partial: round 456/A2 (PR pending review): `MINERU_TIMEOUT_S` (default 600), `scripts/mineru_serve.sh`, post-crawl parse = `landscape rechunk` with `MINERU_URL`; seen offline only (`tests/test_mineru_timeout.py`); stays partial until a run starts the script and parses a stored PDF
   - [ ] **LR-05** `round_supervisor.py` checks a usage limit before `blocked`, does not nudge or recycle while limited, and emits one news issue plus a notify (2026-12-02 to 12-04, about 38 h stalled); after merge the loop manager restarts the supervisor
 
 ---

@@ -409,7 +409,7 @@ CRAWL_RETRY_BACKOFF_S = 5.0
 """Seconds slept before the single retry of a transient fetcher transport error."""
 _HTTP_TIMEOUT_S = 60.0
 _ROBOTS_TIMEOUT_S = 15.0
-_MINERU_TIMEOUT_S = 600.0  # the server answers only when the whole document is parsed
+_MINERU_TIMEOUT_DEFAULT_S = 600.0  # the server answers only when the whole document is parsed
 _SOURCE_KIND = "web"
 
 
@@ -497,10 +497,29 @@ def _make_fetcher() -> FirecrawlFetcher:
         raise typer.Exit(2) from None
 
 
+def _mineru_timeout_s() -> float:
+    """``MINERU_TIMEOUT_S`` (positive finite seconds), default 600 (LR-04).
+
+    ``ValueError`` names the variable only; the message never echoes any environment value.
+    """
+    raw = os.environ.get("MINERU_TIMEOUT_S")
+    if raw is None:
+        return _MINERU_TIMEOUT_DEFAULT_S
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("MINERU_TIMEOUT_S must be a positive number of seconds")
+    return value
+
+
 def _make_document_parser() -> MineruParser:
-    """Build the PDF parser client from the environment; ``ValueError`` without ``MINERU_URL``."""
+    """Build the PDF parser client from the environment; ``ValueError`` without ``MINERU_URL``
+    or with an invalid ``MINERU_TIMEOUT_S``."""
+    timeout_s = _mineru_timeout_s()
     return MineruParser.from_env(
-        make_post_transport(max_bytes=DEFAULT_MAX_BYTES, timeout_s=_MINERU_TIMEOUT_S)
+        make_post_transport(max_bytes=DEFAULT_MAX_BYTES, timeout_s=timeout_s)
     )
 
 
@@ -569,7 +588,7 @@ def _crawl_entities(
         if policy.max_documents:
             try:
                 document_parser = _make_document_parser()
-            except ValueError as exc:  # message names MINERU_URL, never its value
+            except ValueError as exc:  # names MINERU_URL or MINERU_TIMEOUT_S, never a value
                 typer.echo(f"error: {exc}", err=True)
                 raise typer.Exit(2) from None
         run_id = _open_run(engine, "crawl")
@@ -2113,7 +2132,7 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
         parser = _ParserByType(
             _make_document_parser() if os.environ.get("MINERU_URL", "").strip() else None
         )
-    except ValueError as exc:  # message names MINERU_URL, never its value
+    except ValueError as exc:  # names MINERU_URL or MINERU_TIMEOUT_S, never a value
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
     engine = _open_engine(settings)
