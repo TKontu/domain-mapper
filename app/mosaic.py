@@ -61,7 +61,7 @@ _WHY_STYLE = ".why{font-size:11px;color:#444}\n"
 ABSTAIN_WORDS: Final[Mapping[str, str]] = {
     NO_PAGES: "no pages to read",
     NOT_A_PROVIDER: "the site does not present a provider",
-    NOT_IN_INVENTORY: "the required offering was not found",
+    NOT_IN_INVENTORY: "question not asked: the required offering is not in the inventory",
     NOT_SELF_DELIVERED: "the offering is named, but not as delivered by the entity itself",
     WEAK_DELIVERY_EVIDENCE: "the evidence that the entity delivers the offering is too weak",
     NOT_ADDRESSED: "the text read does not address the question",
