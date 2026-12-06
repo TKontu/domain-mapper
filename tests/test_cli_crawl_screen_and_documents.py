@@ -70,6 +70,7 @@ class ScreenVerdictCrawlTest(unittest.TestCase):
         self.assertEqual(got, [ids[0], ids[3]])
 
 
+
 def _labelled(*pairs: tuple[str, str]) -> str:
     body = "".join(f'<a href="{h}">{t}</a>' for h, t in pairs)
     return f"<html><body>{body}</body></html>"
@@ -83,7 +84,6 @@ class RankedDocumentSlotTest(unittest.TestCase):
 
     def setUp(self) -> None:
         doc_tests.DocumentCrawlTest.setUp(self)  # type: ignore[arg-type]
-
     def test_term_matching_pdf_later_on_the_page_wins_a_slot(self) -> None:
         self.seed([(SCOPE_ID, "a.example.com")])
         self.state.pages[f"{A}/"] = _labelled(

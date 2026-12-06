@@ -186,7 +186,9 @@ class DocumentCrawlTest(unittest.TestCase):
         )
         result = self.run_crawl("crawl: {max_documents: 5}")
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(self.docs.fetched, [f"{A}/off.pdf", f"{A}/to-blocked.pdf", f"{A}/3.pdf"])
+        self.assertEqual(
+            self.docs.fetched, [f"{A}/off.pdf", f"{A}/to-blocked.pdf", f"{A}/3.pdf"]
+        )
         self.assertIn(f"skipped {A}/blocked/1.pdf robots", result.output)
         self.assertIn(f"skipped {A}/off.pdf redirect_refused", result.output)
         self.assertIn(f"skipped {A}/to-blocked.pdf redirect_refused", result.output)
