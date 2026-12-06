@@ -669,6 +669,8 @@ SAME_FAMILY_JUDGE: Final = "same_family_judge"
 JUDGE_UNKNOWN: Final = "judge_unknown"
 NEEDS_SECOND_JUDGE: Final = "needs_second_judge"
 INTERIM_JUDGE: Final = "interim_judge"
+# D-017 auditable: set by the export when a would-be published cell has no origin.
+NO_ORIGIN: Final = "no_origin"
 WITHHELD_REASONS: Final = (
     REFUTED,
     UNSURE,
@@ -678,6 +680,7 @@ WITHHELD_REASONS: Final = (
     NEEDS_SECOND_JUDGE,
     INTERIM_JUDGE,
     NOT_GROUNDED,
+    NO_ORIGIN,
 )
 _NOT_PUBLISHABLE: Final = frozenset({"silent", "na"})
 # D-017: 'strong' and 'red_flag' need two-judge agreement (status or basis).

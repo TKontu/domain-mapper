@@ -93,7 +93,7 @@ from datetime import UTC, date, datetime
 from enum import StrEnum
 from itertools import chain, islice
 from pathlib import Path
-from typing import Annotated, Any, NoReturn
+from typing import Annotated, Any, NoReturn, cast
 from urllib.parse import urlsplit
 
 import typer
@@ -3459,6 +3459,71 @@ EXPORT_CSV_HEADER = (
 )
 
 
+# RD-00 / D-017 auditable: origin columns, always last (after ``release`` and the gate columns).
+EXPORT_ORIGIN_HEADER = (
+    "origin_url",
+    "origin_snapshot_id",
+    "origin_snapshot_date",
+    "origin_source_tier",
+    "origin_quote",
+    "origin_quotes",
+    "origin_model",
+    "origin_run",
+)
+
+
+def _export_origin(row: CurrentAssessment) -> dict[str, object] | None:
+    """The origin behind a non-silent cell's status (D-017 auditable); ``None`` when there is none.
+
+    Built from the row's already-loaded evidence (no extra query): each quote with its url,
+    snapshot id and date (``fetched_at``), source tier and chunk id, plus the extractor model and
+    run id. Grounded quotes are used when any exist. Silent/na cells (the receipt covers them)
+    and cells with no quote traceable to a fetched page (url and snapshot) have no origin.
+    A prompt version is not stored on assessments, so ``prompt_version`` is always null.
+    """
+    if row.status in (SILENT, "na"):
+        return None
+    evidence = [ev for ev in row.evidence if ev.grounded] or list(row.evidence)
+    traced = [ev for ev in evidence if ev.url and ev.snapshot_id is not None]
+    if not traced:
+        return None
+    return {
+        "evidence": [
+            {
+                "quote": ev.quote,
+                "url": ev.url,
+                "snapshot_id": ev.snapshot_id,
+                "snapshot_date": ev.fetched_at.isoformat() if ev.fetched_at else None,
+                "source_tier": ev.source_tier,
+                "chunk_id": ev.chunk_id,
+            }
+            for ev in traced
+        ],
+        "model": row.extractor_model,
+        "prompt_version": None,
+        "run_id": row.run_id,
+    }
+
+
+def _origin_csv_cells(origin: dict[str, object] | None) -> list[str]:
+    """``EXPORT_ORIGIN_HEADER`` cells: the first origin quote, the quote count, model and run."""
+    if origin is None:
+        return [_csv_cell(None)] * len(EXPORT_ORIGIN_HEADER)
+    evidence = cast(list[dict[str, object]], origin["evidence"])
+    first = evidence[0]
+    values = [
+        first["url"],
+        first["snapshot_id"],
+        first["snapshot_date"],
+        first["source_tier"],
+        first["quote"],
+        len(evidence),
+        origin["model"],
+        origin["run_id"],
+    ]
+    return [_csv_cell(v) for v in values]
+
+
 def _evidence_tiers(row: CurrentAssessment) -> str:
     """Distinct tiers of the row's evidence in ``SOURCE_TIERS`` order, joined by ``;`` (SO-04).
 
@@ -3535,7 +3600,12 @@ def run_export(
     records Op r493): each row gains ``publish`` and ``withheld_reason``
     (:func:`core.support_check.publish_decision`, CSV: two final columns); a withheld row's
     ``status`` is emptied. Counts and the model-judged precision go to stderr and, for JSON, a
-    final ``{"publish_summary": ...}`` line. Without it the output is unchanged.
+    final ``{"publish_summary": ...}`` line. Without it the output is unchanged. A row the gate
+    would publish but that has no origin is withheld as ``no_origin`` (D-017 auditable).
+
+    RD-00 origin (D-017 auditable): every JSON object ends with ``origin`` and every CSV row with
+    the ``EXPORT_ORIGIN_HEADER`` columns (:func:`_export_origin`), derived from the evidence
+    already read with the row; null/empty for silent/na cells and cells without traceable quotes.
     """
     if format not in EXPORT_FORMATS:
         known = ", ".join(EXPORT_FORMATS)
@@ -3571,6 +3641,7 @@ def run_export(
                     header.append("release")
                 if publish_gate:
                     header += ["publish", "withheld_reason"]
+                header += EXPORT_ORIGIN_HEADER
                 writer.writerow(header)
             status_col = EXPORT_CSV_HEADER.index("status")
             summary = support_check_mod.PublishSummary() if publish_gate else None
@@ -3595,6 +3666,7 @@ def run_export(
                     for row in batch:
                         receipt = receipts.get(row.id)
                         support = supports.get(row.id)
+                        origin = _export_origin(row)
                         gate: tuple[str, str | None] | None = None
                         if summary is not None:
                             verdict, _, judges = support or (support_check_mod.UNCHECKED, "", ())
@@ -3609,6 +3681,8 @@ def run_export(
                                 judges,
                                 row.extractor_model,
                             )
+                            if gate[0] == support_check_mod.PUBLISHED and origin is None:
+                                gate = (support_check_mod.UNVERIFIED, support_check_mod.NO_ORIGIN)
                             summary.add(*gate, verdict, judges)
                         label = (
                             None if releases is None else releases.get(row.criterion_id, UNGATED)
@@ -3621,6 +3695,7 @@ def run_export(
                                 if gate[0] == support_check_mod.UNVERIFIED:
                                     cells[status_col] = ""
                                 cells += [_csv_cell(gate[0]), _csv_cell(gate[1])]
+                            cells += _origin_csv_cells(origin)
                             writer.writerow(cells)
                         else:
                             obj = _export_object(row, receipt, support)
@@ -3630,6 +3705,7 @@ def run_export(
                                 if gate[0] == support_check_mod.UNVERIFIED:
                                     obj["status"] = None
                                 obj["publish"], obj["withheld_reason"] = gate
+                            obj["origin"] = origin
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         count += 1
                 if summary is not None and writer is None:
