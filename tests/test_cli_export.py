@@ -24,6 +24,7 @@ EXAMPLE_SCOPE = str(Path(__file__).resolve().parent.parent / "scopes" / "_exampl
 
 KEYS = {
     "cell_state",
+    "receipt",
     "id",
     "entity_id",
     "criterion_id",
@@ -141,6 +142,7 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
         "abstain_reason": None,
         "basis": None,
         "cell_state": "evidenced",
+        "receipt": None,
     }
     assert second["evidence"] == [
         {
