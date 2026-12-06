@@ -262,3 +262,100 @@ def test_cli_refuses_same_model(monkeypatch, tmp_path: Path, engine) -> None:  #
         res = CliRunner().invoke(cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE)])
     assert res.exit_code == 2
     make.assert_not_called()
+
+
+def _cloud_env(monkeypatch, tmp_path: Path, engine, budget: str = "5") -> None:  # noqa: F811
+    _cli_env(monkeypatch, tmp_path, engine, verifier="extractor-model")  # cloud ignores verifier
+    monkeypatch.setenv("DM_CLOUD_LLM_MODEL", "cloud-model")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_IN", "3")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_OUT", "15")
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", budget)
+
+
+def test_check_labels_answers_with_decided_by(engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    llm = SeqLLM([YES])
+    sc.check(engine, llm, RUBRIC, run_id=_run(engine, sc.STAGE), decided_by=sc.CLOUD_INTERIM)
+    assert {r[6] for r in _answers(engine)} == {sc.CLOUD_INTERIM}
+    assert len(sc.CLOUD_INTERIM) <= 16  # fits decided_by String(16); no schema change
+
+
+def test_pending_prompts_match_check_and_skip_answered(engine) -> None:  # noqa: F811
+    _fixture(engine, cells=2)
+    assert len(list(sc.pending_prompts(engine, RUBRIC, "judge-model"))) == 2
+    sc.check(engine, SeqLLM([YES]), RUBRIC, run_id=_run(engine, sc.STAGE), limit=1)
+    assert len(list(sc.pending_prompts(engine, RUBRIC, "judge-model"))) == 1
+    assert len(list(sc.pending_prompts(engine, RUBRIC, "judge-model", limit=0))) == 0
+
+
+def test_cli_cloud_judge_estimates_labels_and_writes(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=2)
+    _cloud_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    llm = SeqLLM([YES, YES])
+    llm.model = "cloud-model"
+    with (
+        mock.patch.object(cli, "_make_support_check_cloud_llm", return_value=llm) as make,
+        mock.patch.object(cli, "_make_support_check_llm") as local,
+    ):
+        res = CliRunner().invoke(
+            cli.app,
+            ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "cloud",
+             "--max-usd", "1.5", "--out", str(out)],
+        )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    local.assert_not_called()
+    assert make.call_args.kwargs["budget_usd"] == 1.5
+    assert "estimate: 2 calls" in res.output
+    assert sc.JUDGE_LABEL in res.output
+    assert {r[6] for r in _answers(engine)} == {sc.CLOUD_INTERIM}
+    record = json.loads(out.read_text())
+    assert record["judge"] == "cloud" and record["judge_label"] == sc.JUDGE_LABEL
+    assert record["estimate_usd"] > 0 and "cost_usd" in record
+
+
+def test_cli_cloud_judge_refuses_over_max_usd(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=2)
+    _cloud_env(monkeypatch, tmp_path, engine)
+    with mock.patch.object(cli, "_make_support_check_cloud_llm") as make:
+        res = CliRunner().invoke(
+            cli.app,
+            ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "cloud",
+             "--max-usd", "0.000001"],
+        )  # fmt: skip
+    assert res.exit_code == 2
+    assert "estimate" in res.output
+    make.assert_not_called()
+    assert _answers(engine) == []
+
+
+def test_cli_cloud_judge_refuses_over_run_budget(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=2)
+    _cloud_env(monkeypatch, tmp_path, engine, budget="0.000001")
+    with mock.patch.object(cli, "_make_support_check_cloud_llm") as make:
+        res = CliRunner().invoke(
+            cli.app,
+            ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "cloud",
+             "--max-usd", "1.5"],
+        )  # fmt: skip
+    assert res.exit_code == 2
+    make.assert_not_called()
+
+
+def test_cli_cloud_judge_needs_max_usd(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    _cloud_env(monkeypatch, tmp_path, engine)
+    with mock.patch.object(cli, "_make_support_check_cloud_llm") as make:
+        res = CliRunner().invoke(
+            cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "cloud"]
+        )
+    assert res.exit_code == 2
+    make.assert_not_called()
+
+
+def test_cli_rejects_unknown_judge(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _cli_env(monkeypatch, tmp_path, engine)
+    res = CliRunner().invoke(
+        cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "other"]
+    )
+    assert res.exit_code == 2
