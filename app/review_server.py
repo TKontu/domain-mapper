@@ -7,8 +7,10 @@ registered) and ``pages/<page_id>.html``. ``GET /`` lists registered pages, ``GE
 serves one, ``GET /api/answer/<page_id>`` returns the stored answer for a registered page (404
 when none), ``POST /api/answer/<page_id>`` with a JSON object body (at most 64 KiB) stores it in
 ``answers.json`` keyed by page id (atomic tmp + ``os.replace``, last write wins) and appends one
-timestamped file under ``history/``. Binding is limited to loopback, RFC1918 and link-local
-addresses; ``0.0.0.0``/``::`` require ``--allow-any-lan`` and public addresses are always refused.
+timestamped file under ``history/``. ``GET /api/report/<page_id>`` returns the BR-01 binary
+review report (:func:`core.binary_review.load_report`) when ``binary/<page_id>.json`` exists.
+Binding is limited to loopback, RFC1918 and link-local addresses; ``0.0.0.0``/``::`` require
+``--allow-any-lan`` and public addresses are always refused.
 ``start`` daemonises ``serve`` and records ``{pid, host, port}`` in ``.review_server.pid`` under
 the root; ``stop`` and ``status`` read it. Stdlib only, no authentication.
 """
@@ -152,6 +154,15 @@ def _make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
             if path.startswith("/p/") and path[3:] in pages:
                 text = (root / "pages" / f"{path[3:]}.html").read_text(encoding="utf-8")
                 self._send(200, text, "text/html; charset=utf-8")
+                return
+            if path.startswith("/api/report/") and path[12:] in pages:
+                from core.binary_review import load_report
+
+                got = load_report(root, path[12:])
+                if got is None:
+                    self._json(404, {"error": "no binary review rows"})
+                else:
+                    self._json(200, got)
                 return
             prefix = "/api/answer/"
             if path.startswith(prefix):
