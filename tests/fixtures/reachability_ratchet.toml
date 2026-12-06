@@ -11,4 +11,6 @@
 "adapters/registers.py::TenderSource" = "unwired by design until AD-04: register/tender/publication interfaces and in-memory fakes await per-country implementations used by Discover/Enrich/Claim verification"
 "core/grounding.py::is_negation_quote" = "unwired by design until GR-01: precomputed-map, negation and fuzzy-verify grounding helpers have no stage caller yet"
 "core/grounding.py::verify_quote_in_source" = "unwired by design until GR-01: precomputed-map, negation and fuzzy-verify grounding helpers have no stage caller yet"
+"core/inference_store.py::inference_many" = "unwired by design until an inferring writer exists (SO-04 option B step 2, round 478/A2): no writer infers values yet"
+"core/inference_store.py::record_inferred" = "unwired by design until an inferring writer exists (SO-04 option B step 2, round 478/A2): no writer infers values yet"
 "core/scope_pack.py::formal_notice_ages" = "unwired by design until SO-09 (D-014, 1B): landscape understand passes it once a third_party tender source exists; app/cli.py was out of scope in round 473/A1"
