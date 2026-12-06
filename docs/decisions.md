@@ -178,3 +178,24 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
 - **Priorities:** scope coverage toward about 20 entities; deeper own-site crawl with the merged
   terms; then the award-notice channel (1B) and the register attribute.
 - **Carried in:** `HANDOFF.md` operator rulings, `todo.md` SO-04/SO-07/SO-09 rows.
+
+## D-016 — Redesign roadmap and Op r483 rulings (2026-12-06, operator via loop manager; recorded by planner)
+
+- **Roadmap adopted:** loop-manager redesign plan (private advice file, 2026-12-06): honest mosaic
+  (five cell states, search receipts, disclosure rate, RFQ list); binary support checks; register
+  states; pack indicators and a rule layer; fact table with per-source local extraction in shadow
+  mode; per-criterion cutover with cloud for adjudication only. Retrieval and pack-cap tuning is
+  ruled out (GA-01: 0 and 2 of 27 cells lost there).
+- **O-1:** binary "quote supports value" counts with rule-of-three upper bounds replace the D-014
+  numeric thresholds; over-claim is judged on all non-silent cells.
+- **O-2:** ARCHITECTURE.md moves to facts / indicators / rules; D-013 becomes moot.
+- **O-3 defaults:** turnaround and price are disclosure-only; a bare register entry earns
+  'standard'; 'strong' needs a register entry plus a matching own formal document.
+- **Op r483 (1):** the 15 ordinal anchor labels are replaced by a binary review page (~60 support
+  checks on non-silent cells, plus false-silence strata readings), served on the review server.
+- **Op r483 (2), O-4:** agents may fetch public register data and look up business identifiers from
+  public registers within their terms; such identifiers are stored with a source receipt
+  (register, URL, date). No unsourced hand-set identifiers. A real register file and its terms
+  stay owed.
+- **Owed:** O-5 human readings (~8 + ~15 cells), on the binary review page.
+- **Carried in:** `HANDOFF.md`, `todo.md` CE-01 / BR-01 / RD-00 rows.
