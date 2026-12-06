@@ -33,6 +33,14 @@ from core.assess_staged import (
     VERIFIER_DOWNGRADE,
     WEAK_DELIVERY_EVIDENCE,
 )
+from core.cell_state import (
+    CELL_STATE_WORDS,
+    CELL_STATES,
+    NA,
+    NOT_STATED,
+    disclosure_rate,
+    row_cell_state,
+)
 from core.eval_thresholds import UNGATED
 from core.scope_pack import Criterion, ScopePack, Topic
 from core.screen_store import STATUS_OUT_OF_SCOPE
@@ -119,6 +127,30 @@ def _why(
     return _Why("not_run")
 
 
+def _state(why: _Why, row: Mapping[str, Any] | None) -> str:
+    """The CE-01 cell state (:mod:`core.cell_state`) of a cell of class ``why``."""
+    if row is not None:
+        return row_cell_state(row)
+    return NA if why.kind in ("out_of_scope", "not_applicable") else NOT_STATED
+
+
+def _rate_header(states: Counter[str]) -> str:
+    """Per-column disclosure rate shown in a criterion header (CE-01)."""
+    rate = disclosure_rate(states)
+    return f'<br><span class="why" data-disclosure="{_ratio(rate)}">disclosed {_ratio(rate)}</span>'
+
+
+def _state_legend() -> str:
+    items = "".join(
+        f'<li data-cell-state="{s}">{_e(w)}</li>'
+        for s, w in zip(CELL_STATES, map(CELL_STATE_WORDS.get, CELL_STATES), strict=True)
+    )
+    return (
+        "<p>Cell states (a not-stated cell is never scored as 0):</p>"
+        f'<ul class="legend">{items}</ul>'
+    )
+
+
 def _legend(counts: Mapping[_Why, int]) -> str:
     """The list of cell classes on the page with their counts; classes without cells are omitted."""
     order = list(_WHY_WORDS)
@@ -172,9 +204,15 @@ def _cell(
     row: Mapping[str, Any] | None,
     scale: Mapping[str, tuple[str, str]],
     why: _Why | None = None,
+    state: str | None = None,
 ) -> str:
-    """One criterion cell; ``why`` (mosaic only, XP-307) adds its class and reason text."""
-    why_attrs = "" if why is None else why.attrs
+    """One criterion cell; ``why`` (mosaic only, XP-307) adds its class and reason text.
+
+    ``state`` (CE-01) adds ``data-cell-state``.
+    """
+    why_attrs = ("" if why is None else why.attrs) + (
+        "" if state is None else f' data-cell-state="{state}"'
+    )
     why_text = "" if why is None else _e(why.text)
     if row is None:
         return f'<td class="cell empty"{why_attrs}>{why_text}</td>'
@@ -250,14 +288,19 @@ def render_mosaic(
             f' data-topic="{_e(topic.id)}">{_e(topic.label)}</th>'
         )
     out.append("</tr><tr>")
+    rate_at: dict[str, int] = {}
+    states: dict[str, Counter[str]] = {}
     for topic in topics:
         out.append('<th class="topic">score / coverage</th>')
         for c in shown[topic.id]:
             attr, mark = _release_mark(release, c.id)
             out.append(
-                f'<th data-criterion="{_e(c.id)}"{attr}'
-                f' title="{_e(c.question)}">{_e(c.id)}{mark}</th>'
+                f'<th data-criterion="{_e(c.id)}"{attr} title="{_e(c.question)}">{_e(c.id)}{mark}'
             )
+            rate_at[c.id] = len(out)
+            out.append("")  # the disclosure rate, known once every row is rendered
+            out.append("</th>")
+            states[c.id] = Counter()
     out.append("</tr></thead><tbody>")
     for line in scores_lines:
         entity = str(line.get("entity_id"))
@@ -277,9 +320,13 @@ def render_mosaic(
                 row_or_none = cells.get((entity, c.id))
                 why = _why(line, topic, c, row_or_none)
                 counts[why] += 1
-                out.append(_cell(row_or_none, scale, why))
+                state = _state(why, row_or_none)
+                states[c.id][state] += 1
+                out.append(_cell(row_or_none, scale, why, state))
         out.append("</tr>")
-    out[legend_at] = _legend(counts)
+    out[legend_at] = _state_legend() + _legend(counts)
+    for criterion_id, at in rate_at.items():
+        out[at] = _rate_header(states[criterion_id])
     out.append("</tbody></table></body></html>\n")
     return "\n".join(out)
 
@@ -368,7 +415,7 @@ def render_entity_page(
             if row is None:
                 out.append(
                     f'<tr data-criterion="{_e(c.id)}">{first}'
-                    f"{_cell(None, scale, why)}<td></td><td></td><td></td></tr>"
+                    f"{_cell(None, scale, why, _state(why, None))}<td></td><td></td><td></td></tr>"
                 )
                 continue
             status = str(row.get("status"))
@@ -387,8 +434,8 @@ def render_entity_page(
             note = f'<br><span class="why">{_e(why.text)}</span>' if why.text else ""
             out.append(
                 f'<tr data-criterion="{_e(c.id)}">{first}'
-                f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}"{why.attrs}>'
-                f"{_e(label)}{note}</td>"
+                f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}"{why.attrs}'
+                f' data-cell-state="{row_cell_state(row)}">{_e(label)}{note}</td>'
                 f"<td>{_e(row.get('confidence'))}</td><td>{_e(row.get('rationale'))}</td>"
                 f"<td>{f'<ul>{evidence}</ul>' if evidence else ''}</td></tr>"
             )

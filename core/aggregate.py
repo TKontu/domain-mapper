@@ -7,7 +7,8 @@ assessment is not an explicit "does not apply" (status id ``na`` with a null sca
 
 * ``scored`` counts applicable criteria whose assessment status maps to a non-null value; the
   topic ``score`` is the mean of those values. ``silent`` (or any other null-valued status that is
-  not ``na``) stays applicable but is excluded from the score.
+  not ``na``) stays applicable but is excluded from the score; ``silent`` is excluded even if a
+  pack gives it a value, so a silent cell is never scored as 0 (CE-01).
 * ``evidenced`` counts applicable criteria whose assessment has at least one grounded evidence
   item; ``coverage`` is ``evidenced / applicable``. Both figures are always reported together.
 
@@ -36,6 +37,8 @@ from core.scope_pack import Criterion, Rubric, Topic
 
 NA: Final = "na"
 """Status id meaning "does not apply" when its scale value is null."""
+SILENT: Final = "silent"
+"""Status id of a not-publicly-stated cell: never scored, whatever its scale value (CE-01)."""
 
 
 @dataclass(frozen=True)
@@ -98,7 +101,7 @@ def score_topics(
             if assessed is None:
                 continue
             value = values[assessed.status]
-            if value is not None:
+            if value is not None and assessed.status != SILENT:
                 scored += 1
                 total += value
             if any(evidence.grounded for evidence in assessed.evidence):

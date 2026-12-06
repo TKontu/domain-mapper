@@ -16,7 +16,7 @@ from core.scope_pack import load_scope_pack
 
 EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
 # sha256 of render_mosaic(SCORES, EXPORT) without entity links; re-pinned by XP-307 (data-why).
-BASE_MOSAIC_SHA256 = "20298452b86f17b536552ebd9ddd08d15b590ffb8dbdfbc9aacdd405f15fc891"
+BASE_MOSAIC_SHA256 = "b8887248a24153d47e08afe4ff5bdab949f918d46ee662ddc78e3563b4ac8a24"  # CE-01 states
 
 SCORES = [
     {

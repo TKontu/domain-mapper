@@ -60,8 +60,8 @@ def test_headers_carry_release_label_and_marker(tmp_path: Path) -> None:
     page = (tmp_path / "page.html").read_text(encoding="utf-8")
     heads = re.findall(r'<th data-criterion="([^"]+)" data-release="([^"]+)"', page)
     assert heads == [("iso17100", "release"), ("public_terms", "experimental")]
-    assert ">public_terms (experimental)</th>" in page
-    assert ">iso17100</th>" in page
+    assert ">public_terms (experimental)\n<br>" in page
+    assert ">iso17100\n<br>" in page
     assert page.count('data-status="weak"') == 1
 
 

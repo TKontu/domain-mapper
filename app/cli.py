@@ -176,6 +176,7 @@ from core.boilerplate import strip_entity_boilerplate
 from core.brief_store import CurrentBrief, EntityBriefRow, current_briefs
 from core.candidate_list import CandidateListError, load_candidate_list
 from core.candidate_store import Candidate, NewCandidate, record_candidates
+from core.cell_state import cell_state
 from core.chunk_store import ChunkRow
 from core.chunking import Chunk
 from core.claim_check import (
@@ -3398,6 +3399,7 @@ def _export_object(row: CurrentAssessment) -> dict[str, object]:
         ],
         "abstain_reason": row.abstain_reason,
         "basis": row.basis,
+        "cell_state": cell_state(row.status, row.basis),
     }
 
 
@@ -3426,6 +3428,7 @@ EXPORT_CSV_HEADER = (
     "abstain_reason",
     "evidence_tiers",
     "basis",
+    "cell_state",
 )
 
 
@@ -3452,6 +3455,7 @@ def _export_csv_row(row: CurrentAssessment) -> list[str]:
         row.abstain_reason,
         _evidence_tiers(row),
         row.basis,
+        cell_state(row.status, row.basis),
     ]
     return [_csv_cell(value) for value in values]
 

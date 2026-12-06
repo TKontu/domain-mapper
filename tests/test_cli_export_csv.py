@@ -43,6 +43,7 @@ HEADER = [
     "abstain_reason",
     "evidence_tiers",
     "basis",
+    "cell_state",
 ]
 
 
@@ -149,9 +150,10 @@ def test_csv_rows_with_counts_first_source_and_escaping(engine, tmp_path) -> Non
         "",
         "unknown",
         "",
+        "evidenced",
     ]
     assert second[0] == str(b)
-    assert second[13:] == ["0", "0", "", "", "", "", ""]
+    assert second[13:] == ["0", "0", "", "", "", "", "", "evidenced"]
 
 
 def test_csv_first_source_empty_when_snapshot_missing(engine, tmp_path) -> None:
@@ -160,7 +162,7 @@ def test_csv_first_source_empty_when_snapshot_missing(engine, tmp_path) -> None:
     out = tmp_path / "current.csv"
     assert invoke(out, "csv").exit_code == 0
     [_, row] = read_rows(out)
-    assert row[13:] == ["1", "1", "", "", "", "unknown", ""]
+    assert row[13:] == ["1", "1", "", "", "", "unknown", "", "evidenced"]
     data = out.read_bytes()
     assert b"\r\n" not in data and data.endswith(b"\n") and data.count(b"\n") == 2
 
