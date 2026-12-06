@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,6 +41,31 @@ DEFAULT_LLM_TIMEOUT_S = 60.0
 # Local compose `db` placeholders (host/port/user/database); the password is set
 # in .env, so it is not part of the default URL.
 DEFAULT_DATABASE_URL = "postgresql+psycopg://domain_mapper@localhost:5432/domain_mapper"
+# RD-00 named models (Op r500): OpenAI-compatible cloud providers read from DM_<NAME>_BASE_URL /
+# DM_<NAME>_API_KEY / DM_<NAME>_SCHEMA_MODE; the list itself is a setting (DM_PROVIDERS).
+DEFAULT_PROVIDERS = ("deepseek", "kimi", "minimax")
+# "gateway" is the existing DM_LLM_GATEWAY_URL; it is always in the provider table.
+GATEWAY_PROVIDER = "gateway"
+PROVIDER_SCHEMA_MODES = ("json_object", "response_format", "guided_json")
+
+
+@dataclass(frozen=True)
+class Provider:
+    """One OpenAI-compatible endpoint of the provider table; the key never reaches ``repr``."""
+
+    name: str
+    base_url: str
+    api_key: str | None = field(default=None, repr=False)
+    schema_mode: str = "json_object"
+
+
+@dataclass(frozen=True)
+class ModelRate:
+    """USD per million tokens in/out for one model name (DM_MODEL_RATES)."""
+
+    model: str
+    per_mtok_in: float
+    per_mtok_out: float
 
 
 @dataclass(frozen=True)
@@ -70,6 +96,14 @@ class Settings:
     cloud_spend_ledger: str | None = None
     cloud_cumulative_cap_usd: float = DEFAULT_CLOUD_CUMULATIVE_CAP_USD
     cloud_run_estimate_usd: float | None = None
+    # RD-00 named model settings ("provider/model"; a bare name means the gateway).
+    extractor_model: str | None = None
+    judge_model: str | None = None
+    judge2_model: str | None = None
+    providers: tuple[Provider, ...] = ()
+    model_rates: tuple[ModelRate, ...] = ()
+    # Explicit model -> family overrides (DM_MODEL_FAMILIES); else the name prefix.
+    model_families: tuple[tuple[str, str], ...] = ()
 
 
 def load_settings(env_file: str | Path = DEFAULT_ENV_FILE) -> Settings:
@@ -146,7 +180,73 @@ def load_settings(env_file: str | Path = DEFAULT_ENV_FILE) -> Settings:
         cloud_run_estimate_usd=_parse_optional_float(
             "CLOUD_RUN_ESTIMATE_USD", raw("CLOUD_RUN_ESTIMATE_USD")
         ),
+        extractor_model=_optional_text(raw("EXTRACTOR_MODEL")),
+        judge_model=_optional_text(raw("JUDGE_MODEL")),
+        judge2_model=_optional_text(raw("JUDGE2_MODEL")),
+        providers=_parse_providers(raw),
+        model_rates=_parse_model_rates(raw("MODEL_RATES")),
+        model_families=_parse_pairs("MODEL_FAMILIES", raw("MODEL_FAMILIES")),
     )
+
+
+def _parse_providers(raw: Callable[[str], str | None]) -> tuple[Provider, ...]:
+    """Provider table: every name in DM_PROVIDERS whose DM_<NAME>_BASE_URL is set."""
+    listed = raw("PROVIDERS")
+    names = (
+        DEFAULT_PROVIDERS
+        if listed is None or not listed.strip()
+        else tuple(n.strip().lower() for n in listed.split(",") if n.strip())
+    )
+    out: list[Provider] = []
+    for name in names:
+        if name == GATEWAY_PROVIDER or not name.replace("_", "").isalnum():
+            raise ValueError(f"{ENV_PREFIX}PROVIDERS has an invalid provider name {name!r}")
+        prefix = name.upper()
+        url = _optional_text(raw(f"{prefix}_BASE_URL"))
+        if url is None:
+            continue
+        mode = raw(f"{prefix}_SCHEMA_MODE")
+        out.append(
+            Provider(
+                name=name,
+                base_url=url,
+                api_key=_optional_text(raw(f"{prefix}_API_KEY")),
+                schema_mode=_parse_choice(f"{prefix}_SCHEMA_MODE", mode, PROVIDER_SCHEMA_MODES),
+            )
+        )
+    return tuple(out)
+
+
+def _parse_pairs(name: str, value: str | None) -> tuple[tuple[str, str], ...]:
+    """``a=b,c=d`` -> ``(("a", "b"), ("c", "d"))``; ``ValueError`` names the variable."""
+    if value is None or not value.strip():
+        return ()
+    pairs: list[tuple[str, str]] = []
+    for item in value.split(","):
+        if not item.strip():
+            continue
+        key, sep, val = item.partition("=")
+        if not sep or not key.strip() or not val.strip():
+            raise ValueError(f"{ENV_PREFIX}{name} entries must be KEY=VALUE, got {item.strip()!r}")
+        pairs.append((key.strip(), val.strip()))
+    return tuple(pairs)
+
+
+def _parse_model_rates(value: str | None) -> tuple[ModelRate, ...]:
+    """DM_MODEL_RATES ``model=IN/OUT,...`` in USD per million tokens (finite, >= 0)."""
+    rates: list[ModelRate] = []
+    for model, spec in _parse_pairs("MODEL_RATES", value):
+        rate_in, sep, rate_out = spec.partition("/")
+        if not sep:
+            raise ValueError(f"{ENV_PREFIX}MODEL_RATES rate for {model!r} must be IN/OUT")
+        rates.append(
+            ModelRate(
+                model,
+                _parse_float("MODEL_RATES", rate_in, 0.0),
+                _parse_float("MODEL_RATES", rate_out, 0.0),
+            )
+        )
+    return tuple(rates)
 
 
 def _text(value: str | None, default: str) -> str:

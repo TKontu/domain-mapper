@@ -120,6 +120,7 @@ from adapters.llm import (
     RunSpend,
     Transport,
     build_llm,
+    build_named_llm,
     read_ledger_total,
 )
 from adapters.mineru import MineruError, MineruParser
@@ -140,7 +141,7 @@ from app.mosaic import (
     render_mosaic,
 )
 from core import assess as assess_mod
-from core import assess_staged, cost_estimate, inventory_verify
+from core import assess_staged, cost_estimate, inventory_verify, model_routing
 from core import attribute_extract as attribute_extract_mod
 from core import cell_flag as cell_flag_mod
 from core import screen as screen_mod
@@ -7393,6 +7394,63 @@ def _make_support_check_cloud_llm(settings: Settings, db: DbTarget, *, budget_us
     )
 
 
+def _make_support_check_named_llm(
+    settings: Settings,
+    db: DbTarget,
+    named: model_routing.NamedModel,
+    *,
+    budget_usd: float,
+    spend: RunSpend | None = None,
+    max_tokens: int | None = None,
+) -> LLM:
+    """RD-00 named judge (Op r500) at its provider endpoint, capped per run; the test seam."""
+    return build_named_llm(
+        settings, named, db=db, budget_usd=budget_usd, timeout=settings.llm_timeout_s,
+        spend=spend, max_tokens=max_tokens,
+    )  # fmt: skip
+
+
+PREFLIGHT_PROMPT = "Reply with the single word OK."
+PREFLIGHT_STAGE = "preflight"
+PREFLIGHT_MAX_TOKENS = 16
+
+
+def _preflight_named(
+    settings: Settings,
+    engine: Engine,
+    judges: list[model_routing.NamedModel],
+    *,
+    budget_usd: float,
+    spend: RunSpend,
+) -> None:
+    """One tiny call per configured judge endpoint under one ``preflight`` run; exit 2 on failure.
+
+    Calls are logged to ``llm_call`` with their model and cost and count against ``spend``.
+    Error text names the setting, provider and error type only (never a key or URL).
+    """
+    run_id = _open_run(engine, PREFLIGHT_STAGE)
+    failed: list[str] = []
+    for named in judges:
+        try:
+            llm = _make_support_check_named_llm(
+                settings, engine, named, budget_usd=budget_usd, spend=spend,
+                max_tokens=PREFLIGHT_MAX_TOKENS,
+            )  # fmt: skip
+            llm.complete(PREFLIGHT_PROMPT, purpose=PREFLIGHT_STAGE, run_id=run_id)
+        except (ValueError, LlmError) as exc:
+            failed.append(
+                f"{named.setting} ({named.model} on provider {named.provider}):"
+                f" {type(exc).__name__}"
+            )
+            continue
+        typer.echo(f"preflight ok: {named.setting} {named.model} on provider {named.provider}")
+    _close_run(engine, run_id, FAILED if failed else FINISHED)
+    if failed:
+        for line in failed:
+            typer.echo(f"error: preflight failed for {line}", err=True)
+        raise typer.Exit(2)
+
+
 def run_support_check(
     scope: Path,
     limit: int | None = None,
@@ -7411,6 +7469,13 @@ def run_support_check(
     (exit 2) when it exceeds ``max_usd`` or ``DM_LLM_BUDGET_USD``; the CS-01 cumulative cap is
     checked when the client is built, and ``min(max_usd, DM_LLM_BUDGET_USD)`` is the hard
     per-run cap. Cloud answers are stored with ``decided_by='cloud_interim'``.
+    ``judge='model'``/``'model2'`` (RD-00, Op r500): the named judge ``DM_JUDGE_MODEL`` /
+    ``DM_JUDGE2_MODEL`` at its provider endpoint (:mod:`core.model_routing`); refuses (exit 2)
+    when a judge shares a family with the extractor (``DM_EXTRACTOR_MODEL``, else
+    ``DM_CLOUD_LLM_MODEL``) or, both set, the two judges share a family; needs live
+    ``DM_MODEL_RATES``; same estimate and caps as cloud; one tiny preflight call per configured
+    judge endpoint before the run refuses (exit 2) on failure. Answers carry
+    ``decided_by=<judge model>``.
     One run row of stage ``support_check``; answers go to ``support_check`` (append-only); a
     quote already answered by this judge and prompt version is skipped. Prints the answer counts,
     the cell verdict counts and one ``refuted assessment A criterion C`` line per refuted cell for
@@ -7419,12 +7484,38 @@ def run_support_check(
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
-    if judge not in ("local", "cloud"):
-        typer.echo("error: --judge must be local or cloud", err=True)
+    if judge not in ("local", "cloud", "model", "model2"):
+        typer.echo("error: --judge must be local, cloud, model or model2", err=True)
         raise typer.Exit(2)
+    named_mode = judge in ("model", "model2")
     cloud = judge == "cloud"
     cap = 0.0
-    if cloud:
+    named: model_routing.NamedModel | None = None
+    judges: list[model_routing.NamedModel] = []
+    if named_mode:
+        if max_usd is None or max_usd <= 0:
+            typer.echo(f"error: --judge {judge} needs --max-usd > 0", err=True)
+            raise typer.Exit(2)
+        if settings.llm_budget_usd <= 0:
+            typer.echo(f"error: --judge {judge} needs DM_LLM_BUDGET_USD > 0", err=True)
+            raise typer.Exit(2)
+        role = model_routing.JUDGE if judge == "model" else model_routing.JUDGE2
+        try:
+            judges = model_routing.check_independence(settings, role)
+        except model_routing.ModelRoutingError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        named = judges[0]
+        for j in judges:
+            if j.rate_in <= 0 or j.rate_out <= 0:
+                typer.echo(
+                    f"error: {j.setting} ({j.model}) needs DM_MODEL_RATES {j.model}=IN/OUT > 0"
+                    " (cap must be live)",
+                    err=True,
+                )
+                raise typer.Exit(2)
+        cap = min(max_usd, settings.llm_budget_usd)
+    elif cloud:
         if max_usd is None or max_usd <= 0:
             typer.echo("error: --judge cloud needs --max-usd > 0", err=True)
             raise typer.Exit(2)
@@ -7447,9 +7538,19 @@ def run_support_check(
     run_id: int | None = None
     estimate: float | None = None
     cost: float | None = None
+    spend = RunSpend()
+    judge_label = (
+        support_check_mod.JUDGE_LABEL
+        if cloud
+        else f"named judge {named.model} (family {named.family})"
+        if named is not None
+        else "local verifier"
+    )
     try:
-        if cloud:
-            model = settings.cloud_llm_model
+        if cloud or named is not None:
+            model = named.model if named is not None else settings.cloud_llm_model
+            rate_in = named.rate_in if named is not None else settings.cloud_cost_per_mtok_in
+            rate_out = named.rate_out if named is not None else settings.cloud_cost_per_mtok_out
             profile = cost_estimate.load_profile(engine, model, support_check_mod.PURPOSE)
             calls = 0
             estimate = 0.0
@@ -7460,13 +7561,13 @@ def run_support_check(
                 estimate += cost_estimate.estimate_cost(
                     len(prompt.encode("utf-8")),
                     profile,
-                    rate_in=settings.cloud_cost_per_mtok_in,
-                    rate_out=settings.cloud_cost_per_mtok_out,
+                    rate_in=rate_in,
+                    rate_out=rate_out,
                     max_tokens=settings.cloud_max_tokens,
                 )
             typer.echo(
                 f"estimate: {calls} calls up to {estimate:.4f} USD on model {model}"
-                f" ({profile.basis}); cap {cap:.4f} USD; judge: {support_check_mod.JUDGE_LABEL}"
+                f" ({profile.basis}); cap {cap:.4f} USD; judge: {judge_label}"
             )
             if estimate > max_usd:  # type: ignore[operator]
                 typer.echo(
@@ -7478,12 +7579,17 @@ def run_support_check(
                     estimate, settings.llm_budget_usd, model, basis=profile.basis,
                     measured=profile.measured,
                 )  # fmt: skip
+        if named is not None:
+            _preflight_named(settings, engine, judges, budget_usd=cap, spend=spend)
         try:
-            llm = (
-                _make_support_check_cloud_llm(settings, engine, budget_usd=cap)
-                if cloud
-                else _make_support_check_llm(settings, engine)
-            )
+            if named is not None:
+                llm = _make_support_check_named_llm(
+                    settings, engine, named, budget_usd=cap, spend=spend
+                )
+            elif cloud:
+                llm = _make_support_check_cloud_llm(settings, engine, budget_usd=cap)
+            else:
+                llm = _make_support_check_llm(settings, engine)
         except (ValueError, LlmError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -7498,7 +7604,11 @@ def run_support_check(
                 limit=limit,
                 catch=(LlmError,),
                 decided_by=(
-                    support_check_mod.CLOUD_INTERIM if cloud else support_check_mod.DECIDED_BY_JUDGE
+                    support_check_mod.CLOUD_INTERIM
+                    if cloud
+                    else llm.model
+                    if named is not None
+                    else support_check_mod.DECIDED_BY_JUDGE
                 ),
             )
         except SQLAlchemyError:
@@ -7508,7 +7618,7 @@ def run_support_check(
             raise
         _close_run(engine, run_id, FINISHED)
         summary = support_check_mod.summarise(engine, llm.model, rubric_version=rubric_version)
-        if cloud:
+        if cloud or named is not None:
             cost = cost_estimate.run_cost(engine, run_id)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, run_id, exc)
@@ -7516,16 +7626,25 @@ def run_support_check(
         engine.dispose()
     typer.echo(counts.line())
     typer.echo(summary.line())
-    if cloud:
-        typer.echo(f"judge: {support_check_mod.JUDGE_LABEL}; run cost {cost or 0.0:.4f} USD")
+    if cloud or named is not None:
+        typer.echo(f"judge: {judge_label}; run cost {cost or 0.0:.4f} USD")
     for aid, crit in summary.refuted:
         typer.echo(f"refuted assessment {aid} criterion {crit}")
     if out is not None:
         record = {
             "support_check_run_id": run_id,
             "judge": judge,
-            "judge_label": support_check_mod.JUDGE_LABEL if cloud else "local verifier",
+            "judge_label": judge_label,
             "judge_model": llm.model,
+            "judge_family": named.family if named is not None else None,
+            "decided_by": (
+                support_check_mod.CLOUD_INTERIM
+                if cloud
+                else llm.model
+                if named is not None
+                else support_check_mod.DECIDED_BY_JUDGE
+            ),
+            "cap_usd": cap if (cloud or named is not None) else None,
             "prompt_version": support_check_mod.PROMPT_VERSION,
             "estimate_usd": estimate,
             "cost_usd": cost,
@@ -7567,7 +7686,11 @@ def support_check(
         str,
         typer.Option(
             "--judge",
-            help="local (verifier, default) or cloud (RD-02 interim, same family as extractor).",
+            help=(
+                "local (verifier, default), cloud (RD-02 interim, same family as extractor),"
+                " model (DM_JUDGE_MODEL) or model2 (DM_JUDGE2_MODEL): named judges of another"
+                " family, preflighted, estimated and capped by --max-usd."
+            ),
         ),
     ] = "local",
     max_usd: Annotated[
@@ -7575,7 +7698,8 @@ def support_check(
         typer.Option("--max-usd", help="Cloud judge: refuse when the estimate exceeds this."),
     ] = None,
 ) -> None:
-    """``[--limit N] [--rubric-version V] [--out PATH] [--judge local|cloud --max-usd X]``."""
+    """``[--limit N] [--rubric-version V] [--out PATH] [--judge local|cloud|model|model2
+    --max-usd X]``."""
     run_support_check(scope, limit, rubric_version, out, judge, max_usd)
 
 

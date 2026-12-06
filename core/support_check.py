@@ -85,7 +85,8 @@ class SupportCheckRow(Base):
     judge_model: Mapped[str] = mapped_column(sa.String(128))
     prompt_version: Mapped[str] = mapped_column(sa.String(64))
     run_id: Mapped[int | None] = mapped_column(sa.ForeignKey("run.id"), index=True)
-    decided_by: Mapped[str] = mapped_column(sa.String(16), default=DECIDED_BY_JUDGE)
+    # RD-00 named judges store their model name here (Op r500), so 128 like ``judge_model``.
+    decided_by: Mapped[str] = mapped_column(sa.String(128), default=DECIDED_BY_JUDGE)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=lambda: datetime.now(UTC))
 
 
