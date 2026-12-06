@@ -417,6 +417,7 @@ def understand_entity_mapreduce(
     *,
     verifier: LLM | None = None,
     formal_terms: Sequence[str] = (),
+    formal_notices: Mapping[str, int] | None = None,
 ) -> MapReduceResult:
     """Map each uncached page to notes (one call each), reduce once, decide by the long rules.
 
@@ -468,7 +469,14 @@ def understand_entity_mapreduce(
         notes.append((p.number, note))
     reducer = _ReduceLLM(llm, build_reduce_prompt(notes, offerings), response_schema(offerings))
     u = understand_entity(
-        engine, reducer, run_id, digest, offerings, verifier=verifier, formal_terms=formal_terms
+        engine,
+        reducer,
+        run_id,
+        digest,
+        offerings,
+        verifier=verifier,
+        formal_terms=formal_terms,
+        formal_notices=formal_notices,
     )
     u = replace(
         u,

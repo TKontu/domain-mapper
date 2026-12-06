@@ -434,7 +434,7 @@ def formal_notice_ages(pack: ScopePack) -> dict[str, int]:
     """``offering id -> max age in years`` of formal notices (SO-09), from flagged criteria.
 
     An offering that several flagged criteria ``require`` takes the smallest age limit. Input for
-    ``core.understand.understand_entity(formal_notices=...)``; no production caller passes it yet.
+    ``core.understand.understand_entity(formal_notices=...)``, passed by ``landscape understand``.
     """
     out: dict[str, int] = {}
     for topic in pack.rubric.topics:
