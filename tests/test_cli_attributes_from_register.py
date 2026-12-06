@@ -164,4 +164,3 @@ def test_unknown_register_field_and_source_exit_2(engine, tmp_path) -> None:
     path.write_text(yaml.safe_dump(data))
     result = invoke(scope=pack)
     assert result.exit_code == 2 and "shoe_size" in result.output
-
