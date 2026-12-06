@@ -457,3 +457,123 @@ def cell_supports(conn: sa.Connection, ids: Sequence[int]) -> dict[int, tuple[st
         judge = f"{CLOUD_INTERIM}:{models[-1]}" if interim else models[-1]
         out[vid] = (cell_verdict(rows), judge)
     return out
+
+
+# RD-00 publish gate (Op r493 precision-first). Production caller: ``landscape export
+# --publish-gate`` (:func:`app.cli.run_export`). The flag goes when the operator records Op r493.
+PUBLISHED: Final = "published"
+UNVERIFIED: Final = "unverified"
+NOT_APPLICABLE: Final = "n/a"
+NOT_GROUNDED: Final = "not_grounded"
+SAME_FAMILY_JUDGE: Final = "same_family_judge"
+JUDGE_UNKNOWN: Final = "judge_unknown"
+WITHHELD_REASONS: Final = (
+    REFUTED,
+    UNSURE,
+    UNCHECKED,
+    SAME_FAMILY_JUDGE,
+    JUDGE_UNKNOWN,
+    NOT_GROUNDED,
+)
+_NOT_PUBLISHABLE: Final = frozenset({"silent", "na"})
+
+
+def model_family(model: str | None) -> str | None:
+    """Family of a model id: text before the first ``-`` or ``:`` after any provider prefix.
+
+    The ``cloud_interim:`` judge label and any ``provider/`` path are dropped first; the result is
+    lower-case. ``None`` for an empty or missing id.
+    """
+    name = (model or "").strip()
+    if name.startswith(f"{CLOUD_INTERIM}:"):
+        name = name[len(CLOUD_INTERIM) + 1 :]
+    name = name.rsplit("/", 1)[-1]
+    for sep in "-:":
+        name = name.split(sep, 1)[0]
+    return name.lower() or None
+
+
+def publish_decision(
+    status: str | None,
+    basis: str | None,
+    grounded: bool | None,
+    support: str,
+    judge: str | None,
+    extractor: str | None,
+) -> tuple[str, str | None]:
+    """``(publish, withheld_reason)`` of one cell under the precision-first gate.
+
+    Silent/na cells are ``n/a``. Any other cell is ``published`` only when grounded, ``confirmed``
+    and judged by another model family than its extractor; else ``unverified`` with the first
+    failing reason: ``not_grounded`` (stored flags all false; ``None`` = no flag), the verdict
+    (``refuted``/``unsure``/``unchecked``), ``judge_unknown`` (judge or extractor not recorded),
+    ``same_family_judge``. ``basis`` is accepted for the caller's symmetry and not used.
+    """
+    del basis
+    if status is None or status in _NOT_PUBLISHABLE:
+        return NOT_APPLICABLE, None
+    if grounded is False:
+        return UNVERIFIED, NOT_GROUNDED
+    if support != CONFIRMED:
+        return UNVERIFIED, support
+    judge_family, extractor_family = model_family(judge), model_family(extractor)
+    if judge_family is None or extractor_family is None:
+        return UNVERIFIED, JUDGE_UNKNOWN
+    if judge_family == extractor_family:
+        return UNVERIFIED, SAME_FAMILY_JUDGE
+    return PUBLISHED, None
+
+
+@dataclass
+class PublishSummary:
+    """Counts of one gated export; precision is model-judged over checked cells."""
+
+    published: int = 0
+    withheld: dict[str, int] = field(default_factory=lambda: dict.fromkeys(WITHHELD_REASONS, 0))
+    not_applicable: int = 0
+    confirmed: int = 0
+    refuted: int = 0
+    judges: set[str] = field(default_factory=set)
+
+    def add(self, publish: str, reason: str | None, support: str, judge: str | None) -> None:
+        if publish == NOT_APPLICABLE:
+            self.not_applicable += 1
+            return
+        if reason is None:
+            self.published += 1
+        else:
+            self.withheld[reason] += 1
+        if support in (CONFIRMED, REFUTED):
+            self.confirmed += support == CONFIRMED
+            self.refuted += support == REFUTED
+            if judge:
+                self.judges.add(judge)
+
+    @property
+    def precision(self) -> float | None:
+        checked = self.confirmed + self.refuted
+        return round(self.confirmed / checked, 4) if checked else None
+
+    @property
+    def basis(self) -> str:
+        return "LLM-built, judge " + (", ".join(sorted(self.judges)) or "none")
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "published": self.published,
+            "withheld": dict(self.withheld),
+            "not_applicable": self.not_applicable,
+            "confirmed": self.confirmed,
+            "refuted": self.refuted,
+            "precision": self.precision,
+            "basis": self.basis,
+        }
+
+    def line(self) -> str:
+        withheld = " ".join(f"{k} {v}" for k, v in self.withheld.items())
+        p = "n/a" if self.precision is None else f"{self.precision:.3f}"
+        return (
+            f"publish gate: published {self.published} withheld {withheld} "
+            f"n/a {self.not_applicable}; precision {p} = confirmed {self.confirmed} / "
+            f"(confirmed + refuted {self.refuted}) ({self.basis})"
+        )
