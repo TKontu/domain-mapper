@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
 import sqlalchemy as sa
 from typer.testing import CliRunner
 
@@ -109,3 +110,46 @@ def test_resolve_twice_or_unknown_refused(monkeypatch, engine) -> None:  # noqa:
     assert res.exit_code == 2 and "already resolved" in res.output
     res = _invoke("resolve", "9", "--note", "x")
     assert res.exit_code == 2 and "unknown flag" in res.output
+
+
+def test_resolve_other_scope_flag_refused(monkeypatch, engine) -> None:  # noqa: F811
+    _fixture(engine)
+    _env(monkeypatch, engine)
+    _invoke("add", "--entity", "acme", "--criterion", CRIT.id, "--reason", "x")
+    with engine.begin() as conn:
+        conn.execute(sa.text("UPDATE cell_flag SET scope_id = 'other-scope' WHERE id = 1"))
+    res = _invoke("resolve", "1", "--note", "x")
+    assert res.exit_code == 2 and "unknown flag" in res.output
+    with pytest.raises(cf.FlagError, match="unknown flag"):
+        cf.resolve_flag(engine, 1, "x", scope_id="not-this-one")
+    with engine.connect() as conn:
+        assert conn.execute(sa.text("SELECT COUNT(*) FROM cell_flag_resolution")).scalar() == 0
+
+
+def test_concurrent_resolve_refused_not_integrity_error(monkeypatch, engine) -> None:  # noqa: F811
+    _fixture(engine)
+    _env(monkeypatch, engine)
+    _invoke("add", "--entity", "acme", "--criterion", CRIT.id, "--reason", "x")
+    with engine.connect() as conn:
+        scope_id = conn.execute(sa.text("SELECT scope_id FROM cell_flag WHERE id = 1")).scalar()
+    real_scalar = cf.Session.scalar
+
+    def racing_scalar(self, stmt, *a, **k):
+        # The "already resolved" check sees nothing, then a rival resolution lands.
+        if "cell_flag_resolution" in str(stmt):
+            with engine.begin() as conn:
+                conn.execute(
+                    sa.text(
+                        "INSERT INTO cell_flag_resolution (flag_id, note, source, created_at)"
+                        " VALUES (1, 'rival', 'other', CURRENT_TIMESTAMP)"
+                    )
+                )
+            return None
+        return real_scalar(self, stmt, *a, **k)
+
+    monkeypatch.setattr(cf.Session, "scalar", racing_scalar)
+    with pytest.raises(cf.FlagError, match="flag 1 already resolved"):
+        cf.resolve_flag(engine, 1, "mine", scope_id=scope_id)
+    with engine.connect() as conn:
+        notes = conn.execute(sa.text("SELECT note FROM cell_flag_resolution")).scalars().all()
+    assert notes == ["rival"]

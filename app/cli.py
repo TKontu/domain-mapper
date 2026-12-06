@@ -7628,9 +7628,9 @@ def flag_resolve(
     ] = cell_flag_mod.DEFAULT_SOURCE,
 ) -> None:
     """``ID --note TEXT [--source S]``; refuses an unknown or already resolved flag."""
-    engine, _ = _flag_engine(scope)
+    engine, scope_id = _flag_engine(scope)
     try:
-        cell_flag_mod.resolve_flag(engine, flag_id, note, source)
+        cell_flag_mod.resolve_flag(engine, flag_id, note, source, scope_id=scope_id)
     except cell_flag_mod.FlagError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None

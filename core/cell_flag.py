@@ -19,6 +19,7 @@ from typing import Final
 
 import sqlalchemy as sa
 from sqlalchemy import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from core.assessment_store import AssessmentRow, UtcDateTime
@@ -149,18 +150,28 @@ def add_flag(
         return row.id
 
 
-def resolve_flag(engine: Engine, flag_id: int, note: str, source: str = DEFAULT_SOURCE) -> None:
-    """Append the resolution of ``flag_id``; refuse an unknown or already resolved flag."""
+def resolve_flag(
+    engine: Engine, flag_id: int, note: str, source: str = DEFAULT_SOURCE, *, scope_id: str
+) -> None:
+    """Append the resolution of ``flag_id`` in ``scope_id``; refuse an unknown or resolved flag.
+
+    A flag of another scope is unknown. A concurrent resolution that lands between the check and
+    the commit trips the unique ``flag_id`` and is refused as already resolved.
+    """
     note = _text(note, "note")
-    with Session(engine) as session, session.begin():
-        if session.get(CellFlagRow, flag_id) is None:
-            raise FlagError(f"unknown flag {flag_id}")
-        done = session.scalar(
-            sa.select(CellFlagResolutionRow.id).where(CellFlagResolutionRow.flag_id == flag_id)
-        )
-        if done is not None:
-            raise FlagError(f"flag {flag_id} already resolved")
-        session.add(CellFlagResolutionRow(flag_id=flag_id, note=note, source=source))
+    try:
+        with Session(engine) as session, session.begin():
+            flag = session.get(CellFlagRow, flag_id)
+            if flag is None or flag.scope_id != scope_id:
+                raise FlagError(f"unknown flag {flag_id}")
+            done = session.scalar(
+                sa.select(CellFlagResolutionRow.id).where(CellFlagResolutionRow.flag_id == flag_id)
+            )
+            if done is not None:
+                raise FlagError(f"flag {flag_id} already resolved")
+            session.add(CellFlagResolutionRow(flag_id=flag_id, note=note, source=source))
+    except IntegrityError:
+        raise FlagError(f"flag {flag_id} already resolved") from None
 
 
 def age_days(created: datetime, now: datetime) -> int:
