@@ -247,3 +247,50 @@ def test_json_output_unchanged_by_csv_support(engine, tmp_path) -> None:
     [row] = [cli.json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
     assert out.read_text(encoding="utf-8") == (cli.json.dumps(row, ensure_ascii=False) + "\n")
     assert "evidence_count" not in row
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+def test_export_holds_one_connection_with_silent_rows(engine, tmp_path, monkeypatch, fmt) -> None:
+    from sqlalchemy import event
+
+    from core.verify import SILENT
+
+    run_id = add_run(engine)
+    add(engine, run_id, 1)
+    record_assessment(
+        engine,
+        entity_id=2,
+        criterion_id="c1",
+        extraction=Extraction(
+            status=SILENT, quotes=(), rationale="none", checks_passed=True, failures=()
+        ),
+        route=Route("accept", None, "r"),
+        rubric_version="1",
+        extractor_model="e",
+        verifier_model="v",
+        run_id=run_id,
+    )
+    peak = {"open": 0, "max": 0}
+    real_open = cli._open_engine
+
+    def counting_open(settings):
+        eng = real_open(settings)
+
+        @event.listens_for(eng, "checkout")
+        def _out(*_):
+            peak["open"] += 1
+            peak["max"] = max(peak["max"], peak["open"])
+
+        @event.listens_for(eng, "checkin")
+        def _in(*_):
+            peak["open"] -= 1
+
+        return eng
+
+    monkeypatch.setattr(cli, "_open_engine", counting_open)
+    monkeypatch.setattr(cli, "RECEIPT_BATCH", 1)
+    out = tmp_path / f"out.{fmt}"
+    result = invoke(out, fmt)
+    assert result.exit_code == 0, result.output
+    assert "silent" in out.read_text()
+    assert peak["max"] == 1

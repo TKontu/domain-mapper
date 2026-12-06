@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from typing import Final
 
 import sqlalchemy as sa
-from sqlalchemy import Dialect, Engine
+from sqlalchemy import Connection, Dialect, Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 from sqlalchemy.types import TypeDecorator
 
@@ -405,7 +405,7 @@ def current_assessments(
 
 
 def iter_current_assessments(
-    engine: Engine,
+    engine: Engine | Connection,
     *,
     entity_id: int | None = None,
     entity_ids: Sequence[int] | None = None,
@@ -419,6 +419,8 @@ def iter_current_assessments(
     statement (SQLite >= 3.25 and PostgreSQL) selects the rows, filters applied before ranking,
     fetched ``batch_size`` rows at a time; each batch's evidence is fetched with it, so at most
     one batch plus its evidence is held. Ordered by entity id, criterion id and rubric version.
+    ``engine`` may be a ``Connection``: the stream then runs on it, so a caller can issue other
+    reads on that same connection between rows instead of checking out a second one.
     ``entity_ids`` restricts the view to those entities (an empty sequence yields nothing
     without querying). The session stays open until the generator is exhausted or closed.
     Production callers: ``app.cli.run_export``, ``app.cli.run_scores_export`` and
@@ -432,7 +434,7 @@ def iter_current_assessments(
 
 
 def _iter_current(
-    engine: Engine,
+    engine: Engine | Connection,
     entity_id: int | None,
     entity_ids: Sequence[int] | None,
     criterion_id: str | None,
