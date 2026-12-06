@@ -511,8 +511,10 @@ def _below_top(rubric: Rubric) -> str:
 
 
 def _silent(extraction: Extraction, reason: str, note: str) -> tuple[Extraction, Route, str]:
+    """Silent outcome; drops the quotes, which were picked for the discarded status (RD-02d:
+    stored quotes on a silent cell are judged against ``silent`` and never support it)."""
     return (
-        replace(extraction, status=SILENT, rationale=note),
+        replace(extraction, status=SILENT, rationale=note, quotes=()),
         Route("silent", None, note),
         reason,
     )

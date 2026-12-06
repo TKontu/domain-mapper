@@ -767,3 +767,25 @@ def test_cli_staged_row_keeps_the_omitted_chunk_count(engine) -> None:  # noqa: 
     assert result.exit_code == 0, result.output
     [row] = assessments(engine)
     assert row.pipeline == "staged" and row.omitted_chunks == 2
+
+
+# --- RD-02d: a downgrade to silent keeps no quotes (D-017 judge split cause a) ---------------
+
+
+def test_downgrade_to_silent_drops_quotes_of_the_discarded_status() -> None:
+    """Quotes picked for a status the route discards would be judged against ``silent``."""
+    it = item(chunk_id=1)
+    out, _, reason = assess_staged.staged_route(
+        RUBRIC, ISO, ext("strong"), verdict(SILENT), [it]
+    )
+    assert out.status == SILENT
+    assert reason == "verifier_downgrade"
+    assert out.quotes == ()
+
+
+def test_subject_gate_silent_drops_quotes() -> None:
+    stored, _, reason = assess_staged._silent(
+        ext("strong"), assess_staged.SUBJECT_NOT_DIRECT, "adjacent"
+    )
+    assert stored.status == SILENT and reason == assess_staged.SUBJECT_NOT_DIRECT
+    assert stored.quotes == ()
