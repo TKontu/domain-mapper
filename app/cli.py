@@ -282,6 +282,7 @@ from core.scope_pack import (
     Rubric,
     ScopePack,
     ScopePackError,
+    formal_notice_ages,
     load_scope_pack,
     scope_pack_json_schemas,
 )
@@ -6736,6 +6737,7 @@ def run_understand(
     offerings = pack.rubric.offerings
     offer_hash = understand_mod.offering_hash(offerings)
     formal_terms = pack.scope.formal_documents
+    formal_notices = formal_notice_ages(pack)  # SO-09: {} unless a criterion is flagged
     engine = _open_engine(settings)
     run_id: int | None = None
 
@@ -6898,6 +6900,7 @@ def run_understand(
                     model,
                     verifier=verifier,
                     formal_terms=formal_terms,
+                    formal_notices=formal_notices,
                 ).understanding
                 brief_id = mapreduce_mod.store_understanding(
                     engine,
@@ -6918,6 +6921,7 @@ def run_understand(
                     verifier=verifier,
                     checklist=checklist,
                     formal_terms=formal_terms,
+                    formal_notices=formal_notices,
                 )
                 version = (
                     understand_mod.CHECKLIST_PROMPT_VERSION
