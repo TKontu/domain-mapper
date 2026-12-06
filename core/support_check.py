@@ -23,7 +23,7 @@ so a rerun resumes.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import batched
@@ -34,7 +34,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, format_evidence
-from core.assessment_store import EvidenceRow, UtcDateTime, iter_current_assessments
+from core.assessment_store import AssessmentRow, EvidenceRow, UtcDateTime, iter_current_assessments
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
 from core.runs import Base
@@ -457,3 +457,213 @@ def cell_supports(conn: sa.Connection, ids: Sequence[int]) -> dict[int, tuple[st
         judge = f"{CLOUD_INTERIM}:{models[-1]}" if interim else models[-1]
         out[vid] = (cell_verdict(rows), judge)
     return out
+
+
+SAME_FAMILY: Final = "SAME_FAMILY"
+DIFFERENT: Final = "different"
+UNKNOWN: Final = "UNKNOWN"
+
+
+def model_family(model: str) -> str:
+    """Family prefix of a model name: after any ``provider/`` prefix, text before the first ``-``
+    or ``:``, lower-cased; ``""`` when the name is empty (not recorded)."""
+    name = model.strip().rsplit("/", 1)[-1]
+    for sep in ("-", ":"):
+        name = name.split(sep, 1)[0]
+    return name.lower()
+
+
+def independence(judges: Iterable[str], extractors: Iterable[str]) -> str:
+    """:data:`SAME_FAMILY` when any judge shares a family with any extractor, else
+    :data:`UNKNOWN` when an extractor model is not recorded, else :data:`DIFFERENT`."""
+    jf = {model_family(j) for j in judges} - {""}
+    ef = [model_family(e) for e in extractors]
+    if jf & set(ef):
+        return SAME_FAMILY
+    if not ef or "" in ef:
+        return UNKNOWN
+    return DIFFERENT
+
+
+@dataclass(frozen=True)
+class ReviewQuote:
+    evidence_id: int
+    quote: str
+    chunk_text: str
+    answers: dict[str, str]
+
+
+@dataclass(frozen=True)
+class ReviewCell:
+    """One evidenced cell with its chosen verdict, the judged quotes and the recorded models."""
+
+    assessment_id: int
+    entity_name: str
+    criterion_id: str
+    status: str
+    verdict: str
+    extractor_model: str
+    judge_models: tuple[str, ...]
+    decided_by: str
+    quotes: tuple[ReviewQuote, ...]
+
+
+def _chosen(
+    conn: sa.Connection, ids: Sequence[int]
+) -> dict[int, tuple[bool, list[tuple[int, str, str, str]]]]:
+    """Per assessment id: ``(interim, rows)`` of the answer group :func:`cell_supports` uses
+    (local wins over cloud interim); rows are ``(evidence_id, question, answer, judge_model)``."""
+    if not ids:
+        return {}
+    stmt = (
+        sa.select(
+            SupportCheckRow.value_id,
+            SupportCheckRow.evidence_id,
+            SupportCheckRow.question,
+            SupportCheckRow.answer,
+            SupportCheckRow.judge_model,
+            SupportCheckRow.decided_by,
+        )
+        .where(
+            SupportCheckRow.value_table == VALUE_TABLE,
+            SupportCheckRow.value_id.in_(ids),
+            SupportCheckRow.prompt_version == PROMPT_VERSION,
+        )
+        .order_by(SupportCheckRow.id)
+    )
+    groups: dict[int, dict[bool, list[tuple[int, str, str, str]]]] = {}
+    for vid, eid, q, a, model, by in conn.execute(stmt):
+        groups.setdefault(int(vid), {}).setdefault(by == CLOUD_INTERIM, []).append(
+            (int(eid or 0), str(q), str(a), str(model))
+        )
+    out: dict[int, tuple[bool, list[tuple[int, str, str, str]]]] = {}
+    for vid, by_kind in groups.items():
+        interim = False not in by_kind
+        out[vid] = (interim, by_kind[interim])
+    return out
+
+
+def iter_review(
+    engine: Engine,
+    verdict: str = REFUTED,
+    *,
+    rubric_version: str | None = None,
+    batch_size: int = BATCH,
+) -> Iterator[ReviewCell]:
+    """Current evidenced cells whose chosen verdict is ``verdict``, read-only, in bounded batches.
+
+    Every read uses ``engine.connect()`` and issues only SELECTs; nothing is written."""
+    cells = (
+        c
+        for c in iter_current_assessments(
+            engine, rubric_version=rubric_version, batch_size=batch_size
+        )
+        if any(e.grounded for e in c.evidence)
+    )
+    for batch in batched(cells, batch_size):
+        ids = [c.id for c in batch]
+        with engine.connect() as conn:
+            chosen = _chosen(conn, ids)
+            picked = [
+                c for c in batch
+                if cell_verdict([r[:3] for r in chosen.get(c.id, (False, []))[1]]) == verdict
+            ]  # fmt: skip
+            if not picked:
+                continue
+            pids = [c.id for c in picked]
+            extractors = dict(
+                conn.execute(
+                    sa.select(AssessmentRow.id, AssessmentRow.extractor_model).where(
+                        AssessmentRow.id.in_(pids)
+                    )
+                ).all()
+            )
+            names = dict(
+                conn.execute(
+                    sa.select(Entity.id, Entity.name).where(
+                        Entity.id.in_({c.entity_id for c in picked})
+                    )
+                ).all()
+            )
+            quotes = conn.execute(
+                sa.select(EvidenceRow.id, EvidenceRow.assessment_id, EvidenceRow.quote,
+                          ChunkRow.text)
+                .join(ChunkRow, ChunkRow.id == EvidenceRow.chunk_id)
+                .where(EvidenceRow.assessment_id.in_(pids), EvidenceRow.grounded.is_(True))
+                .order_by(EvidenceRow.assessment_id, EvidenceRow.id)
+            ).all()  # fmt: skip
+        by_cell: dict[int, list[tuple[int, str, str]]] = {}
+        for eid, aid, quote, text in quotes:
+            by_cell.setdefault(int(aid or 0), []).append((int(eid), str(quote), str(text or "")))
+        for c in picked:
+            interim, rows = chosen.get(c.id, (False, []))
+            answers: dict[int, dict[str, str]] = {}
+            judges: list[str] = []
+            for eid, q, a, model in rows:
+                answers.setdefault(eid, {})[q] = a
+                if model not in judges:
+                    judges.append(model)
+            yield ReviewCell(
+                assessment_id=c.id,
+                entity_name=str(names.get(c.entity_id, "")),
+                criterion_id=c.criterion_id,
+                status=c.status,
+                verdict=verdict,
+                extractor_model=str(extractors.get(c.id) or ""),
+                judge_models=tuple(judges),
+                decided_by=CLOUD_INTERIM if interim else DECIDED_BY_JUDGE,
+                quotes=tuple(
+                    ReviewQuote(eid, quote, text, answers.get(eid, {}))
+                    for eid, quote, text in by_cell.get(c.id, [])
+                ),
+            )
+
+
+def _fence(text: str) -> str:
+    return "\n".join("> " + line if line else ">" for line in text.splitlines() or [""])
+
+
+def review_markdown(cells: Sequence[ReviewCell], verdict: str = REFUTED) -> str:
+    """Markdown review sheet: an independence header, then one section per cell."""
+    judges = sorted({j for c in cells for j in c.judge_models})
+    extractors = sorted({c.extractor_model or "(not recorded)" for c in cells})
+    flag = independence(judges, [c.extractor_model for c in cells]) if cells else UNKNOWN
+    lines = [
+        f"# Support review: {verdict} cells",
+        "",
+        "## Verifier independence",
+        "",
+        f"- judge model(s): {', '.join(judges) or '(none)'}",
+        f"- extractor model(s): {', '.join(extractors) or '(none)'}",
+        f"- flag: {flag}",
+        f"- cells: {len(cells)}",
+        "",
+    ]
+    for c in cells:
+        cell_flag = independence(c.judge_models, [c.extractor_model])
+        lines += [
+            f"## Assessment {c.assessment_id}: {c.entity_name} / {c.criterion_id}",
+            "",
+            f"- entity: {c.entity_name}",
+            f"- criterion: {c.criterion_id}",
+            f"- status: {c.status}",
+            f"- verdict: {c.verdict} (decided_by {c.decided_by})",
+            f"- judge: {', '.join(c.judge_models) or '(none)'};"
+            f" extractor: {c.extractor_model or '(not recorded)'}; independence: {cell_flag}",
+            "",
+        ]
+        for i, q in enumerate(c.quotes, 1):
+            lines += [
+                f"### Quote {i} (evidence {q.evidence_id})",
+                "",
+                _fence(q.quote),
+                "",
+                "Chunk context:",
+                "",
+                _fence(q.chunk_text),
+                "",
+            ]
+            lines += [f"- {k}: {q.answers.get(k, '(no answer)')}" for k in QUESTIONS]
+            lines.append("")
+        lines += ["reviewer ruling: [ ] supports [ ] does not", ""]
+    return "\n".join(lines)

@@ -7453,6 +7453,59 @@ def support_check(
     run_support_check(scope, limit, rubric_version, out, judge, max_usd)
 
 
+def run_support_review(
+    scope: Path,
+    out: Path,
+    verdict: str = support_check_mod.REFUTED,
+    rubric_version: str | None = None,
+) -> None:
+    """RD-00 stage 2 review sheet: read-only; writes a local Markdown sheet of the current cells
+    whose support verdict is ``verdict`` (:func:`core.support_check.iter_review`) with an
+    independence header (judge vs extractor family). Opens no write transaction; runs no model."""
+    settings = _load(scope)
+    allowed = (support_check_mod.REFUTED, support_check_mod.UNSURE, support_check_mod.CONFIRMED)
+    if verdict not in allowed:
+        typer.echo("error: --verdict must be one of " + ", ".join(allowed), err=True)
+        raise typer.Exit(2)
+    engine = _open_engine(settings)
+    try:
+        cells = list(support_check_mod.iter_review(engine, verdict, rubric_version=rubric_version))
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
+    _write_atomic(out, support_check_mod.review_markdown(cells, verdict))
+    judges = sorted({j for c in cells for j in c.judge_models})
+    flag = (
+        support_check_mod.independence(judges, [c.extractor_model for c in cells])
+        if cells
+        else support_check_mod.UNKNOWN
+    )
+    typer.echo(f"cells {len(cells)} verdict {verdict} independence {flag}")
+
+
+@app.command(
+    name="support-review",
+    help=(
+        "RD-00 stage 2: read-only Markdown review sheet of the cells with one support verdict"
+        " (default refuted): quotes in chunk context, both judge answers, an empty reviewer"
+        " ruling line, and a verifier-independence header. Runs no model, changes nothing."
+    ),
+)
+def support_review(
+    scope: ScopeOpt,
+    out: Annotated[Path, typer.Option("--out", help="Markdown file to write (local, private).")],
+    verdict: Annotated[
+        str, typer.Option("--verdict", help="refuted (default), unsure or confirmed.")
+    ] = support_check_mod.REFUTED,
+    rubric_version: Annotated[
+        str | None, typer.Option("--rubric-version", help="Only this rubric version.")
+    ] = None,
+) -> None:
+    """``--out FILE [--verdict refuted|unsure|confirmed] [--rubric-version V]``."""
+    run_support_review(scope, out, verdict, rubric_version)
+
+
 flag_app = typer.Typer(
     help=(
         "RD-00 / D-017: per-cell flag queue for in-production correction. Flags and resolutions"
