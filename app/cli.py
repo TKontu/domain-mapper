@@ -98,7 +98,7 @@ from urllib.parse import urlsplit
 
 import typer
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
@@ -3540,9 +3540,13 @@ def run_export(
                     header.append("release")
                 writer.writerow(header)
             engine = _open_engine(settings)
+            conn: Connection | None = None
+            rows: Iterator[CurrentAssessment] | None = None
             try:
+                # One connection serves the row stream and the receipt reads (no second checkout).
+                conn = engine.connect()
                 rows = iter_current_assessments(
-                    engine,
+                    conn,
                     entity_id=entity_id,
                     criterion_id=criterion_id,
                     rubric_version=rubric_version,
@@ -3551,8 +3555,7 @@ def run_export(
                     silent = [r.id for r in batch if r.status == SILENT]
                     receipts: dict[int, Receipt] = {}
                     if silent:
-                        with engine.connect() as conn:
-                            receipts = search_receipts(conn, silent, hints)
+                        receipts = search_receipts(conn, silent, hints)
                     for row in batch:
                         receipt = receipts.get(row.id)
                         label = (
@@ -3572,6 +3575,11 @@ def run_export(
             except SQLAlchemyError as exc:
                 _exit_database_unavailable(engine, None, exc)
             finally:
+                if conn is not None:
+                    close_rows = getattr(rows, "close", None)
+                    if close_rows is not None:
+                        close_rows()  # end the stream's session before its connection
+                    conn.close()
                 engine.dispose()
         os.replace(tmp, out)
     except OSError as exc:
