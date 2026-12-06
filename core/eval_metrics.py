@@ -5,7 +5,9 @@ unweighted Cohen's kappa, silent-rate (share of auto labels that are ``silent``)
 false-"strong" rate (share of pairs where auto is the top status but human is not).
 
 CV-02 abstention fields (only when :func:`compute_metrics` gets ``values``):
-over-claim rate, miss rate and correct-abstention share; ``None`` otherwise.
+over-claim rate, miss rate and correct-abstention share; ``None`` otherwise. Beside the rates
+(RD-00 stage 2) the raw over-claim and miss counts and a one-sided 95% upper bound on each
+error rate (:func:`error_upper_bound`: the rule of three, 3/n, at zero errors).
 
 The input iterable is consumed once; memory is O(criteria x statuses) counts, never the
 whole list.
@@ -20,6 +22,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from math import comb
 
 OVERALL = "__overall__"
 NA_STATUS = "na"
@@ -36,6 +39,38 @@ class CriterionMetrics:
     over_claim_rate: float | None = None
     miss_rate: float | None = None
     correct_abstention_share: float | None = None
+    over_claim_count: int | None = None
+    miss_count: int | None = None
+    over_claim_upper: float | None = None
+    miss_upper: float | None = None
+
+
+def error_upper_bound(errors: int, n: int, *, alpha: float = 0.05) -> float | None:
+    """One-sided upper confidence bound on an error rate from ``errors`` in ``n`` (``None`` at n=0).
+
+    Zero errors use the rule of three, ``min(1, 3/n)`` (about 95%). Otherwise the exact
+    (Clopper-Pearson) bound: the rate p with P(X <= errors | n, p) = ``alpha``, by bisection.
+    """
+    if n < 0 or errors < 0 or errors > n:
+        raise ValueError(f"need 0 <= errors <= n, got errors={errors} n={n}")
+    if n == 0:
+        return None
+    if errors == 0:
+        return min(1.0, 3.0 / n)
+    if errors == n:
+        return 1.0
+
+    def cdf(p: float) -> float:
+        return sum(comb(n, k) * p**k * (1 - p) ** (n - k) for k in range(errors + 1))
+
+    lo, hi = errors / n, 1.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if cdf(mid) > alpha:
+            lo = mid
+        else:
+            hi = mid
+    return hi
 
 
 @dataclass
@@ -102,6 +137,10 @@ class _Counts:
             self.over_claim / n,
             self.miss / n,
             share,
+            self.over_claim,
+            self.miss,
+            error_upper_bound(self.over_claim, n),
+            error_upper_bound(self.miss, n),
         )
 
 
@@ -119,6 +158,8 @@ def compute_metrics(
     value(auto) > value(human)) over n; ``miss_rate`` = auto silent and human a positive
     status (neither silent nor ``na``) over n; ``correct_abstention_share`` = auto silent with
     human silent or ``na`` / auto silent (``None`` if no auto silent).
+    ``over_claim_count``/``miss_count`` are the raw numerators and ``over_claim_upper``/
+    ``miss_upper`` their :func:`error_upper_bound` over n.
     A comparison involving a ``None`` value is not an over-claim. Without ``values`` the
     fields stay ``None``.
 
