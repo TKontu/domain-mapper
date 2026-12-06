@@ -27,6 +27,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from core.assessment_store import CurrentEvidence, EvidenceRow, check_basis
 from core.runs import Base
 from core.scope_pack import Attribute
+from core.source_tier import SOURCE_TIERS
 
 
 class AttributeValueRow(Base):
@@ -44,6 +45,8 @@ class AttributeValueRow(Base):
     run_id: Mapped[int | None] = mapped_column(sa.ForeignKey("run.id"), index=True)
     # SO-04: stated / asserted (inferred later); NULL = not recorded.
     basis: Mapped[str | None] = mapped_column(sa.String(16))
+    # SO-09: tier of a value read from a source without a chunk (``registry``); NULL otherwise.
+    source_tier: Mapped[str | None] = mapped_column(sa.String(32))
 
 
 def _checked_value(attribute: Attribute, value: object) -> Any:
@@ -86,6 +89,10 @@ def _checked_value(attribute: Attribute, value: object) -> Any:
                 f"attribute {attribute.id!r} expects a bool value, got {type(value).__name__}"
             )
         return value
+    if kind == "str":
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"attribute {attribute.id!r} expects a non-empty string")
+        return value
     if kind == "date":
         if isinstance(value, datetime):
             raise ValueError(f"attribute {attribute.id!r} expects an ISO 8601 date, got datetime")
@@ -118,6 +125,7 @@ def record_attribute_value(
     evidence: Sequence[tuple[int, str, bool]] = (),
     evidence_sources: Mapping[int, tuple[str | None, str | None]] | None = None,
     basis: str | None = None,
+    source_tier: str | None = None,
 ) -> int:
     """Validate ``value`` and append one ``attribute_value`` row; return its id.
 
@@ -129,8 +137,12 @@ def record_attribute_value(
     (SO-04) maps a chunk id to ``(source_tier, page_kind)``, as in
     :func:`core.assessment_store.record_assessment`; chunks absent from it are stored NULL.
     ``basis`` (SO-04) is checked by :func:`core.assessment_store.check_basis` first.
+    ``source_tier`` (SO-09) is the tier of the value itself when it has no chunk, e.g. a register
+    value; it must be one of :data:`core.source_tier.SOURCE_TIERS`.
     """
     check_basis(basis)
+    if source_tier is not None and source_tier not in SOURCE_TIERS:
+        raise ValueError(f"unknown source tier {source_tier!r}")
     stored = _checked_value(attribute, value)
     row = AttributeValueRow(
         entity_id=entity_id,
@@ -140,6 +152,7 @@ def record_attribute_value(
         confidence=confidence,
         run_id=run_id,
         basis=basis,
+        source_tier=source_tier,
     )
     session.add(row)
     session.flush()

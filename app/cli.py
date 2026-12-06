@@ -104,6 +104,7 @@ from sqlalchemy.orm import Session, aliased
 
 from adapters.accreditation_csv import CsvAccreditationRegister
 from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
+from adapters.business_csv import CsvBusinessRegister
 from adapters.crawl_policy import HostRateLimiter, RobotsPolicy
 from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
@@ -124,7 +125,7 @@ from adapters.llm import (
 from adapters.mineru import MineruError, MineruParser
 from adapters.parser import ParsedDocument, ParseError
 from adapters.pdf_text import TextLayerParser, TextLayerUnusable
-from adapters.registers import RegisterError
+from adapters.registers import BusinessRecord, RegisterError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from app.compare import CompareError, render_compare
@@ -2123,6 +2124,133 @@ def run_attribute_set(scope: Path, entity_id: int, attribute_id: str, text: str)
     finally:
         engine.dispose()
     typer.echo(f"attribute_value {row_id} entity {entity_id} attribute {attribute_id}")
+
+
+REGISTER_ATTRIBUTE_BATCH = 500
+_REGISTER_FIELDS = frozenset(f.name for f in dataclasses.fields(BusinessRecord))
+
+
+def _register_attributes(pack: ScopePack) -> list[Attribute]:
+    """Attributes with ``register_field``; an unknown field raises :class:`ScopePackError`."""
+    found = [a for a in pack.attributes.attributes if a.register_field is not None]
+    for attribute in found:
+        if attribute.register_field not in _REGISTER_FIELDS:
+            raise ScopePackError(
+                "attributes.yaml",
+                f"attribute {attribute.id!r}: register_field {attribute.register_field!r} is not "
+                f"one of {', '.join(sorted(_REGISTER_FIELDS))}",
+            )
+    return found
+
+
+def _open_business_register(pack: ScopePack, source_id: str) -> CsvBusinessRegister:
+    """Open the ``business_csv`` file of ``source_id``; raise ``ScopePackError`` when refused."""
+    source = next((s for s in pack.sources.sources if s.id == source_id), None)
+    if source is None:
+        raise ScopePackError("sources.yaml", f"no source {source_id!r}")
+    if source.adapter != "business_csv":
+        raise ScopePackError("sources.yaml", f"source {source_id!r}: adapter must be business_csv")
+    if not (source.access or "").strip() or not (source.licence or "").strip():
+        raise ScopePackError("sources.yaml", f"source {source_id!r}: access and licence required")
+    path, _complete = register_params(pack.path, source)
+    return CsvBusinessRegister(path, name=source_id, fold=normalise_name)
+
+
+def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> None:
+    """Fill register-declared attributes (SO-09) from a business register file; one count line.
+
+    Each entity of the pack's scope is matched to register entries by folded name
+    (:func:`core.claim_check.normalise_name`, as ``verify-claims``) in a country where it has an
+    ``hq`` or ``site`` presence. Exactly one entry is a match; none (or no known country) is
+    unmatched, several are ambiguous; neither is guessed. For each match and attribute with
+    ``register_field``, a non-empty register value equal to the entity's current value is
+    unchanged, otherwise it is stored via :func:`core.attribute_store.record_attribute_value`
+    with ``source_tier`` ``registry`` and basis ``stated``, so a rerun stores nothing. Without
+    ``--apply`` nothing is written (no run row). Entities are read in batches of
+    :data:`REGISTER_ATTRIBUTE_BATCH`, one transaction per batch, under one run row. A bad source,
+    file or ``register_field`` exits 2 before the database is opened.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    try:
+        attributes = _register_attributes(pack)
+        if not attributes:
+            typer.echo("no attribute declares register_field")
+            return
+        register = _open_business_register(pack, source_id)
+    except (RegisterError, ScopePackError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    counts = dict.fromkeys(("entities", "matched", "unmatched", "ambiguous"), 0)
+    counts |= dict.fromkeys(("store", "unchanged", "empty"), 0)
+    engine = _open_engine(settings)
+    run_id: int | None = None
+    try:
+        if apply:
+            run_id = _open_run(engine, "attributes-from-register")
+        batch: list[EntityRef] = []
+        for ref in iter_entities(engine, pack.scope.id, batch=REGISTER_ATTRIBUTE_BATCH):
+            batch.append(ref)
+            if len(batch) == REGISTER_ATTRIBUTE_BATCH:
+                _register_batch(engine, batch, register, attributes, run_id, counts)
+                batch = []
+        if batch:
+            _register_batch(engine, batch, register, attributes, run_id, counts)
+        if run_id is not None:
+            _close_run(engine, run_id, FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    except BaseException as exc:
+        if run_id is not None:
+            _close_run_aborting(engine, run_id, exc)
+        raise
+    finally:
+        engine.dispose()
+    entity_part = " ".join(
+        f"{k} {counts[k]}" for k in ("entities", "matched", "unmatched", "ambiguous")
+    )
+    stored = f"{'stored' if apply else 'would_store'} {counts['store']}"
+    line = f"{entity_part} values {stored} unchanged {counts['unchanged']} empty {counts['empty']}"
+    typer.echo(line if apply else f"dry run: {line}")
+
+
+def _register_batch(
+    engine: Engine,
+    refs: list[EntityRef],
+    register: CsvBusinessRegister,
+    attributes: list[Attribute],
+    run_id: int | None,
+    counts: dict[str, int],
+) -> None:
+    """Match and (when ``run_id`` is set) store one batch of entities in one transaction."""
+    ids = [ref.id for ref in refs]
+    with Session(engine) as session, session.begin():
+        places = presences_many(session, ids)
+        current = current_attribute_values_many(session, ids)
+        for ref in refs:
+            counts["entities"] += 1
+            countries = sorted({c for c, kind in places.get(ref.id, ()) if kind in ("hq", "site")})
+            hits = [r for c in countries for r in register.named(ref.name, c)]
+            if not hits:
+                counts["unmatched"] += 1
+                continue
+            if len(hits) > 1:
+                counts["ambiguous"] += 1
+                continue
+            counts["matched"] += 1
+            for attribute in attributes:
+                value = getattr(hits[0], attribute.register_field or "")
+                if value is None or value == "":
+                    counts["empty"] += 1
+                elif current.get(ref.id, {}).get(attribute.id) == value:
+                    counts["unchanged"] += 1
+                else:
+                    counts["store"] += 1
+                    if run_id is not None:
+                        record_attribute_value(
+                            session, ref.id, attribute, value, run_id=run_id,
+                            basis=BASIS_STATED, source_tier="registry",
+                        )  # fmt: skip
 
 
 def _entity_in_scope(session: Session, entity_id: int, scope_id: str) -> bool:
@@ -5520,6 +5648,19 @@ def presences(
 ) -> None:
     """Print presence rows and the layers they place the entity in."""
     run_presences(scope, entity_id)
+
+
+@app.command(
+    name="attributes-from-register",
+    help="Fill register-declared attributes from a business register file (dry run by default).",
+)
+def attributes_from_register(
+    scope: ScopeOpt,
+    source: Annotated[str, typer.Option("--source", help="Source id of a business_csv file.")],
+    apply: Annotated[bool, typer.Option("--apply", help="Store the values.")] = False,
+) -> None:
+    """Print matched/unmatched/ambiguous counts; with --apply, store new values (tier registry)."""
+    run_attributes_from_register(scope, source, apply)
 
 
 @app.command(name="attributes", help="List the current attribute values of one entity.")

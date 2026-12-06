@@ -73,6 +73,8 @@ def _value_schema(attribute: Attribute) -> dict[str, object]:
         return {"type": ["boolean", "null"]}
     if kind == "date":
         return {"type": ["string", "null"], "format": "date"}
+    if kind == "str":
+        return {"type": ["string", "null"]}
     raise ValueError(  # pragma: no cover - the Attribute Literal excludes other types
         f"attribute {attribute.id!r} has unsupported type {kind!r}"
     )

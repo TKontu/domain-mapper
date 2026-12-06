@@ -1,0 +1,166 @@
+"""SO-09: ``landscape attributes-from-register`` on the example pack; SQLite, offline."""
+
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+import yaml
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.orm import Session
+from typer.testing import CliRunner
+
+from app import cli
+from core.attribute_store import AttributeValueRow, record_attribute_value
+from core.entity_store import Entity
+from core.presence_store import record_presence
+from core.runs import Run, create_all
+from core.scope_pack import Attribute, load_scope_pack
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "scopes" / "_example"
+SOURCE = "example_business_register"
+# name, located country (None: not recorded)
+ENTITIES = [
+    ("ALPHA LINGUA, Ltd. (Fictional)", "XA"),  # 1: one entry, owner and ultimate owner
+    ("Beta Words (fictional)", "XB"),  # 2: one entry, owner only
+    ("Delta Phrase", "XA"),  # 3: not in the register
+    ("Alpha Lingua Ltd (fictional)", None),  # 4: no country: never guessed
+    ("Gamma Translators Collective (fictional)", "XC"),  # 5: two entries: ambiguous
+    ("Alpha Lingua Ltd (fictional)", "XB"),  # 6: same name, other country: unmatched
+]
+COUNTS = "entities 6 matched 2 unmatched 3 ambiguous 1 values {} {} unchanged {} empty 1\n"
+
+
+@pytest.fixture
+def engine(tmp_path, monkeypatch) -> Engine:
+    for key in list(os.environ):
+        if key.startswith("DM_"):
+            monkeypatch.delenv(key)
+    monkeypatch.chdir(tmp_path)
+    url = f"sqlite:///{tmp_path}/dm.sqlite"
+    monkeypatch.setenv("DM_DATABASE_URL", url)
+    engine = create_engine(url)
+    create_all(engine)
+    with Session(engine) as session, session.begin():
+        for eid, (name, country) in enumerate(ENTITIES, start=1):
+            session.add(Entity(id=eid, scope_id="example", name=name,
+                               primary_domain=f"e{eid}.example", status="in_scope"))  # fmt: skip
+            session.flush()
+            if country:
+                record_presence(session, eid, country, "site")
+        session.add(Entity(id=90, scope_id="other", name="Beta Words (fictional)",
+                           primary_domain="o.example", status="in_scope"))  # fmt: skip
+        session.flush()
+        record_presence(session, 90, "XB", "site")
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def invoke(*args: str, scope: Path = EXAMPLE):
+    return CliRunner().invoke(
+        cli.app, ["attributes-from-register", "--scope", str(scope), "--source", SOURCE, *args]
+    )
+
+
+def values(engine: Engine) -> list[tuple[int, str, object, str | None, str | None]]:
+    row = AttributeValueRow
+    stmt = sa.select(row.entity_id, row.attribute_id, row.value_json, row.source_tier, row.basis)
+    with engine.connect() as conn:
+        return [tuple(r) for r in conn.execute(stmt.order_by(row.id))]  # type: ignore[misc]
+
+
+def test_example_pack_declares_register_attributes() -> None:
+    pack = load_scope_pack(EXAMPLE)
+    by_id = {a.id: a for a in pack.attributes.attributes}
+    assert by_id["owner_name"].type == "str" and by_id["owner_name"].register_field == "owner"
+    assert by_id["ultimate_owner"].register_field == "ultimate_owner"
+    assert by_id["headcount"].register_field is None
+
+
+def test_dry_run_counts_and_writes_nothing(engine) -> None:
+    result = invoke()
+    assert result.exit_code == 0, result.output
+    assert result.output == "dry run: " + COUNTS.format("would_store", 3, 0)
+    assert values(engine) == []
+    with engine.connect() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(Run)).scalar() == 0
+
+
+def test_apply_stores_registry_values_and_is_idempotent(engine) -> None:
+    result = invoke("--apply")
+    assert result.exit_code == 0, result.output
+    assert result.output == COUNTS.format("stored", 3, 0)
+    stored = [
+        (1, "owner_name", "Alpha Holdings (fictional)", "registry", "stated"),
+        (1, "ultimate_owner", "Omega Group (fictional)", "registry", "stated"),
+        (2, "owner_name", "Beta Owners (fictional)", "registry", "stated"),
+    ]
+    assert values(engine) == stored
+    with engine.connect() as conn:
+        run = conn.execute(sa.select(Run.stage, Run.status)).one()
+    assert tuple(run) == ("attributes-from-register", "finished")
+    again = invoke("--apply")
+    assert again.output == COUNTS.format("stored", 0, 3)
+    assert values(engine) == stored
+
+
+def test_a_changed_value_is_appended(engine) -> None:
+    attribute = Attribute(id="owner_name", label="Owner", type="str")
+    with Session(engine) as session, session.begin():
+        record_attribute_value(session, 1, attribute, "Someone else")
+    assert invoke("--apply").output == COUNTS.format("stored", 3, 0)
+    assert values(engine)[-3][2] == "Alpha Holdings (fictional)"
+
+
+def test_pack_without_register_fields_changes_nothing(engine, tmp_path) -> None:
+    pack = tmp_path / "pack"
+    shutil.copytree(EXAMPLE, pack)
+    path = pack / "attributes.yaml"
+    data = yaml.safe_load(path.read_text())
+    for attribute in data["attributes"]:
+        attribute.pop("register_field", None)
+    path.write_text(yaml.safe_dump(data))
+    result = invoke("--apply", scope=pack)
+    assert result.exit_code == 0, result.output
+    assert result.output == "no attribute declares register_field\n"
+    assert values(engine) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"adapter": "accreditation_csv"}, "adapter"),
+        ({"licence": None}, "access and licence"),
+        ({"params": {"path": "../x.csv"}}, "inside the pack"),
+        ({"params": {"path": "registers/none.csv"}}, "cannot be read"),
+    ],
+)
+def test_refused_sources_exit_2(engine, tmp_path, change, message) -> None:
+    pack = tmp_path / "pack"
+    shutil.copytree(EXAMPLE, pack)
+    path = pack / "sources.yaml"
+    data = yaml.safe_load(path.read_text())
+    source = next(s for s in data["sources"] if s["id"] == SOURCE)
+    source.update(change)
+    path.write_text(yaml.safe_dump(data))
+    result = invoke("--apply", scope=pack)
+    assert result.exit_code == 2
+    assert message in result.output
+    assert values(engine) == []
+
+
+def test_unknown_register_field_and_source_exit_2(engine, tmp_path) -> None:
+    assert invoke("--source", "nope").exit_code == 2
+    pack = tmp_path / "pack"
+    shutil.copytree(EXAMPLE, pack)
+    path = pack / "attributes.yaml"
+    data = yaml.safe_load(path.read_text())
+    data["attributes"][0]["register_field"] = "shoe_size"
+    path.write_text(yaml.safe_dump(data))
+    result = invoke(scope=pack)
+    assert result.exit_code == 2 and "shoe_size" in result.output
