@@ -61,7 +61,7 @@ HTTP_RETRIES: Final = 1
 HTTP_RETRY_DELAY_SECONDS: Final = 2.0
 HTTP_RETRY_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504, 529})
 
-SchemaMode = Literal["response_format", "guided_json"]
+SchemaMode = Literal["response_format", "guided_json", "json_object"]
 DbTarget = Session | Engine
 
 
@@ -406,8 +406,10 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
             sleep=sleep,
         )
         self._base_url = _require_text(base_url, "base_url").rstrip("/")
-        if schema_mode not in ("response_format", "guided_json"):
-            raise ValueError("schema_mode must be 'response_format' or 'guided_json'")
+        if schema_mode not in ("response_format", "guided_json", "json_object"):
+            raise ValueError(
+                "schema_mode must be 'response_format', 'guided_json' or 'json_object'"
+            )
         self._schema_mode: SchemaMode = schema_mode
         self._api_key = api_key
         # Optional output cap (LM-01); omitted from the payload when unset.
@@ -425,6 +427,13 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         return headers
 
     def _payload(self, prompt: str, json_schema: Mapping[str, object] | None) -> dict[str, object]:
+        if json_schema is not None and self._schema_mode == "json_object":
+            # Providers without json_schema support (RD-00 named models): JSON mode plus the
+            # schema in the prompt; the reply is still parsed and checked by the caller.
+            prompt = (
+                f"{prompt}\n\nRespond with only a JSON object matching this JSON schema:\n"
+                f"{json.dumps(dict(json_schema), separators=(',', ':'), sort_keys=True)}"
+            )
         payload: dict[str, object] = {
             "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
@@ -434,7 +443,9 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         if self._temperature is not None:
             payload["temperature"] = self._temperature
         if json_schema is not None:
-            if self._schema_mode == "guided_json":
+            if self._schema_mode == "json_object":
+                payload["response_format"] = {"type": "json_object"}
+            elif self._schema_mode == "guided_json":
                 payload["guided_json"] = dict(json_schema)
             else:
                 payload["response_format"] = {
@@ -825,6 +836,90 @@ def build_llm(
         budget_usd=budget_usd,
     )
     return inner if budget_usd is None else BudgetedLLM(inner, budget_usd, spend=spend)
+
+
+class NamedEndpoint(Protocol):
+    """What :func:`build_named_llm` reads of a resolved role (``core.model_routing.NamedModel``)."""
+
+    @property
+    def model(self) -> str: ...
+    @property
+    def base_url(self) -> str: ...
+    @property
+    def api_key(self) -> str | None: ...
+    @property
+    def schema_mode(self) -> str: ...
+    @property
+    def rate_in(self) -> float: ...
+    @property
+    def rate_out(self) -> float: ...
+
+
+def build_named_llm(
+    settings: Settings,
+    named: NamedEndpoint,
+    *,
+    db: DbTarget,
+    budget_usd: float,
+    transport: Transport | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    max_tokens: int | None = None,
+    spend: RunSpend | None = None,
+) -> BudgetedLLM:
+    """RD-00 named model (Op r500): an OpenAI-compatible client at the role's provider endpoint.
+
+    Billed at the model's own ``DM_MODEL_RATES``; every call is one ``llm_call`` row with this
+    model and its cost. A paid model (any rate > 0) first passes the CS-01 cumulative guard
+    (:class:`CloudSpendRefused`, before any call) and adds its spend to the ledger line of this
+    process. Always wrapped in :class:`BudgetedLLM` with ``budget_usd`` (the per-run cap).
+    ``max_tokens`` defaults to ``settings.cloud_max_tokens``.
+    """
+    on_cost: Callable[[float, int], None] | None = None
+    if named.rate_in > 0 or named.rate_out > 0:
+        ledger = _guard_cloud_spend(settings, budget_usd)
+        on_cost = _RECORDER.open(ledger, named.model, _db_url_of(db))
+    inner = OpenAICompatibleLLM(
+        named.base_url,
+        named.model,
+        db=db,
+        api_key=named.api_key,
+        transport=transport,
+        timeout=timeout,
+        schema_mode=cast("SchemaMode", named.schema_mode),
+        cost_per_mtok_in=named.rate_in,
+        cost_per_mtok_out=named.rate_out,
+        max_tokens=settings.cloud_max_tokens if max_tokens is None else max_tokens,
+    )
+    return BudgetedLLM(_CostReporting(inner, on_cost), budget_usd, spend=spend)
+
+
+class _CostReporting:
+    """Pass-through that reports each call's cost (returned or raised) to ``on_cost``."""
+
+    def __init__(self, inner: LLM, on_cost: Callable[[float, int], None] | None) -> None:
+        self.inner = inner
+        self.model: str = inner.model
+        self._on_cost = on_cost
+
+    def complete(
+        self,
+        prompt: str,
+        *,
+        purpose: str,
+        run_id: int,
+        json_schema: Mapping[str, object] | None = None,
+    ) -> LlmResult:
+        try:
+            result = self.inner.complete(
+                prompt, purpose=purpose, run_id=run_id, json_schema=json_schema
+            )
+        except LlmError as exc:
+            if self._on_cost is not None and exc.cost:
+                self._on_cost(exc.cost, run_id)
+            raise
+        if self._on_cost is not None:
+            self._on_cost(result.cost, run_id)
+        return result
 
 
 # --- CS-01: cumulative cloud-spend ledger -------------------------------------------------
