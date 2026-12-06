@@ -245,3 +245,9 @@ def test_filters_and_hidden_criteria_limit_the_legend(
     for e in entities:
         text = (ents / f"{entity_slug(e)}.html").read_text(encoding="utf-8")
         assert _legend(text) == _counted([EXPECTED[(e, c)] for c in criteria])
+
+
+def test_not_in_inventory_says_question_not_asked() -> None:
+    words = ABSTAIN_WORDS[assess_staged.NOT_IN_INVENTORY]
+    assert words.startswith("question not asked")
+    assert "not found" not in words

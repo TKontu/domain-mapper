@@ -29,6 +29,8 @@ RELATION_COLORS: Final[Mapping[str, str]] = {
 """Cell background per :data:`core.scope_pack.Relation` value, in ``RELATIONS`` order."""
 
 _COUNTED: Final = "self_delivered"
+_RATE: Final = '<br><span data-disclosure="{rate}">listed {rate}</span>'
+"""Per-column disclosure rate in the header (CE-01): listed cells / inventoried entities."""
 _NOT_LISTED = '<td class="cell empty" data-state="not-listed">not listed</td>'
 _NOT_INVENTORIED = (
     '<td class="cell hatched" data-state="not-inventoried"><span>not inventoried</span></td>'
@@ -109,8 +111,12 @@ def render_matrix(pack: ScopePack, lines: Iterable[Mapping[str, Any]]) -> str:
         " evidence that the entity lacks it. not inventoried: the entity has no inventory yet.</p>",
         "<table><thead><tr><th>entity</th>",
     ]
+    listed = dict.fromkeys(counts, 0)
+    rate_at: dict[str, int] = {}
     for o in offerings:
-        out.append(f'<th data-offering="{_e(o.id)}" title="{_e(o.definition)}">{_e(o.label)}</th>')
+        out.append(f'<th data-offering="{_e(o.id)}" title="{_e(o.definition)}">{_e(o.label)}')
+        rate_at[o.id] = len(out)
+        out.extend(("", "</th>"))
     out.append("</tr></thead><tbody>")
     for line in lines:
         items = _inventory(line)
@@ -135,6 +141,7 @@ def render_matrix(pack: ScopePack, lines: Iterable[Mapping[str, Any]]) -> str:
                 continue
             relation = min((str(i["relation"]) for i in found), key=RELATIONS.index)
             counts[o.id] += relation == _COUNTED
+            listed[o.id] += 1
             out.append(_relation_cell(relation, found))
         out.append("</tr>")
     out.append(f'<tr class="summary"><th>{_COUNTED} / inventoried</th>')
@@ -143,6 +150,9 @@ def render_matrix(pack: ScopePack, lines: Iterable[Mapping[str, Any]]) -> str:
         for o in offerings
     )
     out.append("</tr></tbody></table>")
+    for offering_id, at in rate_at.items():
+        rate = f"{listed[offering_id] / inventoried:.2f}" if inventoried else "-"
+        out[at] = _RATE.format(rate=rate)
     out.append(
         f'<p data-left-out="{left_out}">Inventory items left out because the pack does not'
         f" declare their offering: {left_out}</p>"
