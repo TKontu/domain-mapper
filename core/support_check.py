@@ -418,44 +418,30 @@ def summarise(
     return out
 
 
-def cell_supports(conn: sa.Connection, ids: Sequence[int]) -> dict[int, tuple[str, str]]:
-    """``(verdict, judge)`` per assessment id with stored answers, read on ``conn`` in one query.
+def cell_supports(
+    conn: sa.Connection, ids: Sequence[int]
+) -> dict[int, tuple[str, str, tuple[str, ...]]]:
+    """``(verdict, judge, confirming)`` per assessment id with stored answers, read on ``conn`` in
+    one query.
 
     The caller bounds ``ids`` (export passes one receipt batch). Answers at this prompt version
     are split into local (any ``decided_by`` but :data:`CLOUD_INTERIM`) and cloud interim; local
     answers win when both exist. Within the chosen group the verdict is :func:`cell_verdict` over
-    its rows (latest per quote and question) and ``judge`` is the latest row's judge model, prefixed
-    ``cloud_interim:`` for interim answers. Ids without answers are absent (``unchecked``).
+    its rows (latest per quote and question), ``judge`` is the latest row's judge model and
+    ``confirming`` lists, in first-answer order, every distinct judge model whose own rows give
+    ``confirmed`` (D-017 two-judge rule); interim judges are prefixed ``cloud_interim:``. Ids
+    without answers are absent (``unchecked``).
     """
     if not ids:
         return {}
-    stmt = (
-        sa.select(
-            SupportCheckRow.value_id,
-            SupportCheckRow.evidence_id,
-            SupportCheckRow.question,
-            SupportCheckRow.answer,
-            SupportCheckRow.judge_model,
-            SupportCheckRow.decided_by,
-        )
-        .where(
-            SupportCheckRow.value_table == VALUE_TABLE,
-            SupportCheckRow.value_id.in_(ids),
-            SupportCheckRow.prompt_version == PROMPT_VERSION,
-        )
-        .order_by(SupportCheckRow.id)
-    )
-    groups: dict[int, dict[bool, tuple[list[tuple[int, str, str]], list[str]]]] = {}
-    for vid, eid, q, a, model, by in conn.execute(stmt):
-        rows, models = groups.setdefault(int(vid), {}).setdefault(by == CLOUD_INTERIM, ([], []))
-        rows.append((int(eid or 0), str(q), str(a)))
-        models.append(str(model))
-    out: dict[int, tuple[str, str]] = {}
-    for vid, by_kind in groups.items():
-        interim = False not in by_kind
-        rows, models = by_kind[interim]
-        judge = f"{CLOUD_INTERIM}:{models[-1]}" if interim else models[-1]
-        out[vid] = (cell_verdict(rows), judge)
+    out: dict[int, tuple[str, str, tuple[str, ...]]] = {}
+    for vid, (interim, rows) in _chosen(conn, ids).items():
+        label = (lambda m: f"{CLOUD_INTERIM}:{m}") if interim else (lambda m: m)
+        per_judge: dict[str, list[tuple[int, str, str]]] = {}
+        for eid, q, a, model in rows:
+            per_judge.setdefault(model, []).append((eid, q, a))
+        confirming = tuple(label(m) for m, r in per_judge.items() if cell_verdict(r) == CONFIRMED)
+        out[vid] = (cell_verdict([r[:3] for r in rows]), label(rows[-1][3]), confirming)
     return out
 
 
@@ -681,15 +667,21 @@ NOT_APPLICABLE: Final = "n/a"
 NOT_GROUNDED: Final = "not_grounded"
 SAME_FAMILY_JUDGE: Final = "same_family_judge"
 JUDGE_UNKNOWN: Final = "judge_unknown"
+NEEDS_SECOND_JUDGE: Final = "needs_second_judge"
+INTERIM_JUDGE: Final = "interim_judge"
 WITHHELD_REASONS: Final = (
     REFUTED,
     UNSURE,
     UNCHECKED,
     SAME_FAMILY_JUDGE,
     JUDGE_UNKNOWN,
+    NEEDS_SECOND_JUDGE,
+    INTERIM_JUDGE,
     NOT_GROUNDED,
 )
 _NOT_PUBLISHABLE: Final = frozenset({"silent", "na"})
+# D-017: 'strong' and 'red_flag' need two-judge agreement (status or basis).
+TWO_JUDGE: Final = frozenset({"strong", "red_flag"})
 
 
 def publish_decision(
@@ -697,29 +689,37 @@ def publish_decision(
     basis: str | None,
     grounded: bool | None,
     support: str,
-    judge: str | None,
+    judges: Sequence[str] | None,
     extractor: str | None,
 ) -> tuple[str, str | None]:
     """``(publish, withheld_reason)`` of one cell under the precision-first gate.
 
-    Silent/na cells are ``n/a``. Any other cell is ``published`` only when grounded, ``confirmed``
-    and judged by another model family than its extractor; else ``unverified`` with the first
-    failing reason: ``not_grounded`` (stored flags all false; ``None`` = no flag), the verdict
-    (``refuted``/``unsure``/``unchecked``), ``judge_unknown`` (judge or extractor not recorded),
-    ``same_family_judge``. ``basis`` is accepted for the caller's symmetry and not used.
+    ``judges`` are the confirming judge models (:func:`cell_supports`). Silent/na cells are
+    ``n/a``. Any other cell is ``published`` only when grounded, ``confirmed``, judged locally
+    and by another model family than its extractor, and, when its status or basis is in
+    :data:`TWO_JUDGE`, by at least two distinct such judge models (D-017); else ``unverified``
+    with the first failing reason: ``not_grounded`` (stored flags all false; ``None`` = no flag),
+    the verdict (``refuted``/``unsure``/``unchecked``), ``interim_judge`` (a ``cloud_interim:``
+    judge), ``judge_unknown`` (judge or extractor not recorded), ``same_family_judge``,
+    ``needs_second_judge``.
     """
-    del basis
     if status is None or status in _NOT_PUBLISHABLE:
         return NOT_APPLICABLE, None
     if grounded is False:
         return UNVERIFIED, NOT_GROUNDED
     if support != CONFIRMED:
         return UNVERIFIED, support
-    judge_family, extractor_family = model_family(judge or ""), model_family(extractor or "")
-    if not judge_family or not extractor_family:
+    names = list(dict.fromkeys(j.strip() for j in judges or () if j.strip()))
+    if any(j.startswith(f"{CLOUD_INTERIM}:") for j in names):
+        return UNVERIFIED, INTERIM_JUDGE
+    extractor_family = model_family(extractor or "")
+    if not names or not extractor_family:
         return UNVERIFIED, JUDGE_UNKNOWN
-    if judge_family == extractor_family:
+    independent = [j for j in names if model_family(j) not in ("", extractor_family)]
+    if not independent:
         return UNVERIFIED, SAME_FAMILY_JUDGE
+    if (status in TWO_JUDGE or basis in TWO_JUDGE) and len(independent) < 2:
+        return UNVERIFIED, NEEDS_SECOND_JUDGE
     return PUBLISHED, None
 
 
@@ -734,7 +734,9 @@ class PublishSummary:
     refuted: int = 0
     judges: set[str] = field(default_factory=set)
 
-    def add(self, publish: str, reason: str | None, support: str, judge: str | None) -> None:
+    def add(
+        self, publish: str, reason: str | None, support: str, judges: Sequence[str] | None
+    ) -> None:
         if publish == NOT_APPLICABLE:
             self.not_applicable += 1
             return
@@ -745,8 +747,7 @@ class PublishSummary:
         if support in (CONFIRMED, REFUTED):
             self.confirmed += support == CONFIRMED
             self.refuted += support == REFUTED
-            if judge:
-                self.judges.add(judge)
+            self.judges.update(j for j in judges or () if j)
 
     @property
     def precision(self) -> float | None:

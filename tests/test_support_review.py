@@ -106,8 +106,8 @@ def test_read_only(monkeypatch, tmp_path, engine) -> None:  # noqa: F811
 def test_independence_and_publish_gate_share_family_rule() -> None:
     judge = f"{sc.CLOUD_INTERIM}:prov/alpha-9"
     assert sc.independence([judge], ["Alpha:7b"]) == sc.SAME_FAMILY
-    assert sc.publish_decision("strong", None, True, "confirmed", judge, "Alpha:7b") == (
-        sc.UNVERIFIED, sc.SAME_FAMILY_JUDGE)  # fmt: skip
+    assert sc.publish_decision("moderate", None, True, "confirmed", (judge,), "Alpha:7b") == (
+        sc.UNVERIFIED, sc.INTERIM_JUDGE)  # fmt: skip
     assert sc.independence(["beta.v2-1"], ["alpha-1"]) == sc.DIFFERENT
-    assert sc.publish_decision("strong", None, True, "confirmed", "beta-1", "") == (
+    assert sc.publish_decision("moderate", None, True, "confirmed", ("beta-1",), "") == (
         sc.UNVERIFIED, sc.JUDGE_UNKNOWN)  # fmt: skip

@@ -3378,12 +3378,13 @@ def run_method(
 def _export_object(
     row: CurrentAssessment,
     receipt: Receipt | None = None,
-    support: tuple[str, str] | None = None,
+    support: tuple[str, str, tuple[str, ...]] | None = None,
 ) -> dict[str, object]:
     """One JSON Lines object for a current assessment, with its evidence nested per row.
 
     ``receipt`` (CE-01, :mod:`core.search_receipt`) is set for silent rows, else ``None``.
-    ``support`` is the RD-00 ``(verdict, judge)`` (:func:`core.support_check.cell_supports`);
+    ``support`` is the RD-00 ``(verdict, judge, confirming)``
+    (:func:`core.support_check.cell_supports`);
     ``None`` writes ``support`` ``unchecked`` and ``support_judge`` null.
     """
     return {
@@ -3470,7 +3471,7 @@ def _evidence_tiers(row: CurrentAssessment) -> str:
 def _export_csv_row(
     row: CurrentAssessment,
     receipt: Receipt | None = None,
-    support: tuple[str, str] | None = None,
+    support: tuple[str, str, tuple[str, ...]] | None = None,
 ) -> list[str]:
     """Flatten one current assessment into the XP-04 CSV row (``EXPORT_CSV_HEADER`` order)."""
     first = row.evidence[0] if row.evidence else None
@@ -3595,14 +3596,19 @@ def run_export(
                         support = supports.get(row.id)
                         gate: tuple[str, str | None] | None = None
                         if summary is not None:
-                            verdict, judge = support or (support_check_mod.UNCHECKED, None)
+                            verdict, _, judges = support or (support_check_mod.UNCHECKED, "", ())
                             grounded = (
                                 any(ev.grounded for ev in row.evidence) if row.evidence else None
                             )
                             gate = support_check_mod.publish_decision(
-                                row.status, row.basis, grounded, verdict, judge, row.extractor_model
+                                row.status,
+                                row.basis,
+                                grounded,
+                                verdict,
+                                judges,
+                                row.extractor_model,
                             )
-                            summary.add(*gate, verdict, judge)
+                            summary.add(*gate, verdict, judges)
                         label = (
                             None if releases is None else releases.get(row.criterion_id, UNGATED)
                         )

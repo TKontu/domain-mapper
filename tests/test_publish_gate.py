@@ -10,17 +10,17 @@ import pytest
 
 from core.assess import Extraction, Quote
 from core.assessment_store import record_assessment
-from core.verify import Route
 from core.support_check import (
     CLOUD_INTERIM,
     model_family,
     publish_decision,
 )
+from core.verify import Route
 from tests.test_cli_export_csv import add_run, engine, invoke  # noqa: F401
 from tests.test_export_support import answer
 
 
-def cell(engine, rid, ent, *, status="strong", grounded=(True,), extractor="alpha-7b") -> int:
+def cell(engine, rid, ent, *, status="moderate", grounded=(True,), extractor="alpha-7b") -> int:
     quotes = tuple(Quote(1, f"q{i}", g, "exact", (0, 1)) for i, g in enumerate(grounded))
     return record_assessment(
         engine, entity_id=ent, criterion_id="c1",
@@ -48,16 +48,39 @@ def test_model_family(model, family) -> None:
 
 def test_publish_decision_rules() -> None:
     d = publish_decision
-    assert d("strong", None, True, "confirmed", "beta-1", "alpha-1") == ("published", None)
-    assert d("silent", None, None, "unchecked", None, "a") == ("n/a", None)
-    assert d("na", None, None, "unchecked", None, "a") == ("n/a", None)
-    assert d("strong", None, False, "confirmed", "b", "a") == ("unverified", "not_grounded")
-    assert d("strong", None, True, "refuted", "b", "a") == ("unverified", "refuted")
-    assert d("strong", None, True, "unsure", "b", "a") == ("unverified", "unsure")
-    assert d("strong", None, None, "unchecked", None, "a") == ("unverified", "unchecked")
-    assert d("strong", None, True, "confirmed", "alpha-2", "alpha-1") == (
+    assert d("moderate", None, True, "confirmed", ("beta-1",), "alpha-1") == ("published", None)
+    assert d("silent", None, None, "unchecked", (), "a") == ("n/a", None)
+    assert d("na", None, None, "unchecked", (), "a") == ("n/a", None)
+    assert d("moderate", None, False, "confirmed", ("b",), "a") == ("unverified", "not_grounded")
+    assert d("moderate", None, True, "refuted", (), "a") == ("unverified", "refuted")
+    assert d("moderate", None, True, "unsure", (), "a") == ("unverified", "unsure")
+    assert d("moderate", None, None, "unchecked", (), "a") == ("unverified", "unchecked")
+    assert d("moderate", None, True, "confirmed", ("alpha-2",), "alpha-1") == (
         "unverified", "same_family_judge")  # fmt: skip
-    assert d("strong", None, True, "confirmed", "b", None) == ("unverified", "judge_unknown")
+    assert d("moderate", None, True, "confirmed", ("b",), None) == ("unverified", "judge_unknown")
+
+
+def test_strong_needs_second_judge() -> None:
+    d = publish_decision
+    assert d("strong", None, True, "confirmed", ("beta-1",), "alpha-1") == (
+        "unverified", "needs_second_judge")  # fmt: skip
+    # a second judge of the extractor's family does not count
+    assert d("strong", None, True, "confirmed", ("beta-1", "alpha-9"), "alpha-1") == (
+        "unverified", "needs_second_judge")  # fmt: skip
+    assert d("moderate", "red_flag", True, "confirmed", ("beta-1",), "alpha-1") == (
+        "unverified", "needs_second_judge")  # fmt: skip
+
+
+def test_red_flag_two_independent_judges_published() -> None:
+    assert publish_decision(
+        "red_flag", None, True, "confirmed", ("beta-1", "gamma:7b"), "alpha-1"
+    ) == ("published", None)
+
+
+def test_cloud_interim_judge_withheld() -> None:
+    judge = f"{CLOUD_INTERIM}:prov/beta-3"
+    assert publish_decision("moderate", None, True, "confirmed", (judge,), "alpha-1") == (
+        "unverified", "interim_judge")  # fmt: skip
 
 
 def setup(engine) -> dict[str, int]:
@@ -71,6 +94,9 @@ def setup(engine) -> dict[str, int]:
         "unk": cell(engine, rid, 6, extractor=""),
         "ung": cell(engine, rid, 7, grounded=(False,)),
         "sil": cell(engine, rid, 8, status="silent", grounded=()),
+        "one": cell(engine, rid, 9, status="strong"),
+        "two": cell(engine, rid, 10, status="red_flag"),
+        "cld": cell(engine, rid, 11),
     }
     answer(engine, ids["pub"], 1, "yes", "yes", model="prov/beta-3")
     answer(engine, ids["ref"], 1, "no", "yes", model="prov/beta-3")
@@ -78,6 +104,10 @@ def setup(engine) -> dict[str, int]:
     answer(engine, ids["same"], 1, "yes", "yes", model="Alpha:big")
     answer(engine, ids["unk"], 1, "yes", "yes", model="prov/beta-3")
     answer(engine, ids["ung"], 1, "yes", "yes", model="prov/beta-3")
+    answer(engine, ids["one"], 1, "yes", "yes", model="prov/beta-3")
+    answer(engine, ids["two"], 1, "yes", "yes", model="prov/beta-3")
+    answer(engine, ids["two"], 1, "yes", "yes", model="gamma:7b")
+    answer(engine, ids["cld"], 1, "yes", "yes", model="beta-x", decided_by=CLOUD_INTERIM)
     return ids
 
 
@@ -108,12 +138,14 @@ def test_publish_gate_columns(engine, tmp_path, fmt) -> None:  # noqa: F811
     assert result.exit_code == 0, result.output
     rows, _ = rows_of(out, fmt)
     empty = ("", None)
-    pub = rows[ids["pub"]]
-    assert (pub["publish"], pub["status"], pub["withheld_reason"] in empty) == (
-        "published", "strong", True)  # fmt: skip
+    for key, status in [("pub", "moderate"), ("two", "red_flag")]:
+        r = rows[ids[key]]
+        assert (r["publish"], r["status"], r["withheld_reason"] in empty) == (
+            "published", status, True), key  # fmt: skip
     for key, reason in [("ref", "refuted"), ("uns", "unsure"), ("unch", "unchecked"),
                         ("same", "same_family_judge"), ("unk", "judge_unknown"),
-                        ("ung", "not_grounded")]:  # fmt: skip
+                        ("ung", "not_grounded"), ("one", "needs_second_judge"),
+                        ("cld", "interim_judge")]:  # fmt: skip
         r = rows[ids[key]]
         assert (r["publish"], r["withheld_reason"]) == ("unverified", reason), key
         assert r["status"] in empty, key
@@ -133,17 +165,28 @@ def test_publish_summary_and_formats_agree(engine, tmp_path) -> None:  # noqa: F
         assert (c["publish"], c["withheld_reason"] or None, c["status"] or None) == (
             j["publish"], j["withheld_reason"], j["status"])  # fmt: skip
     assert summary == {
-        "published": 1,
+        "published": 2,
         "withheld": {"refuted": 1, "unsure": 1, "unchecked": 1, "same_family_judge": 1,
-                     "judge_unknown": 1, "not_grounded": 1},  # fmt: skip
+                     "judge_unknown": 1, "needs_second_judge": 1, "interim_judge": 1,
+                     "not_grounded": 1},  # fmt: skip
         "not_applicable": 1,
-        "confirmed": 4,
+        "confirmed": 7,
         "refuted": 1,
-        "precision": 0.8,
-        "basis": "LLM-built, judge Alpha:big, prov/beta-3",
+        "precision": 0.875,
+        "basis": f"LLM-built, judge Alpha:big, {CLOUD_INTERIM}:beta-x, gamma:7b, prov/beta-3",
     }
     for res in (jres, cres):
         assert res.exit_code == 0
-        assert "publish gate: published 1" in res.stderr
-        assert "precision 0.800" in res.stderr
-        assert "LLM-built, judge Alpha:big, prov/beta-3" in res.stderr
+        assert "publish gate: published 2" in res.stderr
+        assert "precision 0.875" in res.stderr
+        assert "judge Alpha:big, cloud_interim:beta-x, gamma:7b, prov/beta-3" in res.stderr
+
+
+def test_cell_supports_lists_confirming_judges(engine) -> None:  # noqa: F811
+    from core.support_check import cell_supports
+
+    ids = setup(engine)
+    with engine.connect() as conn:
+        got = cell_supports(conn, [ids["two"], ids["ref"]])
+    assert got[ids["two"]] == ("confirmed", "gamma:7b", ("prov/beta-3", "gamma:7b"))
+    assert got[ids["ref"]] == ("refuted", "prov/beta-3", ())
