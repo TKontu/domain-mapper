@@ -142,6 +142,7 @@ from app.mosaic import (
 from core import assess as assess_mod
 from core import assess_staged, cost_estimate, inventory_verify
 from core import attribute_extract as attribute_extract_mod
+from core import cell_flag as cell_flag_mod
 from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
 from core import support_check as support_check_mod
@@ -7553,6 +7554,89 @@ def support_review(
 ) -> None:
     """``--out FILE [--verdict refuted|unsure|confirmed] [--rubric-version V]``."""
     run_support_review(scope, out, verdict, rubric_version)
+
+
+flag_app = typer.Typer(
+    help=(
+        "RD-00 / D-017: per-cell flag queue for in-production correction. Flags and resolutions"
+        " are append-only; no command changes a stored cell value."
+    ),
+    no_args_is_help=True,
+)
+app.add_typer(flag_app, name="flag")
+
+
+def _flag_engine(scope: Path) -> tuple[Engine, str]:
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    return _open_engine(settings), pack.scope.id
+
+
+@flag_app.command(name="add", help="Append one flag on one cell (entity x criterion).")
+def flag_add(
+    scope: ScopeOpt,
+    entity: Annotated[str, typer.Option("--entity", help="Entity id or exact name.")],
+    criterion: Annotated[str, typer.Option("--criterion", help="Rubric criterion id.")],
+    reason: Annotated[str, typer.Option("--reason", help="Why the cell may be wrong.")],
+    source: Annotated[
+        str, typer.Option("--source", help="Who or what raised the flag.")
+    ] = cell_flag_mod.DEFAULT_SOURCE,
+) -> None:
+    """``--entity E --criterion C --reason TEXT [--source S]``; prints the flag id."""
+    pack = _load_pack_or_exit(scope)
+    criteria = {c.id for t in pack.rubric.topics for c in t.criteria}
+    engine, scope_id = _flag_engine(scope)
+    try:
+        flag_id = cell_flag_mod.add_flag(
+            engine, scope_id, entity, criterion, criteria, reason, source
+        )
+    except cell_flag_mod.FlagError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    finally:
+        engine.dispose()
+    typer.echo(f"flag {flag_id} entity {entity} criterion {criterion}")
+
+
+@flag_app.command(name="list", help="Print the triage queue (cell, status, reason, age, count).")
+def flag_list(
+    scope: ScopeOpt,
+    open_only: Annotated[bool, typer.Option("--open", help="Only unresolved flags.")] = False,
+    out: Annotated[Path | None, typer.Option("--out", help="Also write the queue as JSON.")] = None,
+) -> None:
+    """``[--open] [--out FILE]``; read-only."""
+    engine, scope_id = _flag_engine(scope)
+    try:
+        items = cell_flag_mod.queue(engine, scope_id, open_only=open_only)
+    finally:
+        engine.dispose()
+    for item in items:
+        typer.echo(item.line())
+    typer.echo(f"flags {len(items)}")
+    if out is not None:
+        record = {"flags": [i.as_dict() for i in items]}
+        _write_atomic(out, json.dumps(record, indent=2) + "\n")
+
+
+@flag_app.command(name="resolve", help="Close one flag with a recorded resolution note.")
+def flag_resolve(
+    scope: ScopeOpt,
+    flag_id: Annotated[int, typer.Argument(help="Flag id.")],
+    note: Annotated[str, typer.Option("--note", help="The resolution.")],
+    source: Annotated[
+        str, typer.Option("--source", help="Who or what resolved it.")
+    ] = cell_flag_mod.DEFAULT_SOURCE,
+) -> None:
+    """``ID --note TEXT [--source S]``; refuses an unknown or already resolved flag."""
+    engine, _ = _flag_engine(scope)
+    try:
+        cell_flag_mod.resolve_flag(engine, flag_id, note, source)
+    except cell_flag_mod.FlagError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    finally:
+        engine.dispose()
+    typer.echo(f"flag {flag_id} resolved")
 
 
 def main() -> None:
