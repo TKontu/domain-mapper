@@ -295,9 +295,15 @@ def test_abstention_lines(engine, tmp_path):
     assert result.exit_code == 0, result.output
     lines = result.output.splitlines()
     assert lines[2] == "iso17100 over_claim_rate 0.333 miss_rate 0.333 correct_abstention 0.500"
-    assert lines[4] == "public_terms over_claim_rate 1.000 miss_rate 0.000 correct_abstention -"
-    assert lines[6] == "overall over_claim_rate 0.500 miss_rate 0.250 correct_abstention 0.500"
-    assert len(lines) == 7
+    assert lines[5] == "public_terms over_claim_rate 1.000 miss_rate 0.000 correct_abstention -"
+    assert lines[8] == "overall over_claim_rate 0.500 miss_rate 0.250 correct_abstention 0.500"
+    # RD-00 stage 2: raw error counts with their one-sided 95% upper bound.
+    assert lines[6] == (
+        "public_terms over_claim_count 1 over_claim_upper 1.000 miss_count 0 miss_upper 1.000"
+    )
+    assert lines[3].startswith("iso17100 over_claim_count 1 over_claim_upper ")
+    assert lines[9].startswith("overall over_claim_count 2 over_claim_upper ")
+    assert len(lines) == 10
 
 
 def test_compare_rubric_version_paired_table(engine, tmp_path):

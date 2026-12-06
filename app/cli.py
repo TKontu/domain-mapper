@@ -144,6 +144,7 @@ from core import assess_staged, cost_estimate, inventory_verify
 from core import attribute_extract as attribute_extract_mod
 from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
+from core import support_check as support_check_mod
 from core import understand as understand_mod
 from core import understand_mapreduce as mapreduce_mod
 from core import verify as verify_mod
@@ -1746,6 +1747,11 @@ def run_eval(
                 f"{name} over_claim_rate {_fmt_metric(m.over_claim_rate)}"
                 f" miss_rate {_fmt_metric(m.miss_rate)}"
                 f" correct_abstention {_fmt_metric(m.correct_abstention_share)}"
+            )
+            typer.echo(
+                f"{name} over_claim_count {m.over_claim_count}"
+                f" over_claim_upper {_fmt_metric(m.over_claim_upper)}"
+                f" miss_count {m.miss_count} miss_upper {_fmt_metric(m.miss_upper)}"
             )
     if compare_rubric_version is not None:
         _print_paired(human, auto, other)
@@ -7177,6 +7183,110 @@ def silent_audit(
 ) -> None:
     """``--run ID --sample N --seed S [--out PATH]``; counts only."""
     run_silent_audit(scope, run, sample, seed, out)
+
+
+def _make_support_check_llm(settings: Settings, db: DbTarget) -> LLM:
+    """Build the local judge for ``landscape support-check`` (RD-00 stage 2); the test seam."""
+    return _make_verify_llm(settings, db)
+
+
+def run_support_check(
+    scope: Path,
+    limit: int | None = None,
+    rubric_version: str | None = None,
+    out: Path | None = None,
+) -> None:
+    """RD-00 stage 2: judge every grounded quote of the current evidenced cells; append answers.
+
+    The judge is the local verifier model (``DM_VERIFIER_MODEL``, another family than the
+    extractor ``DM_LOCAL_MODEL``); the command refuses (exit 2) when both name the same model.
+    No cloud call. One run row of stage ``support_check``; answers go to ``support_check``
+    (append-only); a quote already answered by this judge and prompt version is skipped.
+    Prints the answer counts, the cell verdict counts and one ``refuted assessment A criterion C``
+    line per refuted cell for review; no assessment changes. With ``out`` writes the counts and the
+    refuted list as JSON atomically after the run closes FINISHED.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    if settings.verifier_model == settings.local_model:
+        typer.echo(
+            "error: support-check needs DM_VERIFIER_MODEL to differ from DM_LOCAL_MODEL", err=True
+        )
+        raise typer.Exit(2)
+    engine = _open_engine(settings)
+    run_id: int | None = None
+    try:
+        try:
+            llm = _make_support_check_llm(settings, engine)
+        except (ValueError, LlmError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        run_id = _open_run(engine, support_check_mod.STAGE)
+        try:
+            counts = support_check_mod.check(
+                engine,
+                llm,
+                pack.rubric,
+                run_id=run_id,
+                rubric_version=rubric_version,
+                limit=limit,
+                catch=(LlmError,),
+            )
+        except SQLAlchemyError:
+            raise
+        except BaseException as exc:
+            _close_run_aborting(engine, run_id, exc)
+            raise
+        _close_run(engine, run_id, FINISHED)
+        summary = support_check_mod.summarise(engine, llm.model, rubric_version=rubric_version)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    finally:
+        engine.dispose()
+    typer.echo(counts.line())
+    typer.echo(summary.line())
+    for aid, crit in summary.refuted:
+        typer.echo(f"refuted assessment {aid} criterion {crit}")
+    if out is not None:
+        record = {
+            "support_check_run_id": run_id,
+            "judge_model": llm.model,
+            "prompt_version": support_check_mod.PROMPT_VERSION,
+            "quotes": counts.quotes,
+            "skipped": counts.skipped,
+            "errors": counts.errors,
+            "answers": counts.answers,
+            "cells": summary.cells,
+            "verdicts": summary.verdicts,
+            "refuted": [{"assessment_id": a, "criterion_id": c} for a, c in summary.refuted],
+        }
+        _write_atomic(out, json.dumps(record, indent=2) + "\n")
+
+
+@app.command(
+    name="support-check",
+    help=(
+        "RD-00 stage 2: for every grounded quote of the current evidenced cells, the local"
+        " verifier model answers yes/no/unsure to 'does the quote support the stored value?'"
+        " and 'is the quote about the entity itself?'. Appends answers; lists refuted cells"
+        " for review; changes no assessment. Local model only."
+    ),
+)
+def support_check(
+    scope: ScopeOpt,
+    limit: Annotated[
+        int | None, typer.Option("--limit", min=0, help="Cap on model calls this run.")
+    ] = None,
+    rubric_version: Annotated[
+        str | None, typer.Option("--rubric-version", help="Only this rubric version.")
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Also write counts and refuted cells as JSON (after FINISHED)."),
+    ] = None,
+) -> None:
+    """``[--limit N] [--rubric-version V] [--out PATH]``; answers appended, cells unchanged."""
+    run_support_check(scope, limit, rubric_version, out)
 
 
 def main() -> None:
