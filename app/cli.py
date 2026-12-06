@@ -3504,6 +3504,7 @@ def run_export(
     criterion_id: str | None,
     rubric_version: str | None,
     gate_report_path: Path | None = None,
+    publish_gate: bool = False,
 ) -> None:
     """Write the current view (AS-11) to ``out``; read-only, exit 2 on bad setup.
 
@@ -3527,6 +3528,12 @@ def run_export(
     (:func:`core.support_check.cell_supports`); cloud interim answers are labelled
     ``cloud_interim:<model>`` and lose to local answers; a cell without answers is ``unchecked``
     with an empty judge.
+
+    RD-00 ``publish_gate`` (Op r493 precision first; flag removed, then default, once the operator
+    records Op r493): each row gains ``publish`` and ``withheld_reason``
+    (:func:`core.support_check.publish_decision`, CSV: two final columns); a withheld row's
+    ``status`` is emptied. Counts and the model-judged precision go to stderr and, for JSON, a
+    final ``{"publish_summary": ...}`` line. Without it the output is unchanged.
     """
     if format not in EXPORT_FORMATS:
         known = ", ".join(EXPORT_FORMATS)
@@ -3560,7 +3567,11 @@ def run_export(
                 header = list(EXPORT_CSV_HEADER)
                 if releases is not None:
                     header.append("release")
+                if publish_gate:
+                    header += ["publish", "withheld_reason"]
                 writer.writerow(header)
+            status_col = EXPORT_CSV_HEADER.index("status")
+            summary = support_check_mod.PublishSummary() if publish_gate else None
             engine = _open_engine(settings)
             conn: Connection | None = None
             rows: Iterator[CurrentAssessment] | None = None
@@ -3581,20 +3592,42 @@ def run_export(
                     supports = support_check_mod.cell_supports(conn, [r.id for r in batch])
                     for row in batch:
                         receipt = receipts.get(row.id)
+                        support = supports.get(row.id)
+                        gate: tuple[str, str | None] | None = None
+                        if summary is not None:
+                            verdict, judge = support or (support_check_mod.UNCHECKED, None)
+                            grounded = (
+                                any(ev.grounded for ev in row.evidence) if row.evidence else None
+                            )
+                            gate = support_check_mod.publish_decision(
+                                row.status, row.basis, grounded, verdict, judge, row.extractor_model
+                            )
+                            summary.add(*gate, verdict, judge)
                         label = (
                             None if releases is None else releases.get(row.criterion_id, UNGATED)
                         )
                         if writer is not None:
-                            cells = _export_csv_row(row, receipt, supports.get(row.id))
+                            cells = _export_csv_row(row, receipt, support)
                             if label is not None:
                                 cells.append(_csv_cell(label))
+                            if gate is not None:
+                                if gate[0] == support_check_mod.UNVERIFIED:
+                                    cells[status_col] = ""
+                                cells += [_csv_cell(gate[0]), _csv_cell(gate[1])]
                             writer.writerow(cells)
                         else:
-                            obj = _export_object(row, receipt, supports.get(row.id))
+                            obj = _export_object(row, receipt, support)
                             if label is not None:
                                 obj["release"] = label
+                            if gate is not None:
+                                if gate[0] == support_check_mod.UNVERIFIED:
+                                    obj["status"] = None
+                                obj["publish"], obj["withheld_reason"] = gate
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         count += 1
+                if summary is not None and writer is None:
+                    line = {"publish_summary": summary.as_dict()}
+                    handle.write(json.dumps(line, ensure_ascii=False) + "\n")
             except SQLAlchemyError as exc:
                 _exit_database_unavailable(engine, None, exc)
             finally:
@@ -3612,6 +3645,8 @@ def run_export(
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    if summary is not None:
+        typer.echo(summary.line(), err=True)
     typer.echo(f"exported {count} assessments to {out}")
 
 
@@ -6026,9 +6061,18 @@ def export(
         Path | None,
         typer.Option("--gate-report", help="Gate report JSON; label rows release/experimental."),
     ] = None,
+    publish_gate: Annotated[
+        bool,
+        typer.Option(
+            "--publish-gate",
+            help="RD-00: publish only grounded cells confirmed by another-family judge.",
+        ),
+    ] = False,
 ) -> None:
     """Write one JSON Lines object or CSV row per current assessment to ``--out``."""
-    run_export(scope, format, out, entity_id, criterion, rubric_version, gate_report_file)
+    run_export(
+        scope, format, out, entity_id, criterion, rubric_version, gate_report_file, publish_gate
+    )
 
 
 def run_publish(
