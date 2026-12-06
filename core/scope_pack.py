@@ -251,6 +251,7 @@ class Rubric(_Model):
     status_scale: list[Status] = Field(min_length=1)
     topics: list[Topic] = Field(min_length=1)
     version: str | None = None  # PV-03: joins the assess unit hash only when set
+    score_inferred: bool = False  # SO-04 Q2 C: inferred values count in topic scores only if true
 
 
 # --- optional files -----------------------------------------------------------
