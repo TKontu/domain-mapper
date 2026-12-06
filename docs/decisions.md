@@ -178,3 +178,21 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
 - **Priorities:** scope coverage toward about 20 entities; deeper own-site crawl with the merged
   terms; then the award-notice channel (1B) and the register attribute.
 - **Carried in:** `HANDOFF.md` operator rulings, `todo.md` SO-04/SO-07/SO-09 rows.
+
+## D-015 — Op r471 autonomy; SO-07 and SO-04 sub-questions (2026-12-05, delegated by the operator via the loop manager, owed to operator merge)
+
+- **Standing ruling (Op r471 autonomy):** the planner proceeds with independent development. A (D)
+  item takes the recommended option unless operator feedback is absolutely required; each is
+  recorded as a delegated ruling (who recommended, which option, date) in `HANDOFF.md`, and a change
+  to this file goes by a decision PR the operator merges. Still owed to the operator: the 15 anchor
+  labels, operator-owned merges, secrets, irreversible or outward actions; none of them blocks
+  other work.
+- **Ruling SO-07:** option G (docs/items/SO-07.md, stated by the operator, prepared by the planner;
+  the round 471/A1 executor had recommended C): a register outcome may only cap or downgrade a
+  status; `strong` is allowed when a register confirms a claim the entity makes on its own pages;
+  `red_flag` only on a withdrawn or suspended register entry.
+- **Ruling SO-04 sub-questions:** the recommended defaults (round 471/A1 executor): Q1 A, an
+  inferred value is capped one step below the lowest ceiling of its premises; Q2 C, inferred values
+  stay out of scores unless a pack opts in; Q3 B, manual values carry a third mark `asserted`.
+- **Depends on:** D-014 (PR #887).
+- **Carried in:** `HANDOFF.md` operator rulings, `docs/items/SO-04.md`, `docs/items/SO-07.md`.
