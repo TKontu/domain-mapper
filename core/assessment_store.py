@@ -23,6 +23,7 @@ and reporting) are later rows, unwired by design; the production writer is ``lan
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
@@ -97,16 +98,26 @@ BASIS_ASSERTED = "asserted"
 BASES = (BASIS_STATED, BASIS_INFERRED, BASIS_ASSERTED)
 
 
+_INFERENCE_WRITE: ContextVar[bool] = ContextVar("_INFERENCE_WRITE", default=False)
+"""Set only by :func:`core.inference_store.record_inferred` around its value write (SO-04)."""
+
+
 def check_basis(basis: str | None) -> None:
     """Raise ``ValueError`` unless ``basis`` may be written now (SO-04).
 
-    ``None`` (not recorded), ``stated`` and ``asserted`` are accepted. ``inferred`` is a known
-    value but is refused until the inference record exists (option B step 2).
+    ``None`` (not recorded), ``stated`` and ``asserted`` are accepted. ``inferred`` is accepted
+    only inside :func:`core.inference_store.record_inferred`, which writes the inference record
+    and its premises with the value (option B step 2); a direct writer call refuses it.
     """
     if basis is None or basis in (BASIS_STATED, BASIS_ASSERTED):
         return
     if basis == BASIS_INFERRED:
-        raise ValueError("basis 'inferred' needs an inference record, which does not exist yet")
+        if _INFERENCE_WRITE.get():
+            return
+        raise ValueError(
+            "basis 'inferred' needs an inference record: write it via "
+            "core.inference_store.record_inferred"
+        )
     raise ValueError(f"basis must be one of {', '.join(BASES)}, got {basis!r}")
 
 
@@ -189,6 +200,55 @@ class EvidenceRow(Base):
     grounded: Mapped[bool] = mapped_column()
     # CV-08: design §7 tier and own-site page kind; NULL when not derived (older rows included).
     source_tier: Mapped[str | None] = mapped_column(sa.String(32))
+    page_kind: Mapped[str | None] = mapped_column(sa.String(32))
+
+
+class InferenceRow(Base):
+    """The inference record of one ``inferred`` value (SO-04 option B step 2).
+
+    ``value_table``/``value_id`` name the value row (no foreign key: the value tables differ).
+    ``ceiling`` is computed at write time (ruling Q1 A) and stored, so readers do not recompute
+    it. ``check_outcome`` records a later check of the inference step; NULL until one exists.
+    Writer: :func:`core.inference_store.record_inferred`; reader: ``inference_many``.
+    """
+
+    __tablename__ = "inference"
+    __table_args__ = (
+        sa.CheckConstraint("ceiling IN ('low', 'medium', 'high')", name="ck_inference_ceiling"),
+        sa.Index("ix_inference_value", "value_table", "value_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    value_table: Mapped[str] = mapped_column(sa.String(64))
+    value_id: Mapped[int] = mapped_column()
+    rule_or_model: Mapped[str] = mapped_column(sa.String(128))
+    version: Mapped[str] = mapped_column(sa.String(64))
+    run_id: Mapped[int | None] = mapped_column(sa.ForeignKey("run.id"), index=True)
+    ceiling: Mapped[str] = mapped_column(sa.String(16))
+    check_outcome: Mapped[str | None] = mapped_column(sa.String(64))
+
+
+class InferencePremiseRow(Base):
+    """One premise of an inference: a stored evidence row or a non-page ``source_ref``."""
+
+    __tablename__ = "inference_premise"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "source_tier IN (" + ", ".join(f"'{t}'" for t in SOURCE_TIERS) + ")",
+            name="ck_inference_premise_source_tier",
+        ),
+        sa.CheckConstraint(
+            "page_kind IN (" + ", ".join(f"'{k}'" for k in PAGE_KINDS) + ")",
+            name="ck_inference_premise_page_kind",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    inference_id: Mapped[int] = mapped_column(sa.ForeignKey("inference.id"), index=True)
+    kind: Mapped[str] = mapped_column(sa.String(32))
+    evidence_id: Mapped[int | None] = mapped_column(sa.ForeignKey("evidence.id"), index=True)
+    source_ref: Mapped[str | None] = mapped_column(sa.Text)
+    source_tier: Mapped[str] = mapped_column(sa.String(32))
     page_kind: Mapped[str | None] = mapped_column(sa.String(32))
 
 
