@@ -199,3 +199,20 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   stay owed.
 - **Owed:** O-5 human readings (~8 + ~15 cells), on the binary review page.
 - **Carried in:** `HANDOFF.md`, `todo.md` CE-01 / BR-01 / RD-00 rows.
+
+## D-017 — Op r493 no-review: precision by design (2026-12-06, operator via loop manager; recorded by planner)
+
+- **Supersedes** the human-review parts of D-014, Op r483 (1) and O-5: the operator does no binary
+  review and no labelling. The review page is no longer needed (reused for flagging or stopped).
+- **(1) Precision first:** a cell is published as a finding only when it is grounded verbatim and
+  confirmed by the independent local support check (a judge of another model family than the
+  extractor). Refuted, unsure or unchecked cells are withheld and shown 'unverified' with their
+  reason, never as a status. The causes of the RD-02 refuted cells are fixed. Each run reports a
+  model-judged (LLM-built) precision figure. 'strong' and 'red_flag' need two-judge agreement.
+- **(2) Auditable:** every published value carries its origin (source tier, URL, snapshot id and
+  date, verbatim quote, rule or model and version, run id), exported and clickable.
+- **(3) Production flagging:** a per-cell 'report an issue' control on the mosaic and entity page
+  stores cell, reason, note and time in a triage queue the loop works (recheck, downgrade, fix rule).
+- **M1 acceptance:** about 20 entities, five cell states, traceable origin on every value,
+  model-judged precision reported, flagging live.
+- **Carried in:** `HANDOFF.md`, `todo.md` RD-00 / CE-01 / BR-01 rows.
