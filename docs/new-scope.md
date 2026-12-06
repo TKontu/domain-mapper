@@ -80,6 +80,11 @@ Required: `status_scale` (at least one `Status`) and `topics` (at least one `Top
 - Topic: `id`, `label`, `criteria` (at least one); optional `segments` (empty means all).
 - Criterion: `id`, `question`, `applies_to` (at least one segment id), `statuses` (status id →
   description); optional `retrieval_hints`, `verify_with`, `evidence_min` (default 1), `core`.
+- Optional `accepts_formal_notices` (boolean, default `false`) and `formal_notice_max_age_years`
+  (integer ≥ 1, default 5; read only with the flag) (SO-09): for the offerings the criterion
+  `requires`, a `third_party` quote whose source date is at most that many years old may establish
+  confidence `medium`, never `high`; an undated or older one stays `low`. Wrong types fail
+  validation.
 
 Segment and status references must name ids declared in `scope.yaml` and `status_scale`.
 

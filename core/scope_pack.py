@@ -14,7 +14,15 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    ValidationError,
+    field_validator,
+)
 
 from core.links import fold_link_term
 
@@ -205,6 +213,12 @@ class Criterion(_Model):
     # CV-10-SG (cv10-subject-optout): False exempts this criterion from the --subject-match gate
     # (no SUBJECT_NOT_DIRECT silencing). Default True leaves the canonical JSON unchanged.
     subject_gate: bool = True
+    # SO-09 (D-014, option 1B): a third-party formal notice (a public award naming the entity) may
+    # establish ``medium`` (never ``high``) for the offerings this criterion ``requires`` when its
+    # source date is at most ``formal_notice_max_age_years`` old. Defaults leave the canonical
+    # JSON unchanged.
+    accepts_formal_notices: StrictBool = False
+    formal_notice_max_age_years: StrictInt = Field(default=5, ge=1)
 
     def canonical_json(self) -> str:
         """Canonical JSON for unit hashes; ``requires``/``delivery`` are left out at defaults so
@@ -218,6 +232,10 @@ class Criterion(_Model):
             data.pop("partial_cap")
         if self.subject_gate:
             data.pop("subject_gate")
+        if not self.accepts_formal_notices:
+            data.pop("accepts_formal_notices")
+        if not self.accepts_formal_notices or self.formal_notice_max_age_years == 5:
+            data.pop("formal_notice_max_age_years")
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
 
@@ -410,6 +428,22 @@ def _check(pack: ScopePack) -> None:
         _known(a.applies_to, segments, "attributes.yaml", f"attributes.{a.id}.applies_to")
     _unique((p.id for p in pack.profiles.profiles), "profiles.yaml", "profile")
     _unique((v.id for v in pack.views.views), "views.yaml", "view")
+
+
+def formal_notice_ages(pack: ScopePack) -> dict[str, int]:
+    """``offering id -> max age in years`` of formal notices (SO-09), from flagged criteria.
+
+    An offering that several flagged criteria ``require`` takes the smallest age limit. Input for
+    ``core.understand.understand_entity(formal_notices=...)``; no production caller passes it yet.
+    """
+    out: dict[str, int] = {}
+    for topic in pack.rubric.topics:
+        for c in topic.criteria:
+            if c.accepts_formal_notices:
+                for oid in c.requires:
+                    age = c.formal_notice_max_age_years
+                    out[oid] = min(out.get(oid, age), age)
+    return out
 
 
 def load_scope_pack(path: str | Path) -> ScopePack:
