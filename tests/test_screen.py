@@ -74,6 +74,7 @@ def run(llm: FakeLLM, scope: ScopePack, text: str = SECRET_TEXT, **kw: object) -
 
 def valid(scope: ScopePack, **over: object) -> dict[str, object]:
     out: dict[str, object] = {
+        "enough_text": True,
         "in_scope": True,
         "segments": list(reversed(ids(scope))) + [ids(scope)[0]],
         "confidence": 0.9,
@@ -92,6 +93,7 @@ def test_valid_output(scope: ScopePack) -> None:
         confidence=0.9,
         reason="makes the thing",
         borderline=False,
+        enough_text=True,
     )
     call = llm.calls[0]
     assert call["purpose"] == "screen"
@@ -99,12 +101,25 @@ def test_valid_output(scope: ScopePack) -> None:
     schema = call["schema"]
     assert isinstance(schema, Mapping)
     assert schema["properties"]["segments"]["items"]["enum"] == ids(scope)  # type: ignore[index]
-    assert set(schema["required"]) >= {"in_scope", "segments", "confidence", "reason"}  # type: ignore[arg-type]
+    required = {"enough_text", "in_scope", "segments", "confidence", "reason"}
+    assert set(schema["required"]) == required  # type: ignore[call-overload]
+    assert schema["properties"]["enough_text"] == {"type": "boolean"}  # type: ignore[index]
     prompt = str(call["prompt"])
     assert scope.scope.title in prompt and scope.scope.perspective in prompt
     for seg in scope.scope.segments:
         assert seg.id in prompt and seg.label in prompt and seg.definition in prompt
+    assert "enough_text" in prompt
     assert "Acme" in prompt and "acme.example" in prompt and SECRET_TEXT in prompt
+
+
+def test_prompt_asks_for_enough_text_independently_of_the_scope(scope: ScopePack) -> None:
+    llm = FakeLLM(valid(scope))
+    run(llm, scope)
+    prompt = str(llm.calls[0]["prompt"])
+    assert "whatever the scope is" in prompt
+    assert "in_scope is false and enough_text is true" in prompt
+    assert "neither answer is supported" not in prompt
+    assert "Missing evidence" not in prompt
 
 
 def test_truncates_text(scope: ScopePack) -> None:
@@ -126,6 +141,9 @@ def test_max_chars_validated(scope: ScopePack) -> None:
         {"segments": "x"},
         {"segments": [1]},
         {"in_scope": "yes"},
+        {"enough_text": "false"},
+        {"enough_text": 0},
+        {"enough_text": None},
         {"confidence": 1.5},
         {"confidence": -0.1},
         {"confidence": "0.5"},
@@ -141,7 +159,7 @@ def test_invalid_output(scope: ScopePack, bad: dict[str, object]) -> None:
     assert next(iter(bad)) in str(e.value)
 
 
-@pytest.mark.parametrize("key", ["in_scope", "segments", "confidence", "reason"])
+@pytest.mark.parametrize("key", ["enough_text", "in_scope", "segments", "confidence", "reason"])
 def test_missing_key(scope: ScopePack, key: str) -> None:
     out = valid(scope)
     del out[key]
@@ -192,6 +210,18 @@ def test_borderline_below_the_bound(
 def test_in_scope_without_segments_is_borderline(scope: ScopePack) -> None:
     r = run(FakeLLM(valid(scope, segments=[], confidence=0.99)), scope)
     assert r.borderline and r.segments == ()
+
+
+@pytest.mark.parametrize("in_scope", [True, False])
+@pytest.mark.parametrize("conf", [0.2, 0.95])
+def test_too_little_text_has_no_segments_and_is_not_borderline(
+    scope: ScopePack, conf: float, in_scope: bool
+) -> None:
+    r = run(FakeLLM(valid(scope, enough_text=False, in_scope=in_scope, confidence=conf)), scope)
+    assert r.enough_text is False
+    assert r.segments == ()
+    assert r.borderline is False
+    assert (r.in_scope, r.confidence) == (in_scope, conf)  # the model's own answer is kept
 
 
 def test_llm_error_propagates(scope: ScopePack) -> None:

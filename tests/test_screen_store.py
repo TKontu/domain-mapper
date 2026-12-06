@@ -16,6 +16,7 @@ from core.screen_store import (
     DEFAULT_MAX_CHARS,
     STATUS_BORDERLINE,
     STATUS_IN_SCOPE,
+    STATUS_INSUFFICIENT_TEXT,
     STATUS_OUT_OF_SCOPE,
     ScreenResultRow,
     latest_screen_segments,
@@ -169,9 +170,37 @@ def test_record_writes_one_row_and_updates_entity_status(engine) -> None:
     assert row.confidence == 0.82
     assert row.reason == "sells translation"
     assert row.borderline is False
+    assert row.enough_text is True
     assert row.created_at.tzinfo is not None
     assert row.created_at.utcoffset() == timedelta(0)
     assert entity is not None and entity.status == STATUS_IN_SCOPE
+
+
+@pytest.mark.parametrize("in_scope", [True, False])
+@pytest.mark.parametrize("borderline", [True, False])
+@pytest.mark.parametrize("confidence", [0.2, 0.95])
+def test_too_little_text_row_and_entity_status_agree(
+    engine, in_scope: bool, borderline: bool, confidence: float
+) -> None:
+    entity_id = add_entity(engine)
+    result = ScreenResult(
+        in_scope=in_scope,
+        segments=(),
+        confidence=confidence,
+        reason="the pages say little",
+        borderline=borderline,
+        enough_text=False,
+    )
+
+    status = record_screen_result(
+        engine, entity_id=entity_id, run_id=add_run(engine), result=result
+    )
+
+    assert status == STATUS_INSUFFICIENT_TEXT == "insufficient_text"
+    with Session(engine) as session:
+        row = session.scalars(sa.select(ScreenResultRow)).one()
+        assert row.enough_text is False and row.segments == []
+        assert session.get(Entity, entity_id).status == status
 
 
 def test_out_of_scope_status(engine) -> None:
@@ -287,6 +316,26 @@ def test_entity_with_only_boilerplate_still_gets_text(engine) -> None:
     entity_id = add_entity(engine)
     add_chunks(engine, entity_id, [[(0, BANNER)]])
     assert load_entity_text(engine, entity_id) == BANNER
+
+
+SCRIPT_TEXT = 'window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}'
+STYLE_TEXT = ".hero{color:#fff;margin:0} .nav a{display:none;padding:2px}"
+JSON_TEXT = '{"props":{"pageProps":{"id":1}},"page":"/","buildId":"abc"}'
+
+
+@pytest.mark.parametrize("code", [SCRIPT_TEXT, STYLE_TEXT, JSON_TEXT])
+def test_script_style_or_data_paragraph_is_skipped(engine, code: str) -> None:
+    # SC-06: code text that reached the chunks must not take the room of the prose.
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, f"{code}\n\nWe repair bicycles."), (1, code)]])
+    assert load_entity_text(engine, entity_id) == "We repair bicycles."
+
+
+def test_prose_with_a_few_symbols_is_kept(engine) -> None:
+    prose = "Prices: a = 10 EUR; b = 12 EUR. See [our shop](https://acme.example/?a=1&b=2)."
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, prose)]])
+    assert load_entity_text(engine, entity_id) == prose
 
 
 @pytest.mark.parametrize("max_chars", [1, 2, 3, 499, 500, 501, 502, 503, 1003, 8000])

@@ -23,6 +23,13 @@ listed controls or in other languages, false positives for short help text listi
 controls next to the word "cookie", or for docs whose paragraphs are mostly template syntax.
 
 Production caller: ``_word_sections`` in :mod:`core.chunking`.
+
+:func:`is_code_text` (SC-06) flags a paragraph that is script, style or data text rather than
+prose: it holds at least :data:`MIN_CODE_MARKS` code marks (``{``, ``}``, ``;``), at least one
+brace, and code marks make up at least :data:`MIN_CODE_SHARE` of its non-blank characters.
+Prose almost never uses braces. Production caller: ``_without_boilerplate`` in
+:mod:`core.screen_store` (the screen sampler); chunking does not use it. Residual: a long code
+paragraph with sparse marks, or minified code without braces, is kept.
 """
 
 from __future__ import annotations
@@ -42,6 +49,9 @@ _CONSENT_ACTIONS: Final = (
     re.compile(r"\b(?:necessary|essential|functional|analytics|marketing) cookies\b", re.I),
     re.compile(r"\b(?:privacy|cookie) (?:policy|notice|statement)\b", re.IGNORECASE),
 )
+MIN_CODE_MARKS: Final = 4
+MIN_CODE_SHARE: Final = 0.04
+
 _WORD = re.compile(r"\S+")
 _PLACEHOLDER = re.compile(r"\{\{.*?\}\}|\{%.*?%\}|\$\{[^}]*\}")
 _DEBUG_LINE = re.compile(
@@ -86,3 +96,12 @@ def _is_debug_line(line: str) -> bool:
         return False
     rest = _PLACEHOLDER.sub(" ", line)
     return sum(1 for _ in _WORD.finditer(rest)) <= 2
+
+
+def is_code_text(text: str) -> bool:
+    """Return whether one paragraph is script, style or data text rather than prose (SC-06)."""
+    if "{" not in text and "}" not in text:
+        return False
+    marks = sum(text.count(mark) for mark in "{};")
+    visible = sum(1 for char in text if not char.isspace())
+    return marks >= MIN_CODE_MARKS and marks >= MIN_CODE_SHARE * visible
