@@ -20,7 +20,7 @@ from tests.test_cli_export_csv import add_run, engine, invoke  # noqa: F401
 from tests.test_export_support import answer
 
 
-def cell(engine, rid, ent, *, status="moderate", grounded=(True,), extractor="alpha-7b") -> int:
+def cell(engine, rid, ent, *, status="moderate", grounded=(True,), extractor="alpha-7b") -> int:  # noqa: F811
     quotes = tuple(Quote(1, f"q{i}", g, "exact", (0, 1)) for i, g in enumerate(grounded))
     return record_assessment(
         engine, entity_id=ent, criterion_id="c1",
@@ -83,7 +83,7 @@ def test_cloud_interim_judge_withheld() -> None:
         "unverified", "interim_judge")  # fmt: skip
 
 
-def setup(engine) -> dict[str, int]:
+def setup(engine) -> dict[str, int]:  # noqa: F811
     rid = add_run(engine)
     ids = {
         "pub": cell(engine, rid, 1),
@@ -166,9 +166,16 @@ def test_publish_summary_and_formats_agree(engine, tmp_path) -> None:  # noqa: F
             j["publish"], j["withheld_reason"], j["status"])  # fmt: skip
     assert summary == {
         "published": 2,
-        "withheld": {"refuted": 1, "unsure": 1, "unchecked": 1, "same_family_judge": 1,
-                     "judge_unknown": 1, "needs_second_judge": 1, "interim_judge": 1,
-                     "not_grounded": 1},  # fmt: skip
+        "withheld": {
+            "refuted": 1,
+            "unsure": 1,
+            "unchecked": 1,
+            "same_family_judge": 1,
+            "judge_unknown": 1,
+            "needs_second_judge": 1,
+            "interim_judge": 1,
+            "not_grounded": 1,
+        },  # fmt: skip
         "not_applicable": 1,
         "confirmed": 7,
         "refuted": 1,
