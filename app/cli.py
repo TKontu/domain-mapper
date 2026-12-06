@@ -5064,8 +5064,10 @@ def run_attributes_extract(
 
     Single mode (AT-07, ``--entity E --attribute A``): unchanged output and behaviour.
     ``--all`` (AT-08, no ``--entity``): every ``in_scope`` entity of the scope, every pack
-    attribute or only ``--attribute A``, ``--limit`` caps entities; one ``attributes_extract``
-    run covers the whole batch. Per entity × attribute: BM25 retrieves up to ``n`` chunks for
+    attribute without ``register_field`` (SO-09: those are filled by
+    ``attributes-from-register``) or only ``--attribute A``, ``--limit`` caps entities; one
+    ``attributes_extract`` run covers the whole batch. Per entity × attribute: BM25 retrieves up
+    to ``n`` chunks for
     :func:`attribute_query`; the extractor (``_make_assess_llm``) runs via :func:`extract_attribute`
     and :func:`store_attribute_extraction` stores in its own committed transaction; per-pair
     ``AttributeExtractError``/``LlmError`` is recorded and the batch continues. Batch prints one
@@ -5078,7 +5080,8 @@ def run_attributes_extract(
     ``attribute_value ID|-``. Exit 0 when checks pass (single) / no pair failed checks or errored
     (batch), 1 otherwise (run ``finished``); single mode also exits 1 on
     ``AttributeExtractError``/``LlmError`` (run ``failed``); 2 on bad input or setup (unknown
-    attribute, ``--n < 1``, ``--limit < 1``, ``--all`` with ``--entity``, neither ``--all`` nor
+    attribute, ``--attribute`` naming a ``register_field`` attribute, ``--n < 1``,
+    ``--limit < 1``, ``--all`` with ``--entity``, neither ``--all`` nor
     ``--entity``, ``--skip-existing`` without ``--all``; no run row is opened).
 
     AT-09 ``--skip-existing`` (``--all`` only; with ``--entity`` exits 2, no run row): per keyset
@@ -5121,6 +5124,13 @@ def run_attributes_extract(
         if attribute is None:
             typer.echo(f"error: unknown attribute {attribute_id!r}", err=True)
             raise typer.Exit(2)
+        if attribute.register_field is not None:
+            typer.echo(
+                f"error: attribute {attribute_id!r} declares register_field; "
+                "fill it with attributes-from-register",
+                err=True,
+            )
+            raise typer.Exit(2)
     elif not all_entities:
         typer.echo("error: --entity and --attribute are required", err=True)
         raise typer.Exit(2)
@@ -5136,7 +5146,11 @@ def run_attributes_extract(
         run_id = _open_run(engine, "attributes_extract")
 
         if all_entities:
-            attributes = [attribute] if attribute is not None else list(pack.attributes.attributes)
+            attributes = (
+                [attribute]
+                if attribute is not None
+                else [a for a in pack.attributes.attributes if a.register_field is None]
+            )
             try:
                 _echo_undecided(engine, pack.scope.id, "screen them again or use --entity")
                 pairs, stored, null, failed, errors, skipped = _run_attributes_extract_batch(
