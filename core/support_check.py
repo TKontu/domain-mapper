@@ -419,6 +419,10 @@ def summarise(
     return out
 
 
+# D-017: judge models of one cell disagree (one confirms, another refutes); never published.
+JUDGE_DISAGREEMENT: Final = "judge_disagreement"
+
+
 def cell_supports(
     conn: sa.Connection, ids: Sequence[int]
 ) -> dict[int, tuple[str, str, tuple[str, ...]]]:
@@ -428,7 +432,10 @@ def cell_supports(
     The caller bounds ``ids`` (export passes one receipt batch). Answers at this prompt version
     are split into local (any ``decided_by`` but :data:`CLOUD_INTERIM`) and cloud interim; local
     answers win when both exist. Within the chosen group the verdict is :func:`cell_verdict` over
-    its rows (latest per quote and question), ``judge`` is the latest row's judge model and
+    its rows (latest per quote and question), except across several judge models: when one
+    judge's own rows give ``confirmed`` and another's ``refuted`` the verdict is
+    :data:`JUDGE_DISAGREEMENT` (a later judge never outvotes an earlier refuting one), and when
+    every judge refutes it is ``refuted``. ``judge`` is the latest row's judge model and
     ``confirming`` lists, in first-answer order, every distinct judge model whose own rows give
     ``confirmed`` (D-017 two-judge rule); interim judges are prefixed ``cloud_interim:``. Ids
     without answers are absent (``unchecked``).
@@ -441,8 +448,15 @@ def cell_supports(
         per_judge: dict[str, list[tuple[int, str, str]]] = {}
         for eid, q, a, model in rows:
             per_judge.setdefault(model, []).append((eid, q, a))
-        confirming = tuple(label(m) for m, r in per_judge.items() if cell_verdict(r) == CONFIRMED)
-        out[vid] = (cell_verdict([r[:3] for r in rows]), label(rows[-1][3]), confirming)
+        verdicts = {m: cell_verdict(r) for m, r in per_judge.items()}
+        confirming = tuple(label(m) for m, v in verdicts.items() if v == CONFIRMED)
+        if len(verdicts) > 1 and confirming and REFUTED in verdicts.values():
+            verdict = JUDGE_DISAGREEMENT
+        elif len(verdicts) > 1 and all(v == REFUTED for v in verdicts.values()):
+            verdict = REFUTED
+        else:
+            verdict = cell_verdict([r[:3] for r in rows])
+        out[vid] = (verdict, label(rows[-1][3]), confirming)
     return out
 
 
@@ -676,6 +690,7 @@ WITHHELD_REASONS: Final = (
     REFUTED,
     UNSURE,
     UNCHECKED,
+    JUDGE_DISAGREEMENT,
     SAME_FAMILY_JUDGE,
     JUDGE_UNKNOWN,
     NEEDS_SECOND_JUDGE,
@@ -703,9 +718,9 @@ def publish_decision(
     and by another model family than its extractor, and, when its status or basis is in
     :data:`TWO_JUDGE`, by at least two distinct such judge models (D-017); else ``unverified``
     with the first failing reason: ``not_grounded`` (stored flags all false; ``None`` = no flag),
-    the verdict (``refuted``/``unsure``/``unchecked``), ``interim_judge`` (a ``cloud_interim:``
-    judge), ``judge_unknown`` (judge or extractor not recorded), ``same_family_judge``,
-    ``needs_second_judge``.
+    the verdict (``refuted``/``unsure``/``unchecked``/``judge_disagreement``),
+    ``interim_judge`` (a ``cloud_interim:`` judge), ``judge_unknown`` (judge or extractor not
+    recorded), ``same_family_judge``, ``needs_second_judge``.
     """
     if status is None or status in _NOT_PUBLISHABLE:
         return NOT_APPLICABLE, None
