@@ -416,3 +416,44 @@ def summarise(
             if v == REFUTED:
                 out.refuted.append((c.id, c.criterion_id))
     return out
+
+
+def cell_supports(conn: sa.Connection, ids: Sequence[int]) -> dict[int, tuple[str, str]]:
+    """``(verdict, judge)`` per assessment id with stored answers, read on ``conn`` in one query.
+
+    The caller bounds ``ids`` (export passes one receipt batch). Answers at this prompt version
+    are split into local (any ``decided_by`` but :data:`CLOUD_INTERIM`) and cloud interim; local
+    answers win when both exist. Within the chosen group the verdict is :func:`cell_verdict` over
+    its rows (latest per quote and question) and ``judge`` is the latest row's judge model, prefixed
+    ``cloud_interim:`` for interim answers. Ids without answers are absent (``unchecked``).
+    """
+    if not ids:
+        return {}
+    stmt = (
+        sa.select(
+            SupportCheckRow.value_id,
+            SupportCheckRow.evidence_id,
+            SupportCheckRow.question,
+            SupportCheckRow.answer,
+            SupportCheckRow.judge_model,
+            SupportCheckRow.decided_by,
+        )
+        .where(
+            SupportCheckRow.value_table == VALUE_TABLE,
+            SupportCheckRow.value_id.in_(ids),
+            SupportCheckRow.prompt_version == PROMPT_VERSION,
+        )
+        .order_by(SupportCheckRow.id)
+    )
+    groups: dict[int, dict[bool, tuple[list[tuple[int, str, str]], list[str]]]] = {}
+    for vid, eid, q, a, model, by in conn.execute(stmt):
+        rows, models = groups.setdefault(int(vid), {}).setdefault(by == CLOUD_INTERIM, ([], []))
+        rows.append((int(eid or 0), str(q), str(a)))
+        models.append(str(model))
+    out: dict[int, tuple[str, str]] = {}
+    for vid, by_kind in groups.items():
+        interim = False not in by_kind
+        rows, models = by_kind[interim]
+        judge = f"{CLOUD_INTERIM}:{models[-1]}" if interim else models[-1]
+        out[vid] = (cell_verdict(rows), judge)
+    return out

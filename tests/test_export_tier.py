@@ -106,7 +106,7 @@ def test_release_stays_the_last_csv_column(engine, tmp_path) -> None:  # noqa: F
     _add(engine, MARKETING)
     text = _export(tmp_path / "e.csv", "csv", "--gate-report", str(_gate(tmp_path)))
     header, row = csv.reader(text.splitlines())
-    assert header[-8:] == [
+    assert header[-10:] == [
         "abstain_reason",
         "evidence_tiers",
         "basis",
@@ -114,9 +114,13 @@ def test_release_stays_the_last_csv_column(engine, tmp_path) -> None:  # noqa: F
         "pages_read",
         "hint_present",
         "question_asked",
+        "support",
+        "support_judge",
         "release",
     ]
-    assert row[-8:] == ["", "marketing_page", "", "evidenced", "", "", "", "release"]
+    assert row[-10:] == [
+        "", "marketing_page", "", "evidenced", "", "", "", "unchecked", "", "release"
+    ]  # fmt: skip
 
 
 def test_read_model_adds_no_query(engine) -> None:  # noqa: F811

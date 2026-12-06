@@ -23,6 +23,8 @@ from core.verify import Route
 EXAMPLE_SCOPE = str(Path(__file__).resolve().parent.parent / "scopes" / "_example")
 
 KEYS = {
+    "support",
+    "support_judge",
     "cell_state",
     "receipt",
     "id",
@@ -143,6 +145,8 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
         "basis": None,
         "cell_state": "evidenced",
         "receipt": None,
+        "support": "unchecked",
+        "support_judge": None,
     }
     assert second["evidence"] == [
         {
