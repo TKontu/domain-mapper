@@ -16,8 +16,8 @@ from app import cli
 from core.assess import Extraction, Quote
 from core.assessment_store import AssessmentRow, record_assessment
 from core.chunk_store import ChunkRow
-from core.snapshot_store import SnapshotRow
 from core.runs import Run, create_all
+from core.snapshot_store import SnapshotRow
 from core.verify import Route
 
 EXAMPLE_SCOPE = str(Path(__file__).resolve().parent.parent / "scopes" / "_example")
@@ -38,6 +38,7 @@ KEYS = {
     "created_at",
     "evidence",
     "abstain_reason",
+    "basis",
 }
 
 
@@ -137,6 +138,7 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
             }
         ],
         "abstain_reason": None,
+        "basis": None,
     }
     assert second["evidence"] == [
         {

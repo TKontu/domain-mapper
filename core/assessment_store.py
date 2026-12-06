@@ -91,6 +91,25 @@ class FlatDefaultPipeline(TypeDecorator[str]):
         return PIPELINE_FLAT if value is None else value
 
 
+BASIS_STATED = "stated"
+BASIS_INFERRED = "inferred"
+BASIS_ASSERTED = "asserted"
+BASES = (BASIS_STATED, BASIS_INFERRED, BASIS_ASSERTED)
+
+
+def check_basis(basis: str | None) -> None:
+    """Raise ``ValueError`` unless ``basis`` may be written now (SO-04).
+
+    ``None`` (not recorded), ``stated`` and ``asserted`` are accepted. ``inferred`` is a known
+    value but is refused until the inference record exists (option B step 2).
+    """
+    if basis is None or basis in (BASIS_STATED, BASIS_ASSERTED):
+        return
+    if basis == BASIS_INFERRED:
+        raise ValueError("basis 'inferred' needs an inference record, which does not exist yet")
+    raise ValueError(f"basis must be one of {', '.join(BASES)}, got {basis!r}")
+
+
 class AssessmentRow(Base):
     """One entity × criterion assessment; append-only, one row per completed assess."""
 
@@ -133,6 +152,8 @@ class AssessmentRow(Base):
     # AS-21: retrieved chunks the context pack dropped (``Extraction.omitted``); NULL for rows
     # written before the column. Consumer: stored data / later audits, unwired by design.
     omitted_chunks: Mapped[int | None] = mapped_column()
+    # SO-04 (option B step 1): how the value is known; NULL = not recorded (older rows).
+    basis: Mapped[str | None] = mapped_column(sa.String(16))
     run_id: Mapped[int] = mapped_column(sa.ForeignKey("run.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=_utcnow)
 
@@ -203,6 +224,7 @@ def record_assessment(
     pipeline: str = PIPELINE_FLAT,
     abstain_reason: str | None = None,
     entity_brief_id: int | None = None,
+    basis: str | None = None,
 ) -> int:
     """Append one assessment and one evidence row per quote in one transaction; return its id.
 
@@ -216,8 +238,10 @@ def record_assessment(
     (:func:`core.source_tier.chunk_sources`); chunks absent from it are stored NULL.
     ``pipeline``/``abstain_reason``/``entity_brief_id`` (CV-07) are set by ``--staged``; the flat
     chain leaves them at their defaults (``flat``, NULL, NULL). ``extraction.omitted`` (AS-20) is
-    stored as ``omitted_chunks`` (AS-21).
+    stored as ``omitted_chunks`` (AS-21). ``basis`` (SO-04) is checked by :func:`check_basis`
+    before anything is written.
     """
+    check_basis(basis)
     sources = evidence_sources or {}
     with Session(engine) as session, session.begin():
         row = AssessmentRow(
@@ -236,6 +260,7 @@ def record_assessment(
             abstain_reason=abstain_reason,
             entity_brief_id=entity_brief_id,
             omitted_chunks=extraction.omitted,
+            basis=basis,
             run_id=run_id,
         )
         session.add(row)
@@ -295,6 +320,7 @@ class CurrentAssessment:
     evidence: tuple[CurrentEvidence, ...]
     route_confidence: str | None = None
     abstain_reason: str | None = None
+    basis: str | None = None
 
 
 def current_assessments(
@@ -402,6 +428,7 @@ def _iter_current(
                     evidence=tuple(evidence.get(row.id, ())),
                     route_confidence=row.route_confidence,
                     abstain_reason=row.abstain_reason,
+                    basis=row.basis,
                 )
 
 
