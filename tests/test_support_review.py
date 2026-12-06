@@ -101,3 +101,13 @@ def test_read_only(monkeypatch, tmp_path, engine) -> None:  # noqa: F811
         sa.event.remove(engine, "before_cursor_execute", spy)
     assert seen and set(seen) <= {"SELECT", "PRAGMA", "WITH"}, seen
     assert not commits
+
+
+def test_independence_and_publish_gate_share_family_rule() -> None:
+    judge = f"{sc.CLOUD_INTERIM}:prov/alpha-9"
+    assert sc.independence([judge], ["Alpha:7b"]) == sc.SAME_FAMILY
+    assert sc.publish_decision("moderate", None, True, "confirmed", (judge,), "Alpha:7b") == (
+        sc.UNVERIFIED, sc.INTERIM_JUDGE)  # fmt: skip
+    assert sc.independence(["beta.v2-1"], ["alpha-1"]) == sc.DIFFERENT
+    assert sc.publish_decision("moderate", None, True, "confirmed", ("beta-1",), "") == (
+        sc.UNVERIFIED, sc.JUDGE_UNKNOWN)  # fmt: skip
