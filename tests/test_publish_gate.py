@@ -171,6 +171,7 @@ def test_publish_summary_and_formats_agree(engine, tmp_path) -> None:  # noqa: F
             "refuted": 1,
             "unsure": 1,
             "unchecked": 1,
+            "judge_disagreement": 0,
             "same_family_judge": 1,
             "judge_unknown": 1,
             "needs_second_judge": 1,
@@ -199,3 +200,39 @@ def test_cell_supports_lists_confirming_judges(engine) -> None:  # noqa: F811
         got = cell_supports(conn, [ids["two"], ids["ref"]])
     assert got[ids["two"]] == ("confirmed", "gamma:7b", ("prov/beta-3", "gamma:7b"))
     assert got[ids["ref"]] == ("refuted", "prov/beta-3", ())
+
+
+def test_judge_disagreement_withheld(engine, tmp_path) -> None:  # noqa: F811
+    from core.support_check import cell_supports
+
+    rid = add_run(engine)
+    assert add_chunk(engine) == 1
+    dis = cell(engine, rid, 1, status="strong")
+    two = cell(engine, rid, 2, status="strong")
+    ref = cell(engine, rid, 3)
+    allref = cell(engine, rid, 4)
+    answer(engine, dis, 1, "no", "yes", model="prov/beta-3")
+    answer(engine, dis, 1, "yes", "yes", model="gamma:7b")
+    answer(engine, dis, 1, "yes", "yes", model="delta-1")
+    answer(engine, two, 1, "yes", "yes", model="prov/beta-3")
+    answer(engine, two, 1, "yes", "yes", model="gamma:7b")
+    answer(engine, ref, 1, "no", "yes", model="prov/beta-3")
+    answer(engine, allref, 1, "no", "yes", model="prov/beta-3")
+    answer(engine, allref, 1, "yes", "no", model="gamma:7b")
+    with engine.connect() as conn:
+        got = cell_supports(conn, [dis, two, ref, allref])
+    assert got[dis] == ("judge_disagreement", "delta-1", ("gamma:7b", "delta-1"))
+    assert got[two][0] == "confirmed"
+    assert got[ref] == ("refuted", "prov/beta-3", ())
+    assert got[allref][0] == "refuted"
+    out = tmp_path / "o.json"
+    res = invoke(out, "json", "--publish-gate")
+    assert res.exit_code == 0, res.output
+    rows, summary = rows_of(out, "json")
+    assert (rows[dis]["publish"], rows[dis]["withheld_reason"]) == (
+        "unverified", "judge_disagreement")  # fmt: skip
+    assert rows[two]["publish"] == "published"
+    assert rows[ref]["withheld_reason"] == "refuted"
+    assert summary is not None
+    assert summary["withheld"]["judge_disagreement"] == 1
+    assert summary["withheld"]["refuted"] == 2
