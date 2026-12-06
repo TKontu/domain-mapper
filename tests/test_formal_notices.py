@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -167,3 +168,44 @@ def test_flag_on_stale_is_low(engine, monkeypatch) -> None:  # noqa: F811
 
 def test_flag_on_undated_is_low(engine, monkeypatch) -> None:  # noqa: F811
     assert _run(engine, monkeypatch, {OID: 5}, fetched=None) == "low"
+
+
+# --- production wiring (round 476/A2): the CLI passes the pack's notice ages ------------------
+
+
+@pytest.mark.parametrize("path", [(), ("--path", "map-reduce")], ids=["long", "map-reduce"])
+@pytest.mark.parametrize(
+    ("criterion", "expected"),
+    [
+        ({"accepts_formal_notices": True, "formal_notice_max_age_years": 3}, {OID: 3}),
+        ({}, {}),
+    ],
+    ids=["flagged", "unflagged"],
+)
+def test_cli_understand_passes_the_pack_notice_ages(
+    engine,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    path,
+    criterion,
+    expected,
+) -> None:
+    import app.cli as cli
+    import core.understand_mapreduce as mapreduce_module
+    from tests import test_formal_documents as fd
+
+    pack = _pack(tmp_path, **criterion)
+    assert formal_notice_ages(load_scope_pack(pack)) == expected
+    eid, _ = seed(engine, "acme", {"/": ["Welcome."]})
+    run = fd.Run(tmp_path, fd.pdf(engine, eid, "/price-list.pdf")[0])
+    monkeypatch.setattr(fd, "scope", lambda *_: pack)
+    seen: list[object] = []
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("formal_notices"))
+        return understand_entity(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "understand_entity", spy)
+    monkeypatch.setattr(mapreduce_module, "understand_entity", spy)
+    run.understand(eid, *path)
+    assert seen == [expected]

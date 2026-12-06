@@ -14,3 +14,12 @@ attributes:
     type: enum
     values: [per_word, per_page, per_hour]
     applies_to: [agency, freelancer_network]
+  - id: owner_name
+    label: Owner
+    type: str
+    # SO-09: filled from a business register by `landscape attributes-from-register`.
+    register_field: owner
+  - id: ultimate_owner
+    label: Ultimate owner
+    type: str
+    register_field: ultimate_owner

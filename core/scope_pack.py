@@ -283,11 +283,13 @@ class Sources(_Model):
 class Attribute(_Model):
     id: str
     label: str
-    type: Literal["int", "float", "enum", "bool", "date"]
+    type: Literal["int", "float", "enum", "bool", "date", "str"]
     unit: str | None = None
     values: list[str] = Field(default_factory=list)  # for enum
     applies_to: list[str] = Field(default_factory=list)
     query_terms: list[str] = Field(default_factory=list)  # extra BM25 words (AT-12)
+    # SO-09: a BusinessRecord field filled by ``landscape attributes-from-register``; None = not.
+    register_field: str | None = None
 
 
 class Attributes(_Model):
@@ -434,7 +436,7 @@ def formal_notice_ages(pack: ScopePack) -> dict[str, int]:
     """``offering id -> max age in years`` of formal notices (SO-09), from flagged criteria.
 
     An offering that several flagged criteria ``require`` takes the smallest age limit. Input for
-    ``core.understand.understand_entity(formal_notices=...)``; no production caller passes it yet.
+    ``core.understand.understand_entity(formal_notices=...)``, passed by ``landscape understand``.
     """
     out: dict[str, int] = {}
     for topic in pack.rubric.topics:
