@@ -248,4 +248,6 @@ def test_current_attribute_value_rows_many_returns_row_unit(engine) -> None:
         rating_id = record_attribute_value(session, 1, FLOAT_ATTR, 3.5)  # current, unit points
     with Session(engine) as session:
         many = current_attribute_value_rows_many(session, [1, 2])
-    assert many == {1: {"headcount": (hc_id, 1, None), "rating": (rating_id, 3.5, "points")}}
+    assert many == {
+        1: {"headcount": (hc_id, 1, None, None), "rating": (rating_id, 3.5, "points", None)}
+    }
