@@ -7232,34 +7232,108 @@ def _make_support_check_llm(settings: Settings, db: DbTarget) -> LLM:
     return _make_verify_llm(settings, db)
 
 
+def _make_support_check_cloud_llm(settings: Settings, db: DbTarget, *, budget_usd: float) -> LLM:
+    """RD-02 interim cloud judge (same family as the extractor); the test seam.
+
+    ``budget_usd`` is the hard per-run cap (``BudgetedLLM``) and the CS-01 cumulative-guard
+    estimate. Removed with ``--judge cloud`` once the local verifier has rerun.
+    """
+    return build_llm(
+        settings, "cloud", db=db, budget_usd=budget_usd, timeout=settings.llm_timeout_s
+    )
+
+
 def run_support_check(
     scope: Path,
     limit: int | None = None,
     rubric_version: str | None = None,
     out: Path | None = None,
+    judge: str = "local",
+    max_usd: float | None = None,
 ) -> None:
     """RD-00 stage 2: judge every grounded quote of the current evidenced cells; append answers.
 
-    The judge is the local verifier model (``DM_VERIFIER_MODEL``, another family than the
-    extractor ``DM_LOCAL_MODEL``); the command refuses (exit 2) when both name the same model.
-    No cloud call. One run row of stage ``support_check``; answers go to ``support_check``
-    (append-only); a quote already answered by this judge and prompt version is skipped.
-    Prints the answer counts, the cell verdict counts and one ``refuted assessment A criterion C``
-    line per refuted cell for review; no assessment changes. With ``out`` writes the counts and the
-    refuted list as JSON atomically after the run closes FINISHED.
+    ``judge='local'`` (default): the local verifier model (``DM_VERIFIER_MODEL``, another family
+    than the extractor ``DM_LOCAL_MODEL``); refuses (exit 2) when both name the same model; no
+    cloud call. ``judge='cloud'`` (RD-02 interim): the cloud model, same family as the extractor,
+    so not independent; needs ``max_usd`` and live cloud rates. Before any call it prints the
+    estimate (:mod:`core.cost_estimate`, measured on earlier calls else worst case) and refuses
+    (exit 2) when it exceeds ``max_usd`` or ``DM_LLM_BUDGET_USD``; the CS-01 cumulative cap is
+    checked when the client is built, and ``min(max_usd, DM_LLM_BUDGET_USD)`` is the hard
+    per-run cap. Cloud answers are stored with ``decided_by='cloud_interim'``.
+    One run row of stage ``support_check``; answers go to ``support_check`` (append-only); a
+    quote already answered by this judge and prompt version is skipped. Prints the answer counts,
+    the cell verdict counts and one ``refuted assessment A criterion C`` line per refuted cell for
+    review; no assessment changes. With ``out`` writes the counts and the refuted list as JSON
+    atomically after the run closes FINISHED.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
-    if settings.verifier_model == settings.local_model:
+    if judge not in ("local", "cloud"):
+        typer.echo("error: --judge must be local or cloud", err=True)
+        raise typer.Exit(2)
+    cloud = judge == "cloud"
+    cap = 0.0
+    if cloud:
+        if max_usd is None or max_usd <= 0:
+            typer.echo("error: --judge cloud needs --max-usd > 0", err=True)
+            raise typer.Exit(2)
+        if settings.llm_budget_usd <= 0:
+            typer.echo("error: --judge cloud needs DM_LLM_BUDGET_USD > 0", err=True)
+            raise typer.Exit(2)
+        if settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0:
+            typer.echo(
+                "error: --judge cloud needs DM_CLOUD_COST_PER_MTOK_IN/OUT > 0 (cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+        cap = min(max_usd, settings.llm_budget_usd)
+    elif settings.verifier_model == settings.local_model:
         typer.echo(
             "error: support-check needs DM_VERIFIER_MODEL to differ from DM_LOCAL_MODEL", err=True
         )
         raise typer.Exit(2)
     engine = _open_engine(settings)
     run_id: int | None = None
+    estimate: float | None = None
+    cost: float | None = None
     try:
+        if cloud:
+            model = settings.cloud_llm_model
+            profile = cost_estimate.load_profile(engine, model, support_check_mod.PURPOSE)
+            calls = 0
+            estimate = 0.0
+            for prompt in support_check_mod.pending_prompts(
+                engine, pack.rubric, model, rubric_version=rubric_version, limit=limit
+            ):
+                calls += 1
+                estimate += cost_estimate.estimate_cost(
+                    len(prompt.encode("utf-8")),
+                    profile,
+                    rate_in=settings.cloud_cost_per_mtok_in,
+                    rate_out=settings.cloud_cost_per_mtok_out,
+                    max_tokens=settings.cloud_max_tokens,
+                )
+            typer.echo(
+                f"estimate: {calls} calls up to {estimate:.4f} USD on model {model}"
+                f" ({profile.basis}); cap {cap:.4f} USD; judge: {support_check_mod.JUDGE_LABEL}"
+            )
+            if estimate > max_usd:  # type: ignore[operator]
+                typer.echo(
+                    f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True
+                )
+                raise typer.Exit(2)
+            if estimate > settings.llm_budget_usd:
+                _refuse_run_budget(
+                    estimate, settings.llm_budget_usd, model, basis=profile.basis,
+                    measured=profile.measured,
+                )  # fmt: skip
         try:
-            llm = _make_support_check_llm(settings, engine)
+            llm = (
+                _make_support_check_cloud_llm(settings, engine, budget_usd=cap)
+                if cloud
+                else _make_support_check_llm(settings, engine)
+            )
         except (ValueError, LlmError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -7273,6 +7347,9 @@ def run_support_check(
                 rubric_version=rubric_version,
                 limit=limit,
                 catch=(LlmError,),
+                decided_by=(
+                    support_check_mod.CLOUD_INTERIM if cloud else support_check_mod.DECIDED_BY_JUDGE
+                ),
             )
         except SQLAlchemyError:
             raise
@@ -7281,19 +7358,27 @@ def run_support_check(
             raise
         _close_run(engine, run_id, FINISHED)
         summary = support_check_mod.summarise(engine, llm.model, rubric_version=rubric_version)
+        if cloud:
+            cost = cost_estimate.run_cost(engine, run_id)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, run_id, exc)
     finally:
         engine.dispose()
     typer.echo(counts.line())
     typer.echo(summary.line())
+    if cloud:
+        typer.echo(f"judge: {support_check_mod.JUDGE_LABEL}; run cost {cost or 0.0:.4f} USD")
     for aid, crit in summary.refuted:
         typer.echo(f"refuted assessment {aid} criterion {crit}")
     if out is not None:
         record = {
             "support_check_run_id": run_id,
+            "judge": judge,
+            "judge_label": support_check_mod.JUDGE_LABEL if cloud else "local verifier",
             "judge_model": llm.model,
             "prompt_version": support_check_mod.PROMPT_VERSION,
+            "estimate_usd": estimate,
+            "cost_usd": cost,
             "quotes": counts.quotes,
             "skipped": counts.skipped,
             "errors": counts.errors,
@@ -7311,7 +7396,9 @@ def run_support_check(
         "RD-00 stage 2: for every grounded quote of the current evidenced cells, the local"
         " verifier model answers yes/no/unsure to 'does the quote support the stored value?'"
         " and 'is the quote about the entity itself?'. Appends answers; lists refuted cells"
-        " for review; changes no assessment. Local model only."
+        " for review; changes no assessment. Local verifier by default; --judge cloud is the"
+        " RD-02 interim judge (same family as the extractor), estimated first and capped by"
+        " --max-usd."
     ),
 )
 def support_check(
@@ -7326,9 +7413,20 @@ def support_check(
         Path | None,
         typer.Option("--out", help="Also write counts and refuted cells as JSON (after FINISHED)."),
     ] = None,
+    judge: Annotated[
+        str,
+        typer.Option(
+            "--judge",
+            help="local (verifier, default) or cloud (RD-02 interim, same family as extractor).",
+        ),
+    ] = "local",
+    max_usd: Annotated[
+        float | None,
+        typer.Option("--max-usd", help="Cloud judge: refuse when the estimate exceeds this."),
+    ] = None,
 ) -> None:
-    """``[--limit N] [--rubric-version V] [--out PATH]``; answers appended, cells unchanged."""
-    run_support_check(scope, limit, rubric_version, out)
+    """``[--limit N] [--rubric-version V] [--out PATH] [--judge local|cloud --max-usd X]``."""
+    run_support_check(scope, limit, rubric_version, out, judge, max_usd)
 
 
 def main() -> None:

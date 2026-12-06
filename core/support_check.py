@@ -49,6 +49,10 @@ ABOUT: Final = "about_entity"
 QUESTIONS: Final = (SUPPORTS, ABOUT)
 ANSWERS: Final = ("yes", "no", "unsure")
 DECIDED_BY_JUDGE: Final = "llm"
+# RD-02 interim: answers of the cloud judge carry this ``decided_by`` so a later local-verifier
+# rerun supersedes them and reports keep them apart. Removed when the local verifier has rerun.
+CLOUD_INTERIM: Final = "cloud_interim"
+JUDGE_LABEL: Final = "cloud interim judge, same family as extractor"
 CONFIRMED: Final = "confirmed"
 REFUTED: Final = "refuted"
 UNSURE: Final = "unsure"
@@ -225,6 +229,58 @@ def _entity_names(engine: Engine, ids: Sequence[int]) -> dict[int, str]:
     return {int(i): str(n) for i, n in rows}
 
 
+def _pending(
+    engine: Engine,
+    rubric: Rubric,
+    judge_model: str,
+    *,
+    rubric_version: str | None,
+    limit: int | None,
+    batch_size: int,
+    counts: Counts,
+) -> Iterator[list[tuple[Item, str]]]:
+    """Per batch, the unanswered items with their prompts; at most ``limit`` items in all."""
+    crits = {c.id: c for t in rubric.topics for c in t.criteria}
+    calls = 0
+    for batch in batched(iter_items(engine, rubric_version=rubric_version), batch_size):
+        done = _answered(engine, [i.evidence_id for i in batch], judge_model)
+        names = _entity_names(engine, sorted({i.entity_id for i in batch}))
+        out: list[tuple[Item, str]] = []
+        for item in batch:
+            if item.evidence_id in done:
+                counts.skipped += 1
+                continue
+            crit = crits.get(item.criterion_id)
+            if crit is None:
+                counts.errors += 1
+                continue
+            if limit is not None and calls >= limit:
+                break
+            calls += 1
+            out.append((item, build_prompt(crit, item.status, names.get(item.entity_id, ""), item)))
+        yield out
+        if limit is not None and calls >= limit:
+            return
+
+
+def pending_prompts(
+    engine: Engine,
+    rubric: Rubric,
+    judge_model: str,
+    *,
+    rubric_version: str | None = None,
+    limit: int | None = None,
+    batch_size: int = BATCH,
+) -> Iterator[str]:
+    """Prompts :func:`check` would send for ``judge_model`` now; the pre-flight estimate input."""
+    for batch in _pending(
+        engine, rubric, judge_model, rubric_version=rubric_version, limit=limit,
+        batch_size=batch_size, counts=Counts(),
+    ):  # fmt: skip
+        for _, prompt in batch:
+            yield prompt
+
+
 def check(
     engine: Engine,
     llm: LLM,
@@ -236,40 +292,28 @@ def check(
     batch_size: int = BATCH,
     on_item: Callable[[Item], None] | None = None,
     catch: tuple[type[Exception], ...] = (),
+    decided_by: str = DECIDED_BY_JUDGE,
 ) -> Counts:
     """Judge every unanswered grounded quote of the current evidenced cells; append answers.
 
     ``limit`` caps the number of model calls. Exceptions in ``catch`` (the caller passes
     ``LlmError``) and unparseable replies count as errors and store nothing. Answers of one
-    batch are committed together.
+    batch are committed together. ``decided_by`` labels every stored answer (:data:`CLOUD_INTERIM`
+    for the RD-02 cloud judge).
     """
-    crits = {c.id: c for t in rubric.topics for c in t.criteria}
     counts = Counts()
-    calls = 0
-    for batch in batched(iter_items(engine, rubric_version=rubric_version), batch_size):
-        done = _answered(engine, [i.evidence_id for i in batch], llm.model)
-        names = _entity_names(engine, sorted({i.entity_id for i in batch}))
+    for batch in _pending(
+        engine, rubric, llm.model, rubric_version=rubric_version, limit=limit,
+        batch_size=batch_size, counts=counts,
+    ):  # fmt: skip
         rows: list[SupportCheckRow] = []
-        for item in batch:
-            if item.evidence_id in done:
-                counts.skipped += 1
-                continue
-            crit = crits.get(item.criterion_id)
-            if crit is None:
-                counts.errors += 1
-                continue
-            if limit is not None and calls >= limit:
-                break
+        for item, prompt in batch:
             if on_item is not None:
                 on_item(item)
-            calls += 1
             counts.quotes += 1
             try:
                 result = llm.complete(
-                    build_prompt(crit, item.status, names.get(item.entity_id, ""), item),
-                    purpose=PURPOSE,
-                    run_id=run_id,
-                    json_schema=response_schema(),
+                    prompt, purpose=PURPOSE, run_id=run_id, json_schema=response_schema()
                 )
             except catch:
                 counts.errors += 1
@@ -290,14 +334,12 @@ def check(
                         judge_model=llm.model,
                         prompt_version=PROMPT_VERSION,
                         run_id=run_id,
-                        decided_by=DECIDED_BY_JUDGE,
+                        decided_by=decided_by,
                     )
                 )
         if rows:
             with Session(engine) as session, session.begin():
                 session.add_all(rows)
-        if limit is not None and calls >= limit:
-            break
     return counts
 
 
