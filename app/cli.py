@@ -3375,10 +3375,16 @@ def run_method(
     typer.echo(f"wrote method page to {out}")
 
 
-def _export_object(row: CurrentAssessment, receipt: Receipt | None = None) -> dict[str, object]:
+def _export_object(
+    row: CurrentAssessment,
+    receipt: Receipt | None = None,
+    support: tuple[str, str] | None = None,
+) -> dict[str, object]:
     """One JSON Lines object for a current assessment, with its evidence nested per row.
 
     ``receipt`` (CE-01, :mod:`core.search_receipt`) is set for silent rows, else ``None``.
+    ``support`` is the RD-00 ``(verdict, judge)`` (:func:`core.support_check.cell_supports`);
+    ``None`` writes ``support`` ``unchecked`` and ``support_judge`` null.
     """
     return {
         "id": row.id,
@@ -3411,6 +3417,8 @@ def _export_object(row: CurrentAssessment, receipt: Receipt | None = None) -> di
         "basis": row.basis,
         "cell_state": cell_state(row.status, row.basis),
         "receipt": None if receipt is None else receipt.to_dict(),
+        "support": support[0] if support else support_check_mod.UNCHECKED,
+        "support_judge": support[1] if support else None,
     }
 
 
@@ -3444,6 +3452,8 @@ EXPORT_CSV_HEADER = (
     "pages_read",
     "hint_present",
     "question_asked",
+    "support",
+    "support_judge",
 )
 
 
@@ -3457,7 +3467,11 @@ def _evidence_tiers(row: CurrentAssessment) -> str:
     return ";".join([*tiers, "unknown"] if None in stored else tiers)
 
 
-def _export_csv_row(row: CurrentAssessment, receipt: Receipt | None = None) -> list[str]:
+def _export_csv_row(
+    row: CurrentAssessment,
+    receipt: Receipt | None = None,
+    support: tuple[str, str] | None = None,
+) -> list[str]:
     """Flatten one current assessment into the XP-04 CSV row (``EXPORT_CSV_HEADER`` order)."""
     first = row.evidence[0] if row.evidence else None
     values: list[object] = [getattr(row, field) for field in _EXPORT_CSV_FIELDS]
@@ -3476,6 +3490,8 @@ def _export_csv_row(row: CurrentAssessment, receipt: Receipt | None = None) -> l
             if receipt is None
             else (receipt.pages_read, receipt.hint_present, receipt.question_asked)
         ),
+        support[0] if support else support_check_mod.UNCHECKED,
+        support[1] if support else None,
     ]
     return [_csv_cell(value) for value in values]
 
@@ -3505,6 +3521,12 @@ def run_export(
     any output; each JSON object gains ``release`` and CSV a trailing ``release`` column (the
     criterion's verdict, ``ungated`` when absent). A bad report exits 2 naming the file only.
     Without it the output is unchanged.
+
+    RD-00: both formats carry ``support`` (confirmed/refuted/unsure/unchecked) and
+    ``support_judge`` per cell, read per receipt batch on the same connection
+    (:func:`core.support_check.cell_supports`); cloud interim answers are labelled
+    ``cloud_interim:<model>`` and lose to local answers; a cell without answers is ``unchecked``
+    with an empty judge.
     """
     if format not in EXPORT_FORMATS:
         known = ", ".join(EXPORT_FORMATS)
@@ -3556,18 +3578,19 @@ def run_export(
                     receipts: dict[int, Receipt] = {}
                     if silent:
                         receipts = search_receipts(conn, silent, hints)
+                    supports = support_check_mod.cell_supports(conn, [r.id for r in batch])
                     for row in batch:
                         receipt = receipts.get(row.id)
                         label = (
                             None if releases is None else releases.get(row.criterion_id, UNGATED)
                         )
                         if writer is not None:
-                            cells = _export_csv_row(row, receipt)
+                            cells = _export_csv_row(row, receipt, supports.get(row.id))
                             if label is not None:
                                 cells.append(_csv_cell(label))
                             writer.writerow(cells)
                         else:
-                            obj = _export_object(row, receipt)
+                            obj = _export_object(row, receipt, supports.get(row.id))
                             if label is not None:
                                 obj["release"] = label
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
