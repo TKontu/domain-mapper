@@ -368,6 +368,14 @@ def entity_slug(entity_id: str) -> str:
     return f"{_UNSAFE.sub('_', entity_id)[:64]}-{digest}"
 
 
+def _rfq_item(criterion: Criterion, row: Mapping[str, Any] | None) -> str:
+    """One RFQ list entry (CE-01): the criterion question, plus its search receipt when exported."""
+    receipt = (row or {}).get("receipt")
+    text = receipt.get("text") if isinstance(receipt, Mapping) else None
+    note = f'<br><span class="receipt">{_e(text)}</span>' if text else ""
+    return f'<li data-criterion="{_e(criterion.id)}">{_e(criterion.question)}{note}</li>'
+
+
 def render_entity_page(
     pack: ScopePack,
     scores_line: Mapping[str, Any],
@@ -379,7 +387,8 @@ def render_entity_page(
 
     ``cells_for_entity`` maps criterion id to its export line; a criterion without one is shown as
     a row that says why (XP-307). ``mosaic_href`` is the relative link back to the mosaic page.
-    Criteria in ``hidden`` (FE-06 ``--hide-experimental``) are skipped.
+    Criteria in ``hidden`` (FE-06 ``--hide-experimental``) are skipped. After the table, an RFQ
+    list (CE-01) gives each ``not_stated`` criterion's question with its search receipt text.
     """
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
     entity = str(scores_line.get("entity_id"))
@@ -397,6 +406,7 @@ def render_entity_page(
     ]
     legend_at = len(out) - 2
     counts: Counter[_Why] = Counter()
+    rfq: list[str] = []
     for topic in pack.rubric.topics:
         ts = by_topic.get(topic.id, {})
         attrs, mark = _hidden_mark(sum(1 for c in topic.criteria if c.id in hidden))
@@ -411,6 +421,8 @@ def render_entity_page(
             row = cells_for_entity.get(c.id)
             why = _why(scores_line, topic, c, row)
             counts[why] += 1
+            if _state(why, row) == NOT_STATED:
+                rfq.append(_rfq_item(c, row))
             first = f'<td>{_e(topic.id)}</td><td title="{_e(c.question)}">{_e(c.id)}</td>'
             if row is None:
                 out.append(
@@ -440,5 +452,12 @@ def render_entity_page(
                 f"<td>{f'<ul>{evidence}</ul>' if evidence else ''}</td></tr>"
             )
     out[legend_at] = _legend(counts)
-    out.append("</tbody></table></body></html>\n")
+    out.append("</tbody></table>")
+    if rfq:
+        out += [
+            '<section class="rfq"><h2>Questions to ask (not publicly stated)</h2><ul>',
+            *rfq,
+            "</ul></section>",
+        ]
+    out.append("</body></html>\n")
     return "\n".join(out)

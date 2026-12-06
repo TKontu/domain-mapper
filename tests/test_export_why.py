@@ -69,7 +69,7 @@ def test_export_json_key(engine, tmp_path) -> None:  # noqa: F811
     _run("export", out, "--format", "json")
     rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
     assert [r["abstain_reason"] for r in rows] == [None, "not_addressed"]
-    assert list(rows[0])[-4:] == ["evidence", "abstain_reason", "basis", "cell_state"]  # earlier keys kept
+    assert list(rows[0])[-5:] == ["evidence", "abstain_reason", "basis", "cell_state", "receipt"]  # earlier keys kept
 
 
 def test_export_csv_column(engine, tmp_path) -> None:  # noqa: F811
@@ -79,7 +79,7 @@ def test_export_csv_column(engine, tmp_path) -> None:  # noqa: F811
     with out.open(encoding="utf-8", newline="") as handle:
         rows = list(csv.DictReader(handle))
     assert [r["abstain_reason"] for r in rows] == ["", "not_addressed"]
-    assert list(rows[0])[-4:] == ["abstain_reason", "evidence_tiers", "basis", "cell_state"]
+    assert list(rows[0])[-7:-3] == ["abstain_reason", "evidence_tiers", "basis", "cell_state"]
 
 
 @pytest.mark.parametrize("status", ["in_scope", "out_of_scope", "borderline"])

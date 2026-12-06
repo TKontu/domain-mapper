@@ -300,6 +300,7 @@ from core.screen_store import (
     record_screen_result,
     reopen_owed_unit,
 )
+from core.search_receipt import Receipt, search_receipts
 from core.silent_breakdown import CAUSES, Breakdown, silent_breakdown
 from core.snapshot_diff import SnapshotDiffError, diff_entity_runs, stale_assessments
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
@@ -3374,8 +3375,11 @@ def run_method(
     typer.echo(f"wrote method page to {out}")
 
 
-def _export_object(row: CurrentAssessment) -> dict[str, object]:
-    """One JSON Lines object for a current assessment, with its evidence nested per row."""
+def _export_object(row: CurrentAssessment, receipt: Receipt | None = None) -> dict[str, object]:
+    """One JSON Lines object for a current assessment, with its evidence nested per row.
+
+    ``receipt`` (CE-01, :mod:`core.search_receipt`) is set for silent rows, else ``None``.
+    """
     return {
         "id": row.id,
         "entity_id": row.entity_id,
@@ -3406,10 +3410,12 @@ def _export_object(row: CurrentAssessment) -> dict[str, object]:
         "abstain_reason": row.abstain_reason,
         "basis": row.basis,
         "cell_state": cell_state(row.status, row.basis),
+        "receipt": None if receipt is None else receipt.to_dict(),
     }
 
 
 EXPORT_FORMATS = ("json", "csv")
+RECEIPT_BATCH = 500  # current rows buffered per search-receipt query batch (CE-01)
 _EXPORT_CSV_FIELDS = (
     "id",
     "entity_id",
@@ -3435,6 +3441,9 @@ EXPORT_CSV_HEADER = (
     "evidence_tiers",
     "basis",
     "cell_state",
+    "pages_read",
+    "hint_present",
+    "question_asked",
 )
 
 
@@ -3448,7 +3457,7 @@ def _evidence_tiers(row: CurrentAssessment) -> str:
     return ";".join([*tiers, "unknown"] if None in stored else tiers)
 
 
-def _export_csv_row(row: CurrentAssessment) -> list[str]:
+def _export_csv_row(row: CurrentAssessment, receipt: Receipt | None = None) -> list[str]:
     """Flatten one current assessment into the XP-04 CSV row (``EXPORT_CSV_HEADER`` order)."""
     first = row.evidence[0] if row.evidence else None
     values: list[object] = [getattr(row, field) for field in _EXPORT_CSV_FIELDS]
@@ -3462,6 +3471,11 @@ def _export_csv_row(row: CurrentAssessment) -> list[str]:
         _evidence_tiers(row),
         row.basis,
         cell_state(row.status, row.basis),
+        *(
+            (None, None, None)
+            if receipt is None
+            else (receipt.pages_read, receipt.hint_present, receipt.question_asked)
+        ),
     ]
     return [_csv_cell(value) for value in values]
 
@@ -3504,6 +3518,12 @@ def run_export(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
     settings = _load(scope)
+    try:
+        rubric = load_scope_pack(scope).rubric
+    except ScopePackError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    hints = {c.id: list(c.retrieval_hints) for t in rubric.topics for c in t.criteria}
     tmp = Path(f"{out}.tmp")
     count = 0
     try:
@@ -3521,24 +3541,34 @@ def run_export(
                 writer.writerow(header)
             engine = _open_engine(settings)
             try:
-                for row in iter_current_assessments(
+                rows = iter_current_assessments(
                     engine,
                     entity_id=entity_id,
                     criterion_id=criterion_id,
                     rubric_version=rubric_version,
-                ):
-                    label = None if releases is None else releases.get(row.criterion_id, UNGATED)
-                    if writer is not None:
-                        cells = _export_csv_row(row)
-                        if label is not None:
-                            cells.append(_csv_cell(label))
-                        writer.writerow(cells)
-                    else:
-                        obj = _export_object(row)
-                        if label is not None:
-                            obj["release"] = label
-                        handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
-                    count += 1
+                )
+                for batch in iter(lambda: list(islice(rows, RECEIPT_BATCH)), []):
+                    silent = [r.id for r in batch if r.status == SILENT]
+                    receipts: dict[int, Receipt] = {}
+                    if silent:
+                        with engine.connect() as conn:
+                            receipts = search_receipts(conn, silent, hints)
+                    for row in batch:
+                        receipt = receipts.get(row.id)
+                        label = (
+                            None if releases is None else releases.get(row.criterion_id, UNGATED)
+                        )
+                        if writer is not None:
+                            cells = _export_csv_row(row, receipt)
+                            if label is not None:
+                                cells.append(_csv_cell(label))
+                            writer.writerow(cells)
+                        else:
+                            obj = _export_object(row, receipt)
+                            if label is not None:
+                                obj["release"] = label
+                            handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
+                        count += 1
             except SQLAlchemyError as exc:
                 _exit_database_unavailable(engine, None, exc)
             finally:
