@@ -243,3 +243,21 @@ def test_matrix_reads_no_settings_or_database(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(cli, "load_settings", forbidden)
     monkeypatch.setattr(cli, "_open_engine", forbidden)
     _page(tmp_path, [_line(1, _item())])
+
+
+def test_header_shows_disclosure_rate_listed_over_inventoried(tmp_path) -> None:
+    # CE-01: entity 1 and 2 list CT, entity 3 does not, entity 4 has no inventory (left out)
+    page = _page(
+        tmp_path,
+        [_line(1, _item()), _line(2, _item("resold")), _line(3), _line(4, brief=None)],
+    )
+    rates = re.findall(
+        r'<th data-offering="([^"]+)"[^>]*>[^<]*\s*<br><span data-disclosure="([^"]+)"', page
+    )
+    assert dict(rates)[CT] == "0.67"
+    assert all(rate == "0.00" for offering, rate in rates if offering != CT)
+
+
+def test_header_rate_without_inventories_is_dash(tmp_path) -> None:
+    page = _page(tmp_path, [_line(1, brief=None)])
+    assert 'data-disclosure="-"' in page
