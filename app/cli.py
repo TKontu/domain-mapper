@@ -2757,7 +2757,12 @@ def run_scores(
             raise typer.Exit(2)
         assessments = iter_current_assessments(engine, entity_id=entity_id, rubric_version=version)
         try:
-            scores = score_topics(pack.rubric, assessments, entity_segments)
+            scores = score_topics(
+                pack.rubric,
+                assessments,
+                entity_segments,
+                score_inferred=pack.rubric.score_inferred,
+            )
         except ValueError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(1) from None
@@ -2921,7 +2926,12 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
                             skipped += 1
                             continue
                         try:
-                            scores = score_topics(pack.rubric, grouped.get(entity_id, ()), segments)
+                            scores = score_topics(
+                                pack.rubric,
+                                grouped.get(entity_id, ()),
+                                segments,
+                                score_inferred=pack.rubric.score_inferred,
+                            )
                         except ValueError as exc:
                             typer.echo(f"error: entity {entity_id}: {exc}", err=True)
                             raise typer.Exit(1) from None

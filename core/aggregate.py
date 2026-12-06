@@ -13,8 +13,12 @@ assessment is not an explicit "does not apply" (status id ``na`` with a null sca
 
 Callers pass the current assessments for one entity (normally one rubric version, so at most one
 assessment per criterion id); a duplicate criterion id or a status outside ``rubric.status_scale``
-raises :class:`ValueError`. Assessments for criterion ids outside the rubric are ignored. Silent
-penalties and profile weights are later rows.
+raises :class:`ValueError`. Assessments for criterion ids outside the rubric are ignored.
+
+An assessment whose ``basis`` is ``inferred`` (SO-04, D-014 Q2 C) is treated like a missing
+assessment (applicable, not scored, not evidenced) unless ``score_inferred`` is true; callers pass
+the pack's ``rubric.score_inferred`` (default false). Null, ``stated`` and ``asserted`` score as
+before. Silent penalties and profile weights are later rows.
 
 Unwired by design: the production caller is the later "scores CLI" row, which feeds
 ``iter_current_assessments`` for one entity. This loop consumes that iterable once and holds only
@@ -27,7 +31,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import Final
 
-from core.assessment_store import CurrentAssessment
+from core.assessment_store import BASIS_INFERRED, CurrentAssessment
 from core.scope_pack import Criterion, Rubric, Topic
 
 NA: Final = "na"
@@ -61,6 +65,8 @@ def score_topics(
     rubric: Rubric,
     assessments: Iterable[CurrentAssessment],
     entity_segments: Collection[str],
+    *,
+    score_inferred: bool = False,
 ) -> list[TopicScore]:
     """Return one :class:`TopicScore` per rubric topic, in rubric order."""
     values = {status.id: status.value for status in rubric.status_scale}
@@ -84,6 +90,8 @@ def score_topics(
             if not criterion_applies(topic, criterion, segments):
                 continue
             assessed = current.get(criterion.id)
+            if assessed is not None and assessed.basis == BASIS_INFERRED and not score_inferred:
+                assessed = None
             if assessed is not None and assessed.status == NA and values[assessed.status] is None:
                 continue
             applicable += 1
