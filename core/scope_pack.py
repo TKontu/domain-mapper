@@ -283,11 +283,13 @@ class Sources(_Model):
 class Attribute(_Model):
     id: str
     label: str
-    type: Literal["int", "float", "enum", "bool", "date"]
+    type: Literal["int", "float", "enum", "bool", "date", "str"]
     unit: str | None = None
     values: list[str] = Field(default_factory=list)  # for enum
     applies_to: list[str] = Field(default_factory=list)
     query_terms: list[str] = Field(default_factory=list)  # extra BM25 words (AT-12)
+    # SO-09: a BusinessRecord field filled by ``landscape attributes-from-register``; None = not.
+    register_field: str | None = None
 
 
 class Attributes(_Model):

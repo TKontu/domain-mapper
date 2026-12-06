@@ -133,8 +133,8 @@ class ValidateTest(unittest.TestCase):
             [
                 "offerings: 1",
                 "vocabulary: 2",
-                "sources: 3",
-                "attributes: 3",
+                "sources: 4",
+                "attributes: 5",
                 "profiles: 2",
                 "views: 2",
             ],

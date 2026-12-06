@@ -157,6 +157,20 @@ def test_csv_is_the_same_with_and_without_labels(engine, tmp_path) -> None:  # n
     assert texts[0] == texts[1]
     header, row = csv.reader(texts[1].splitlines())
     fields = ("value", "unit", "evidence_count", "grounded_count")
-    ids = ("headcount", "language_pairs", "pricing_model")
+    ids = ("headcount", "language_pairs", "pricing_model", "owner_name", "ultimate_owner")
     assert header == ["entity_id", *(f"{a}.{f}" for a in ids for f in fields)]
-    assert row == [str(eid), "42", "", "2", "1", *[""] * 8]
+    assert row == [str(eid), "42", "", "2", "1", *[""] * 16]
+
+
+OWNER = Attribute(id="owner_name", label="Owner", type="str")
+
+
+def test_a_value_without_chunk_records_its_tier(engine) -> None:  # noqa: F811
+    from core.attribute_store import AttributeValueRow
+
+    with Session(engine) as session, session.begin():
+        row_id = record_attribute_value(session, 7, OWNER, "Holding", source_tier="registry")
+        assert session.get(AttributeValueRow, row_id).source_tier == "registry"  # type: ignore[union-attr]
+    for value, tier in (("Holding", "rumour"), ("", None), (3, None)):
+        with Session(engine) as session, session.begin(), pytest.raises(ValueError):
+            record_attribute_value(session, 7, OWNER, value, source_tier=tier)

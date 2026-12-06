@@ -24,3 +24,13 @@ sources:
       base_url: "https://certs.example/"
       path: registers/certification_register.csv
       complete: true # every entry of the countries above is in the file
+  - id: example_business_register
+    role: register
+    # Owner and ultimate owner per entity; read by `landscape attributes-from-register` (SO-09).
+    adapter: business_csv
+    countries: [XA, XB, XC]
+    access: public
+    licence: public domain (fictional)
+    params:
+      base_url: "https://business.example/"
+      path: registers/business_register.csv
