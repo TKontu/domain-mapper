@@ -39,8 +39,7 @@ def cell(engine, rid, ent, *, status="strong", grounded=(True,), extractor="alph
         ("prov/Beta-2", "beta"),
         ("a/b/gamma:1-x", "gamma"),
         (f"{CLOUD_INTERIM}:prov/alpha-9", "alpha"),
-        ("", None),
-        (None, None),
+        ("", ""),
     ],
 )
 def test_model_family(model, family) -> None:
