@@ -3518,9 +3518,9 @@ def run_export(
     writes an empty file (CSV: header only) and prints ``exported 0 assessments to PATH``.
 
     EV-04 ``gate_report_path``: loaded (:func:`core.eval_thresholds.load_gate_report`) before
-    any output; each JSON object gains ``release`` and CSV a trailing ``release`` column (the
-    criterion's verdict, ``ungated`` when absent). A bad report exits 2 naming the file only.
-    Without it the output is unchanged.
+    any output; each JSON object gains ``release`` and CSV a final ``release`` column, after
+    ``support``/``support_judge`` (the criterion's verdict, ``ungated`` when absent).
+    A bad report exits 2 naming the file only. Without it the output is unchanged.
 
     RD-00: both formats carry ``support`` (confirmed/refuted/unsure/unchecked) and
     ``support_judge`` per cell, read per receipt batch on the same connection
