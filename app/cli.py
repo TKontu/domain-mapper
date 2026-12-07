@@ -202,6 +202,7 @@ from core.discovery_recall import (
 )
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
 from core.entity_store import (
+    STATUS_MERGED,
     STATUS_UNSCREENED,
     Entity,
     EntityRef,
@@ -294,6 +295,7 @@ from core.scope_pack import (
 from core.screen import ScreenError, ScreenResult, screen_entity
 from core.screen_store import (
     DEFAULT_MAX_CHARS,
+    SCREENED_STATUSES,
     STATUS_IN_SCOPE,
     STATUS_OUT_OF_SCOPE,
     is_screen_owed,
@@ -3143,6 +3145,9 @@ def _load_page_inputs(
     return release, hidden
 
 
+_MOSAIC_PAGE = "mosaic"
+
+
 def run_mosaic(
     scope: Path,
     scores: Path,
@@ -3154,6 +3159,9 @@ def run_mosaic(
     gate_report: Path | None = None,
     hide_experimental: bool = False,
     flag_action: str | None = None,
+    *,
+    statuses: list[str] | None = None,
+    review_root: Path | None = None,
 ) -> None:
     """Write the FE-01 mosaic page for ``scores`` and ``export`` JSON Lines to ``out``.
 
@@ -3171,7 +3179,20 @@ def run_mosaic(
     Every page says why a cell has no status and counts each class it shows (XP-307).
     Fed a gated export, withheld cells show as unverified with reason and origin; ``flag_action``
     adds a per-cell report-an-issue form posting there (RD-00 / D-017 (3)).
+    ``statuses`` keeps only scores lines whose ``entity_status`` is listed (an unknown status
+    exits 2). ``review_root`` (RD-00 MVP) replaces ``out``/``entity_dir``: pages go to
+    ``review_root/pages/{mosaic,<slug>}.html`` with links in :mod:`app.review_server` form
+    (``/p/<id>`` relative) and every page is registered in ``review_root/pages.json`` (other
+    entries kept).
     """
+    known_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED, STATUS_MERGED}
+    for st in statuses or []:
+        if st not in known_statuses:
+            typer.echo(f"error: unknown entity status: {st}", err=True)
+            raise typer.Exit(2)
+    if review_root is not None:
+        out = review_root / "pages" / f"{_MOSAIC_PAGE}.html"
+        entity_dir = review_root / "pages"
     pack = _load_page_pack(scope, gate_report, hide_experimental)
     heading: str | None = None
     parts: list[str] = []
@@ -3199,6 +3220,9 @@ def run_mosaic(
             lines = filter_by_segments(lines, segments)
         if layers:
             lines = filter_by_layers(lines, layers)
+        if statuses:
+            keep = set(statuses)
+            lines = (line for line in lines if line.get("entity_status") in keep)
         return lines
 
     try:
@@ -3221,11 +3245,14 @@ def run_mosaic(
     if entity_dir is not None:
         rel_dir = Path(os.path.relpath(entity_dir.resolve(), out.resolve().parent)).as_posix()
         back = Path(os.path.relpath(out.resolve(), entity_dir.resolve())).as_posix()
+        if review_root is not None:  # served as /p/<id>: sibling ids, no suffix
+            back = _MOSAIC_PAGE
         try:
             entity_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             typer.echo(f"error: cannot create {entity_dir}: {exc.strerror or exc}", err=True)
             raise typer.Exit(2) from None
+        registered: dict[str, str] = {}
         by_entity: dict[str, dict[str, dict[str, object]]] = {}
         for row in export_rows:
             by_entity.setdefault(str(row.get("entity_id")), {})[str(row.get("criterion_id"))] = row
@@ -3235,11 +3262,12 @@ def run_mosaic(
                 pack, line, by_entity.get(entity, {}), back, hidden, flag_action
             )
             _write_atomic(entity_dir / f"{entity_slug(entity)}.html", text)
+            registered[entity_slug(entity)] = f"entity {entity}"
         page = render_mosaic(
             pack,
             score_rows,
             export_rows,
-            lambda e: f"{rel_dir}/{entity_slug(e)}.html",
+            lambda e: f"{entity_slug(e)}" if review_root else f"{rel_dir}/{entity_slug(e)}.html",
             heading=heading,
             release=release,
             hidden=hidden,
@@ -3247,6 +3275,17 @@ def run_mosaic(
         )
     _write_atomic(out, page)
     typer.echo(f"wrote mosaic to {out}")
+    if review_root is not None:
+        index = review_root / "pages.json"
+        try:
+            existing = json.loads(index.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = {}
+        if not isinstance(existing, dict):
+            existing = {}
+        existing.update({_MOSAIC_PAGE: "mosaic", **registered})
+        _write_atomic(index, json.dumps(existing, indent=2, sort_keys=True) + "\n")
+        typer.echo(f"registered {1 + len(registered)} pages in {index}")
 
 
 def run_compare(
@@ -6045,10 +6084,23 @@ def mosaic(
     scope: ScopeOpt,
     scores: Annotated[Path, typer.Option("--scores", help="scores-export JSON Lines file.")],
     export: Annotated[Path, typer.Option("--export", help="export JSON Lines file.")],
-    out: Annotated[Path, typer.Option("--out", help="Output HTML file path.")],
+    out: Annotated[
+        Path | None, typer.Option("--out", help="Output HTML file path (or --review-root).")
+    ] = None,
     entity_dir: Annotated[
         Path | None,
         typer.Option("--entity-dir", help="Also write one HTML page per entity into DIR."),
+    ] = None,
+    review_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--review-root",
+            help="Write mosaic + entity pages and pages.json into this review-server root.",
+        ),
+    ] = None,
+    status: Annotated[
+        list[str] | None,
+        typer.Option("--status", help="Keep only entities with this entity_status (repeatable)."),
     ] = None,
     segment: Annotated[
         list[str] | None,
@@ -6075,17 +6127,25 @@ def mosaic(
     ] = None,
 ) -> None:
     """Write one self-contained mosaic HTML page (FE-01) to ``--out``; entity pages (FE-02)."""
+    if (out is None) == (review_root is None):
+        typer.echo("error: give exactly one of --out or --review-root", err=True)
+        raise typer.Exit(2)
+    if review_root is not None and entity_dir is not None:
+        typer.echo("error: --entity-dir is implied by --review-root", err=True)
+        raise typer.Exit(2)
     run_mosaic(
         scope,
         scores,
         export,
-        out,
+        out if out is not None else Path(),
         entity_dir,
         segment,
         layer,
         gate_report,
         hide_experimental,
         flag_action,
+        statuses=status,
+        review_root=review_root,
     )
 
 
