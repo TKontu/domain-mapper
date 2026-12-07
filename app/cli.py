@@ -144,6 +144,7 @@ from core import assess as assess_mod
 from core import assess_staged, cost_estimate, inventory_verify, model_routing
 from core import attribute_extract as attribute_extract_mod
 from core import cell_flag as cell_flag_mod
+from core import entity_merge as entity_merge_mod
 from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
 from core import support_check as support_check_mod
@@ -8025,6 +8026,39 @@ def flag_resolve(
     finally:
         engine.dispose()
     typer.echo(f"flag {flag_id} resolved")
+
+
+@app.command(name="entity-merge", help="Fold one entity into another (dry run by default).")
+def entity_merge(
+    scope: ScopeOpt,
+    source: Annotated[int, typer.Option("--source", help="Entity id to fold away.")],
+    into: Annotated[int, typer.Option("--into", help="Entity id that is kept.")],
+    apply: Annotated[bool, typer.Option("--apply", help="Write the merge.")] = False,
+    out: Annotated[Path | None, typer.Option("--out", help="Also write the plan as JSON.")] = None,
+) -> None:
+    """RD-00 ``--source S --into T [--apply] [--out FILE]`` (:mod:`core.entity_merge`).
+
+    Prints the rows moved per table, rows kept on the source and one line per conflicting cell.
+    A refused merge (same, unknown, merged or out-of-scope entity) exits 2 and writes nothing.
+    """
+    engine, scope_id = _flag_engine(scope)
+    try:
+        plan = entity_merge_mod.merge_entities(engine, scope_id, source, into, apply=apply)
+    except entity_merge_mod.MergeError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    finally:
+        engine.dispose()
+    moved = " ".join(f"{k} {v}" for k, v in plan.moved.items())
+    kept = " ".join(f"{k} {v}" for k, v in plan.kept_on_source.items())
+    typer.echo(f"{'applied' if plan.applied else 'dry run'}: entity {source} into {into}")
+    typer.echo(f"moved: {moved}")
+    typer.echo(f"kept on source: {kept}")
+    for conflict in plan.conflicts:
+        typer.echo(conflict.line())
+    typer.echo(f"conflicts {len(plan.conflicts)}")
+    if out is not None:
+        _write_atomic(out, json.dumps(plan.as_dict(), indent=2) + "\n")
 
 
 def main() -> None:

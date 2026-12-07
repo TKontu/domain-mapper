@@ -26,7 +26,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Final
+from typing import Any, Final
 
 import sqlalchemy as sa
 from sqlalchemy import Connection, Dialect, Engine
@@ -36,6 +36,7 @@ from sqlalchemy.types import TypeDecorator
 import core.brief_store  # noqa: F401  (registers entity_brief/offering for the new FKs)
 from core.assess import Extraction
 from core.chunk_store import ChunkRow
+from core.entity_store import Entity
 from core.quote_context import quote_context
 from core.runs import Base
 from core.snapshot_store import SnapshotRow
@@ -447,7 +448,9 @@ def iter_current_assessments(
     ``engine`` may be a ``Connection``: the stream then runs on it, so a caller can issue other
     reads on that same connection between rows instead of checking out a second one.
     ``entity_ids`` restricts the view to those entities (an empty sequence yields nothing
-    without querying). The session stays open until the generator is exhausted or closed.
+    without querying). Cells left on an entity folded into another (``entity.merged_into`` set,
+    RD-00 :mod:`core.entity_merge`) are not current. The session stays open until the generator
+    is exhausted or closed.
     Production callers: ``app.cli.run_export``, ``app.cli.run_scores_export`` and
     :func:`current_assessments`.
     """
@@ -456,6 +459,11 @@ def iter_current_assessments(
     if entity_ids is not None and not entity_ids:
         return iter(())
     return _iter_current(engine, entity_id, entity_ids, criterion_id, rubric_version, batch_size)
+
+
+def _merged_entities() -> sa.Select[Any]:
+    """Ids of entities folded into another (RD-00 :mod:`core.entity_merge`); cells hidden."""
+    return sa.select(Entity.id).where(Entity.merged_into.is_not(None))
 
 
 def _iter_current(
@@ -475,7 +483,7 @@ def _iter_current(
         )
         .label("rank")
     )
-    inner = sa.select(a.id, rank)
+    inner = sa.select(a.id, rank).where(a.entity_id.not_in(_merged_entities()))
     if entity_id is not None:
         inner = inner.where(a.entity_id == entity_id)
     if entity_ids is not None:
