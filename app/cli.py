@@ -6960,9 +6960,10 @@ def run_understand(
     extractor on the named ``DM_EXTRACTOR_MODEL`` (:func:`core.model_routing.resolve`, else
     ``DM_CLOUD_LLM_MODEL``) at its provider endpoint instead of the Anthropic cloud backend; its
     ``DM_MODEL_RATES`` price the extractor's pre-flight and must be above zero. A resolve error
-    or missing rates exit 2 before any call or run row; the cloud rates are then only required
-    for ``--cloud-verifier``. After the budget pre-flight one tiny call checks the endpoint
-    (``preflight`` run, as ``support-check``); failure exits 2.
+    or missing rates exit 2 before any call or run row; the cloud rates are then still required
+    whenever a verifier is built (its pre-flight is priced at them); ``--no-verify`` runs
+    without. After the budget pre-flight one tiny call checks the endpoint (``preflight`` run,
+    as ``support-check``); failure exits 2.
     """
     if (entity_id is None) == (not all_entities):
         typer.echo("error: give --entity ID or --all", err=True)
@@ -6989,7 +6990,7 @@ def run_understand(
                 err=True,
             )
             raise typer.Exit(2)
-    needs_cloud_rates = named is None or (verify and cloud_verifier)
+    needs_cloud_rates = named is None or verify  # the verifier is priced at the cloud rates
     if needs_cloud_rates and (
         settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0
     ):

@@ -881,3 +881,27 @@ def test_cli_extractor_model_refuses_before_any_call(engine, monkeypatch, extra)
     assert posts == [] and briefs(engine) == []
     with Session(engine) as session:
         assert session.scalar(sa.select(sa.func.count()).select_from(Run)) == 0
+
+
+# --- round 511: the verifier is priced at the cloud rates, so they must be live ----------------
+
+
+@pytest.mark.parametrize("extra", [(), ("--cloud-verifier",)])
+def test_cli_extractor_model_verify_needs_cloud_rates(engine, monkeypatch, extra) -> None:
+    eid, _ = standard_site(engine)
+    _named_env(monkeypatch, DM_CLOUD_COST_PER_MTOK_IN="0", DM_CLOUD_COST_PER_MTOK_OUT="0")
+    posts: list[str] = []
+    monkeypatch.setattr(
+        llm_module, "urllib_transport", lambda url, **kw: posts.append(url)  # type: ignore[func-returns-value]
+    )
+    with (
+        mock.patch.object(cli, "build_named_llm") as named,
+        mock.patch.object(cli, "_make_verify_llm") as verify_llm,
+    ):
+        result = _understand_one(eid, "--extractor-model", *extra)
+    assert result.exit_code == 2, result.output
+    assert "DM_CLOUD_COST_PER_MTOK_IN/OUT > 0" in result.output
+    assert posts == [] and not named.called and not verify_llm.called
+    assert briefs(engine) == []
+    with Session(engine) as session:
+        assert session.scalar(sa.select(sa.func.count()).select_from(Run)) == 0
