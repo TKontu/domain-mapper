@@ -359,3 +359,37 @@ def test_cli_prints_subject_only_with_flag(engine) -> None:  # noqa: F811
     lines = on.output.splitlines()
     rationale = next(i for i, line in enumerate(lines) if line.startswith("rationale"))
     assert lines[rationale + 1] == "subject adjacent"
+
+
+def test_apply_ceiling_keeps_pre_cap_status() -> None:
+    """D-018 (round 513): a lowering ceiling records the pre-cap status; a no-op does not."""
+    ceiling = assess_staged.Ceiling("not_in_inventory", "weak")
+    out = assess_staged.gated_outcome("x")
+    strong = out.__class__(
+        out.extraction.__class__("strong", (), "r", True, ()),
+        out.route.__class__("accept", "high", "ok"), None, None, (),
+    )  # fmt: skip
+    capped = assess_staged.apply_ceiling(RUBRIC, strong, ceiling)
+    assert (capped.extraction.status, capped.precap_status) == ("weak", "strong")
+    assert capped.cap_reason == "gate_ceiling:not_in_inventory"
+    already = assess_staged.apply_ceiling(RUBRIC, capped, ceiling)
+    assert (already.precap_status, already.cap_reason) == ("strong", capped.cap_reason)
+    low = out.__class__(
+        out.extraction.__class__("weak", (), "r", True, ()),
+        out.route.__class__("accept", "high", "ok"), None, None, (),
+    )  # fmt: skip
+    kept = assess_staged.apply_ceiling(RUBRIC, low, ceiling)
+    assert (kept.precap_status, kept.cap_reason) == (None, None)
+
+
+def test_cli_gate_ceiling_stores_pre_cap_status(engine) -> None:  # noqa: F811
+    eid, ids = seed(engine, "acme", [TEXT])
+    store_brief(engine, eid, [])  # not_in_inventory: capped at weak
+    result = invoke(
+        FakeLLM(_strong(ids[0])), FakeLLM(VERIFIER), "--entity", str(eid), "--criterion",
+        "iso17100", *BARE_STAGED, "--gate-ceiling",
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    [row] = assessments(engine)
+    assert (row.status, row.precap_status, row.cap_reason) == (
+        "weak", "strong", "gate_ceiling:not_in_inventory")  # fmt: skip

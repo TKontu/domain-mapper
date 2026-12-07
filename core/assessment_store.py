@@ -166,6 +166,11 @@ class AssessmentRow(Base):
     omitted_chunks: Mapped[int | None] = mapped_column()
     # SO-04 (option B step 1): how the value is known; NULL = not recorded (older rows).
     basis: Mapped[str | None] = mapped_column(sa.String(16))
+    # D-018 (round 513): status before a gate ceiling or conjunct cap lowered it, and which cap
+    # (``core.assess_staged.cap_reason``); NULL when uncapped or written before the columns.
+    # Consumers: the support judge (``core.support_check``) and export (``app.cli``).
+    precap_status: Mapped[str | None] = mapped_column(sa.String(64))
+    cap_reason: Mapped[str | None] = mapped_column(sa.String(128))
     run_id: Mapped[int] = mapped_column(sa.ForeignKey("run.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=_utcnow)
 
@@ -289,6 +294,8 @@ def record_assessment(
     abstain_reason: str | None = None,
     entity_brief_id: int | None = None,
     basis: str | None = None,
+    precap_status: str | None = None,
+    cap_reason: str | None = None,
 ) -> int:
     """Append one assessment and one evidence row per quote in one transaction; return its id.
 
@@ -325,6 +332,8 @@ def record_assessment(
             entity_brief_id=entity_brief_id,
             omitted_chunks=extraction.omitted,
             basis=basis,
+            precap_status=precap_status,
+            cap_reason=cap_reason,
             run_id=run_id,
         )
         session.add(row)
@@ -394,6 +403,9 @@ class CurrentAssessment:
     route_confidence: str | None = None
     abstain_reason: str | None = None
     basis: str | None = None
+    precap_status: str | None = None
+    """D-018: status before a cap lowered it (``assessment.precap_status``); None if uncapped."""
+    cap_reason: str | None = None
 
 
 def current_assessments(
@@ -504,6 +516,8 @@ def _iter_current(
                     route_confidence=row.route_confidence,
                     abstain_reason=row.abstain_reason,
                     basis=row.basis,
+                    precap_status=row.precap_status,
+                    cap_reason=row.cap_reason,
                 )
 
 

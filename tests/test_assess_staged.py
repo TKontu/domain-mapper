@@ -789,3 +789,18 @@ def test_subject_gate_silent_drops_quotes() -> None:
     )
     assert stored.status == SILENT and reason == assess_staged.SUBJECT_NOT_DIRECT
     assert stored.quotes == ()
+
+
+def test_conjunct_cap_keeps_pre_cap_status_and_reason() -> None:
+    """D-018 (round 513): the capped outcome carries the pre-cap status and the cap."""
+    out = _run(
+        FakeLLM(_ext_json("standard")), FakeLLM(_ver_json("standard", "partial")), CONJ,
+        conjunct_cap=True,
+    )  # fmt: skip
+    assert (out.extraction.status, out.precap_status) == ("weak", "standard")
+    assert out.cap_reason == "conjunct_cap:partial_coverage"
+    full = _run(
+        FakeLLM(_ext_json("standard")), FakeLLM(_ver_json("standard", "full")), CONJ,
+        conjunct_cap=True,
+    )  # fmt: skip
+    assert (full.precap_status, full.cap_reason) == (None, None)

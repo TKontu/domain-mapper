@@ -43,6 +43,8 @@ KEYS = {
     "created_at",
     "evidence",
     "abstain_reason",
+    "precap_status",
+    "cap_reason",
     "basis",
 }
 
@@ -143,6 +145,8 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
             }
         ],
         "abstain_reason": None,
+        "precap_status": None,
+        "cap_reason": None,
         "basis": None,
         "cell_state": "evidenced",
         "receipt": None,
