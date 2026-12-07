@@ -161,6 +161,7 @@ from core.assessment_store import (
     current_assessments,
     iter_current_assessments,
     record_assessment,
+    write_assessment,
 )
 from core.attribute_extract import (
     AttributeExtractError,
@@ -237,6 +238,7 @@ from core.gold_pick import (
     write_cells,
 )
 from core.gold_set import GoldSetError, load_gold_set
+from core.inference_store import Premise, record_inferred
 from core.ingest import IngestResult, NonSuccessStatusError, ingest_page
 from core.keyword_search import search_chunks
 from core.links import (
@@ -3946,6 +3948,7 @@ def _assess_unit_hash(
     quote_vote: int = 1,
     temperature: float | None = None,
     partial_support: bool = False,
+    entity_identity: bool = False,
     before_sd04: datetime | None = None,
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``).
@@ -3997,6 +4000,8 @@ def _assess_unit_hash(
         parts.append(["calibrate_weak_skip", sorted(calibrate_weak_skip)])
     if staged and partial_support:  # BO-13: hash unchanged when the flag is off
         parts.append(["partial_support", assess_staged.PARTIAL_SUPPORT_VERSION])
+    if staged and entity_identity:  # ES-01: hash unchanged when the flag is off
+        parts.append(["entity_identity", assess_staged.ENTITY_IDENTITY_VERSION])
     if staged and gate_own_service:  # CV-10: hash unchanged when the flag is off
         parts.append(["gate_own_service", "cv10-gos-v1"])
     if staged and gate_ceiling:  # CV-10 Proposal 1: hash unchanged when the flag is off
@@ -4145,6 +4150,7 @@ def _run_assess_unit(
     quote_vote: int = 1,
     temperature: float | None = None,
     partial_support: bool = False,
+    entity_identity: bool = False,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -4174,7 +4180,7 @@ def _run_assess_unit(
             gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match,
             conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
-            partial_support=partial_support,
+            partial_support=partial_support, entity_identity=entity_identity,
         )  # fmt: skip
         relabelled = functools.partial(
             _assessment_labels_changed, engine, pack, entity_id, criterion.id
@@ -4189,7 +4195,8 @@ def _run_assess_unit(
                 gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
                 gate_ceiling=gate_ceiling, subject_match=subject_match,
                 conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
-                partial_support=partial_support, before_sd04=at,
+                partial_support=partial_support, entity_identity=entity_identity,
+                before_sd04=at,
             )[0],
             relabelled=relabelled, formal_terms=pack.scope.formal_documents,
         )  # fmt: skip
@@ -4230,13 +4237,15 @@ def _run_assess_unit(
                 partial_support=partial_support,
                 conjunct_cap=conjunct_cap,
                 quote_vote=quote_vote,
+                identity=_entity_identity(engine, entity_id) if entity_identity else None,
             )
         if gated.ceiling is not None:  # CV-10 --gate-ceiling: cap and keep the gate reason
             result = assess_staged.apply_ceiling(pack.rubric, result, gated.ceiling)
         # AS-20/AS-21: the pack's omission count rides on the extraction to output and store
         shown = dataclasses.replace(result.extraction, omitted=result.omitted)
-        assessment_id = record_assessment(
+        assessment_id = _record_staged(
             engine,
+            result.attribution,
             entity_id=entity_id,
             criterion_id=criterion.id,
             extraction=shown,
@@ -4319,6 +4328,48 @@ def _run_assess_unit(
     return None if summary.skipped else outcome
 
 
+def _entity_identity(engine: Engine, entity_id: int) -> assess_staged.EntityIdentity:
+    """ES-01: the entity's name and primary domain for ``--entity-identity``."""
+    with Session(engine) as session:
+        entity = session.get(Entity, entity_id)
+        if entity is None:
+            raise AssessError(f"entity {entity_id} not found")
+        return assess_staged.EntityIdentity(entity.name, entity.primary_domain)
+
+
+def _record_staged(engine: Engine, attribution: str | None, **kw: Any) -> int:
+    """Store a staged outcome; a group-attributed one (ES-01, round 527 ruling) is written via
+    :func:`core.inference_store.record_inferred` with basis ``inferred``: the unit inherits a
+    group statement, one premise per quote, ceiling one step below the lowest premise (so at most
+    ``medium``, D-016)."""
+    if attribution != assess_staged.ATTRIBUTION_GROUP:
+        return record_assessment(engine, **kw)
+    sources = kw.get("evidence_sources") or {}
+    premises = []
+    for quote in kw["extraction"].quotes:
+        tier, kind = sources.get(quote.chunk_id, (None, None))
+        premises.append(
+            Premise(
+                "group_statement",
+                tier or "marketing_page",
+                source_ref=f"chunk:{quote.chunk_id}",
+                page_kind=kind,
+            )
+        )
+    kw["basis"] = None
+    with Session(engine) as session, session.begin():
+        value_id, _ = record_inferred(
+            session,
+            "assessment",
+            lambda basis: write_assessment(session, **{**kw, "basis": basis}),
+            rule_or_model=assess_staged.GROUP_INHERIT_RULE,
+            version=assess_staged.ENTITY_IDENTITY_VERSION,
+            premises=premises,
+            run_id=kw.get("run_id"),
+        )
+    return value_id
+
+
 def _with_texts_present(engine: Engine, ids: list[int]) -> list[tuple[int, str]]:
     """``(id, text)`` for the stored chunks among ``ids``, in ``ids`` order (CV-07)."""
     if not ids:
@@ -4354,6 +4405,7 @@ def _run_assess_batch(
     quote_vote: int = 1,
     temperature: float | None = None,
     partial_support: bool = False,
+    entity_identity: bool = False,
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -4374,7 +4426,7 @@ def _run_assess_batch(
             calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
             calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
             subject_match=subject_match, conjunct_cap=conjunct_cap, temperature=temperature,
-            partial_support=partial_support,
+            partial_support=partial_support, entity_identity=entity_identity,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
         relabelled = functools.partial(
@@ -4390,7 +4442,8 @@ def _run_assess_batch(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
-                    temperature=temperature, partial_support=partial_support, before_sd04=at,
+                    temperature=temperature, partial_support=partial_support,
+                    entity_identity=entity_identity, before_sd04=at,
                 )[0],
                 criterion,
             ),
@@ -4417,6 +4470,7 @@ def _run_assess_batch(
                 calibrate_weak_skip=calibrate_weak_skip, subject_match=subject_match,
                 partial_support=partial_support,
                 conjunct_cap=conjunct_cap,
+                identity=_entity_identity(engine, entity_id) if entity_identity else None,
             )  # fmt: skip
     except _AssessUnitFailed as exc:
         error = exc
@@ -4435,7 +4489,7 @@ def _run_assess_batch(
                 gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
                 temperature=temperature,
-                partial_support=partial_support,
+                partial_support=partial_support, entity_identity=entity_identity,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -4561,6 +4615,7 @@ def run_assess(
     limit: int | None = None,
     temperature: float | None = None,
     partial_support: bool = False,
+    entity_identity: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -4643,6 +4698,9 @@ def run_assess(
         raise typer.Exit(2)
     if partial_support and not staged:  # BO-13
         typer.echo("error: --partial-support needs --staged", err=True)
+        raise typer.Exit(2)
+    if entity_identity and not staged:  # ES-01
+        typer.echo("error: --entity-identity needs --staged", err=True)
         raise typer.Exit(2)
     if calibrate_weak_skip and not calibrate_weak:
         typer.echo("error: --calibrate-weak-skip needs --calibrate-weak", err=True)
@@ -4751,7 +4809,7 @@ def run_assess(
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
                     temperature=temperature,
-                    partial_support=partial_support,
+                    partial_support=partial_support, entity_identity=entity_identity,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -4773,7 +4831,7 @@ def run_assess(
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
                     temperature=temperature,
-                    partial_support=partial_support,
+                    partial_support=partial_support, entity_identity=entity_identity,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -4813,6 +4871,7 @@ def run_assess(
                 quote_vote=quote_vote,
                 temperature=temperature,
                 partial_support=partial_support,
+                entity_identity=entity_identity,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -5661,6 +5720,16 @@ def assess(
             "(BO-13).",
         ),
     ] = False,
+    entity_identity: Annotated[
+        bool,
+        typer.Option(
+            "--entity-identity",
+            help="With --staged: the extractor gets the entity's name and primary domain and "
+            "marks each quote's actor (unit/group/other); group statements are stored "
+            "'inferred' (medium at most), other organisations' statements are not evidence "
+            "(ES-01).",
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion.
 
@@ -5708,6 +5777,7 @@ def assess(
         limit,
         temperature,
         partial_support=partial_support,
+        entity_identity=entity_identity,
     )
 
 

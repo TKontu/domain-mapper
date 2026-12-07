@@ -107,6 +107,9 @@ class StagedOutcome:
     lowered it; ``None`` when no cap lowered it. Stored as ``assessment.precap_status``."""
     cap_reason: str | None = None
     """D-018: which cap lowered the status (:func:`cap_reason`); ``None`` when uncapped."""
+    attribution: str | None = None
+    """ES-01: :data:`ATTRIBUTION_GROUP` when the kept quotes are group statements (stored
+    ``inferred``, route confidence at most ``medium``); ``None`` otherwise."""
 
 
 def brief_abstain_reason(brief: CurrentBrief) -> str | None:
@@ -459,6 +462,113 @@ def parse_subject(parsed: object) -> str:
     return value
 
 
+# --- ES-01 entity identity (opt-in ``--entity-identity``) ---------------------------------------
+ENTITY_IDENTITY_VERSION: Final = "es01-ei-v1"
+ACTOR_UNIT: Final = "unit"
+ACTOR_GROUP: Final = "group"
+ACTOR_OTHER: Final = "other"
+ACTORS: Final = (ACTOR_UNIT, ACTOR_GROUP, ACTOR_OTHER)
+ATTRIBUTION_GROUP: Final = "group"
+OTHER_ORGANISATION: Final = "other_organisation"
+GROUP_INHERIT_RULE: Final = "es01_group_to_unit"
+"""``rule_or_model`` of the inference record for a group statement inherited by the unit."""
+
+
+@dataclass(frozen=True)
+class EntityIdentity:
+    """The assessed entity: its name and primary domain (ES-01)."""
+
+    name: str
+    domain: str
+
+
+def identity_block(identity: EntityIdentity) -> str:
+    """Identity line and the round 527 attribution ruling, placed outside the evidence block."""
+    name = _neutralise(" ".join(identity.name.split()))
+    domain = _neutralise(" ".join(identity.domain.split()))
+    return (
+        f"Identity: the entity assessed is {name} (primary domain {domain}).\n"
+        "Attribution: for each quote give its actor. 'unit': the entity is named as the actor "
+        "of that specific claim on that page, or the page sits under the entity's own path or "
+        "section of the site. 'group': the claim is made by or about the group the entity "
+        "belongs to (the shared group site) and neither of the above holds. 'other': the claim "
+        "is about another named organisation (a parent, a sister company, another site or unit "
+        "of the group, a customer or a partner); such a statement is not evidence for the "
+        "entity, even on the entity's own site.\n"
+    )
+
+
+def identity_schema(schema: dict[str, object]) -> dict[str, object]:
+    """``schema`` with a required per-quote ``actor`` field (``--entity-identity`` only)."""
+    props = dict(schema["properties"])  # type: ignore[call-overload]
+    quotes = dict(props["quotes"])
+    items = dict(quotes["items"])
+    item_props = dict(items["properties"])
+    item_props["actor"] = {"type": "string", "enum": list(ACTORS)}
+    items["properties"] = item_props
+    items["required"] = [*items["required"], "actor"]
+    quotes["items"] = items
+    props["quotes"] = quotes
+    return {**schema, "properties": props}
+
+
+def parse_actors(parsed: object) -> tuple[str, ...]:
+    """Per-quote actors of an extractor answer; ``AssessError`` when one is absent/invalid."""
+    raw = parsed.get("quotes") if isinstance(parsed, dict) else None
+    actors: list[str] = []
+    for i, q in enumerate(raw if isinstance(raw, list) else []):
+        value = q.get("actor") if isinstance(q, dict) else None
+        if not isinstance(value, str) or value not in ACTORS:
+            raise AssessError(f"assess output: quotes[{i}].actor missing or not unit/group/other")
+        actors.append(value)
+    return tuple(actors)
+
+
+def apply_attribution(
+    extraction: Extraction, actors: Sequence[str]
+) -> tuple[Extraction, str | None, str | None]:
+    """Apply the round 527 ruling; return ``(extraction, attribution, abstain_reason)``.
+
+    Quotes about another organisation are dropped. Unit quotes, when any, are kept alone
+    (stated). Otherwise group quotes are kept and the cell is group-attributed (stored
+    ``inferred``). A non-silent answer left with no quote is silent with
+    :data:`OTHER_ORGANISATION`.
+    """
+    if extraction.status == SILENT:
+        return extraction, None, None
+    if len(actors) != len(extraction.quotes):
+        raise AssessError("assess output: one actor per quote expected")
+    pairs = list(zip(extraction.quotes, actors, strict=True))
+    unit = tuple(q for q, a in pairs if a == ACTOR_UNIT)
+    group = tuple(q for q, a in pairs if a == ACTOR_GROUP)
+    if unit:
+        return replace(extraction, quotes=unit), None, None
+    if group:
+        return replace(extraction, quotes=group), ATTRIBUTION_GROUP, None
+    note = "Quotes are about another named organisation, not the entity."
+    return replace(extraction, status=SILENT, rationale=note, quotes=()), None, OTHER_ORGANISATION
+
+
+def _cap_group(outcome: StagedOutcome, attribution: str | None) -> StagedOutcome:
+    """Mark a group-attributed outcome; its route confidence is at most ``medium`` (D-016)."""
+    if attribution != ATTRIBUTION_GROUP or outcome.extraction.status == SILENT:
+        return outcome
+    route = outcome.route
+    if route.confidence == "high":
+        route = replace(route, confidence="medium")
+    return replace(outcome, route=route, attribution=ATTRIBUTION_GROUP)
+
+
+def _attributed(
+    extraction: Extraction, parsed: object, identity: EntityIdentity | None
+) -> tuple[Extraction, str | None, str | None]:
+    if identity is None:
+        return extraction, None, None
+    if extraction.status == SILENT:
+        return extraction, None, None
+    return apply_attribution(extraction, parse_actors(parsed))
+
+
 def _status_lines(rubric: Rubric, criterion: Criterion) -> list[str]:
     labels = {s.id: s.label for s in rubric.status_scale}
     lines = []
@@ -482,6 +592,7 @@ def build_staged_prompt(
     calibrate_weak: bool = False,
     subject_match: bool = False,
     partial_support: bool = False,
+    identity: EntityIdentity | None = None,
 ) -> str:
     context = context_block(brief, items)
     evidence = format_evidence(chunks, headings)
@@ -490,6 +601,7 @@ def build_staged_prompt(
         f"Criterion: {criterion.question}\n"
         f"Statuses:\n" + "\n".join(_status_lines(rubric, criterion)) + "\n\n"
         f"{_discipline(calibrate_weak, subject_match, partial_support)}"
+        f"{identity_block(identity) if identity is not None else ''}"
         "Give verbatim quotes copied exactly from the evidence chunks, each with the id of the "
         "chunk it comes from, and a short rationale. If the evidence does not address the "
         f"question, answer '{SILENT}' with no quotes.\n"
@@ -626,6 +738,7 @@ def assess_staged(
     conjunct_cap: bool = False,
     quote_vote: int = 1,
     partial_support: bool = False,
+    identity: EntityIdentity | None = None,
 ) -> StagedOutcome:
     """Steps 2-4 and the criterion verifier for a passed gate. ``LlmError`` propagates.
 
@@ -652,23 +765,32 @@ def assess_staged(
         calibrate_weak=calibrate_weak and criterion.id not in calibrate_weak_skip,
         subject_match=subject_match,
         partial_support=partial_support,
+        identity=identity,
     )
-    schema = _schema(rubric, [cid for cid, _ in used], subject_match)
-    samples: list[tuple[Extraction, str | None]] = []
+    schema = _schema(rubric, [cid for cid, _ in used], subject_match, identity is not None)
+    samples: list[tuple[Extraction, str | None, object]] = []
     for _ in range(quote_vote):
         result = llm.complete(prompt, purpose=PURPOSE, run_id=run_id, json_schema=schema)
         subject = parse_subject(result.parsed) if subject_match else None
-        samples.append((_validate(result.parsed, rubric, criterion, dict(used)), subject))
-    extraction, subject = samples[vote(rubric, [e for e, _ in samples])]
+        extracted = _validate(result.parsed, rubric, criterion, dict(used))
+        samples.append((extracted, subject, result.parsed))
+    extraction, subject, parsed = samples[vote(rubric, [e for e, _, _ in samples])]
+    extraction, attribution, why = _attributed(extraction, parsed, identity)
+    if why is not None:  # ES-01: only other organisations' statements, no verifier call
+        stored, routed, reason = _silent(extraction, why, extraction.rationale)
+        return StagedOutcome(stored, routed, reason, None, tuple(used), subject, omitted)
     outcome = _finish(
         verify_llm, rubric, criterion, extraction, used, items, run_id, headings, subject,
         conjunct_cap=conjunct_cap,
     )  # fmt: skip
-    return replace(outcome, omitted=omitted)
+    return replace(_cap_group(outcome, attribution), omitted=omitted)
 
 
-def _schema(rubric: Rubric, chunk_ids: Sequence[int], subject_match: bool) -> dict[str, object]:
+def _schema(
+    rubric: Rubric, chunk_ids: Sequence[int], subject_match: bool, identity: bool = False
+) -> dict[str, object]:
     schema = extraction_schema(rubric, chunk_ids)
+    schema = identity_schema(schema) if identity else schema
     return subject_schema(schema) if subject_match else schema
 
 
@@ -804,6 +926,7 @@ def build_batch_prompt(
     calibrate_weak: bool = False,
     subject_match: bool = False,
     partial_support: bool = False,
+    identity: EntityIdentity | None = None,
 ) -> str:
     """One prompt for several criteria: one context block, then per criterion its evidence."""
     union: list[CurrentOffering] = []
@@ -823,6 +946,7 @@ def build_batch_prompt(
         "Assess each criterion below separately, using only the evidence section for that "
         "criterion.\n\n" + "\n\n".join(head) + "\n\n"
         f"{_discipline(calibrate_weak, subject_match, partial_support)}"
+        f"{identity_block(identity) if identity is not None else ''}"
         "Answer with one entry per criterion in 'answers', each with its criterion_id, status, "
         "quotes and rationale. Give verbatim quotes copied exactly from that criterion's "
         "evidence chunks, each with the id of the chunk it comes from, and a short rationale. If "
@@ -839,10 +963,11 @@ def batch_schema(
     rubric: Rubric,
     packed: Sequence[tuple[BatchUnit, Sequence[tuple[int, str]]]],
     subject_match: bool = False,
+    identity: bool = False,
 ) -> dict[str, object]:
     ids = [u.criterion.id for u, _ in packed]
     chunk_ids = sorted({cid for _, used in packed for cid, _ in used})
-    entry = _schema(rubric, chunk_ids, subject_match)
+    entry = _schema(rubric, chunk_ids, subject_match, identity)
     props = dict(entry["properties"])  # type: ignore[call-overload]
     entry = {
         **entry,
@@ -894,6 +1019,7 @@ def assess_staged_batch(
     subject_match: bool = False,
     conjunct_cap: bool = False,
     partial_support: bool = False,
+    identity: EntityIdentity | None = None,
 ) -> dict[str, StagedOutcome]:
     """Step 7c for several gated-in criteria with one extractor call per batch.
 
@@ -917,7 +1043,7 @@ def assess_staged_batch(
                 run_id=run_id, max_chars=max_chars, headings=headings,
                 calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
                 subject_match=subject_match, conjunct_cap=conjunct_cap,
-                partial_support=partial_support,
+                partial_support=partial_support, identity=identity,
             )  # fmt: skip
             continue
         used, omitted = _pack_counted(unit.chunks, max_chars, PURPOSE, headings)
@@ -941,10 +1067,11 @@ def assess_staged_batch(
                     calibrate_weak=group_calibrate,
                     subject_match=subject_match,
                     partial_support=partial_support,
+                    identity=identity,
                 ),  # fmt: skip
                 purpose=BATCH_PURPOSE,
                 run_id=run_id,
-                json_schema=batch_schema(rubric, group, subject_match),
+                json_schema=batch_schema(rubric, group, subject_match, identity is not None),
             )
         except LlmError as exc:
             _log.info("%s: batch call failed for %s: %s", BATCH_PURPOSE, ", ".join(ids), exc)
@@ -969,12 +1096,19 @@ def assess_staged_batch(
                     run_id=run_id, max_chars=max_chars, headings=headings,
                     calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
-                    partial_support=partial_support,
+                    partial_support=partial_support, identity=identity,
                 )  # fmt: skip
+                continue
+            extraction, attribution, why = _attributed(extraction, entry, identity)
+            if why is not None:
+                stored, routed, reason = _silent(extraction, why, extraction.rationale)
+                out[c.id] = StagedOutcome(
+                    stored, routed, reason, None, tuple(used), subject, dropped[c.id]
+                )
                 continue
             done = _finish(
                 verify_llm, rubric, c, extraction, used, unit.items, run_id, headings, subject,
                 conjunct_cap=conjunct_cap,
             )  # fmt: skip
-            out[c.id] = replace(done, omitted=dropped[c.id])
+            out[c.id] = replace(_cap_group(done, attribution), omitted=dropped[c.id])
     return out
