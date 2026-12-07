@@ -38,7 +38,7 @@ from core.assessment_store import AssessmentRow, EvidenceRow, UtcDateTime, iter_
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
 from core.runs import Base
-from core.scope_pack import Criterion, Rubric
+from core.scope_pack import PRESENCE_NOT_STATED, Criterion, Rubric
 
 PURPOSE: Final = "support_check"
 STAGE: Final = "support_check"
@@ -818,7 +818,8 @@ WITHHELD_REASONS: Final = (
     NOT_GROUNDED,
     NO_ORIGIN,
 )
-_NOT_PUBLISHABLE: Final = frozenset({"silent", "na"})
+# PA-01: a presence ``not_stated`` cell states no claim, like silent.
+_NOT_PUBLISHABLE: Final = frozenset({"silent", "na", PRESENCE_NOT_STATED})
 # D-017: 'strong' and 'red_flag' need two-judge agreement (status or basis).
 TWO_JUDGE: Final = frozenset({"strong", "red_flag"})
 

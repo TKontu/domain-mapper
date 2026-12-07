@@ -251,3 +251,20 @@ def test_not_in_inventory_says_question_not_asked() -> None:
     words = ABSTAIN_WORDS[assess_staged.NOT_IN_INVENTORY]
     assert words.startswith("question not asked")
     assert "not found" not in words
+
+
+def test_presence_not_stated_cell_is_silent_not_evidenced() -> None:
+    """PA-01: a presence ``not_stated`` row renders as a no-claim cell, never ``evidenced``."""
+    from tests.presence_pack import presence_pack
+
+    rows = [
+        _row(1, "offers_certified_translation", "not_stated", abstain_reason="not_addressed"),
+        _row(4, "offers_certified_translation", "stated", abstain_reason=None),
+    ]
+    page = render_mosaic(presence_pack(), iter(SCORES), iter(rows))
+    cells = re.findall(r'<td class="cell[^>]*data-status="(\w+)"[^>]*>', page)
+    tags = {m.group(1): m.group(0) for m in re.finditer(r'<td class="cell[^>]*data-status="(\w+)"[^>]*>', page)}
+    assert set(cells) >= {"not_stated", "stated"}
+    assert 'data-why="silent"' in tags["not_stated"]
+    assert 'data-cell-state="not_stated"' in tags["not_stated"]
+    assert 'data-cell-state="evidenced"' in tags["stated"]

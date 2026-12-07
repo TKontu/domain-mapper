@@ -43,7 +43,7 @@ from core.cell_state import (
     row_cell_state,
 )
 from core.eval_thresholds import UNGATED
-from core.scope_pack import Criterion, ScopePack, Topic
+from core.scope_pack import PRESENCE_NOT_STATED, Criterion, ScopePack, Topic
 from core.screen_store import STATUS_OUT_OF_SCOPE
 from core.support_check import UNVERIFIED
 
@@ -121,7 +121,7 @@ def _why(
         if row.get("publish") == UNVERIFIED:
             reason = row.get("withheld_reason")
             return _Why("withheld", str(reason) if reason else None)
-        if row.get("status") != SILENT:
+        if row.get("status") not in (SILENT, PRESENCE_NOT_STATED):  # PA-01
             return _Why("assessed")
         reason = row.get("abstain_reason")
         return _Why("silent", str(reason)) if reason else _Why("silent_not_recorded")

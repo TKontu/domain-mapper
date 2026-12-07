@@ -258,6 +258,7 @@ class Rubric(_Model):
     topics: list[Topic] = Field(min_length=1)
     version: str | None = None  # PV-03: joins the assess unit hash only when set
     score_inferred: bool = False  # SO-04 Q2 C: inferred values count in topic scores only if true
+    register_step: int = Field(default=1, ge=1)  # SO-07 G: steps a contradicted/not_found lowers
 
 
 # --- optional files -----------------------------------------------------------
