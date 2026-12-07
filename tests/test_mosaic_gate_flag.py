@@ -205,3 +205,32 @@ def test_open_flag_store_in_fresh_interpreter(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     with sa.create_engine(f"sqlite:///{db}").connect() as conn:
         assert sa.inspect(conn).has_table("cell_flag")
+
+
+FULL_ORIGIN = (
+    "tier first_party",
+    "https://example.test/terms",
+    "2026-11-01",
+    "we hold the &lt;cert&gt;",
+)
+
+
+def _assert_full_origin(text: str) -> None:
+    for part in FULL_ORIGIN:
+        assert part in text, part
+    assert "model extractor-m" in text and "run 42" in text
+    assert "prompt not recorded" in text  # prompt_version is not stored: never invented
+
+
+def test_published_mosaic_cell_shows_full_origin() -> None:
+    pack = load_scope_pack(EXAMPLE_SCOPE)
+    html = render_mosaic(pack, SCORES, [WITHHELD, PUBLISHED])
+    _assert_full_origin(_td(html, 'data-status="strong"'))
+
+
+def test_published_entity_row_shows_full_origin() -> None:
+    pack = load_scope_pack(EXAMPLE_SCOPE)
+    html = render_entity_page(pack, SCORES[0], {"public_terms": PUBLISHED}, "../m.html")
+    row = re.search(r'<tr data-criterion="public_terms">.*?</tr>', html, re.S)
+    assert row is not None
+    _assert_full_origin(row.group(0))
