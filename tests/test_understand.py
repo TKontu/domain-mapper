@@ -777,3 +777,107 @@ def test_cli_verifier_has_its_own_model_and_purpose(engine, monkeypatch) -> None
     assert result.exit_code == 0, result.output
     assert "extractor input worst case, output worst case" in result.output
     assert "verifier input measured (31 rows), output measured (31 rows)" in result.output
+
+
+# --- RD-00 follow-up (round 509): --extractor-model routes through the named extractor -------
+
+
+def _named_env(monkeypatch, **extra: str) -> None:
+    env = {
+        "DM_DEEPSEEK_BASE_URL": "https://ds.example/v1",
+        "DM_DEEPSEEK_API_KEY": "k-ds",
+        "DM_EXTRACTOR_MODEL": "deepseek/deepseek-v4-flash",
+        "DM_MODEL_RATES": "deepseek-v4-flash=0.3/1.2",
+        "DM_CLOUD_TOTAL_BUDGET_USD": "1000",
+        "DM_CLOUD_SPEND_LEDGER": str(Path.cwd() / "ledger.jsonl"),
+    }
+    env.update(extra)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+
+def test_cli_default_still_builds_cloud(engine, monkeypatch) -> None:
+    eid, _ = standard_site(engine)
+    _named_env(monkeypatch)
+    built: list[str] = []
+
+    def spy(settings, backend, **kw):
+        built.append(backend)
+        return FakeLLM(response([]))
+
+    with (
+        mock.patch.object(cli, "build_llm", side_effect=spy),
+        mock.patch.object(cli, "build_named_llm") as named,
+        mock.patch.object(cli, "_make_verify_llm", return_value=FakeLLM({"quotes": []})),
+    ):
+        result = _understand_one(eid)
+    assert result.exit_code == 0, result.output
+    assert built == ["cloud"] and not named.called
+
+
+def _understand_one(eid: int, *args: str) -> Any:
+    return CliRunner().invoke(
+        cli.app, ["understand", "--scope", str(EXAMPLE_SCOPE), "--entity", str(eid), *args]
+    )
+
+
+def test_cli_extractor_model_builds_named_and_logs_its_model(engine, monkeypatch) -> None:
+    eid, _ = standard_site(engine)
+    _named_env(monkeypatch, DM_CLOUD_COST_PER_MTOK_IN="0", DM_CLOUD_COST_PER_MTOK_OUT="0")
+    urls: list[str] = []
+    models: list[str] = []
+
+    def transport(url, *, headers, body, timeout) -> HttpResponse:
+        urls.append(url)
+        models.append(json.loads(body)["model"])
+        reply = {
+            "choices": [
+                {"message": {"content": json.dumps(response([]))}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 100},
+        }
+        return HttpResponse(status=200, body=json.dumps(reply).encode())
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    seen: list[Any] = []
+    real_named = cli.build_named_llm
+
+    def spy(settings, named, **kw):
+        seen.append((named.model, named.rate_in, named.rate_out, kw["budget_usd"]))
+        return real_named(settings, named, **kw)
+
+    with mock.patch.object(cli, "build_named_llm", side_effect=spy):
+        result = _understand_one(eid, "--extractor-model", "--no-verify")
+    assert result.exit_code == 0, result.output
+    assert "preflight ok: DM_EXTRACTOR_MODEL deepseek-v4-flash" in result.output
+    assert ("deepseek-v4-flash", 0.3, 1.2, 5.0) in seen
+    assert urls and all(u == "https://ds.example/v1/chat/completions" for u in urls)
+    assert set(models) == {"deepseek-v4-flash"}
+    with Session(engine) as session:
+        logged = session.scalars(
+            sa.select(LlmCall.model).where(LlmCall.purpose == "understand")
+        ).all()
+    assert logged and set(logged) == {"deepseek-v4-flash"}
+    assert [b.model for b in briefs(engine)] == ["deepseek-v4-flash"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"DM_EXTRACTOR_MODEL": "deepseek/"},  # names no model
+        {"DM_MODEL_RATES": "other=1/1"},  # no live rates for the named model
+    ],
+)
+def test_cli_extractor_model_refuses_before_any_call(engine, monkeypatch, extra) -> None:
+    eid, _ = standard_site(engine)
+    _named_env(monkeypatch, **extra)
+    posts: list[str] = []
+    monkeypatch.setattr(
+        llm_module, "urllib_transport", lambda url, **kw: posts.append(url)  # type: ignore[func-returns-value]
+    )
+    result = _understand_one(eid, "--extractor-model")
+    assert result.exit_code == 2, result.output
+    assert "DM_EXTRACTOR_MODEL" in result.output
+    assert posts == [] and briefs(engine) == []
+    with Session(engine) as session:
+        assert session.scalar(sa.select(sa.func.count()).select_from(Run)) == 0
