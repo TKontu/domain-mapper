@@ -115,7 +115,9 @@ def test_example_pack_end_to_end(engine):
     assert result.exit_code == 0, result.output
     assert result.output == SUMMARY.format(4)
     stored = rows(engine)
-    assert [(r.assessment_id, r.source_id, r.outcome, r.details_json["reason"]) for r in stored] == [
+    assert [
+        (r.assessment_id, r.source_id, r.outcome, r.details_json["reason"]) for r in stored
+    ] == [
         (1, "certification_register", "confirmed", "active_entry"),
         (2, "certification_register", "contradicted", "no_active_entry"),
         (3, "certification_register", "not_found", "not_in_complete_register"),

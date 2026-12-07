@@ -606,9 +606,7 @@ class EntityCrawlCliTest(unittest.TestCase):
 
     def test_priority_path_that_looks_like_a_homepage_version_keeps_its_place(self) -> None:
         pages = {"/": ["/b", "/en/", "/sv"]}
-        self.assertEqual(
-            self.crawl_alpha(pages, 4, priority="[/en, /a]"), ["/", "/en", "/a", "/b"]
-        )
+        self.assertEqual(self.crawl_alpha(pages, 4, priority="[/en, /a]"), ["/", "/en", "/a", "/b"])
 
     def test_homepage_version_accounting_counts_failures_and_never_repeats(self) -> None:
         self.state.broken.add("https://alpha.example.com/en")
@@ -928,9 +926,7 @@ class EntityCrawlCliTest(unittest.TestCase):
             return 200, ROBOTS_DISALLOW_ALL if host == "www.example.com" else b""
 
         with mock.patch.object(cli, "get_robots", robots):
-            fetched = self.crawl_site(
-                "example.com", {home: ["https://www.example.com/w", "/a"]}, 9
-            )
+            fetched = self.crawl_site("example.com", {home: ["https://www.example.com/w", "/a"]}, 9)
         self.assertEqual(fetched, [home, "https://example.com/a"])
         self.assertEqual(asked, ["example.com", "www.example.com"])
         self.assertIn("skipped https://www.example.com/w robots", self.result.output)

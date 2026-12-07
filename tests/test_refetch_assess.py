@@ -87,7 +87,6 @@ def test_another_option_still_runs_again(engine) -> None:  # noqa: F811
     assert len(assess(eid, "--k", "40")[1]) == 1
 
 
-
 def batch(eid: int) -> list[str]:
     llm = staged.FakeLLM({"status": SILENT, "quotes": [], "rationale": "None."})
     flags = ("--entity", str(eid), "--batch", *staged.BARE_STAGED)

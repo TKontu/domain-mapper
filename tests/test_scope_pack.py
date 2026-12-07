@@ -287,3 +287,34 @@ class JsonSchemaExportTest(unittest.TestCase):
                 model = _FILE_MODELS[path.name]
                 required = {n for n, f in model.model_fields.items() if f.is_required()}
                 self.assertEqual(set(schema.get("required", [])), required)
+
+
+
+class PresenceCriterionTest(MalformedPackTest):
+    def setUp(self) -> None:
+        from tests.presence_pack import presence_dir
+
+        self.dir = presence_dir()
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def test_presence_pack_loads_and_graded_hashes_unchanged(self) -> None:
+        crits = {c.id: c for t in load_scope_pack(self.dir).rubric.topics for c in t.criteria}
+        base = {c.id: c for t in load_scope_pack(EXAMPLE).rubric.topics for c in t.criteria}
+        self.assertEqual(crits["offers_certified_translation"].answer, "presence")
+        for cid, c in base.items():
+            self.assertEqual(crits[cid].canonical_json(), c.canonical_json())
+
+    def test_presence_statuses_must_be_stated_and_not_stated(self) -> None:
+        self.edit("rubric.yaml", "          not_stated: Not stated.", "          weak: Weak.")
+        self.assert_fails("rubric.yaml", "offers_certified_translation")
+        self.assert_fails("rubric.yaml", "exactly stated and not_stated")
+
+    def test_presence_rejects_partial_cap(self) -> None:
+        self.edit("rubric.yaml", "        answer: presence\n",
+                  "        answer: presence\n        partial_cap: stated\n")  # fmt: skip
+        self.assert_fails("rubric.yaml", "offers_certified_translation")
+
+    def test_not_stated_must_be_unvalued(self) -> None:
+        self.edit("rubric.yaml", "{id: not_stated, label: Not stated (presence), value: null",
+                  "{id: not_stated, label: Not stated (presence), value: 1")  # fmt: skip
+        self.assert_fails("rubric.yaml", "not_stated must have no value")

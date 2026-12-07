@@ -151,7 +151,12 @@ def test_screened_entity_without_assessments_has_null_scores(engine, tmp_path) -
     topics = json.loads(line)["topics"]
     assert topics and all(t["score"] is None for t in topics)
     assert all(t["coverage"] in (None, 0.0) for t in topics)
-    assert json.loads(line) == {**scores_json(a), "layers": [], "countries": [], "entity_status": "in_scope"}
+    assert json.loads(line) == {
+        **scores_json(a),
+        "layers": [],
+        "countries": [],
+        "entity_status": "in_scope",
+    }
 
 
 def test_countries_are_sorted_distinct_presence_codes(engine, tmp_path) -> None:

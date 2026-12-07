@@ -164,7 +164,21 @@ def test_csv_rows_with_counts_first_source_and_escaping(engine, tmp_path) -> Non
         "",
     ]
     assert second[0] == str(b)
-    assert second[13:-10] == ["0", "0", "", "", "", "", "", "evidenced", "", "", "", "unchecked", ""]
+    assert second[13:-10] == [
+        "0",
+        "0",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "evidenced",
+        "",
+        "",
+        "",
+        "unchecked",
+        "",
+    ]
 
 
 def test_csv_first_source_empty_when_snapshot_missing(engine, tmp_path) -> None:
