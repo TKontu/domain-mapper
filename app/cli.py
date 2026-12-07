@@ -86,6 +86,8 @@ import heapq
 import json
 import math
 import os
+import sqlite3
+import subprocess
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -3150,6 +3152,52 @@ def _load_page_inputs(
 _MOSAIC_PAGE = "mosaic"
 
 
+def _git_ignored(path: Path) -> bool:
+    """True if ``git check-ignore`` reports ``path`` ignored by the current repository, or else by
+    the repository enclosing ``path`` (a nested private scope checkout counts via the outer one)."""
+    probe = path.resolve()
+    near = probe
+    while not near.is_dir():
+        near = near.parent
+    for cwd in dict.fromkeys([Path.cwd(), near]):
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(cwd), "check-ignore", "-q", "--no-index", str(probe)],
+                capture_output=True,
+                check=False,
+            )
+        except OSError:
+            continue
+        if done.returncode == 0:
+            return True
+    return False
+
+
+def _private_entity_names(db: Path, outputs: list[Path]) -> dict[str, tuple[str, str]]:
+    """Entity id -> (name, domain) from sqlite ``db``; exit 2 unless every output is ignored."""
+    for path in outputs:
+        if not _git_ignored(path):
+            typer.echo(
+                f"error: entity names need a gitignored output; {path} is not (or --neutral-ids)",
+                err=True,
+            )
+            raise typer.Exit(2)
+    raw = str(db).removeprefix("sqlite:///")
+    if not Path(raw).is_file():
+        typer.echo(f"error: entity names db not found: {raw}", err=True)
+        raise typer.Exit(2)
+    try:
+        con = sqlite3.connect(f"file:{raw}?mode=ro", uri=True)
+        try:
+            rows = con.execute("SELECT id, name, primary_domain FROM entity").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        typer.echo(f"error: cannot read entity names: {exc}", err=True)
+        raise typer.Exit(2) from None
+    return {str(i): (str(n or i), str(d or "")) for i, n, d in rows}
+
+
 def run_mosaic(
     scope: Path,
     scores: Path,
@@ -3164,6 +3212,8 @@ def run_mosaic(
     *,
     statuses: list[str] | None = None,
     review_root: Path | None = None,
+    entity_names_db: Path | None = None,
+    neutral_ids: bool = False,
 ) -> None:
     """Write the FE-01 mosaic page for ``scores`` and ``export`` JSON Lines to ``out``.
 
@@ -3186,6 +3236,9 @@ def run_mosaic(
     ``review_root/pages/{mosaic,<slug>}.html`` with links in :mod:`app.review_server` form
     (``/p/<id>`` relative) and every page is registered in ``review_root/pages.json`` (other
     entries kept).
+    ``entity_names_db`` (private review) is a sqlite entity store read for display names and
+    domains; it is refused (exit 2) unless every output path is gitignored (``git check-ignore``).
+    ``neutral_ids`` keeps ids anyway. Page ids, ``data-entity`` and flag values stay numeric.
     """
     known_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED, STATUS_MERGED}
     for st in statuses or []:
@@ -3195,6 +3248,10 @@ def run_mosaic(
     if review_root is not None:
         out = review_root / "pages" / f"{_MOSAIC_PAGE}.html"
         entity_dir = review_root / "pages"
+    names: dict[str, tuple[str, str]] | None = None
+    if entity_names_db is not None and not neutral_ids:
+        outputs = [review_root] if review_root is not None else [out, entity_dir]
+        names = _private_entity_names(entity_names_db, [p for p in outputs if p is not None])
     pack = _load_page_pack(scope, gate_report, hide_experimental)
     heading: str | None = None
     parts: list[str] = []
@@ -3237,6 +3294,7 @@ def run_mosaic(
                 release=release,
                 hidden=hidden,
                 flag_action=flag_action,
+                names=names,
             )
         else:
             score_rows = list(score_lines())
@@ -3261,10 +3319,11 @@ def run_mosaic(
         for line in score_rows:
             entity = str(line.get("entity_id"))
             text = render_entity_page(
-                pack, line, by_entity.get(entity, {}), back, hidden, flag_action
+                pack, line, by_entity.get(entity, {}), back, hidden, flag_action, names
             )
             _write_atomic(entity_dir / f"{entity_slug(entity)}.html", text)
-            registered[entity_slug(entity)] = f"entity {entity}"
+            label = names[entity][0] if names and entity in names else f"entity {entity}"
+            registered[entity_slug(entity)] = label
         page = render_mosaic(
             pack,
             score_rows,
@@ -3274,6 +3333,7 @@ def run_mosaic(
             release=release,
             hidden=hidden,
             flag_action=flag_action,
+            names=names,
         )
     _write_atomic(out, page)
     typer.echo(f"wrote mosaic to {out}")
@@ -6195,6 +6255,16 @@ def mosaic(
             help="Add a per-cell report-an-issue form posting here (review server /api/flag).",
         ),
     ] = None,
+    entity_names_db: Annotated[
+        Path | None,
+        typer.Option(
+            "--entity-names-db",
+            help="Private review: sqlite entity store for display names (gitignored output only).",
+        ),
+    ] = None,
+    neutral_ids: Annotated[
+        bool, typer.Option("--neutral-ids", help="Keep neutral ids even with --entity-names-db.")
+    ] = False,
 ) -> None:
     """Write one self-contained mosaic HTML page (FE-01) to ``--out``; entity pages (FE-02)."""
     if (out is None) == (review_root is None):
@@ -6216,6 +6286,8 @@ def mosaic(
         flag_action,
         statuses=status,
         review_root=review_root,
+        entity_names_db=entity_names_db,
+        neutral_ids=neutral_ids,
     )
 
 
