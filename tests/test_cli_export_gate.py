@@ -72,7 +72,10 @@ def test_without_flag_no_release_field(engine, tmp_path):
     assert all("release" not in json.loads(line) for line in out.read_text().splitlines())
     out_csv = tmp_path / "x.csv"
     assert invoke(out_csv, "csv").exit_code == 0
-    assert out_csv.read_text().splitlines()[0].split(",") == [*cli.EXPORT_CSV_HEADER, *cli.EXPORT_ORIGIN_HEADER]
+    assert out_csv.read_text().splitlines()[0].split(",") == [
+        *cli.EXPORT_CSV_HEADER,
+        *cli.EXPORT_ORIGIN_HEADER,
+    ]
 
 
 def test_malformed_report_exits_2_no_output(engine, tmp_path):

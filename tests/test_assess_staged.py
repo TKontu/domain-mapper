@@ -35,6 +35,7 @@ from core.scope_pack import Criterion, load_scope_pack
 from core.verify import CriterionVerdict
 from tests.injection_cases import CASE_IDS, CASES
 from tests.overclaim_cases import CASES as OVERCLAIM
+from tests.presence_pack import presence_pack
 from tests.test_cli_assess import EXAMPLE_SCOPE, assessments, engine, seed  # noqa: F401
 
 # CV-15: staged is the CLI default; these tests pin the pre-CV-15 bare staged chain.
@@ -775,9 +776,7 @@ def test_cli_staged_row_keeps_the_omitted_chunk_count(engine) -> None:  # noqa: 
 def test_downgrade_to_silent_drops_quotes_of_the_discarded_status() -> None:
     """Quotes picked for a status the route discards would be judged against ``silent``."""
     it = item(chunk_id=1)
-    out, _, reason = assess_staged.staged_route(
-        RUBRIC, ISO, ext("strong"), verdict(SILENT), [it]
-    )
+    out, _, reason = assess_staged.staged_route(RUBRIC, ISO, ext("strong"), verdict(SILENT), [it])
     assert out.status == SILENT
     assert reason == "verifier_downgrade"
     assert out.quotes == ()
@@ -804,3 +803,74 @@ def test_conjunct_cap_keeps_pre_cap_status_and_reason() -> None:
         conjunct_cap=True,
     )  # fmt: skip
     assert (full.precap_status, full.cap_reason) == (None, None)
+
+
+# --- presence-answer criteria (LM r530 ruling 1) -------------------------------------------------
+
+PRESENCE_PACK = presence_pack()
+PRESENCE = next(
+    c for t in PRESENCE_PACK.rubric.topics for c in t.criteria if c.answer == "presence"
+)
+P_RUBRIC = PRESENCE_PACK.rubric
+PAGE = "We offer certified translation of official documents."
+
+
+def test_presence_criterion_skips_inventory_gate() -> None:
+    assert PRESENCE.requires  # the example declares requires; presence ignores it
+    assert assess_staged.gate(PRESENCE, brief()).reason is None
+    assert assess_staged.gate(PRESENCE, brief(item(relation="resold"))).reason is None
+    assert assess_staged.gate(PRESENCE, brief(item(confidence="low"))).items == ()
+    gated = assess_staged.gate(PRESENCE, brief())
+    assert assess_staged.gate_ceiling(P_RUBRIC, PRESENCE, brief(), gated) is None
+
+
+def test_presence_criterion_keeps_not_a_provider() -> None:
+    b = brief(coverage={"abstain_reason": "not_a_provider"})
+    assert assess_staged.gate(PRESENCE, b).reason == "not_a_provider"
+
+
+def test_presence_grounded_quote_is_stated() -> None:
+    llm = FakeLLM(
+        {"status": "stated", "quotes": [{"chunk_id": 1, "quote": PAGE}], "rationale": "r"}
+    )
+    verifier = FakeLLM({})
+    out = assess_staged.assess_staged(
+        llm, verifier, P_RUBRIC, PRESENCE, [(1, PAGE)], brief(), (), run_id=1
+    )
+    assert len(llm.prompts) == 1 and not verifier.prompts
+    assert out.extraction.status == "stated"
+    assert out.extraction.quotes and all(q.grounded for q in out.extraction.quotes)
+    assert out.route.kind == "accept" and out.abstain_reason is None
+    assert "states" in llm.prompts[0] and "offers" in llm.prompts[0]
+
+
+@pytest.mark.parametrize(
+    "parsed",
+    [
+        {"status": SILENT, "quotes": [], "rationale": "not on the page"},
+        {
+            "status": "stated",
+            "quotes": [{"chunk_id": 1, "quote": "invented text"}],
+            "rationale": "r",
+        },
+        {"status": "stated", "quotes": [], "rationale": "r"},
+    ],
+)
+def test_presence_not_stated_without_grounded_quote(parsed: object) -> None:
+    out = assess_staged.assess_staged(
+        FakeLLM(parsed), FakeLLM({}), P_RUBRIC, PRESENCE, [(1, PAGE)], brief(), (), run_id=1
+    )
+    assert out.extraction.status == "not_stated"
+    assert out.extraction.quotes == ()
+    assert out.route.kind == "silent"
+
+
+def test_presence_no_chunks_is_not_stated_without_call() -> None:
+    llm = FakeLLM({})
+    out = assess_staged.assess_staged(llm, FakeLLM({}), P_RUBRIC, PRESENCE, [], brief(), (), run_id=1)
+    assert out.extraction.status == "not_stated" and not llm.prompts
+
+
+def test_presence_answer_left_out_of_canonical_json_for_graded() -> None:
+    assert "answer" not in ISO.canonical_json()
+    assert json.loads(PRESENCE.canonical_json())["answer"] == "presence"

@@ -11,7 +11,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Final, Literal
 
 import yaml
 from pydantic import (
@@ -219,6 +219,10 @@ class Criterion(_Model):
     # JSON unchanged.
     accepts_formal_notices: StrictBool = False
     formal_notice_max_age_years: StrictInt = Field(default=5, ge=1)
+    # LM r530 ruling (1): ``presence`` asks only whether the entity's own text states it offers
+    # the thing (statuses ``stated``/``not_stated``); the inventory gate and gate ceiling are
+    # skipped. Default ``graded`` leaves the canonical JSON unchanged.
+    answer: Literal["graded", "presence"] = "graded"
 
     def canonical_json(self) -> str:
         """Canonical JSON for unit hashes; ``requires``/``delivery`` are left out at defaults so
@@ -236,6 +240,8 @@ class Criterion(_Model):
             data.pop("accepts_formal_notices")
         if not self.accepts_formal_notices or self.formal_notice_max_age_years == 5:
             data.pop("formal_notice_max_age_years")
+        if self.answer == "graded":
+            data.pop("answer")
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
 
@@ -396,6 +402,34 @@ def _known(refs: Iterable[str], known: set[str], file: str, where: str) -> None:
         raise ScopePackError(file, f"{where} references unknown id(s): {', '.join(unknown)}")
 
 
+PRESENCE: Final = "presence"
+PRESENCE_STATED: Final = "stated"
+PRESENCE_NOT_STATED: Final = "not_stated"
+
+
+def _check_presence(c: Criterion, where: str, valued: dict[str, float | None]) -> None:
+    """A presence criterion: statuses exactly ``stated`` (valued > 0) and ``not_stated``
+    (unvalued, silent), no ``partial_cap``."""
+    expected = {PRESENCE_STATED, PRESENCE_NOT_STATED}
+    if set(c.statuses) != expected:
+        raise ScopePackError(
+            "rubric.yaml",
+            f"{where} (answer: presence) statuses must be exactly stated and not_stated, "
+            f"got {', '.join(sorted(c.statuses)) or 'none'}",
+        )
+    stated = valued.get(PRESENCE_STATED)
+    if stated is None or stated <= 0:
+        raise ScopePackError(
+            "rubric.yaml", f"{where} (answer: presence): status stated must have a value > 0"
+        )
+    if valued.get(PRESENCE_NOT_STATED) is not None:
+        raise ScopePackError(
+            "rubric.yaml", f"{where} (answer: presence): status not_stated must have no value"
+        )
+    if c.partial_cap is not None:
+        raise ScopePackError("rubric.yaml", f"{where} (answer: presence) cannot set partial_cap")
+
+
 def _check(pack: ScopePack) -> None:
     scope, rubric = pack.scope, pack.rubric
     _unique((s.id for s in scope.segments), "scope.yaml", "segment")
@@ -422,6 +456,8 @@ def _check(pack: ScopePack) -> None:
                         "rubric.yaml",
                         f"{where}.partial_cap must be a valued non-silent status: {c.partial_cap}",
                     )
+            if c.answer == PRESENCE:
+                _check_presence(c, where, valued)
     _unique((e.id for e in pack.vocabulary.entries), "vocabulary.yaml", "entry")
     for e in pack.vocabulary.entries:
         _known(e.segments, segments, "vocabulary.yaml", f"entries.{e.id}.segments")

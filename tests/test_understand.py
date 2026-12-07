@@ -875,7 +875,9 @@ def test_cli_extractor_model_refuses_before_any_call(engine, monkeypatch, extra)
     _named_env(monkeypatch, **extra)
     posts: list[str] = []
     monkeypatch.setattr(
-        llm_module, "urllib_transport", lambda url, **kw: posts.append(url)  # type: ignore[func-returns-value]
+        llm_module,
+        "urllib_transport",
+        lambda url, **kw: posts.append(url),  # type: ignore[func-returns-value]
     )
     result = _understand_one(eid, "--extractor-model")
     assert result.exit_code == 2, result.output
@@ -900,7 +902,9 @@ def test_cli_extractor_model_cloud_verifier_needs_cloud_rates(engine, monkeypatc
     _named_env(monkeypatch, DM_CLOUD_COST_PER_MTOK_IN="0", DM_CLOUD_COST_PER_MTOK_OUT="0")
     posts: list[str] = []
     monkeypatch.setattr(
-        llm_module, "urllib_transport", lambda url, **kw: posts.append(url)  # type: ignore[func-returns-value]
+        llm_module,
+        "urllib_transport",
+        lambda url, **kw: posts.append(url),  # type: ignore[func-returns-value]
     )
     with (
         mock.patch.object(cli, "build_named_llm") as named,
@@ -918,7 +922,9 @@ def test_cli_local_verifier_needs_local_rates(engine, monkeypatch, extra) -> Non
     _named_env(monkeypatch, DM_LOCAL_COST_PER_MTOK_IN="0", DM_LOCAL_COST_PER_MTOK_OUT="0")
     posts: list[str] = []
     monkeypatch.setattr(
-        llm_module, "urllib_transport", lambda url, **kw: posts.append(url)  # type: ignore[func-returns-value]
+        llm_module,
+        "urllib_transport",
+        lambda url, **kw: posts.append(url),  # type: ignore[func-returns-value]
     )
     with (
         mock.patch.object(cli, "build_named_llm") as named,

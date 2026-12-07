@@ -4089,6 +4089,8 @@ def _assess_unit_hash(
                 [item.id for item in gated.items],
             ]
         )
+    if staged and criterion.answer == "presence":  # LM r530 (1): graded hash unchanged
+        parts.append(["presence", assess_staged.PRESENCE_PROMPT_VERSION])
     if batch:  # hash unchanged when the flag is off
         parts.append(["batch", assess_staged.BATCH_PROMPT_VERSION])
     if staged and gate_confidence != assess_staged.GATE_CONFIDENCE_DEFAULT:  # CV-14

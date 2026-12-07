@@ -20,7 +20,9 @@ from tests.test_cli_export_csv import add_chunk, add_run, engine, invoke  # noqa
 from tests.test_export_support import answer
 
 
-def cell(engine, rid, ent, *, status="moderate", grounded=(True,), extractor="alpha-7b", chunk=1) -> int:  # noqa: E501, F811
+def cell(
+    engine, rid, ent, *, status="moderate", grounded=(True,), extractor="alpha-7b", chunk=1
+) -> int:  # noqa: E501, F811
     quotes = tuple(Quote(chunk, f"q{i}", g, "exact", (0, 1)) for i, g in enumerate(grounded))
     return record_assessment(
         engine, entity_id=ent, criterion_id="c1",
