@@ -7551,6 +7551,7 @@ def run_support_check(
     out: Path | None = None,
     judge: str = "local",
     max_usd: float | None = None,
+    cells: Sequence[int] | None = None,
 ) -> None:
     """RD-00 stage 2: judge every grounded quote of the current evidenced cells; append answers.
 
@@ -7574,6 +7575,9 @@ def run_support_check(
     ``skipped_same_family`` in ``out``). Cells with no recorded extractor are judged and counted
     ``extractor_unknown``. When no quote is left to send, no preflight or judge call is made and
     the run closes FINISHED with zero answers.
+    ``cells`` (r512, ``--cell ID`` repeatable): only quotes of these assessment ids are estimated
+    and judged (e.g. a second judge on cells withheld ``needs_second_judge``/``unchecked``); an id
+    that is not a current cell with a grounded quote refuses (exit 2) before any call or run row.
     One run row of stage ``support_check``; answers go to ``support_check`` (append-only); a
     quote already answered by this judge and prompt version is skipped. Prints the answer counts,
     the cell verdict counts and one ``refuted assessment A criterion C`` line per refuted cell for
@@ -7649,6 +7653,19 @@ def run_support_check(
         else "local verifier"
     )
     try:
+        if cells:
+            known = {
+                i.assessment_id
+                for i in support_check_mod.iter_items(engine, rubric_version=rubric_version)
+            }
+            unknown = sorted(set(cells) - known)
+            if unknown:
+                typer.echo(
+                    "error: --cell not a current cell with a grounded quote: "
+                    + " ".join(str(u) for u in unknown),
+                    err=True,
+                )
+                raise typer.Exit(2)
         if cloud or named is not None:
             model = named.model if named is not None else settings.cloud_llm_model
             rate_in = named.rate_in if named is not None else settings.cloud_cost_per_mtok_in
@@ -7659,6 +7676,7 @@ def run_support_check(
             for prompt in support_check_mod.pending_prompts(
                 engine, pack.rubric, model, rubric_version=rubric_version, limit=limit,
                 exclude_family=exclude_family, counts=pre_counts, family=family_fn,
+                cells=cells or None,
             ):  # fmt: skip
                 calls += 1
                 estimate += cost_estimate.estimate_cost(
@@ -7717,6 +7735,7 @@ def run_support_check(
                 catch=(LlmError,),
                 exclude_family=exclude_family,
                 family=family_fn,
+                cells=cells or None,
                 decided_by=(
                     support_check_mod.CLOUD_INTERIM
                     if cloud
@@ -7814,10 +7833,20 @@ def support_check(
         float | None,
         typer.Option("--max-usd", help="Cloud judge: refuse when the estimate exceeds this."),
     ] = None,
+    cell: Annotated[
+        list[int] | None,
+        typer.Option(
+            "--cell",
+            help=(
+                "Only judge quotes of this assessment id (repeatable); estimate and run filter"
+                " alike; an unknown id refuses (exit 2)."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """``[--limit N] [--rubric-version V] [--out PATH] [--judge local|cloud|model|model2
-    --max-usd X]``."""
-    run_support_check(scope, limit, rubric_version, out, judge, max_usd)
+    --max-usd X] [--cell ID ...]``; ``--cell`` restricts judging to the named cells."""
+    run_support_check(scope, limit, rubric_version, out, judge, max_usd, cell)
 
 
 def run_support_review(

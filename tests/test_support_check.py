@@ -400,3 +400,34 @@ def test_old_version_answer_not_reused_for_capped_cell(engine) -> None:  # noqa:
     with engine.connect() as conn:
         assert sc.cell_supports(conn, [aid])[aid][0] == sc.CONFIRMED
     assert sc.check(engine, SeqLLM([]), RUBRIC, run_id=_run(engine, "support_check")).skipped == 1
+
+
+def test_cells_filter_limits_estimate_and_check(engine) -> None:  # noqa: F811
+    ids = _fixture(engine, cells=3)
+    only = {ids[1]}
+    prompts = list(sc.pending_prompts(engine, RUBRIC, "judge-model", cells=only))
+    assert len(prompts) == 1 and "e1" in prompts[0]
+    counts = sc.check(engine, SeqLLM([YES]), RUBRIC, run_id=_run(engine, sc.STAGE), cells=only)
+    assert counts.quotes == 1
+    assert {r[1] for r in _answers(engine)} == only
+    assert len(list(sc.pending_prompts(engine, RUBRIC, "judge-model"))) == 2
+
+
+def test_cli_cell_filter_and_unknown_id(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    ids = _fixture(engine, cells=2)
+    _cli_env(monkeypatch, tmp_path, engine)
+    llm = SeqLLM([YES])
+    with mock.patch.object(cli, "_make_support_check_llm", return_value=llm):
+        res = CliRunner().invoke(
+            cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--cell", str(ids[0])]
+        )
+    assert res.exit_code == 0, res.output
+    assert len(llm.prompts) == 1
+    assert {r[1] for r in _answers(engine)} == {ids[0]}
+    with mock.patch.object(cli, "_make_support_check_llm") as make:
+        res = CliRunner().invoke(
+            cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--cell", "999999"]
+        )
+    assert res.exit_code == 2
+    assert "999999" in res.output
+    make.assert_not_called()

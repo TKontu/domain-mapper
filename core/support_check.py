@@ -23,7 +23,7 @@ so a rerun resumes.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import batched
@@ -301,6 +301,7 @@ def _pending(
     counts: Counts,
     exclude_family: str | None = None,
     family: Callable[[str], str] | None = None,
+    cells: Collection[int] | None = None,
 ) -> Iterator[list[tuple[Item, str]]]:
     """Per batch, the unanswered items with their prompts; at most ``limit`` items in all.
 
@@ -308,12 +309,17 @@ def _pending(
     (:func:`model_family`) is not yielded and counts ``same_family``; an item with no recorded
     extractor is yielded and counts ``extractor_unknown``. ``family`` resolves a model's family
     (default :func:`model_family`); pass the caller's resolver so overrides such as
-    ``DM_MODEL_FAMILIES`` apply on both sides of the comparison."""
+    ``DM_MODEL_FAMILIES`` apply on both sides of the comparison. With ``cells`` only quotes of
+    those assessment ids are considered (others are neither yielded nor counted)."""
     family_fn = family if family is not None else model_family
     counts.family_checked = exclude_family is not None
     crits = {c.id: c for t in rubric.topics for c in t.criteria}
     calls = 0
-    for batch in batched(iter_items(engine, rubric_version=rubric_version), batch_size):
+    items: Iterable[Item] = iter_items(engine, rubric_version=rubric_version)
+    if cells is not None:
+        wanted = frozenset(cells)
+        items = (i for i in items if i.assessment_id in wanted)
+    for batch in batched(items, batch_size):
         done = _answered(engine, [i.evidence_id for i in batch], judge_model)
         names = _entity_names(engine, sorted({i.entity_id for i in batch}))
         out: list[tuple[Item, str]] = []
@@ -354,15 +360,16 @@ def pending_prompts(
     exclude_family: str | None = None,
     counts: Counts | None = None,
     family: Callable[[str], str] | None = None,
+    cells: Collection[int] | None = None,
 ) -> Iterator[str]:
     """Prompts :func:`check` would send for ``judge_model`` now; the pre-flight estimate input.
 
-    ``exclude_family`` and ``family`` as in :func:`check`; ``counts`` (optional) receives the
-    skip counts."""
+    ``exclude_family``, ``family`` and ``cells`` as in :func:`check`; ``counts`` (optional)
+    receives the skip counts."""
     for batch in _pending(
         engine, rubric, judge_model, rubric_version=rubric_version, limit=limit,
         batch_size=batch_size, counts=counts if counts is not None else Counts(),
-        exclude_family=exclude_family, family=family,
+        exclude_family=exclude_family, family=family, cells=cells,
     ):  # fmt: skip
         for _, prompt in batch:
             yield prompt
@@ -382,6 +389,7 @@ def check(
     decided_by: str = DECIDED_BY_JUDGE,
     exclude_family: str | None = None,
     family: Callable[[str], str] | None = None,
+    cells: Collection[int] | None = None,
 ) -> Counts:
     """Judge every unanswered grounded quote of the current evidenced cells; append answers.
 
@@ -392,13 +400,14 @@ def check(
     of cells whose stored extractor shares it (counted ``same_family``); cells with no recorded
     extractor are judged and counted ``extractor_unknown``. ``family`` (default
     :func:`model_family`) resolves each cell extractor's family; it must match how
-    ``exclude_family`` was resolved.
+    ``exclude_family`` was resolved. ``cells`` (optional assessment ids) restricts judging to
+    quotes of those cells; :func:`pending_prompts` filters identically.
     """
     counts = Counts()
     for batch in _pending(
         engine, rubric, llm.model, rubric_version=rubric_version, limit=limit,
         batch_size=batch_size, counts=counts, exclude_family=exclude_family,
-        family=family,
+        family=family, cells=cells,
     ):  # fmt: skip
         rows: list[SupportCheckRow] = []
         for item, prompt in batch:
@@ -529,8 +538,10 @@ def cell_supports(
     its rows (latest per quote and question), except across several judge models: when one
     judge's own rows give ``confirmed`` and another's ``refuted`` the verdict is
     :data:`JUDGE_DISAGREEMENT` (a later judge never outvotes an earlier refuting one), and when
-    every judge refutes it is ``refuted``. ``judge`` is the latest row's judge model and
-    ``confirming`` lists, in first-answer order, every distinct judge model whose own rows give
+    every judge refutes it is ``refuted``; when one judge confirms and another's own rows give
+    ``unsure`` it is ``unsure`` whatever the answer order (r512; withheld ``unsure``).
+    ``judge`` is the latest row's judge model and ``confirming`` lists, in first-answer order,
+    every distinct judge model whose own rows give
     ``confirmed`` (D-017 two-judge rule); interim judges are prefixed ``cloud_interim:``. Ids
     without answers are absent (``unchecked``).
     """
@@ -546,6 +557,8 @@ def cell_supports(
         confirming = tuple(label(m) for m, v in verdicts.items() if v == CONFIRMED)
         if len(verdicts) > 1 and confirming and REFUTED in verdicts.values():
             verdict = JUDGE_DISAGREEMENT
+        elif len(verdicts) > 1 and confirming and UNSURE in verdicts.values():
+            verdict = UNSURE
         elif len(verdicts) > 1 and all(v == REFUTED for v in verdicts.values()):
             verdict = REFUTED
         else:
