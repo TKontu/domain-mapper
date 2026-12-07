@@ -2078,10 +2078,12 @@ def run_verify_claims(scope: Path, check_date: date) -> None:
 
     Reads the current assessments of criteria with ``verify_with`` for the pack's version and
     appends ``claim_check`` rows via :func:`core.claim_check.verify_claims` under one
-    ``verify-claims`` run row; assessments are not changed. Every register is read before the
-    database is opened and all stay in memory: a bad path or a malformed file exits 2 with one
-    line and writes nothing. A source that is missing or lacks ``access`` or ``licence`` is not
-    opened; its claims are ``not_checkable``. Outcomes do not change the exit code (0).
+    ``verify-claims`` run row; assessments are not changed. Silent cells get receipt rows
+    (``receipts``); claimed cells also carry a rule-G ``adjusted_status`` in ``details_json``.
+    Every register is read before the database is opened and all stay in memory: a bad path or a
+    malformed file exits 2 with one line and writes nothing. A source that is missing or lacks
+    ``access`` or ``licence`` is not opened; its claims are ``not_checkable``. Outcomes do not
+    change the exit code (0).
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -2104,8 +2106,8 @@ def run_verify_claims(scope: Path, check_date: date) -> None:
         raise
     finally:
         engine.dispose()
-    total = counts["skipped"] + sum(counts[outcome] for outcome in OUTCOMES)
-    parts = [f"{key} {counts[key]}" for key in (*OUTCOMES, "skipped", "stored")]
+    total = counts["receipts"] + sum(counts[outcome] for outcome in OUTCOMES)
+    parts = [f"{key} {counts[key]}" for key in (*OUTCOMES, "receipts", "stored")]
     typer.echo(f"assessments {total} {' '.join(parts)}")
 
 

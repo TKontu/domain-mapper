@@ -36,7 +36,7 @@ ENTITIES = [
     ("Zeta", "XA", "na"),  # 6: no claim
 ]
 SUMMARY = (
-    "assessments 6 confirmed 1 not_found 1 contradicted 1 not_checkable 1 skipped 2 stored {}\n"
+    "assessments 6 confirmed 1 not_found 1 contradicted 1 not_checkable 1 receipts 2 stored {}\n"
 )
 
 
@@ -113,7 +113,7 @@ def test_example_pack_end_to_end(engine):
         before = conn.execute(sa.select(AssessmentRow.__table__)).all()
     result = verify()
     assert result.exit_code == 0, result.output
-    assert result.output == SUMMARY.format(4)
+    assert result.output == SUMMARY.format(6)
     stored = rows(engine)
     assert [
         (r.assessment_id, r.source_id, r.outcome, r.details_json["reason"]) for r in stored
@@ -122,7 +122,22 @@ def test_example_pack_end_to_end(engine):
         (2, "certification_register", "contradicted", "no_active_entry"),
         (3, "certification_register", "not_found", "not_in_complete_register"),
         (4, "certification_register", "not_checkable", "country_unknown"),
+        (5, "certification_register", "not_found", "not_in_complete_register"),
+        (6, "certification_register", "not_found", "not_in_complete_register"),
     ]
+    # SO-07 rule G: derived status per claimed cell; silent cells are receipts only.
+    assert [
+        (r.details_json["claim"], r.details_json["original_status"],
+         r.details_json.get("adjusted_status"), r.details_json.get("adjust_reason"))
+        for r in stored
+    ] == [
+        (True, "standard", "standard", "confirmed"),  # no own-page evidence: not lifted
+        (True, "weak", "red_flag", "entry_withdrawn_or_suspended"),
+        (True, "weak", "weak", "not_found"),  # already one above red_flag: kept
+        (True, "weak", "weak", "not_checkable"),
+        (False, "silent", None, None),  # "checked, not listed"
+        (False, "na", None, None),
+    ]  # fmt: skip
     assert len(stored[0].details_json["register_sha256"]) == 64
     assert stored[0].details_json["check_date"] == "2026-06-15"
     assert stored[0].checked_at.tzinfo is not None
@@ -134,18 +149,18 @@ def test_example_pack_end_to_end(engine):
 def test_rerun_adds_no_row_and_a_new_date_does(engine):
     verify()
     assert verify().output == SUMMARY.format(0)
-    assert verify(on="2026-06-16").output == SUMMARY.format(4)
+    assert verify(on="2026-06-16").output == SUMMARY.format(6)
     assert verify().output == SUMMARY.format(0)
-    assert len(rows(engine)) == 8
+    assert len(rows(engine)) == 12
 
 
 def test_changed_register_adds_rows(engine, pack):
-    assert verify(pack).output == SUMMARY.format(4)
+    assert verify(pack).output == SUMMARY.format(6)
     path = pack / "registers" / "certification_register.csv"
     with path.open("a") as fh:
         fh.write("Reg,N-1,Delta Phrase,XA,active,,,,https://certs.example/n-1\n")
     result = verify(pack)
-    assert "confirmed 2 not_found 0" in result.output and result.output.endswith("stored 4\n")
+    assert "confirmed 2 not_found 0" in result.output and result.output.endswith("stored 6\n")
     assert [r.outcome for r in rows(engine) if r.assessment_id == 3] == ["not_found", "confirmed"]
 
 
@@ -178,7 +193,7 @@ def test_a_refused_source_is_never_opened(engine, pack, monkeypatch, change, rea
     monkeypatch.setattr(cli, "CsvAccreditationRegister", lambda *a, **k: pytest.fail("opened"))
     result = verify(pack)
     assert result.exit_code == 0, result.output
-    assert "not_checkable 4 skipped 2 stored 4" in result.output
+    assert "not_checkable 4 receipts 2 stored 6" in result.output
     assert {(r.outcome, r.details_json["reason"]) for r in rows(engine)} == {
         ("not_checkable", reason)
     }
@@ -212,7 +227,7 @@ def test_null_statuses_come_from_the_scale(engine, pack):
     data = yaml.safe_load(path.read_text())
     next(s for s in data["status_scale"] if s["id"] == "weak")["value"] = None
     path.write_text(yaml.safe_dump(data))
-    assert "confirmed 1 not_found 0 contradicted 0 not_checkable 0 skipped 5" in verify(pack).output
+    assert "confirmed 1 not_found 0 contradicted 0 not_checkable 0 receipts 5" in verify(pack).output
 
 
 def test_pack_without_verify_with_checks_nothing(engine, pack):
