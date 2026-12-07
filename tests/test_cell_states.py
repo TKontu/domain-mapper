@@ -122,3 +122,9 @@ def test_entity_page_marks_cell_state() -> None:
         "index.html",
     )
     assert re.findall(r'data-cell-state="([^"]+)"', page) == [EVIDENCED, NOT_STATED]
+
+
+def test_presence_not_stated_status_is_not_stated_cell() -> None:
+    """PA-01: a presence ``not_stated`` status is the not-stated cell, never evidenced."""
+    assert cell_state("not_stated", None) == NOT_STATED
+    assert cell_state("stated", None) == EVIDENCED

@@ -7,7 +7,8 @@ Every criterion cell of an entity is exactly one of:
   cell shows its evidence and source tiers.
 * ``register_not_listed``: a public register was checked and does not list the entity. Defined
   here, never produced yet: no stored field records a register negative (later item).
-* ``not_stated``: nothing public was found (status ``silent``), or no assessment exists for an
+* ``not_stated``: nothing public was found (status ``silent``, or a presence
+  criterion's ``not_stated``), or no assessment exists for an
   applicable criterion of an in-scope entity. Never scored or ranked as 0.
 * ``na``: the criterion does not apply (status ``na``, criterion not applicable to the entity's
   segments, or entity out of scope).
@@ -22,6 +23,7 @@ from collections.abc import Mapping
 from typing import Any, Final
 
 from core.assessment_store import BASIS_INFERRED
+from core.scope_pack import PRESENCE_NOT_STATED
 
 EVIDENCED: Final = "evidenced"
 INFERRED: Final = "inferred"
@@ -47,7 +49,7 @@ def cell_state(status: str | None, basis: str | None) -> str:
 
     ``status`` ``None`` means no assessment for an applicable criterion (``not_stated``).
     """
-    if status is None or status == _SILENT:
+    if status is None or status in (_SILENT, PRESENCE_NOT_STATED):  # PA-01
         return NOT_STATED
     if status == NA:
         return NA

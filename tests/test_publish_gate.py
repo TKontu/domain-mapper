@@ -272,3 +272,12 @@ def test_second_judge_unsure_withholds(engine, tmp_path) -> None:  # noqa: F811
     assert rows[one]["publish"] == "published"
     assert rows[late]["withheld_reason"] == "unsure"
     assert summary is not None and summary["withheld"]["unsure"] == 2
+
+
+def test_presence_not_stated_is_not_applicable() -> None:
+    """PA-01: a presence ``not_stated`` cell carries no claim, so the gate treats it like
+    silent (n/a), not as a withheld unchecked claim; ``stated`` still needs a confirmed judge."""
+    d = publish_decision
+    assert d("not_stated", None, None, "unchecked", (), "a") == ("n/a", None)
+    assert d("stated", None, True, "unchecked", (), "a") == ("unverified", "unchecked")
+    assert d("stated", None, True, "confirmed", ("beta-1",), "alpha-1") == ("published", None)
