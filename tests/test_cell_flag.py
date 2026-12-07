@@ -41,6 +41,13 @@ def _fixture(engine) -> int:  # noqa: F811
     return eid
 
 
+@pytest.mark.parametrize("ref", ["\u00b2", "\u0661", "99999999999999999999", ""])
+def test_find_entity_odd_refs_refused(engine, ref: str) -> None:  # noqa: F811
+    _fixture(engine)
+    with pytest.raises(cf.FlagError):
+        cf.find_entity(engine, "example", ref)
+
+
 def test_tables_created_additively(engine) -> None:  # noqa: F811
     with engine.begin() as conn:
         conn.execute(sa.text("DROP TABLE cell_flag_resolution"))

@@ -15,6 +15,7 @@ review server's ``/api/flag``, ``/api/flags`` and ``/api/flag/<id>/resolve``
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
@@ -112,12 +113,24 @@ def _text(value: str, what: str) -> str:
     return stripped
 
 
+_ENTITY_ID = re.compile(r"[0-9]{1,18}")
+
+
 def find_entity(engine: Engine, scope_id: str, ref: str) -> Entity:
-    """The entity of ``scope_id`` with id ``ref`` (digits) or exact name ``ref``; else refuse."""
-    where = Entity.id == int(ref) if ref.isdigit() else Entity.name == ref
-    with Session(engine) as session:
-        rows = session.scalars(sa.select(Entity).where(Entity.scope_id == scope_id, where)).all()
-        session.expunge_all()
+    """The entity of ``scope_id`` with id ``ref`` (1-18 ASCII digits) or exact name ``ref``.
+
+    Anything else (empty, non-ASCII digits, out-of-range ids, lookup errors) is a FlagError.
+    """
+    if not ref:
+        raise FlagError("entity is required")
+    where = Entity.id == int(ref) if _ENTITY_ID.fullmatch(ref) else Entity.name == ref
+    try:
+        with Session(engine) as session:
+            stmt = sa.select(Entity).where(Entity.scope_id == scope_id, where)
+            rows = session.scalars(stmt).all()
+            session.expunge_all()
+    except (sa.exc.SQLAlchemyError, ValueError, OverflowError) as exc:
+        raise FlagError(f"cannot look up entity {ref!r} in scope {scope_id}") from exc
     if len(rows) != 1:
         kind = "unknown" if not rows else "ambiguous"
         raise FlagError(f"{kind} entity {ref!r} in scope {scope_id}")
