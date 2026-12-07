@@ -235,6 +235,21 @@ def test_cli_named_judge_skips_same_family_cells(monkeypatch, tmp_path: Path, en
     assert record["quotes"] == 1
 
 
+def test_cli_named_judge_cell_family_honours_override(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    # DM_MODEL_FAMILIES puts a differently-prefixed extractor in the judge's family: skipped.
+    ids = _fixture(engine, cells=2)
+    _set_extractors(engine, ids, ["other-x-1", "claude-y-1"])
+    _named_env(monkeypatch, tmp_path, engine, DM_MODEL_FAMILIES="other-x-1=deepseek")
+    out = tmp_path / "o.json"
+    pre, judge = _judge_pair([YES])
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[pre, judge]):
+        res = _invoke("--out", str(out))
+    assert res.exit_code == 0, res.output
+    assert "estimate: 1 calls" in res.output and "skipped same_family 1" in res.output
+    assert {r[1] for r in _answers(engine)} == {ids[1]}
+    assert json.loads(out.read_text())["skipped_same_family"] == 1
+
+
 def test_cli_named_judge_unknown_extractor_judged(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
     ids = _fixture(engine, cells=2)
     _set_extractors(engine, ids, ["", "claude-x-1"])

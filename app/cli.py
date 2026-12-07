@@ -7621,6 +7621,8 @@ def run_support_check(
     cost: float | None = None
     spend = RunSpend()
     exclude_family = named.family if named is not None else None
+    # Same resolver as named.family (DM_MODEL_FAMILIES first) for the per-cell extractor side.
+    family_fn = (lambda m: model_routing.family_of(settings, m)) if named is not None else None
     pre_counts = support_check_mod.Counts()
     judge_label = (
         support_check_mod.JUDGE_LABEL
@@ -7639,7 +7641,7 @@ def run_support_check(
             estimate = 0.0
             for prompt in support_check_mod.pending_prompts(
                 engine, pack.rubric, model, rubric_version=rubric_version, limit=limit,
-                exclude_family=exclude_family, counts=pre_counts,
+                exclude_family=exclude_family, counts=pre_counts, family=family_fn,
             ):  # fmt: skip
                 calls += 1
                 estimate += cost_estimate.estimate_cost(
@@ -7697,6 +7699,7 @@ def run_support_check(
                 limit=limit,
                 catch=(LlmError,),
                 exclude_family=exclude_family,
+                family=family_fn,
                 decided_by=(
                     support_check_mod.CLOUD_INTERIM
                     if cloud
