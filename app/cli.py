@@ -7451,6 +7451,16 @@ def _preflight_named(
         raise typer.Exit(2)
 
 
+class _NoCallLLM:
+    """Judge stand-in when every pending quote was withheld (same family): never called."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+    def complete(self, prompt: str, **_: Any) -> Any:
+        raise AssertionError("support-check: no quote should reach the judge")
+
+
 def run_support_check(
     scope: Path,
     limit: int | None = None,
@@ -7475,7 +7485,12 @@ def run_support_check(
     ``DM_CLOUD_LLM_MODEL``) or, both set, the two judges share a family; needs live
     ``DM_MODEL_RATES``; same estimate and caps as cloud; one tiny preflight call per configured
     judge endpoint before the run refuses (exit 2) on failure. Answers carry
-    ``decided_by=<judge model>``.
+    ``decided_by=<judge model>``. Per cell (r510): a quote whose cell's stored
+    ``extractor_model`` shares the judge's family (:func:`core.support_check.model_family`) is not
+    sent to the judge nor estimated; it is counted ``skipped same_family N`` (printed and
+    ``skipped_same_family`` in ``out``). Cells with no recorded extractor are judged and counted
+    ``extractor_unknown``. When no quote is left to send, no preflight or judge call is made and
+    the run closes FINISHED with zero answers.
     One run row of stage ``support_check``; answers go to ``support_check`` (append-only); a
     quote already answered by this judge and prompt version is skipped. Prints the answer counts,
     the cell verdict counts and one ``refuted assessment A criterion C`` line per refuted cell for
@@ -7539,6 +7554,8 @@ def run_support_check(
     estimate: float | None = None
     cost: float | None = None
     spend = RunSpend()
+    exclude_family = named.family if named is not None else None
+    pre_counts = support_check_mod.Counts()
     judge_label = (
         support_check_mod.JUDGE_LABEL
         if cloud
@@ -7555,8 +7572,9 @@ def run_support_check(
             calls = 0
             estimate = 0.0
             for prompt in support_check_mod.pending_prompts(
-                engine, pack.rubric, model, rubric_version=rubric_version, limit=limit
-            ):
+                engine, pack.rubric, model, rubric_version=rubric_version, limit=limit,
+                exclude_family=exclude_family, counts=pre_counts,
+            ):  # fmt: skip
                 calls += 1
                 estimate += cost_estimate.estimate_cost(
                     len(prompt.encode("utf-8")),
@@ -7568,6 +7586,11 @@ def run_support_check(
             typer.echo(
                 f"estimate: {calls} calls up to {estimate:.4f} USD on model {model}"
                 f" ({profile.basis}); cap {cap:.4f} USD; judge: {judge_label}"
+                + (
+                    f"; skipped same_family {pre_counts.same_family}"
+                    if exclude_family is not None
+                    else ""
+                )
             )
             if estimate > max_usd:  # type: ignore[operator]
                 typer.echo(
@@ -7579,10 +7602,14 @@ def run_support_check(
                     estimate, settings.llm_budget_usd, model, basis=profile.basis,
                     measured=profile.measured,
                 )  # fmt: skip
-        if named is not None:
+        no_call = named is not None and calls == 0
+        if named is not None and not no_call:
             _preflight_named(settings, engine, judges, budget_usd=cap, spend=spend)
         try:
-            if named is not None:
+            if no_call:
+                assert named is not None
+                llm: LLM = cast(LLM, _NoCallLLM(named.model))
+            elif named is not None:
                 llm = _make_support_check_named_llm(
                     settings, engine, named, budget_usd=cap, spend=spend
                 )
@@ -7603,6 +7630,7 @@ def run_support_check(
                 rubric_version=rubric_version,
                 limit=limit,
                 catch=(LlmError,),
+                exclude_family=exclude_family,
                 decided_by=(
                     support_check_mod.CLOUD_INTERIM
                     if cloud
@@ -7650,6 +7678,8 @@ def run_support_check(
             "cost_usd": cost,
             "quotes": counts.quotes,
             "skipped": counts.skipped,
+            "skipped_same_family": counts.same_family if exclude_family is not None else None,
+            "extractor_unknown": counts.extractor_unknown if exclude_family is not None else None,
             "errors": counts.errors,
             "answers": counts.answers,
             "cells": summary.cells,
@@ -7689,7 +7719,8 @@ def support_check(
             help=(
                 "local (verifier, default), cloud (RD-02 interim, same family as extractor),"
                 " model (DM_JUDGE_MODEL) or model2 (DM_JUDGE2_MODEL): named judges of another"
-                " family, preflighted, estimated and capped by --max-usd."
+                " family, preflighted, estimated and capped by --max-usd; quotes of cells whose"
+                " stored extractor shares the judge's family are skipped (same_family)."
             ),
         ),
     ] = "local",

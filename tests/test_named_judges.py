@@ -198,3 +198,68 @@ def test_cli_named_judge_needs_live_rates(monkeypatch, tmp_path: Path, engine) -
         res = _invoke()
     assert res.exit_code == 2 and "DM_MODEL_RATES" in res.output
     make.assert_not_called()
+
+
+def _set_extractors(engine, ids: list[int], models: list[str]) -> None:  # noqa: F811
+    with engine.begin() as conn:
+        for aid, m in zip(ids, models, strict=True):
+            conn.execute(
+                sa.text("UPDATE assessment SET extractor_model = :m WHERE id = :i"),
+                {"m": m, "i": aid},
+            )
+
+
+def _judge_pair(replies: list[object]) -> tuple[SeqLLM, SeqLLM]:
+    pre = SeqLLM([{}])
+    pre.model = "deepseek-v4-flash"
+    judge = SeqLLM(replies)
+    judge.model = "deepseek-v4-flash"
+    return pre, judge
+
+
+def test_cli_named_judge_skips_same_family_cells(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    ids = _fixture(engine, cells=2)
+    _set_extractors(engine, ids, ["deepseek/deepseek-chat", "claude-x-1"])
+    _named_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    pre, judge = _judge_pair([YES])
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[pre, judge]):
+        res = _invoke("--out", str(out))
+    assert res.exit_code == 0, res.output
+    assert "estimate: 1 calls" in res.output
+    assert "skipped same_family 1" in res.output
+    assert len(judge.prompts) == 1
+    assert {r[1] for r in _answers(engine)} == {ids[1]}
+    record = json.loads(out.read_text())
+    assert record["skipped_same_family"] == 1 and record["extractor_unknown"] == 0
+    assert record["quotes"] == 1
+
+
+def test_cli_named_judge_unknown_extractor_judged(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    ids = _fixture(engine, cells=2)
+    _set_extractors(engine, ids, ["", "claude-x-1"])
+    _named_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    pre, judge = _judge_pair([YES, YES])
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[pre, judge]):
+        res = _invoke("--out", str(out))
+    assert res.exit_code == 0, res.output
+    assert "estimate: 2 calls" in res.output and "extractor_unknown 1" in res.output
+    record = json.loads(out.read_text())
+    assert record["skipped_same_family"] == 0 and record["extractor_unknown"] == 1
+
+
+def test_cli_named_judge_all_same_family_no_call(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    ids = _fixture(engine, cells=2)
+    _set_extractors(engine, ids, ["deepseek-chat", "deepseek/deepseek-v3"])
+    _named_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    with mock.patch.object(cli, "_make_support_check_named_llm") as make:
+        res = _invoke("--out", str(out))
+    assert res.exit_code == 0, res.output
+    make.assert_not_called()
+    assert "estimate: 0 calls" in res.output and "skipped same_family 2" in res.output
+    assert _answers(engine) == []
+    record = json.loads(out.read_text())
+    assert record["quotes"] == 0 and record["skipped_same_family"] == 2
+    assert record["judge_model"] == "deepseek-v4-flash"
