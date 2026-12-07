@@ -314,58 +314,105 @@ def record_assessment(
     before anything is written.
     """
     check_basis(basis)
-    sources = evidence_sources or {}
     with Session(engine) as session, session.begin():
-        row = AssessmentRow(
+        return write_assessment(
+            session,
             entity_id=entity_id,
             criterion_id=criterion_id,
-            status=extraction.status,
-            confidence=None,
-            rationale=extraction.rationale,
+            extraction=extraction,
+            route=route,
             rubric_version=rubric_version,
             extractor_model=extractor_model,
             verifier_model=verifier_model,
-            decided_by=DECIDED_BY_AUTO,
-            route_kind=route.kind,
-            route_confidence=route.confidence,
+            run_id=run_id,
+            retrieved_chunk_ids=retrieved_chunk_ids,
+            evidence_sources=evidence_sources,
             pipeline=pipeline,
             abstain_reason=abstain_reason,
             entity_brief_id=entity_brief_id,
-            omitted_chunks=extraction.omitted,
             basis=basis,
             precap_status=precap_status,
             cap_reason=cap_reason,
-            run_id=run_id,
         )
-        session.add(row)
-        session.flush()
-        assessment_id: int = row.id
-        located = {q.chunk_id for q in extraction.quotes if q.grounded and q.span is not None}
-        chunks = {
-            c.id: c
-            for c in session.scalars(sa.select(ChunkRow).where(ChunkRow.id.in_(located)))
-        } if located else {}  # fmt: skip
-        for quote in extraction.quotes:
-            tier, kind = sources.get(quote.chunk_id, (None, None))
-            chunk = chunks.get(quote.chunk_id) if quote.grounded else None
-            session.add(
-                EvidenceRow(
-                    assessment_id=assessment_id,
-                    chunk_id=quote.chunk_id,
-                    quote=quote.text,
-                    grounded=quote.grounded,
-                    source_tier=tier,
-                    page_kind=kind,
-                    context=quote_context(chunk.text, quote.span, chunk.heading_path or ())
-                    if chunk is not None
-                    else None,
-                )
+
+
+def write_assessment(
+    session: Session,
+    *,
+    entity_id: int,
+    criterion_id: str,
+    extraction: Extraction,
+    route: Route,
+    rubric_version: str,
+    extractor_model: str,
+    verifier_model: str,
+    run_id: int,
+    retrieved_chunk_ids: Sequence[int] = (),
+    evidence_sources: Mapping[int, tuple[str | None, str | None]] | None = None,
+    pipeline: str = PIPELINE_FLAT,
+    abstain_reason: str | None = None,
+    entity_brief_id: int | None = None,
+    basis: str | None = None,
+    precap_status: str | None = None,
+    cap_reason: str | None = None,
+) -> int:
+    """:func:`record_assessment` inside the caller's ``session`` (flushes, does not commit).
+
+    ES-01: lets :func:`core.inference_store.record_inferred` write a group-attributed cell with
+    basis ``inferred`` and its inference record in one transaction.
+    """
+    check_basis(basis)
+    sources = evidence_sources or {}
+    row = AssessmentRow(
+        entity_id=entity_id,
+        criterion_id=criterion_id,
+        status=extraction.status,
+        confidence=None,
+        rationale=extraction.rationale,
+        rubric_version=rubric_version,
+        extractor_model=extractor_model,
+        verifier_model=verifier_model,
+        decided_by=DECIDED_BY_AUTO,
+        route_kind=route.kind,
+        route_confidence=route.confidence,
+        pipeline=pipeline,
+        abstain_reason=abstain_reason,
+        entity_brief_id=entity_brief_id,
+        omitted_chunks=extraction.omitted,
+        basis=basis,
+        precap_status=precap_status,
+        cap_reason=cap_reason,
+        run_id=run_id,
+    )
+    session.add(row)
+    session.flush()
+    assessment_id: int = row.id
+    located = {q.chunk_id for q in extraction.quotes if q.grounded and q.span is not None}
+    chunks = {
+        c.id: c
+        for c in session.scalars(sa.select(ChunkRow).where(ChunkRow.id.in_(located)))
+    } if located else {}  # fmt: skip
+    for quote in extraction.quotes:
+        tier, kind = sources.get(quote.chunk_id, (None, None))
+        chunk = chunks.get(quote.chunk_id) if quote.grounded else None
+        session.add(
+            EvidenceRow(
+                assessment_id=assessment_id,
+                chunk_id=quote.chunk_id,
+                quote=quote.text,
+                grounded=quote.grounded,
+                source_tier=tier,
+                page_kind=kind,
+                context=quote_context(chunk.text, quote.span, chunk.heading_path or ())
+                if chunk is not None
+                else None,
             )
-        for rank, chunk_id in enumerate(retrieved_chunk_ids):
-            session.add(
-                AssessmentRetrievalRow(assessment_id=assessment_id, chunk_id=chunk_id, rank=rank)
-            )
-        return assessment_id
+        )
+    for rank, chunk_id in enumerate(retrieved_chunk_ids):
+        session.add(
+            AssessmentRetrievalRow(assessment_id=assessment_id, chunk_id=chunk_id, rank=rank)
+        )
+    return assessment_id
 
 
 @dataclass(frozen=True)

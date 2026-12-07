@@ -11,4 +11,3 @@
 "core/grounding.py::is_negation_quote" = "unwired by design until GR-01: precomputed-map, negation and fuzzy-verify grounding helpers have no stage caller yet"
 "core/grounding.py::verify_quote_in_source" = "unwired by design until GR-01: precomputed-map, negation and fuzzy-verify grounding helpers have no stage caller yet"
 "core/inference_store.py::inference_many" = "unwired by design until an inferring writer exists (SO-04 option B step 2, round 478/A2): no writer infers values yet"
-"core/inference_store.py::record_inferred" = "unwired by design until an inferring writer exists (SO-04 option B step 2, round 478/A2): no writer infers values yet"
