@@ -207,7 +207,12 @@ def test_open_flag_store_in_fresh_interpreter(tmp_path: Path) -> None:
         assert sa.inspect(conn).has_table("cell_flag")
 
 
-FULL_ORIGIN = ("tier first_party", "https://example.test/terms", "2026-11-01", "we hold the &lt;cert&gt;")
+FULL_ORIGIN = (
+    "tier first_party",
+    "https://example.test/terms",
+    "2026-11-01",
+    "we hold the &lt;cert&gt;",
+)
 
 
 def _assert_full_origin(text: str) -> None:
