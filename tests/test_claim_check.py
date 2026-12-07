@@ -240,3 +240,63 @@ def test_older_database_gains_the_table(tmp_path):
         }  # fmt: skip
     finally:
         engine.dispose()
+
+
+# --- SO-07 rule G ---------------------------------------------------------------
+
+
+def _adjust(status, outcome, statuses=(), *, own_page=False, step=1):
+    from core.claim_check import adjust_status
+
+    pack = load_scope_pack(EXAMPLE)
+    pack = pack.model_copy(
+        update={"rubric": pack.rubric.model_copy(update={"register_step": step})}
+    )
+    details = {"matches": [{"status": s} for s in statuses]}
+    return adjust_status(pack, status, outcome, details, own_page=own_page)
+
+
+@pytest.mark.parametrize("status", ["weak", "standard", "strong"])
+def test_confirmed_own_page_claim_becomes_strong(status):
+    assert _adjust(status, "confirmed", ["active"], own_page=True) == (
+        "strong", "confirmed_own_page"
+    )  # fmt: skip
+
+
+def test_strong_needs_confirmed_and_own_page():
+    assert _adjust("strong", "confirmed", ["active"]) == ("standard", "capped_no_own_page")
+    assert _adjust("standard", "confirmed", ["active"]) == ("standard", "confirmed")
+    assert _adjust("strong", "not_checkable") == ("standard", "capped_not_confirmed")
+    assert _adjust("weak", "not_checkable") == ("weak", "not_checkable")
+    assert _adjust("red_flag", "confirmed", ["active"], own_page=True)[0] == "red_flag"
+
+
+@pytest.mark.parametrize("outcome", ["contradicted", "not_found"])
+@pytest.mark.parametrize("step", [1, 2, 5])
+def test_contradicted_and_not_found_lower_but_never_to_red_flag(outcome, step):
+    statuses = ["expired"] if outcome == "contradicted" else []
+    want = {1: "standard", 2: "weak", 5: "weak"}[step]
+    assert _adjust("strong", outcome, statuses, step=step) == (want, outcome)
+    assert _adjust("weak", outcome, statuses, step=step) == ("weak", outcome)
+
+
+@pytest.mark.parametrize("entry", ["withdrawn", "suspended"])
+def test_withdrawn_or_suspended_entry_is_a_red_flag(entry):
+    assert _adjust("strong", "contradicted", [entry]) == (
+        "red_flag", "entry_withdrawn_or_suspended"
+    )  # fmt: skip
+
+
+def test_silent_status_is_not_adjusted():
+    assert _adjust("silent", "not_found") == ("silent", "not_on_scale")
+
+
+def test_own_page_needs_grounded_own_site_evidence():
+    from core.assessment_store import CurrentEvidence
+    from core.claim_check import _own_page
+
+    def ev(tier, grounded=True):
+        return CurrentEvidence(chunk_id=1, quote="q", grounded=grounded, source_tier=tier)
+
+    assert _own_page([ev("marketing_page")]) and _own_page([ev("formal_document")])
+    assert not _own_page([ev("third_party"), ev(None), ev("marketing_page", grounded=False)])
