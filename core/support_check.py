@@ -125,6 +125,8 @@ class Item:
     chunk_text: str
     context: str | None = None
     """RD-02f: stored heading and preceding sentence before the quote; None on older rows."""
+    extractor_model: str = ""
+    """Model that extracted the cell (``assessment.extractor_model``); ``""`` when not recorded."""
 
 
 @dataclass
@@ -132,6 +134,11 @@ class Counts:
     quotes: int = 0
     skipped: int = 0
     errors: int = 0
+    same_family: int = 0
+    """Quotes not sent: the cell's extractor shares the judge's family (``exclude_family``)."""
+    extractor_unknown: int = 0
+    """Quotes sent although the cell's extractor is not recorded (``exclude_family`` set)."""
+    family_checked: bool = False
     answers: dict[str, dict[str, int]] = field(
         default_factory=lambda: {q: dict.fromkeys(ANSWERS, 0) for q in QUESTIONS}
     )
@@ -140,6 +147,10 @@ class Counts:
         parts = [f"quotes {self.quotes} skipped {self.skipped} errors {self.errors}"]
         for q in QUESTIONS:
             parts.append(q + " " + " ".join(f"{a} {self.answers[q][a]}" for a in ANSWERS))
+        if self.family_checked:
+            parts.append(
+                f"skipped same_family {self.same_family} extractor_unknown {self.extractor_unknown}"
+            )
         return " ".join(parts)
 
 
@@ -167,7 +178,10 @@ def iter_items(
             rows = conn.execute(stmt).all()
         for eid, aid, cid, quote, text, ctx in rows:
             c = by_id[int(aid or 0)]
-            yield Item(c.id, c.entity_id, c.criterion_id, c.status, eid, cid, quote, text, ctx)
+            yield Item(
+                c.id, c.entity_id, c.criterion_id, c.status, eid, cid, quote, text, ctx,
+                c.extractor_model or "",
+            )  # fmt: skip
 
 
 def _answered(engine: Engine, evidence_ids: Sequence[int], judge_model: str) -> set[int]:
@@ -249,8 +263,18 @@ def _pending(
     limit: int | None,
     batch_size: int,
     counts: Counts,
+    exclude_family: str | None = None,
+    family: Callable[[str], str] | None = None,
 ) -> Iterator[list[tuple[Item, str]]]:
-    """Per batch, the unanswered items with their prompts; at most ``limit`` items in all."""
+    """Per batch, the unanswered items with their prompts; at most ``limit`` items in all.
+
+    With ``exclude_family`` an item whose cell extractor has that family
+    (:func:`model_family`) is not yielded and counts ``same_family``; an item with no recorded
+    extractor is yielded and counts ``extractor_unknown``. ``family`` resolves a model's family
+    (default :func:`model_family`); pass the caller's resolver so overrides such as
+    ``DM_MODEL_FAMILIES`` apply on both sides of the comparison."""
+    family_fn = family if family is not None else model_family
+    counts.family_checked = exclude_family is not None
     crits = {c.id: c for t in rubric.topics for c in t.criteria}
     calls = 0
     for batch in batched(iter_items(engine, rubric_version=rubric_version), batch_size):
@@ -267,6 +291,13 @@ def _pending(
                 continue
             if limit is not None and calls >= limit:
                 break
+            if exclude_family is not None:
+                fam = family_fn(item.extractor_model) if item.extractor_model else ""
+                if fam == exclude_family:
+                    counts.same_family += 1
+                    continue
+                if not fam:
+                    counts.extractor_unknown += 1
             calls += 1
             out.append((item, build_prompt(crit, item.status, names.get(item.entity_id, ""), item)))
         yield out
@@ -282,11 +313,18 @@ def pending_prompts(
     rubric_version: str | None = None,
     limit: int | None = None,
     batch_size: int = BATCH,
+    exclude_family: str | None = None,
+    counts: Counts | None = None,
+    family: Callable[[str], str] | None = None,
 ) -> Iterator[str]:
-    """Prompts :func:`check` would send for ``judge_model`` now; the pre-flight estimate input."""
+    """Prompts :func:`check` would send for ``judge_model`` now; the pre-flight estimate input.
+
+    ``exclude_family`` and ``family`` as in :func:`check`; ``counts`` (optional) receives the
+    skip counts."""
     for batch in _pending(
         engine, rubric, judge_model, rubric_version=rubric_version, limit=limit,
-        batch_size=batch_size, counts=Counts(),
+        batch_size=batch_size, counts=counts if counts is not None else Counts(),
+        exclude_family=exclude_family, family=family,
     ):  # fmt: skip
         for _, prompt in batch:
             yield prompt
@@ -304,18 +342,25 @@ def check(
     on_item: Callable[[Item], None] | None = None,
     catch: tuple[type[Exception], ...] = (),
     decided_by: str = DECIDED_BY_JUDGE,
+    exclude_family: str | None = None,
+    family: Callable[[str], str] | None = None,
 ) -> Counts:
     """Judge every unanswered grounded quote of the current evidenced cells; append answers.
 
     ``limit`` caps the number of model calls. Exceptions in ``catch`` (the caller passes
     ``LlmError``) and unparseable replies count as errors and store nothing. Answers of one
     batch are committed together. ``decided_by`` labels every stored answer (:data:`CLOUD_INTERIM`
-    for the RD-02 cloud judge).
+    for the RD-02 cloud judge). ``exclude_family`` (the named judge's family) withholds quotes
+    of cells whose stored extractor shares it (counted ``same_family``); cells with no recorded
+    extractor are judged and counted ``extractor_unknown``. ``family`` (default
+    :func:`model_family`) resolves each cell extractor's family; it must match how
+    ``exclude_family`` was resolved.
     """
     counts = Counts()
     for batch in _pending(
         engine, rubric, llm.model, rubric_version=rubric_version, limit=limit,
-        batch_size=batch_size, counts=counts,
+        batch_size=batch_size, counts=counts, exclude_family=exclude_family,
+        family=family,
     ):  # fmt: skip
         rows: list[SupportCheckRow] = []
         for item, prompt in batch:
