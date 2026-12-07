@@ -209,24 +209,44 @@ def _link(url: object) -> str:
     return text
 
 
-def _origin_html(row: Mapping[str, Any]) -> str:
-    """The withheld reason and full origin of a gated cell (RD-00 / D-017 auditable)."""
-    origin = row.get("origin")
-    parts = [f"<p>withheld: {_e(row.get('withheld_reason') or 'reason not recorded')}</p>"]
-    if not isinstance(origin, Mapping):
-        return "".join(parts) + "<p>origin: none</p>"
-    parts.append(
-        f"<p>origin: model {_e(origin.get('model'))}, run {_e(origin.get('run_id'))},"
-        f" prompt {_e(origin.get('prompt_version'))}</p><ul>"
-    )
+def _origin_block(origin: Mapping[str, Any], missing: str = "") -> str:
+    """The D-017 origin of one value: model, run, prompt, then each quote with url, snapshot, tier.
+
+    ``missing`` is shown for a field absent from the store (published cells: "not recorded").
+    """
+
+    def f(value: object) -> str:
+        return _e(missing) if value is None or value == "" else _e(value)
+
+    parts = [
+        f"<p>origin: model {f(origin.get('model'))}, run {f(origin.get('run_id'))},"
+        f" prompt {f(origin.get('prompt_version'))}</p><ul>"
+    ]
     for ev in origin.get("evidence") or []:
         parts.append(
-            f"<li><q>{_e(ev.get('quote'))}</q><br>{_link(ev.get('url'))}"
-            f" <span>snapshot {_e(ev.get('snapshot_id'))} of {_e(ev.get('snapshot_date'))},"
-            f" tier {_e(ev.get('source_tier'))}, chunk {_e(ev.get('chunk_id'))}</span></li>"
+            f"<li><q>{f(ev.get('quote'))}</q><br>{_link(ev.get('url'))}"
+            f" <span>snapshot {f(ev.get('snapshot_id'))} of {f(ev.get('snapshot_date'))},"
+            f" tier {f(ev.get('source_tier'))}, chunk {f(ev.get('chunk_id'))}</span></li>"
         )
     parts.append("</ul>")
     return "".join(parts)
+
+
+def _origin_html(row: Mapping[str, Any]) -> str:
+    """The withheld reason and full origin of a gated cell (RD-00 / D-017 auditable)."""
+    origin = row.get("origin")
+    head = f"<p>withheld: {_e(row.get('withheld_reason') or 'reason not recorded')}</p>"
+    if not isinstance(origin, Mapping):
+        return head + "<p>origin: none</p>"
+    return head + _origin_block(origin)
+
+
+def _published_origin(row: Mapping[str, Any]) -> str:
+    """Full origin of a published gated cell (FE-13); empty for a plain (ungated) export row."""
+    origin = row.get("origin")
+    if row.get("publish") is None or not isinstance(origin, Mapping):
+        return ""
+    return _origin_block(origin, "not recorded")
 
 
 def _withheld_attrs(row: Mapping[str, Any]) -> str:
@@ -295,6 +315,7 @@ def _cell(
                 f" <span>fetched {_e(ev.get('fetched_at'))}</span></li>"
             )
         parts.append("</ul>")
+    parts.append(_published_origin(row))
     note = f'<br><span class="why">{why_text}</span>' if why_text else ""
     return (
         f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}"{why_attrs}>'
@@ -525,7 +546,8 @@ def render_entity_page(
                 f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}"{why.attrs}'
                 f' data-cell-state="{row_cell_state(row)}">{_e(label)}{note}{flag}</td>'
                 f"<td>{_e(row.get('confidence'))}</td><td>{_e(row.get('rationale'))}</td>"
-                f"<td>{f'<ul>{evidence}</ul>' if evidence else ''}</td></tr>"
+                f"<td>{f'<ul>{evidence}</ul>' if evidence else ''}"
+                f"{_published_origin(row)}</td></tr>"
             )
     out[legend_at] = _legend(counts)
     out.append("</tbody></table>")
