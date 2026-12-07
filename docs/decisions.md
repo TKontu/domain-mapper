@@ -216,3 +216,17 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
 - **M1 acceptance:** about 20 entities, five cell states, traceable origin on every value,
   model-judged precision reported, flagging live.
 - **Carried in:** `HANDOFF.md`, `todo.md` RD-00 / CE-01 / BR-01 rows.
+
+## D-018 — Support judge checks the stated fact; caps are a separate limit (2026-12-07, loop manager under Op r471 autonomy; recorded by planner)
+
+- **Context:** the Fable M1 acceptance check (round 512) found most refutations in M1 run B came
+  from the gate ceiling / partial cap lowering a cell's status to a rung whose text states a
+  different fact than the quote; the support judge then judged the capped text.
+- **Ruling:** the support judge checks the fact the quote states (the pre-cap claim). Caps stay as a
+  separate, displayed confidence limit on the cell and never change the fact text being judged.
+- **Order:** (1) finish judges (cell filter, second judge on the withheld strong/unchecked cells,
+  a second-judge 'unsure' withholds); (2) apply this ruling and re-judge the capped cells;
+  (3) gate-aware mosaic and entity page (withheld cells 'unverified', full origin incl.
+  prompt_version, per-cell flag control on the review server). Then assess the remaining in-scope
+  entities, fix the extractor errors, and re-run M1 acceptance.
+- **Carried in:** `HANDOFF.md`, `todo.md` RD-00 row.
