@@ -6856,8 +6856,24 @@ def digest(
         engine.dispose()
 
 
-def _make_understand_llm(settings: Settings, db: DbTarget, *, spend: RunSpend | None = None) -> LLM:
-    """Build the cloud model for ``landscape understand`` (CV-05 long path); the test seam."""
+def _make_understand_llm(
+    settings: Settings,
+    db: DbTarget,
+    *,
+    spend: RunSpend | None = None,
+    named: model_routing.NamedModel | None = None,
+) -> LLM:
+    """Build the extractor for ``landscape understand`` (CV-05 long path); the test seam.
+
+    Default: the cloud model. ``named`` (``--extractor-model``, RD-00 round 509): the resolved
+    ``DM_EXTRACTOR_MODEL`` at its provider endpoint via :func:`build_named_llm`, with the same
+    budget, timeout and spend counter, its ``DM_MODEL_RATES`` and the CS-01 ledger.
+    """
+    if named is not None:
+        return build_named_llm(
+            settings, named, db=db, budget_usd=settings.llm_budget_usd,
+            timeout=settings.llm_timeout_s, spend=spend,
+        )  # fmt: skip
     return build_llm(
         settings,
         "cloud",
@@ -6902,6 +6918,7 @@ def run_understand(
     verify: bool = True,
     cloud_verifier: bool = False,
     checklist: bool = False,
+    extractor_model: bool = False,
 ) -> None:
     """Steps 7a+7b, long path: one cloud call per entity over its digest (CV-05).
 
@@ -6939,6 +6956,13 @@ def run_understand(
     ``checklist`` (``--checklist``, CV-10, off by default) adds the per-offering present/absent
     step (:func:`core.understand.build_prompt`); it joins the cache key and the stored prompt
     version. Long path only: with ``path="map-reduce"`` it exits 2.
+    ``extractor_model`` (``--extractor-model``, RD-00 follow-up, off by default) runs the
+    extractor on the named ``DM_EXTRACTOR_MODEL`` (:func:`core.model_routing.resolve`, else
+    ``DM_CLOUD_LLM_MODEL``) at its provider endpoint instead of the Anthropic cloud backend; its
+    ``DM_MODEL_RATES`` price the extractor's pre-flight and must be above zero. A resolve error
+    or missing rates exit 2 before any call or run row; the cloud rates are then only required
+    for ``--cloud-verifier``. After the budget pre-flight one tiny call checks the endpoint
+    (``preflight`` run, as ``support-check``); failure exits 2.
     """
     if (entity_id is None) == (not all_entities):
         typer.echo("error: give --entity ID or --all", err=True)
@@ -6951,7 +6975,24 @@ def run_understand(
     if settings.llm_budget_usd <= 0:
         typer.echo("error: understand needs DM_LLM_BUDGET_USD > 0 (the cap must be live)", err=True)
         raise typer.Exit(2)
-    if settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0:
+    named: model_routing.NamedModel | None = None
+    if extractor_model:
+        try:
+            named = model_routing.resolve(settings, model_routing.EXTRACTOR)
+        except model_routing.ModelRoutingError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        if named.rate_in <= 0 or named.rate_out <= 0:
+            typer.echo(
+                f"error: {named.setting} ({named.model}) needs DM_MODEL_RATES"
+                f" {named.model}=IN/OUT > 0 (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+    needs_cloud_rates = named is None or (verify and cloud_verifier)
+    if needs_cloud_rates and (
+        settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0
+    ):
         typer.echo(
             "error: understand needs DM_CLOUD_COST_PER_MTOK_IN/OUT > 0 (the cap must be live)",
             err=True,
@@ -6973,7 +7014,7 @@ def run_understand(
     try:
         spend = RunSpend()  # LB-03: one budget for the extractor and the verifier
         try:
-            llm = _make_understand_llm(settings, engine, spend=spend)
+            llm = _make_understand_llm(settings, engine, spend=spend, named=named)
         except (ValueError, LlmError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -7046,12 +7087,18 @@ def run_understand(
             basis += f"; verifier {vprofile.basis}"
             measured = measured or vprofile.measured
 
-        def planned(prompt: str, prof: cost_estimate.CostProfile) -> float:
+        # The named extractor is priced at its DM_MODEL_RATES; the verifier at the cloud rates.
+        x_in = named.rate_in if named is not None else settings.cloud_cost_per_mtok_in
+        x_out = named.rate_out if named is not None else settings.cloud_cost_per_mtok_out
+
+        def planned(
+            prompt: str, prof: cost_estimate.CostProfile, *, extractor: bool = False
+        ) -> float:
             return cost_estimate.estimate_cost(
                 len(prompt.encode("utf-8")),
                 prof,
-                rate_in=settings.cloud_cost_per_mtok_in,
-                rate_out=settings.cloud_cost_per_mtok_out,
+                rate_in=x_in if extractor else settings.cloud_cost_per_mtok_in,
+                rate_out=x_out if extractor else settings.cloud_cost_per_mtok_out,
                 max_tokens=settings.cloud_max_tokens,
             )
 
@@ -7066,20 +7113,26 @@ def run_understand(
                     offerings,
                     offer_hash,
                     model,
-                    rate_in=settings.cloud_cost_per_mtok_in,
-                    rate_out=settings.cloud_cost_per_mtok_out,
+                    rate_in=x_in,
+                    rate_out=x_out,
                     max_tokens=settings.cloud_max_tokens,
                     profile=profile,
                 )
             else:
                 projected += planned(
-                    understand_mod.build_prompt(d.text, offerings, checklist=checklist), profile
+                    understand_mod.build_prompt(d.text, offerings, checklist=checklist),
+                    profile,
+                    extractor=True,
                 )
             if verifier is not None:
                 projected += planned(inventory_verify.preflight_prompt(d.text, offerings), vprofile)
         if projected > settings.llm_budget_usd:  # per-run: this run has spent 0 (BG-02)
             _refuse_run_budget(
                 projected, settings.llm_budget_usd, model, basis=basis, measured=measured
+            )
+        if named is not None:  # endpoint check, as support-check (one tiny logged call)
+            _preflight_named(
+                settings, engine, [named], budget_usd=settings.llm_budget_usd, spend=spend
             )
 
         run_id = _open_run(engine, understand_mod.STAGE)
@@ -7209,6 +7262,7 @@ class UnderstandPath(StrEnum):
         " skipped with no call. --verify (default) adds one blind inventory verifier call"
         " per entity on DM_VERIFIER_MODEL that may lower relations (both paths);"
         " --no-verify skips it. --cloud-verifier runs that verifier on the cloud model."
+        " --extractor-model runs the extractor on DM_EXTRACTOR_MODEL at its provider endpoint."
     ),
 )
 def understand(
@@ -7257,11 +7311,23 @@ def understand(
             ),
         ),
     ] = False,
+    extractor_model: Annotated[
+        bool,
+        typer.Option(
+            "--extractor-model",
+            help=(
+                "RD-00 opt-in: extractor on the named DM_EXTRACTOR_MODEL (else"
+                " DM_CLOUD_LLM_MODEL) at its provider endpoint, priced by DM_MODEL_RATES and"
+                " preflighted; default is the cloud backend."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """``--entity ID`` or ``--all``; writes entity_brief + offering rows."""
     run_understand(
-        scope, entity_id, all_entities, cap, path.value, verify, cloud_verifier, checklist
-    )
+        scope, entity_id, all_entities, cap, path.value, verify, cloud_verifier, checklist,
+        extractor_model,
+    )  # fmt: skip
 
 
 def _make_silent_audit_llm(settings: Settings, db: DbTarget) -> LLM:
