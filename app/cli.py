@@ -3784,6 +3784,13 @@ def _make_cloud_llm(settings: Settings, db: DbTarget, *, temperature: float | No
     )
 
 
+def _verifier_rates(settings: Settings, *, cloud: bool) -> tuple[float, float]:
+    """The (in, out) USD/Mtok the verifier from :func:`_make_verify_llm` is charged at."""
+    if cloud:
+        return settings.cloud_cost_per_mtok_in, settings.cloud_cost_per_mtok_out
+    return settings.local_cost_per_mtok_in, settings.local_cost_per_mtok_out
+
+
 def _make_verify_llm(
     settings: Settings,
     db: DbTarget,
@@ -6948,7 +6955,9 @@ def run_understand(
     verifier: one call per entity with a nonempty inventory on the local verifier model
     (``_make_verify_llm``, ``DM_VERIFIER_MODEL``). Its model joins the cache key and its planned
     cost (:func:`core.inventory_verify.preflight_prompt`, its own measured profile, priced at the
-    cloud rates) joins the pre-flight. Both paths: on ``path="map-reduce"`` it runs on the reduced
+    rates its calls are charged at: ``DM_LOCAL_COST_PER_MTOK_IN/OUT``, or the cloud rates with
+    ``--cloud-verifier``; those rates must be above zero, else exit 2 before any call or run row)
+    joins the pre-flight. Both paths: on ``path="map-reduce"`` it runs on the reduced
     inventory exactly as on the long path and joins the map-reduce cache key and pre-flight the
     same way.
     ``cloud_verifier`` (``--cloud-verifier``, CV-10) builds that verifier on the cloud model
@@ -6960,10 +6969,10 @@ def run_understand(
     extractor on the named ``DM_EXTRACTOR_MODEL`` (:func:`core.model_routing.resolve`, else
     ``DM_CLOUD_LLM_MODEL``) at its provider endpoint instead of the Anthropic cloud backend; its
     ``DM_MODEL_RATES`` price the extractor's pre-flight and must be above zero. A resolve error
-    or missing rates exit 2 before any call or run row; the cloud rates are then still required
-    whenever a verifier is built (its pre-flight is priced at them); ``--no-verify`` runs
-    without. After the budget pre-flight one tiny call checks the endpoint (``preflight`` run,
-    as ``support-check``); failure exits 2.
+    or missing rates exit 2 before any call or run row; the verifier's own rates (above) are then
+    still required whenever a verifier is built; ``--no-verify`` runs without. After the budget
+    pre-flight one tiny call checks the endpoint (``preflight`` run, as ``support-check``);
+    failure exits 2.
     """
     if (entity_id is None) == (not all_entities):
         typer.echo("error: give --entity ID or --all", err=True)
@@ -6990,12 +6999,20 @@ def run_understand(
                 err=True,
             )
             raise typer.Exit(2)
-    needs_cloud_rates = named is None or verify  # the verifier is priced at the cloud rates
-    if needs_cloud_rates and (
-        settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0
-    ):
+    # The default extractor is the cloud backend; the verifier is charged at its own backend's
+    # rates (local unless --cloud-verifier), so each is checked at the rates it is billed at.
+    if named is None or (verify and cloud_verifier):
+        if settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0:
+            typer.echo(
+                "error: understand needs DM_CLOUD_COST_PER_MTOK_IN/OUT > 0 (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+    v_in, v_out = _verifier_rates(settings, cloud=cloud_verifier)
+    if verify and not cloud_verifier and (v_in <= 0 or v_out <= 0):
         typer.echo(
-            "error: understand needs DM_CLOUD_COST_PER_MTOK_IN/OUT > 0 (the cap must be live)",
+            "error: understand's local verifier needs DM_LOCAL_COST_PER_MTOK_IN/OUT > 0"
+            " (the cap must be live; --no-verify runs without)",
             err=True,
         )
         raise typer.Exit(2)
@@ -7088,7 +7105,7 @@ def run_understand(
             basis += f"; verifier {vprofile.basis}"
             measured = measured or vprofile.measured
 
-        # The named extractor is priced at its DM_MODEL_RATES; the verifier at the cloud rates.
+        # The named extractor is priced at its DM_MODEL_RATES; the verifier at its own rates.
         x_in = named.rate_in if named is not None else settings.cloud_cost_per_mtok_in
         x_out = named.rate_out if named is not None else settings.cloud_cost_per_mtok_out
 
@@ -7098,8 +7115,8 @@ def run_understand(
             return cost_estimate.estimate_cost(
                 len(prompt.encode("utf-8")),
                 prof,
-                rate_in=x_in if extractor else settings.cloud_cost_per_mtok_in,
-                rate_out=x_out if extractor else settings.cloud_cost_per_mtok_out,
+                rate_in=x_in if extractor else v_in,
+                rate_out=x_out if extractor else v_out,
                 max_tokens=settings.cloud_max_tokens,
             )
 

@@ -84,6 +84,8 @@ def engine(tmp_path, monkeypatch):
     monkeypatch.setenv("DM_LLM_BUDGET_USD", "5")
     monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_IN", "3")
     monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_OUT", "15")
+    monkeypatch.setenv("DM_LOCAL_COST_PER_MTOK_IN", "1")  # the local verifier's rates (r515)
+    monkeypatch.setenv("DM_LOCAL_COST_PER_MTOK_OUT", "1")
     eng = sa.create_engine(url)
     create_all(eng)
     try:
@@ -883,11 +885,17 @@ def test_cli_extractor_model_refuses_before_any_call(engine, monkeypatch, extra)
         assert session.scalar(sa.select(sa.func.count()).select_from(Run)) == 0
 
 
-# --- round 511: the verifier is priced at the cloud rates, so they must be live ----------------
+# --- round 515: each verifier is priced (and its rates checked) at the rates it is charged at ---
 
 
-@pytest.mark.parametrize("extra", [(), ("--cloud-verifier",)])
-def test_cli_extractor_model_verify_needs_cloud_rates(engine, monkeypatch, extra) -> None:
+def _no_call_or_run(engine, posts, *spies) -> None:
+    assert posts == [] and not any(spy.called for spy in spies)
+    assert briefs(engine) == []
+    with Session(engine) as session:
+        assert session.scalar(sa.select(sa.func.count()).select_from(Run)) == 0
+
+
+def test_cli_extractor_model_cloud_verifier_needs_cloud_rates(engine, monkeypatch) -> None:
     eid, _ = standard_site(engine)
     _named_env(monkeypatch, DM_CLOUD_COST_PER_MTOK_IN="0", DM_CLOUD_COST_PER_MTOK_OUT="0")
     posts: list[str] = []
@@ -898,10 +906,60 @@ def test_cli_extractor_model_verify_needs_cloud_rates(engine, monkeypatch, extra
         mock.patch.object(cli, "build_named_llm") as named,
         mock.patch.object(cli, "_make_verify_llm") as verify_llm,
     ):
-        result = _understand_one(eid, "--extractor-model", *extra)
+        result = _understand_one(eid, "--extractor-model", "--cloud-verifier")
     assert result.exit_code == 2, result.output
     assert "DM_CLOUD_COST_PER_MTOK_IN/OUT > 0" in result.output
-    assert posts == [] and not named.called and not verify_llm.called
-    assert briefs(engine) == []
-    with Session(engine) as session:
-        assert session.scalar(sa.select(sa.func.count()).select_from(Run)) == 0
+    _no_call_or_run(engine, posts, named, verify_llm)
+
+
+@pytest.mark.parametrize("extra", [(), ("--extractor-model",)], ids=["default", "named"])
+def test_cli_local_verifier_needs_local_rates(engine, monkeypatch, extra) -> None:
+    eid, _ = standard_site(engine)
+    _named_env(monkeypatch, DM_LOCAL_COST_PER_MTOK_IN="0", DM_LOCAL_COST_PER_MTOK_OUT="0")
+    posts: list[str] = []
+    monkeypatch.setattr(
+        llm_module, "urllib_transport", lambda url, **kw: posts.append(url)  # type: ignore[func-returns-value]
+    )
+    with (
+        mock.patch.object(cli, "build_named_llm") as named,
+        mock.patch.object(cli, "_make_understand_llm") as extractor,
+        mock.patch.object(cli, "_make_verify_llm") as verify_llm,
+    ):
+        result = _understand_one(eid, *extra)
+    assert result.exit_code == 2, result.output
+    assert "DM_LOCAL_COST_PER_MTOK_IN/OUT > 0" in result.output
+    _no_call_or_run(engine, posts, named, extractor, verify_llm)
+
+
+def test_cli_extractor_model_local_verifier_runs_without_cloud_rates(engine, monkeypatch) -> None:
+    eid, _ = standard_site(engine)
+    _named_env(monkeypatch, DM_CLOUD_COST_PER_MTOK_IN="0", DM_CLOUD_COST_PER_MTOK_OUT="0")
+
+    def transport(url, *, headers, body, timeout) -> HttpResponse:
+        reply = {
+            "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        }
+        return HttpResponse(status=200, body=json.dumps(reply).encode())
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    result = invoke(FakeLLM(response([])), "--entity", str(eid), "--extractor-model")
+    assert result.exit_code == 0, result.output
+    assert "preflight ok: DM_EXTRACTOR_MODEL" in result.output
+
+
+@pytest.mark.parametrize(("local", "code"), [("1000", 2), ("0.000001", 0)])
+def test_cli_local_verifier_preflight_uses_local_rates(engine, monkeypatch, local, code) -> None:
+    """The extractor is priced ~0 at the cloud rates; only the verifier's local rates decide."""
+    eid, _ = standard_site(engine)
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", "0.0001")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_IN", "0.000001")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_OUT", "0.000001")
+    monkeypatch.setenv("DM_LOCAL_COST_PER_MTOK_IN", local)
+    monkeypatch.setenv("DM_LOCAL_COST_PER_MTOK_OUT", local)
+    fake = FakeLLM(response([]))
+    result = invoke(fake, "--entity", str(eid))
+    assert result.exit_code == code, result.output
+    if code == 2:
+        assert "planned worst case for this run" in result.output
+        assert fake.prompts == [] and _runs(engine) == 0
