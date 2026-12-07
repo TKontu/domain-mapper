@@ -43,6 +43,11 @@ from core.scope_pack import Criterion, Rubric
 PURPOSE: Final = "support_check"
 STAGE: Final = "support_check"
 PROMPT_VERSION: Final = "rd02-v1"
+PRECAP_PROMPT_VERSION: Final = "rd02-precap-v1"
+"""D-018 (round 513): version of answers to a capped cell's prompt, which states the pre-cap
+status (``assessment.precap_status``). Uncapped cells keep :data:`PROMPT_VERSION`; each cell's
+answers are read only at its own version (:func:`prompt_version_for`), so an answer to the old
+capped-rung prompt is never mixed with, or reused for, the pre-cap prompt."""
 VALUE_TABLE: Final = "assessment"
 SUPPORTS: Final = "supports_value"
 ABOUT: Final = "about_entity"
@@ -127,6 +132,33 @@ class Item:
     """RD-02f: stored heading and preceding sentence before the quote; None on older rows."""
     extractor_model: str = ""
     """Model that extracted the cell (``assessment.extractor_model``); ``""`` when not recorded."""
+    precap_status: str | None = None
+    """D-018: the cell's status before a cap lowered it; the judge is asked about this value."""
+
+    @property
+    def judged_status(self) -> str:
+        """The value the judge checks: the pre-cap status when recorded, else the stored one."""
+        return self.precap_status or self.status
+
+    @property
+    def prompt_version(self) -> str:
+        return prompt_version_for(self.precap_status)
+
+
+def prompt_version_for(precap_status: str | None) -> str:
+    """Prompt version of a cell's answers: :data:`PRECAP_PROMPT_VERSION` for a capped cell,
+    else :data:`PROMPT_VERSION`. Callers: :func:`check` (write) and every verdict read."""
+    return PRECAP_PROMPT_VERSION if precap_status else PROMPT_VERSION
+
+
+def _version_matches() -> sa.ColumnElement[bool]:
+    """``support_check.prompt_version`` equals its cell's version (needs a join to
+    ``assessment`` on ``value_id``)."""
+    return SupportCheckRow.prompt_version == sa.case(
+        (AssessmentRow.precap_status.is_(None), PROMPT_VERSION),
+        (AssessmentRow.precap_status == "", PROMPT_VERSION),
+        else_=PRECAP_PROMPT_VERSION,
+    )
 
 
 @dataclass
@@ -180,18 +212,21 @@ def iter_items(
             c = by_id[int(aid or 0)]
             yield Item(
                 c.id, c.entity_id, c.criterion_id, c.status, eid, cid, quote, text, ctx,
-                c.extractor_model or "",
+                c.extractor_model or "", c.precap_status,
             )  # fmt: skip
 
 
 def _answered(engine: Engine, evidence_ids: Sequence[int], judge_model: str) -> set[int]:
-    """Evidence ids already holding both answers for this judge model and prompt version."""
+    """Evidence ids already holding both answers for this judge model at their cell's prompt
+    version (:func:`prompt_version_for`)."""
     stmt = (
         sa.select(SupportCheckRow.evidence_id)
+        .join(AssessmentRow, AssessmentRow.id == SupportCheckRow.value_id)
         .where(
+            SupportCheckRow.value_table == VALUE_TABLE,
             SupportCheckRow.evidence_id.in_(evidence_ids),
             SupportCheckRow.judge_model == judge_model,
-            SupportCheckRow.prompt_version == PROMPT_VERSION,
+            _version_matches(),
         )
         .group_by(SupportCheckRow.evidence_id)
         .having(sa.func.count(sa.distinct(SupportCheckRow.question)) == len(QUESTIONS))
@@ -211,6 +246,7 @@ def response_schema() -> dict[str, object]:
 
 
 def build_prompt(criterion: Criterion, status: str, entity_name: str, item: Item) -> str:
+    """Judge prompt for ``status``; :func:`_pending` passes :attr:`Item.judged_status` (D-018)."""
     meaning = criterion.statuses.get(status, status)
     # RD-02f: only rows with a stored context change the prompt, so answers already recorded
     # under PROMPT_VERSION (older rows, context NULL) stay valid.
@@ -305,7 +341,9 @@ def _pending(
                 if not fam:
                     counts.extractor_unknown += 1
             calls += 1
-            out.append((item, build_prompt(crit, item.status, names.get(item.entity_id, ""), item)))
+            out.append(
+                (item, build_prompt(crit, item.judged_status, names.get(item.entity_id, ""), item))
+            )
         yield out
         if limit is not None and calls >= limit:
             return
@@ -397,7 +435,7 @@ def check(
                         question=q,
                         answer=a,
                         judge_model=llm.model,
-                        prompt_version=PROMPT_VERSION,
+                        prompt_version=item.prompt_version,
                         run_id=run_id,
                         decided_by=decided_by,
                     )
@@ -462,11 +500,12 @@ def summarise(
                 SupportCheckRow.question,
                 SupportCheckRow.answer,
             )
+            .join(AssessmentRow, AssessmentRow.id == SupportCheckRow.value_id)
             .where(
                 SupportCheckRow.value_table == VALUE_TABLE,
                 SupportCheckRow.value_id.in_(ids),
                 SupportCheckRow.judge_model == judge_model,
-                SupportCheckRow.prompt_version == PROMPT_VERSION,
+                _version_matches(),
             )
             .order_by(SupportCheckRow.id)
         )
@@ -597,10 +636,11 @@ def _chosen(
             SupportCheckRow.judge_model,
             SupportCheckRow.decided_by,
         )
+        .join(AssessmentRow, AssessmentRow.id == SupportCheckRow.value_id)
         .where(
             SupportCheckRow.value_table == VALUE_TABLE,
             SupportCheckRow.value_id.in_(ids),
-            SupportCheckRow.prompt_version == PROMPT_VERSION,
+            _version_matches(),
         )
         .order_by(SupportCheckRow.id)
     )

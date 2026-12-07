@@ -80,3 +80,33 @@ def test_publish_gate_withholds_confirmed_cell_without_origin(engine, tmp_path, 
         "unverified", "no_origin", "confirmed")  # fmt: skip
     assert bare["status"] in ("", None)
     assert rows[ids["sil"]]["publish"] == "n/a"
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+def test_export_carries_cap_as_separate_limit(engine, tmp_path, fmt) -> None:  # noqa: F811
+    """D-018 (round 513): the published status stays capped; the cap rides on the origin."""
+    import sqlalchemy as sa
+
+    ids = setup(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "UPDATE assessment SET precap_status = 'strong',"
+                " cap_reason = 'gate_ceiling:not_in_inventory' WHERE id = :i"
+            ),
+            {"i": ids["ok"]},
+        )
+    out = tmp_path / f"o.{fmt}"
+    assert invoke(out, fmt).exit_code == 0
+    rows = rows_of(out, fmt)
+    ok, bare = rows[ids["ok"]], rows[ids["bare"]]
+    assert ok["status"] == "moderate"
+    if fmt == "json":
+        assert ok["origin"]["cap"] == {
+            "reason": "gate_ceiling:not_in_inventory", "precap_status": "strong"}  # fmt: skip
+        assert (ok["cap_reason"], ok["precap_status"]) == (
+            "gate_ceiling:not_in_inventory", "strong")  # fmt: skip
+        assert bare["cap_reason"] is None
+    else:
+        assert (ok["origin_cap_reason"], ok["origin_precap_status"]) == (
+            "gate_ceiling:not_in_inventory", "strong")  # fmt: skip

@@ -3152,6 +3152,7 @@ def run_mosaic(
     layers: list[str] | None = None,
     gate_report: Path | None = None,
     hide_experimental: bool = False,
+    flag_action: str | None = None,
 ) -> None:
     """Write the FE-01 mosaic page for ``scores`` and ``export`` JSON Lines to ``out``.
 
@@ -3167,6 +3168,8 @@ def run_mosaic(
     ``hide_experimental`` experimental criteria are omitted from mosaic and entity pages (topic
     scores stay as exported). ``hide_experimental`` without a report, or a bad report, exits 2.
     Every page says why a cell has no status and counts each class it shows (XP-307).
+    Fed a gated export, withheld cells show as unverified with reason and origin; ``flag_action``
+    adds a per-cell report-an-issue form posting there (RD-00 / D-017 (3)).
     """
     pack = _load_page_pack(scope, gate_report, hide_experimental)
     heading: str | None = None
@@ -3206,6 +3209,7 @@ def run_mosaic(
                 heading=heading,
                 release=release,
                 hidden=hidden,
+                flag_action=flag_action,
             )
         else:
             score_rows = list(score_lines())
@@ -3226,7 +3230,9 @@ def run_mosaic(
             by_entity.setdefault(str(row.get("entity_id")), {})[str(row.get("criterion_id"))] = row
         for line in score_rows:
             entity = str(line.get("entity_id"))
-            text = render_entity_page(pack, line, by_entity.get(entity, {}), back, hidden)
+            text = render_entity_page(
+                pack, line, by_entity.get(entity, {}), back, hidden, flag_action
+            )
             _write_atomic(entity_dir / f"{entity_slug(entity)}.html", text)
         page = render_mosaic(
             pack,
@@ -3236,6 +3242,7 @@ def run_mosaic(
             heading=heading,
             release=release,
             hidden=hidden,
+            flag_action=flag_action,
         )
     _write_atomic(out, page)
     typer.echo(f"wrote mosaic to {out}")
@@ -3417,6 +3424,8 @@ def _export_object(
             for ev in row.evidence
         ],
         "abstain_reason": row.abstain_reason,
+        "precap_status": row.precap_status,
+        "cap_reason": row.cap_reason,
         "basis": row.basis,
         "cell_state": cell_state(row.status, row.basis),
         "receipt": None if receipt is None else receipt.to_dict(),
@@ -3470,6 +3479,8 @@ EXPORT_ORIGIN_HEADER = (
     "origin_quotes",
     "origin_model",
     "origin_run",
+    "origin_cap_reason",
+    "origin_precap_status",
 )
 
 
@@ -3481,6 +3492,9 @@ def _export_origin(row: CurrentAssessment) -> dict[str, object] | None:
     run id. Grounded quotes are used when any exist. Silent/na cells (the receipt covers them)
     and cells with no quote traceable to a fetched page (url and snapshot) have no origin.
     A prompt version is not stored on assessments, so ``prompt_version`` is always null.
+    D-018 (round 513): ``cap`` is the separate displayed limit, ``{"reason", "precap_status"}``
+    when a gate ceiling or conjunct cap lowered the status (the published status stays the
+    capped one), else null.
     """
     if row.status in (SILENT, "na"):
         return None
@@ -3503,6 +3517,11 @@ def _export_origin(row: CurrentAssessment) -> dict[str, object] | None:
         "model": row.extractor_model,
         "prompt_version": None,
         "run_id": row.run_id,
+        "cap": (
+            {"reason": row.cap_reason, "precap_status": row.precap_status}
+            if row.cap_reason
+            else None
+        ),
     }
 
 
@@ -3522,6 +3541,8 @@ def _origin_csv_cells(origin: dict[str, object] | None) -> list[str]:
         origin["model"],
         origin["run_id"],
     ]
+    cap = cast(dict[str, object] | None, origin["cap"])
+    values += [cap["reason"], cap["precap_status"]] if cap else [None, None]
     return [_csv_cell(v) for v in values]
 
 
@@ -4233,6 +4254,8 @@ def _run_assess_unit(
             abstain_reason=result.abstain_reason,
             entity_brief_id=None if brief is None else brief.id,
             basis=BASIS_STATED,
+            precap_status=result.precap_status,
+            cap_reason=result.cap_reason,
         )
         return (chunks, shown, result.route, assessment_id, result.subject)
 
@@ -6042,10 +6065,26 @@ def mosaic(
         bool,
         typer.Option("--hide-experimental", help="Omit experimental criteria (needs report)."),
     ] = False,
+    flag_action: Annotated[
+        str | None,
+        typer.Option(
+            "--flag-action",
+            help="Add a per-cell report-an-issue form posting here (review server /api/flag).",
+        ),
+    ] = None,
 ) -> None:
     """Write one self-contained mosaic HTML page (FE-01) to ``--out``; entity pages (FE-02)."""
     run_mosaic(
-        scope, scores, export, out, entity_dir, segment, layer, gate_report, hide_experimental
+        scope,
+        scores,
+        export,
+        out,
+        entity_dir,
+        segment,
+        layer,
+        gate_report,
+        hide_experimental,
+        flag_action,
     )
 
 

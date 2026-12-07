@@ -138,8 +138,8 @@ def test_export_appends_receipt_key_and_csv_columns(engine, tmp_path) -> None:  
     reader = csv.reader(_export(tmp_path, "csv").splitlines())
     header = next(reader)
     assert header == [*cli.EXPORT_CSV_HEADER, *cli.EXPORT_ORIGIN_HEADER]
-    assert header[-14:-10] == ["cell_state", "pages_read", "hint_present", "question_asked"]
-    by_id = {r[0]: r[-13:-10] for r in reader}
+    assert header[-16:-12] == ["cell_state", "pages_read", "hint_present", "question_asked"]
+    by_id = {r[0]: r[-15:-12] for r in reader}
     assert by_id[str(asked)] == ["2", "True", "True"]
     assert by_id[str(gated)] == ["2", "False", "False"]
 
