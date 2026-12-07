@@ -63,9 +63,13 @@ def row_cell_state(row: Mapping[str, Any]) -> str:
     )
 
 
+def disclosure_count(states: Mapping[str, int]) -> tuple[int, int]:
+    """``(disclosed, applicable)``: cells in :data:`DISCLOSED` states and non-``na`` cells."""
+    total = sum(n for s, n in states.items() if s != NA)
+    return sum(n for s, n in states.items() if s in DISCLOSED), total
+
+
 def disclosure_rate(states: Mapping[str, int]) -> float | None:
     """Share of non-``na`` cells that are disclosed; ``None`` when every cell is ``na``."""
-    total = sum(n for s, n in states.items() if s != NA)
-    if not total:
-        return None
-    return sum(n for s, n in states.items() if s in DISCLOSED) / total
+    disclosed, total = disclosure_count(states)
+    return disclosed / total if total else None

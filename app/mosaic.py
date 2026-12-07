@@ -38,6 +38,7 @@ from core.cell_state import (
     CELL_STATES,
     NA,
     NOT_STATED,
+    disclosure_count,
     disclosure_rate,
     row_cell_state,
 )
@@ -324,6 +325,12 @@ def _cell(
     )
 
 
+def _disclosed_attrs(states: Counter[str]) -> str:
+    """``data-disclosed``/``data-applicable`` attributes and text ``disclosed n/N`` (CE-01)."""
+    n, total = disclosure_count(states)
+    return f' data-disclosed="{n}" data-applicable="{total}">disclosed {n}/{total}'
+
+
 def render_mosaic(
     pack: ScopePack,
     scores_lines: Iterable[Mapping[str, Any]],
@@ -395,7 +402,10 @@ def render_mosaic(
         if entity_href is not None:
             head = f'<a href="{_e(entity_href(entity))}">{head}</a>'
         head += _site_link(names, entity)
-        out.append(f'<tr data-entity="{_e(entity)}"><th>{head}</th>')
+        out.append(f'<tr data-entity="{_e(entity)}"><th>{head}')
+        head_at = len(out)
+        out.append("")  # the row's disclosure count, known once its cells are rendered
+        row_states: Counter[str] = Counter()
         for topic in topics:
             ts = by_topic.get(topic.id, {})
             attrs, mark = marks[topic.id]
@@ -409,8 +419,10 @@ def render_mosaic(
                 counts[why] += 1
                 state = _state(why, row_or_none)
                 states[c.id][state] += 1
+                row_states[state] += 1
                 flag = "" if flag_action is None else flag_form(flag_action, entity, c.id)
                 out.append(_cell(row_or_none, scale, why, state, flag))
+        out[head_at] = f'<br><span class="why"{_disclosed_attrs(row_states)}</span></th>'
         out.append("</tr>")
     out[legend_at] = _state_legend() + _legend(counts)
     for criterion_id, at in rate_at.items():
@@ -507,6 +519,7 @@ def render_entity_page(
     legend_at = len(out) - 2
     counts: Counter[_Why] = Counter()
     rfq: list[str] = []
+    row_states: Counter[str] = Counter()
     for topic in pack.rubric.topics:
         ts = by_topic.get(topic.id, {})
         attrs, mark = _hidden_mark(sum(1 for c in topic.criteria if c.id in hidden))
@@ -521,6 +534,7 @@ def render_entity_page(
             row = cells_for_entity.get(c.id)
             why = _why(scores_line, topic, c, row)
             counts[why] += 1
+            row_states[_state(why, row)] += 1
             if _state(why, row) == NOT_STATED:
                 rfq.append(_rfq_item(c, row))
             first = f'<td>{_e(topic.id)}</td><td title="{_e(c.question)}">{_e(c.id)}</td>'
@@ -563,11 +577,11 @@ def render_entity_page(
                 f"<td>{f'<ul>{evidence}</ul>' if evidence else ''}"
                 f"{_published_origin(row)}</td></tr>"
             )
-    out[legend_at] = _legend(counts)
+    out[legend_at] = _legend(counts) + f'\n<p class="disclosure"{_disclosed_attrs(row_states)}</p>'
     out.append("</tbody></table>")
     if rfq:
         out += [
-            '<section class="rfq"><h2>Questions to ask (not publicly stated)</h2><ul>',
+            f'<section class="rfq"><h2>Questions to ask (not publicly stated): {len(rfq)}</h2><ul>',
             *rfq,
             "</ul></section>",
         ]
