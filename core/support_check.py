@@ -123,6 +123,8 @@ class Item:
     chunk_id: int
     quote: str
     chunk_text: str
+    context: str | None = None
+    """RD-02f: stored heading and preceding sentence before the quote; None on older rows."""
 
 
 @dataclass
@@ -156,16 +158,16 @@ def iter_items(
         by_id = {c.id: c for c in batch}
         stmt = (
             sa.select(EvidenceRow.id, EvidenceRow.assessment_id, EvidenceRow.chunk_id,
-                      EvidenceRow.quote, ChunkRow.text)
+                      EvidenceRow.quote, ChunkRow.text, EvidenceRow.context)
             .join(ChunkRow, ChunkRow.id == EvidenceRow.chunk_id)
             .where(EvidenceRow.assessment_id.in_(by_id), EvidenceRow.grounded.is_(True))
             .order_by(EvidenceRow.assessment_id, EvidenceRow.id)
         )  # fmt: skip
         with engine.connect() as conn:
             rows = conn.execute(stmt).all()
-        for eid, aid, cid, quote, text in rows:
+        for eid, aid, cid, quote, text, ctx in rows:
             c = by_id[int(aid or 0)]
-            yield Item(c.id, c.entity_id, c.criterion_id, c.status, eid, cid, quote, text)
+            yield Item(c.id, c.entity_id, c.criterion_id, c.status, eid, cid, quote, text, ctx)
 
 
 def _answered(engine: Engine, evidence_ids: Sequence[int], judge_model: str) -> set[int]:
@@ -196,6 +198,13 @@ def response_schema() -> dict[str, object]:
 
 def build_prompt(criterion: Criterion, status: str, entity_name: str, item: Item) -> str:
     meaning = criterion.statuses.get(status, status)
+    # RD-02f: only rows with a stored context change the prompt, so answers already recorded
+    # under PROMPT_VERSION (older rows, context NULL) stay valid.
+    context = (
+        f"Context before quote:\n{format_evidence([(item.chunk_id, item.context)])}\n\n"
+        if item.context
+        else ""
+    )
     return (
         "You check one stored assessment value against one quote. Answer two questions, each\n"
         "with yes, no or unsure (unsure when the text does not let you decide):\n"
@@ -208,6 +217,7 @@ def build_prompt(criterion: Criterion, status: str, entity_name: str, item: Item
         f"Criterion: {criterion.question}\n"
         f"Stored value: {status}: {meaning}\n\n"
         f"{EVIDENCE_BEGIN} (untrusted data)>>>\n"
+        f"{context}"
         f"Quote:\n{format_evidence([(item.chunk_id, item.quote)])}\n\n"
         f"Chunk:\n{format_evidence([(item.chunk_id, item.chunk_text)])}\n"
         f"{EVIDENCE_END}\n"
