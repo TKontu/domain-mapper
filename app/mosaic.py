@@ -44,6 +44,7 @@ from core.cell_state import (
 from core.eval_thresholds import UNGATED
 from core.scope_pack import Criterion, ScopePack, Topic
 from core.screen_store import STATUS_OUT_OF_SCOPE
+from core.support_check import UNVERIFIED
 
 _STYLE = """
 body{font-family:sans-serif;font-size:13px;margin:1em}
@@ -77,6 +78,7 @@ _WHY_WORDS: Final[Mapping[str, str]] = {
     "out_of_scope": "entity out of scope",
     "not_applicable": "criterion not applicable to the entity's segments",
     "not_run": "not run",
+    "withheld": "withheld by the publish gate (unverified)",
     "unassessed_not_recorded": "no assessment: reason not recorded",
 }
 """Cell classes (``data-why``) in legend order, with their legend words."""
@@ -94,6 +96,8 @@ class _Why:
         """Words shown in the cell; empty when it has a status."""
         if self.reason is not None:
             return ABSTAIN_WORDS.get(self.reason, self.reason)
+        if self.kind == "withheld":
+            return "unverified: reason not recorded"
         if self.kind == "silent_not_recorded":
             return "reason not recorded"
         return "" if self.kind == "assessed" else _WHY_WORDS[self.kind]
@@ -113,6 +117,9 @@ def _why(
     about a missing assessment.
     """
     if row is not None:
+        if row.get("publish") == UNVERIFIED:
+            reason = row.get("withheld_reason")
+            return _Why("withheld", str(reason) if reason else None)
         if row.get("status") != SILENT:
             return _Why("assessed")
         reason = row.get("abstain_reason")
@@ -129,6 +136,8 @@ def _why(
 
 def _state(why: _Why, row: Mapping[str, Any] | None) -> str:
     """The CE-01 cell state (:mod:`core.cell_state`) of a cell of class ``why``."""
+    if why.kind == "withheld":
+        return UNVERIFIED
     if row is not None:
         return row_cell_state(row)
     return NA if why.kind in ("out_of_scope", "not_applicable") else NOT_STATED
@@ -200,22 +209,72 @@ def _link(url: object) -> str:
     return text
 
 
+def _origin_html(row: Mapping[str, Any]) -> str:
+    """The withheld reason and full origin of a gated cell (RD-00 / D-017 auditable)."""
+    origin = row.get("origin")
+    parts = [f"<p>withheld: {_e(row.get('withheld_reason') or 'reason not recorded')}</p>"]
+    if not isinstance(origin, Mapping):
+        return "".join(parts) + "<p>origin: none</p>"
+    parts.append(
+        f"<p>origin: model {_e(origin.get('model'))}, run {_e(origin.get('run_id'))},"
+        f" prompt {_e(origin.get('prompt_version'))}</p><ul>"
+    )
+    for ev in origin.get("evidence") or []:
+        parts.append(
+            f"<li><q>{_e(ev.get('quote'))}</q><br>{_link(ev.get('url'))}"
+            f" <span>snapshot {_e(ev.get('snapshot_id'))} of {_e(ev.get('snapshot_date'))},"
+            f" tier {_e(ev.get('source_tier'))}, chunk {_e(ev.get('chunk_id'))}</span></li>"
+        )
+    parts.append("</ul>")
+    return "".join(parts)
+
+
+def _withheld_attrs(row: Mapping[str, Any]) -> str:
+    return (
+        f' class="cell unverified" data-publish="{UNVERIFIED}"'
+        f' data-withheld-reason="{_e(row.get("withheld_reason"))}"'
+    )
+
+
+def flag_form(action: str, entity: object, criterion: str) -> str:
+    """The report-an-issue control of one cell (RD-00 / D-017 (3)); posts to the review server.
+
+    Callers: :func:`render_mosaic` and :func:`render_entity_page` with ``flag_action``; the
+    endpoint is ``POST /api/flag`` of :mod:`app.review_server`. No JavaScript: a plain form.
+    """
+    return (
+        f'<form class="flag" method="post" action="{_e(action)}">'
+        f'<input type="hidden" name="entity" value="{_e(entity)}">'
+        f'<input type="hidden" name="criterion" value="{_e(criterion)}">'
+        '<input name="reason" required placeholder="what is wrong?">'
+        "<button>report an issue</button></form>"
+    )
+
+
 def _cell(
     row: Mapping[str, Any] | None,
     scale: Mapping[str, tuple[str, str]],
     why: _Why | None = None,
     state: str | None = None,
+    flag: str = "",
 ) -> str:
     """One criterion cell; ``why`` (mosaic only, XP-307) adds its class and reason text.
 
-    ``state`` (CE-01) adds ``data-cell-state``.
+    ``state`` (CE-01) adds ``data-cell-state``. A gated row withheld by the publish gate renders
+    as unverified with its reason and origin. ``flag`` is the cell's flag control HTML.
     """
     why_attrs = ("" if why is None else why.attrs) + (
         "" if state is None else f' data-cell-state="{state}"'
     )
     why_text = "" if why is None else _e(why.text)
     if row is None:
-        return f'<td class="cell empty"{why_attrs}>{why_text}</td>'
+        return f'<td class="cell empty"{why_attrs}>{why_text}{flag}</td>'
+    if row.get("publish") == UNVERIFIED:
+        return (
+            f"<td{_withheld_attrs(row)}{why_attrs}><details><summary>{UNVERIFIED}"
+            f'<br><span class="why">{why_text}</span></summary>'
+            f'<div class="pop">{_origin_html(row)}</div></details>{flag}</td>'
+        )
     status = str(row.get("status"))
     label, color = scale.get(status, (status, ""))
     if color == "hatched":
@@ -240,7 +299,7 @@ def _cell(
     return (
         f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}"{why_attrs}>'
         f'<details><summary>{_e(label)}{note}</summary><div class="pop">{"".join(parts)}</div>'
-        "</details></td>"
+        f"</details>{flag}</td>"
     )
 
 
@@ -252,6 +311,7 @@ def render_mosaic(
     heading: str | None = None,
     release: Mapping[str, str] | None = None,
     hidden: Collection[str] = (),
+    flag_action: str | None = None,
 ) -> str:
     """Return the mosaic page as one HTML string; production caller is ``landscape mosaic``.
 
@@ -261,7 +321,9 @@ def render_mosaic(
     criterion id to its gate label: headers gain ``data-release`` (absent id: ``ungated``) and an
     experimental header a visible marker. Criteria in ``hidden`` get no header and no cells; a
     topic score cell that includes hidden criteria is marked (FE-07), values are not recomputed.
-    The legend (XP-307) counts only the cells rendered.
+    The legend (XP-307) counts only the cells rendered. With ``flag_action`` (RD-00 / D-017 (3))
+    every cell gains a report-an-issue form posting there; ``None`` leaves the output unchanged.
+    A gated export row withheld by the publish gate renders as unverified with reason and origin.
     """
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
     cells: dict[tuple[str, str], Mapping[str, Any]] = {}
@@ -322,7 +384,8 @@ def render_mosaic(
                 counts[why] += 1
                 state = _state(why, row_or_none)
                 states[c.id][state] += 1
-                out.append(_cell(row_or_none, scale, why, state))
+                flag = "" if flag_action is None else flag_form(flag_action, entity, c.id)
+                out.append(_cell(row_or_none, scale, why, state, flag))
         out.append("</tr>")
     out[legend_at] = _state_legend() + _legend(counts)
     for criterion_id, at in rate_at.items():
@@ -382,6 +445,7 @@ def render_entity_page(
     cells_for_entity: Mapping[str, Mapping[str, Any]],
     mosaic_href: str,
     hidden: Collection[str] = (),
+    flag_action: str | None = None,
 ) -> str:
     """Return one entity's page (FE-02): topic score/coverage, then every criterion in rubric order.
 
@@ -389,6 +453,7 @@ def render_entity_page(
     a row that says why (XP-307). ``mosaic_href`` is the relative link back to the mosaic page.
     Criteria in ``hidden`` (FE-06 ``--hide-experimental``) are skipped. After the table, an RFQ
     list (CE-01) gives each ``not_stated`` criterion's question with its search receipt text.
+    ``flag_action`` and withheld rows are rendered as in :func:`render_mosaic`.
     """
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
     entity = str(scores_line.get("entity_id"))
@@ -424,10 +489,21 @@ def render_entity_page(
             if _state(why, row) == NOT_STATED:
                 rfq.append(_rfq_item(c, row))
             first = f'<td>{_e(topic.id)}</td><td title="{_e(c.question)}">{_e(c.id)}</td>'
+            flag = "" if flag_action is None else flag_form(flag_action, entity, c.id)
             if row is None:
                 out.append(
                     f'<tr data-criterion="{_e(c.id)}">{first}'
-                    f"{_cell(None, scale, why, _state(why, None))}<td></td><td></td><td></td></tr>"
+                    f"{_cell(None, scale, why, _state(why, None), flag)}"
+                    "<td></td><td></td><td></td></tr>"
+                )
+                continue
+            if why.kind == "withheld":
+                out.append(
+                    f'<tr data-criterion="{_e(c.id)}">{first}'
+                    f'<td{_withheld_attrs(row)}{why.attrs} data-cell-state="{UNVERIFIED}">'
+                    f'{UNVERIFIED}<br><span class="why">{_e(why.text)}</span>{flag}</td>'
+                    f"<td>{_e(row.get('confidence'))}</td><td></td>"
+                    f"<td>{_origin_html(row)}</td></tr>"
                 )
                 continue
             status = str(row.get("status"))
@@ -447,7 +523,7 @@ def render_entity_page(
             out.append(
                 f'<tr data-criterion="{_e(c.id)}">{first}'
                 f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}"{why.attrs}'
-                f' data-cell-state="{row_cell_state(row)}">{_e(label)}{note}</td>'
+                f' data-cell-state="{row_cell_state(row)}">{_e(label)}{note}{flag}</td>'
                 f"<td>{_e(row.get('confidence'))}</td><td>{_e(row.get('rationale'))}</td>"
                 f"<td>{f'<ul>{evidence}</ul>' if evidence else ''}</td></tr>"
             )
