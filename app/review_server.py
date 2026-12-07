@@ -72,6 +72,7 @@ class FlagStore:
 
 def _open_flag_store(scope: Path) -> FlagStore:
     """The flag store of the scope pack at ``scope`` on the configured database."""
+    import core.attribute_store  # noqa: F401  # registers attribute_value (evidence FK target)
     from core.config import load_settings
     from core.runs import create_all, create_db_engine
     from core.scope_pack import load_scope_pack
