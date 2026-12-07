@@ -36,6 +36,7 @@ from sqlalchemy.types import TypeDecorator
 import core.brief_store  # noqa: F401  (registers entity_brief/offering for the new FKs)
 from core.assess import Extraction
 from core.chunk_store import ChunkRow
+from core.quote_context import quote_context
 from core.runs import Base
 from core.snapshot_store import SnapshotRow
 from core.source_tier import PAGE_KINDS, SOURCE_TIERS
@@ -201,6 +202,9 @@ class EvidenceRow(Base):
     # CV-08: design §7 tier and own-site page kind; NULL when not derived (older rows included).
     source_tier: Mapped[str | None] = mapped_column(sa.String(32))
     page_kind: Mapped[str | None] = mapped_column(sa.String(32))
+    # RD-02f: nearest heading plus one preceding sentence before the quote; NULL when none or
+    # for older rows. The literal ``quote`` stays the grounding input.
+    context: Mapped[str | None] = mapped_column(sa.Text)
 
 
 class InferenceRow(Base):
@@ -326,8 +330,14 @@ def record_assessment(
         session.add(row)
         session.flush()
         assessment_id: int = row.id
+        located = {q.chunk_id for q in extraction.quotes if q.grounded and q.span is not None}
+        chunks = {
+            c.id: c
+            for c in session.scalars(sa.select(ChunkRow).where(ChunkRow.id.in_(located)))
+        } if located else {}  # fmt: skip
         for quote in extraction.quotes:
             tier, kind = sources.get(quote.chunk_id, (None, None))
+            chunk = chunks.get(quote.chunk_id) if quote.grounded else None
             session.add(
                 EvidenceRow(
                     assessment_id=assessment_id,
@@ -336,6 +346,9 @@ def record_assessment(
                     grounded=quote.grounded,
                     source_tier=tier,
                     page_kind=kind,
+                    context=quote_context(chunk.text, quote.span, chunk.heading_path or ())
+                    if chunk is not None
+                    else None,
                 )
             )
         for rank, chunk_id in enumerate(retrieved_chunk_ids):
