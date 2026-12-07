@@ -3152,6 +3152,7 @@ def run_mosaic(
     layers: list[str] | None = None,
     gate_report: Path | None = None,
     hide_experimental: bool = False,
+    flag_action: str | None = None,
 ) -> None:
     """Write the FE-01 mosaic page for ``scores`` and ``export`` JSON Lines to ``out``.
 
@@ -3167,6 +3168,8 @@ def run_mosaic(
     ``hide_experimental`` experimental criteria are omitted from mosaic and entity pages (topic
     scores stay as exported). ``hide_experimental`` without a report, or a bad report, exits 2.
     Every page says why a cell has no status and counts each class it shows (XP-307).
+    Fed a gated export, withheld cells show as unverified with reason and origin; ``flag_action``
+    adds a per-cell report-an-issue form posting there (RD-00 / D-017 (3)).
     """
     pack = _load_page_pack(scope, gate_report, hide_experimental)
     heading: str | None = None
@@ -3206,6 +3209,7 @@ def run_mosaic(
                 heading=heading,
                 release=release,
                 hidden=hidden,
+                flag_action=flag_action,
             )
         else:
             score_rows = list(score_lines())
@@ -3226,7 +3230,9 @@ def run_mosaic(
             by_entity.setdefault(str(row.get("entity_id")), {})[str(row.get("criterion_id"))] = row
         for line in score_rows:
             entity = str(line.get("entity_id"))
-            text = render_entity_page(pack, line, by_entity.get(entity, {}), back, hidden)
+            text = render_entity_page(
+                pack, line, by_entity.get(entity, {}), back, hidden, flag_action
+            )
             _write_atomic(entity_dir / f"{entity_slug(entity)}.html", text)
         page = render_mosaic(
             pack,
@@ -3236,6 +3242,7 @@ def run_mosaic(
             heading=heading,
             release=release,
             hidden=hidden,
+            flag_action=flag_action,
         )
     _write_atomic(out, page)
     typer.echo(f"wrote mosaic to {out}")
@@ -6051,10 +6058,26 @@ def mosaic(
         bool,
         typer.Option("--hide-experimental", help="Omit experimental criteria (needs report)."),
     ] = False,
+    flag_action: Annotated[
+        str | None,
+        typer.Option(
+            "--flag-action",
+            help="Add a per-cell report-an-issue form posting here (review server /api/flag).",
+        ),
+    ] = None,
 ) -> None:
     """Write one self-contained mosaic HTML page (FE-01) to ``--out``; entity pages (FE-02)."""
     run_mosaic(
-        scope, scores, export, out, entity_dir, segment, layer, gate_report, hide_experimental
+        scope,
+        scores,
+        export,
+        out,
+        entity_dir,
+        segment,
+        layer,
+        gate_report,
+        hide_experimental,
+        flag_action,
     )
 
 

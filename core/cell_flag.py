@@ -8,7 +8,9 @@ updated in place. Both tables are ORM tables on :data:`core.runs.Base`, created 
 :func:`core.migrate.migrate_additive` like ``support_check``; there is no migration file.
 
 No function here writes any assessment, evidence or support-check row: the stored cell value is
-never changed by a flag. Callers: ``landscape flag add|list|resolve`` (:mod:`app.cli`).
+never changed by a flag. Callers: ``landscape flag add|list|resolve`` (:mod:`app.cli`) and the
+review server's ``/api/flag``, ``/api/flags`` and ``/api/flag/<id>/resolve``
+(:mod:`app.review_server` ``--scope``), which the mosaic's per-cell report-an-issue forms post to.
 """
 
 from __future__ import annotations
