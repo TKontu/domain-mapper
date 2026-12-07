@@ -159,6 +159,12 @@ def test_flag_endpoints_round_trip(flag_server: tuple[int, int]) -> None:
     bad = json.dumps({"entity": "nobody", "criterion": CRIT.id, "reason": "x"}).encode()
     status, data = _req(port, "POST", "/api/flag", bad)
     assert status == 400 and b"unknown entity" in data
+    for odd in ("\u00b2", "\u0661", "99999999999999999999", ""):
+        bad = json.dumps({"entity": odd, "criterion": CRIT.id, "reason": "x"}).encode()
+        status, data = _req(port, "POST", "/api/flag", bad)
+        assert status == 400 and "error" in json.loads(data), (odd, data)
+    status, _ = _req(port, "GET", "/api/flags")
+    assert status == 200
 
 
 def test_flag_endpoints_absent_without_store(tmp_path: Path) -> None:
