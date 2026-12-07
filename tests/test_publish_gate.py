@@ -236,3 +236,37 @@ def test_judge_disagreement_withheld(engine, tmp_path) -> None:  # noqa: F811
     assert summary is not None
     assert summary["withheld"]["judge_disagreement"] == 1
     assert summary["withheld"]["refuted"] == 2
+
+
+def test_second_judge_unsure_withholds(engine, tmp_path) -> None:  # noqa: F811
+    """r512: confirm by one judge plus unsure by another is never published (reason unsure)."""
+    from core.support_check import cell_supports
+
+    rid = add_run(engine)
+    assert add_chunk(engine) == 1
+    uns = cell(engine, rid, 1, status="moderate")
+    two = cell(engine, rid, 2, status="strong")
+    one = cell(engine, rid, 3, status="moderate")
+    late = cell(engine, rid, 4, status="moderate")
+    answer(engine, uns, 1, "yes", "yes", model="prov/beta-3")
+    answer(engine, uns, 1, "unsure", "yes", model="gamma:7b")
+    answer(engine, late, 1, "unsure", "yes", model="gamma:7b")
+    answer(engine, late, 1, "yes", "yes", model="prov/beta-3")
+    answer(engine, two, 1, "yes", "yes", model="prov/beta-3")
+    answer(engine, two, 1, "yes", "yes", model="gamma:7b")
+    answer(engine, one, 1, "yes", "yes", model="prov/beta-3")
+    with engine.connect() as conn:
+        got = cell_supports(conn, [uns, two, one, late])
+    assert got[uns] == ("unsure", "gamma:7b", ("prov/beta-3",))
+    assert got[late] == ("unsure", "prov/beta-3", ("prov/beta-3",))
+    assert got[two][0] == "confirmed"
+    assert got[one] == ("confirmed", "prov/beta-3", ("prov/beta-3",))
+    out = tmp_path / "o.json"
+    res = invoke(out, "json", "--publish-gate")
+    assert res.exit_code == 0, res.output
+    rows, summary = rows_of(out, "json")
+    assert (rows[uns]["publish"], rows[uns]["withheld_reason"]) == ("unverified", "unsure")
+    assert rows[two]["publish"] == "published"
+    assert rows[one]["publish"] == "published"
+    assert rows[late]["withheld_reason"] == "unsure"
+    assert summary is not None and summary["withheld"]["unsure"] == 2
