@@ -144,7 +144,9 @@ def test_flag_endpoints_round_trip(flag_server: tuple[int, int]) -> None:
     form = urllib.parse.urlencode(
         {"entity": str(eid), "criterion": CRIT.id, "reason": "second", "source": "reader"}
     )
-    status, data = _req(port, "POST", "/api/flag", form.encode(), "application/x-www-form-urlencoded")
+    status, data = _req(
+        port, "POST", "/api/flag", form.encode(), "application/x-www-form-urlencoded"
+    )
     assert status == 200, data
     status, data = _req(port, "GET", "/api/flags")
     flags = json.loads(data)["flags"]
