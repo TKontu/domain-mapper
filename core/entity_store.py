@@ -23,6 +23,8 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from core.runs import Base
 
 STATUS_UNSCREENED = "unscreened"
+STATUS_MERGED = "merged"
+"""Set by :mod:`core.entity_merge` on a folded entity; its leftover cells leave the current view."""
 
 DEFAULT_BATCH = 500
 """Entity rows fetched per page by :func:`iter_entities`."""
@@ -51,6 +53,8 @@ class Entity(Base):
     primary_domain: Mapped[str] = mapped_column(sa.String(255))
     status: Mapped[str] = mapped_column(sa.String(32))
     created_run: Mapped[int | None] = mapped_column()
+    merged_into: Mapped[int | None] = mapped_column()
+    """RD-00: the entity this one was folded into (:mod:`core.entity_merge`); None if not merged."""
 
 
 def iter_entities(
