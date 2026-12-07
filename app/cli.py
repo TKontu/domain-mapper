@@ -286,6 +286,7 @@ from core.runs import (
     create_db_engine,
 )
 from core.scope_pack import (
+    PRESENCE_NOT_STATED,
     Attribute,
     CrawlPolicy,
     Criterion,
@@ -3600,7 +3601,7 @@ def _export_origin(row: CurrentAssessment) -> dict[str, object] | None:
     when a gate ceiling or conjunct cap lowered the status (the published status stays the
     capped one), else null.
     """
-    if row.status in (SILENT, "na"):
+    if row.status in (SILENT, "na", PRESENCE_NOT_STATED):  # PA-01: no claim
         return None
     evidence = [ev for ev in row.evidence if ev.grounded] or list(row.evidence)
     traced = [ev for ev in evidence if ev.url and ev.snapshot_id is not None]

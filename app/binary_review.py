@@ -36,7 +36,7 @@ from core.binary_review import (
 )
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
-from core.scope_pack import load_scope_pack
+from core.scope_pack import PRESENCE_NOT_STATED, load_scope_pack
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 
 CONTEXT_CHARS = 1500
@@ -107,7 +107,7 @@ def build_rows(
                     "status": a.status,
                     "cell": cell,
                 }
-                if a.status != "silent":
+                if a.status not in ("silent", PRESENCE_NOT_STATED):  # PA-01: no claim
                     ev = conn.execute(
                         sa.select(
                             EvidenceRow.id, EvidenceRow.quote, ChunkRow.text, SnapshotRow.final_url

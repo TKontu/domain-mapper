@@ -123,6 +123,8 @@ def test_rank_published_beats_any_unpublished() -> None:
     assert em.cell_rank("published", "weak") > em.cell_rank("unverified", "strong")
     assert em.cell_rank("unverified", "strong") > em.cell_rank("unverified", "weak")
     assert em.cell_rank("unverified", "weak") > em.cell_rank("n/a", "silent")
+    # PA-01: a presence not_stated cell is no claim, ranked like silent.
+    assert em.cell_rank("n/a", "not_stated") == em.cell_rank("n/a", "silent")
     weak_unsure = em.cell_rank("unverified", "weak", "unsure")
     assert weak_unsure > em.cell_rank("unverified", "strong", "refuted")
 
