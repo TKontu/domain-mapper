@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import socket
 import urllib.error
 from typing import Any
 from unittest import mock
@@ -17,9 +16,7 @@ from core.runs import create_all
 URL = "http://gw.invalid/v1"
 
 
-@pytest.mark.parametrize(
-    "exc", [TimeoutError("timed out"), socket.timeout(), urllib.error.URLError(TimeoutError())]
-)
+@pytest.mark.parametrize("exc", [TimeoutError("timed out"), urllib.error.URLError(TimeoutError())])
 def test_transport_maps_timeouts_to_llm_timeout(exc: BaseException) -> None:
     with mock.patch("urllib.request.urlopen", side_effect=exc):
         with pytest.raises(LlmTimeout, match=r"timed out after 7.5 s"):
