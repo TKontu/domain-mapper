@@ -4,6 +4,11 @@ ARCHITECTURE.md §4 stage 9 and §5 ``claim_check``. :func:`verify_claims` check
 assessments of every criterion with ``verify_with`` against the register the pack names and
 appends one ``claim_check`` row per check. Assessments are not changed.
 
+SO-07 ruling G: every current assessment is checked, including those whose status makes no claim
+(silent cells); their row is a receipt only ("checked, not listed" is ``not_found``). For a claimed
+cell the row's ``details_json`` also holds the derived ``adjusted_status`` (:func:`adjust_status`);
+the assessment row itself keeps its status. No consumer reads ``adjusted_status`` yet.
+
 The rule (:func:`check_claim`) prefers ``not_checkable`` when in doubt. Only a name that is equal
 after :func:`normalise_name` matches; legal-form suffixes are kept, so ``X`` and ``X Ltd`` differ.
 Where an entity is comes from ``market_presence``: ``hq`` and ``site`` rows place it in a country,
@@ -40,6 +45,11 @@ NOT_FOUND: Final = "not_found"
 CONTRADICTED: Final = "contradicted"
 NOT_CHECKABLE: Final = "not_checkable"
 OUTCOMES: Final = (CONFIRMED, NOT_FOUND, CONTRADICTED, NOT_CHECKABLE)
+
+RED_FLAG_ENTRY_STATUSES: Final = frozenset({"withdrawn", "suspended"})
+"""Register entry statuses (adapter ``status`` values) that alone may lead to a red flag."""
+OWN_PAGE_TIERS: Final = frozenset({"marketing_page", "formal_document"})
+"""Evidence ``source_tier`` values from the entity's own site (CV-08); unknown does not count."""
 
 BATCH: Final = 500
 """Entities per page; a page holds at most as many assessments of one criterion."""
@@ -210,6 +220,51 @@ def _entry_details(entry: Entry) -> dict[str, str | None]:
     }
 
 
+# --- rule G: register-adjusted status ------------------------------------------
+
+
+def adjust_status(
+    pack: ScopePack, status: str, outcome: str, details: Mapping[str, Any], *, own_page: bool
+) -> tuple[str, str]:
+    """Return ``(adjusted_status, reason)`` for one claimed status under SO-07 rule G.
+
+    The register may only cap or lower. The top status of the scale (``strong``) needs
+    ``confirmed`` and a claim from the entity's own pages (``own_page``); otherwise a top status is
+    capped one step. The lowest status (``red_flag``) is reached only through ``contradicted`` with
+    a matching entry whose status is in :data:`RED_FLAG_ENTRY_STATUSES`. ``contradicted`` without
+    such an entry and ``not_found`` lower by ``rubric.register_step`` but stop above the lowest
+    status. An original status at or below a target is kept, and an original lowest status is never
+    lifted.
+    """
+    scale = sorted(
+        (s for s in pack.rubric.status_scale if s.value is not None),
+        key=lambda s: s.value or 0.0,
+        reverse=True,
+    )
+    ids = [s.id for s in scale]
+    if status not in ids or len(ids) < 2:
+        return status, "not_on_scale"
+    at = ids.index(status)
+    bottom = len(ids) - 1
+    if outcome == CONFIRMED:
+        if own_page and at < bottom:
+            return ids[0], "confirmed_own_page"
+        return (ids[1], "capped_no_own_page") if at == 0 else (status, "confirmed")
+    if outcome == CONTRADICTED and any(
+        str(m.get("status", "")).lower() in RED_FLAG_ENTRY_STATUSES for m in details["matches"]
+    ):
+        return ids[bottom], "entry_withdrawn_or_suspended"
+    if outcome in (CONTRADICTED, NOT_FOUND):
+        if at >= bottom - 1:
+            return status, outcome
+        return ids[min(at + pack.rubric.register_step, bottom - 1)], outcome
+    return (ids[1], "capped_not_confirmed") if at == 0 else (status, outcome)
+
+
+def _own_page(evidence: Iterable[Any]) -> bool:
+    return any(e.grounded and e.source_tier in OWN_PAGE_TIERS for e in evidence)
+
+
 # --- the pack's source entry ----------------------------------------------------
 
 
@@ -292,12 +347,14 @@ def record_checks(
 def verify_claims(
     engine: Engine, pack: ScopePack, registers: Mapping[str, RegisterCheck], check_date: date
 ) -> Counter[str]:
-    """Check the scope's current assessments; return counts per outcome, ``skipped``, ``stored``.
+    """Check the scope's current assessments; return counts per outcome, ``receipts``, ``stored``.
 
     ``registers`` has one entry per ``verify_with`` id of the pack. Entities are read in pages of
     :data:`BATCH`; per page and criterion the assessments of the pack's rubric version are read,
     checked and stored in one transaction. A status without a value on the pack's scale makes no
-    claim and is skipped.
+    claim: it is checked and stored as a receipt (``claim: false``, counted in ``receipts``, not
+    per outcome) and keeps its status. A claimed status also gets ``original_status``,
+    ``adjusted_status`` and ``adjust_reason`` (rule G, :func:`adjust_status`).
     """
     no_claim: Collection[str] = {s.id for s in pack.rubric.status_scale if s.value is None}
     criteria = [
@@ -317,16 +374,27 @@ def verify_claims(
                 criterion_id=criterion_id,
                 rubric_version=pack.scope.version,
             ):
-                if row.status in no_claim:
-                    counts["skipped"] += 1
-                    continue
-                found[row.id] = check_claim(
+                outcome, details = check_claim(
                     registers[registry],
                     names[row.entity_id],
                     presences.get(row.entity_id, ()),
                     check_date,
                 )
-            counts.update(outcome for outcome, _ in found.values())
+                if row.status in no_claim:
+                    details |= {"claim": False, "original_status": row.status}
+                    counts["receipts"] += 1
+                else:
+                    adjusted, reason = adjust_status(
+                        pack, row.status, outcome, details, own_page=_own_page(row.evidence)
+                    )
+                    details |= {
+                        "claim": True,
+                        "original_status": row.status,
+                        "adjusted_status": adjusted,
+                        "adjust_reason": reason,
+                    }
+                    counts[outcome] += 1
+                found[row.id] = (outcome, details)
             with Session(engine) as session, session.begin():
                 counts["stored"] += record_checks(session, registry, found)
     return counts
