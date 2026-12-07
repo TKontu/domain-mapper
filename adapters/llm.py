@@ -99,6 +99,10 @@ class LlmError(RuntimeError):
         self.cost = 0.0
 
 
+class LlmTimeout(LlmError):
+    """The endpoint sent no reply within the per-request timeout (LL-05); never retried."""
+
+
 class LlmSchemaError(LlmError):
     """The model's structured output was missing or not a JSON object."""
 
@@ -157,6 +161,9 @@ def urllib_transport(
         # The error body is deliberately not read: it can echo the prompt.
         return HttpResponse(status=exc.code)
     except OSError as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, TimeoutError):
+            raise LlmTimeout(f"timed out after {timeout:g} s") from None
         # Only the exception type: provider/transport text is not trusted here.
         raise LlmError(f"transport failed: {type(exc).__name__}") from None
 
@@ -346,7 +353,13 @@ class _BaseHttpLLM:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         retries = HTTP_RETRIES
         while True:
-            response = self.transport(url, headers=headers, body=body, timeout=self._timeout)
+            try:
+                response = self.transport(url, headers=headers, body=body, timeout=self._timeout)
+            except LlmTimeout:
+                # LL-05: name the model and the limit (never the URL or key).
+                raise LlmTimeout(
+                    f"model {self.model}: no reply within {self._timeout:g} s (DM_LLM_TIMEOUT_S)"
+                ) from None
             if response.status not in HTTP_RETRY_STATUSES or retries <= 0:
                 break
             retries -= 1
