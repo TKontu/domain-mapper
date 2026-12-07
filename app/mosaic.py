@@ -333,6 +333,7 @@ def render_mosaic(
     release: Mapping[str, str] | None = None,
     hidden: Collection[str] = (),
     flag_action: str | None = None,
+    names: Mapping[str, tuple[str, str]] | None = None,
 ) -> str:
     """Return the mosaic page as one HTML string; production caller is ``landscape mosaic``.
 
@@ -345,6 +346,8 @@ def render_mosaic(
     The legend (XP-307) counts only the cells rendered. With ``flag_action`` (RD-00 / D-017 (3))
     every cell gains a report-an-issue form posting there; ``None`` leaves the output unchanged.
     A gated export row withheld by the publish gate renders as unverified with reason and origin.
+    ``names`` (private review only) maps entity id to (display name, domain): row headers show the
+    name and a site link; ids, slugs and ``data-entity`` stay numeric.
     """
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
     cells: dict[tuple[str, str], Mapping[str, Any]] = {}
@@ -388,9 +391,10 @@ def render_mosaic(
     for line in scores_lines:
         entity = str(line.get("entity_id"))
         by_topic = {str(t.get("topic_id")): t for t in line.get("topics") or []}
-        head = _e(entity)
+        head = _e(names[entity][0]) if names and entity in names else _e(entity)
         if entity_href is not None:
             head = f'<a href="{_e(entity_href(entity))}">{head}</a>'
+        head += _site_link(names, entity)
         out.append(f'<tr data-entity="{_e(entity)}"><th>{head}</th>')
         for topic in topics:
             ts = by_topic.get(topic.id, {})
@@ -446,6 +450,14 @@ def filter_by_layers(
 _UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
 
 
+def _site_link(names: Mapping[str, tuple[str, str]] | None, entity: str) -> str:
+    """A small link to the entity's site when ``names`` carries its domain, else empty."""
+    if not names or entity not in names or not names[entity][1]:
+        return ""
+    domain = names[entity][1]
+    return f' <a class="site" href="https://{_e(domain)}">{_e(domain)}</a>'
+
+
 def entity_slug(entity_id: str) -> str:
     """Return a filename-safe, collision-resistant slug: ``[A-Za-z0-9_-]`` plus a short digest."""
     digest = hashlib.sha256(entity_id.encode("utf-8")).hexdigest()[:8]
@@ -467,6 +479,7 @@ def render_entity_page(
     mosaic_href: str,
     hidden: Collection[str] = (),
     flag_action: str | None = None,
+    names: Mapping[str, tuple[str, str]] | None = None,
 ) -> str:
     """Return one entity's page (FE-02): topic score/coverage, then every criterion in rubric order.
 
@@ -474,18 +487,19 @@ def render_entity_page(
     a row that says why (XP-307). ``mosaic_href`` is the relative link back to the mosaic page.
     Criteria in ``hidden`` (FE-06 ``--hide-experimental``) are skipped. After the table, an RFQ
     list (CE-01) gives each ``not_stated`` criterion's question with its search receipt text.
-    ``flag_action`` and withheld rows are rendered as in :func:`render_mosaic`.
+    ``flag_action``, ``names`` and withheld rows are rendered as in :func:`render_mosaic`.
     """
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
     entity = str(scores_line.get("entity_id"))
     by_topic = {str(t.get("topic_id")): t for t in scores_line.get("topics") or []}
+    label = names[entity][0] if names and entity in names else entity
     out = [
         "<!DOCTYPE html>",
         '<html><head><meta charset="utf-8">',
-        f"<title>Entity {_e(entity)}</title>",
+        f"<title>Entity {_e(label)}</title>",
         f"<style>{_STYLE}{_WHY_STYLE}</style></head><body>",
         f'<p><a href="{_e(mosaic_href)}">back to mosaic</a></p>',
-        f'<h1 data-entity="{_e(entity)}">{_e(entity)}</h1>',
+        f'<h1 data-entity="{_e(entity)}">{_e(label)}{_site_link(names, entity)}</h1>',
         "",  # the legend, known once every row is rendered
         "<table><thead><tr><th>topic</th><th>criterion</th><th>status</th><th>confidence</th>"
         "<th>rationale</th><th>evidence</th></tr></thead><tbody>",
