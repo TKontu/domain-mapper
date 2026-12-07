@@ -3417,6 +3417,8 @@ def _export_object(
             for ev in row.evidence
         ],
         "abstain_reason": row.abstain_reason,
+        "precap_status": row.precap_status,
+        "cap_reason": row.cap_reason,
         "basis": row.basis,
         "cell_state": cell_state(row.status, row.basis),
         "receipt": None if receipt is None else receipt.to_dict(),
@@ -3470,6 +3472,8 @@ EXPORT_ORIGIN_HEADER = (
     "origin_quotes",
     "origin_model",
     "origin_run",
+    "origin_cap_reason",
+    "origin_precap_status",
 )
 
 
@@ -3481,6 +3485,9 @@ def _export_origin(row: CurrentAssessment) -> dict[str, object] | None:
     run id. Grounded quotes are used when any exist. Silent/na cells (the receipt covers them)
     and cells with no quote traceable to a fetched page (url and snapshot) have no origin.
     A prompt version is not stored on assessments, so ``prompt_version`` is always null.
+    D-018 (round 513): ``cap`` is the separate displayed limit, ``{"reason", "precap_status"}``
+    when a gate ceiling or conjunct cap lowered the status (the published status stays the
+    capped one), else null.
     """
     if row.status in (SILENT, "na"):
         return None
@@ -3503,6 +3510,11 @@ def _export_origin(row: CurrentAssessment) -> dict[str, object] | None:
         "model": row.extractor_model,
         "prompt_version": None,
         "run_id": row.run_id,
+        "cap": (
+            {"reason": row.cap_reason, "precap_status": row.precap_status}
+            if row.cap_reason
+            else None
+        ),
     }
 
 
@@ -3522,6 +3534,8 @@ def _origin_csv_cells(origin: dict[str, object] | None) -> list[str]:
         origin["model"],
         origin["run_id"],
     ]
+    cap = cast(dict[str, object] | None, origin["cap"])
+    values += [cap["reason"], cap["precap_status"]] if cap else [None, None]
     return [_csv_cell(v) for v in values]
 
 
@@ -4226,6 +4240,8 @@ def _run_assess_unit(
             abstain_reason=result.abstain_reason,
             entity_brief_id=None if brief is None else brief.id,
             basis=BASIS_STATED,
+            precap_status=result.precap_status,
+            cap_reason=result.cap_reason,
         )
         return (chunks, shown, result.route, assessment_id, result.subject)
 

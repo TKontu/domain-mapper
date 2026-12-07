@@ -102,6 +102,11 @@ class StagedOutcome:
     """Parsed ``subject_match`` label (``--subject-match`` only), also on silent answers."""
     omitted: int = 0
     """Ordered evidence chunks left out of the pack by ``max_chars`` (AS-20); an output only."""
+    precap_status: str | None = None
+    """D-018 (round 513): the status before :func:`apply_ceiling`/:func:`conjunct_capped`
+    lowered it; ``None`` when no cap lowered it. Stored as ``assessment.precap_status``."""
+    cap_reason: str | None = None
+    """D-018: which cap lowered the status (:func:`cap_reason`); ``None`` when uncapped."""
 
 
 def brief_abstain_reason(brief: CurrentBrief) -> str | None:
@@ -233,6 +238,20 @@ def gate_ceiling(
     return Ceiling(gated.reason, _below_top(rubric), required)
 
 
+CAP_GATE_CEILING: Final = "gate_ceiling"
+CAP_CONJUNCT: Final = "conjunct_cap"
+
+
+def cap_reason(kind: str, why: str) -> str:
+    """``<kind>:<why>`` stored as ``assessment.cap_reason`` (D-018, round 513); ``kind`` is
+    :data:`CAP_GATE_CEILING` or :data:`CAP_CONJUNCT`."""
+    return f"{kind}:{why}"
+
+
+def _join_caps(first: str | None, second: str) -> str:
+    return f"{first}; {second}" if first else second
+
+
 def apply_ceiling(rubric: Rubric, outcome: StagedOutcome, ceiling: Ceiling) -> StagedOutcome:
     """Cap the stored status at ``ceiling.status`` and keep the gate reason on the outcome.
 
@@ -248,6 +267,14 @@ def apply_ceiling(rubric: Rubric, outcome: StagedOutcome, ceiling: Ceiling) -> S
         extraction = replace(extraction, status=ceiling.status)
         note = f"gate ceiling {ceiling.status} ({ceiling.reason})"
         route = replace(route, reason=f"{route.reason}; {note}" if route.reason else note)
+        # D-018: keep the earliest pre-cap status (a conjunct cap may have lowered it already)
+        return replace(
+            outcome, extraction=extraction, route=route, abstain_reason=ceiling.reason,
+            precap_status=outcome.precap_status or status,
+            cap_reason=_join_caps(
+                outcome.cap_reason, cap_reason(CAP_GATE_CEILING, ceiling.reason)
+            ),
+        )  # fmt: skip
     return replace(outcome, extraction=extraction, route=route, abstain_reason=ceiling.reason)
 
 
@@ -677,9 +704,17 @@ def _finish(
             headings=headings, coverage=coverage,
         )  # fmt: skip
     stored, routed, reason = staged_route(rubric, criterion, extraction, verdict, items)
+    precap: str | None = None
+    cap: str | None = None
     if coverage:
+        before = stored.status
         stored, routed = conjunct_capped(rubric, criterion, stored, routed, verdict)
-    return StagedOutcome(stored, routed, reason, verdict, tuple(used), subject)
+        if stored.status != before:  # D-018: keep the pre-cap fact for the support judge
+            precap, cap = before, cap_reason(CAP_CONJUNCT, "partial_coverage")
+    return StagedOutcome(
+        stored, routed, reason, verdict, tuple(used), subject, precap_status=precap,
+        cap_reason=cap,
+    )  # fmt: skip
 
 
 # --- batched criteria (CV-07 follow-up, design §4.2/§4.3 "Criteria, batched") ------------------

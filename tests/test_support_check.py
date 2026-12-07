@@ -361,6 +361,47 @@ def test_cli_rejects_unknown_judge(monkeypatch, tmp_path: Path, engine) -> None:
     assert res.exit_code == 2
 
 
+# --- D-018 (round 513): judge the pre-cap fact ------------------------------------------------
+
+
+def _capped(engine, aid: int, precap: str = "strong", status: str = "weak") -> None:
+    with Session(engine) as session, session.begin():
+        row = session.get(AssessmentRow, aid)
+        assert row is not None
+        row.status, row.precap_status, row.cap_reason = status, precap, "conjunct_cap:x"
+
+
+def test_capped_cell_prompt_uses_pre_cap_rung(engine) -> None:  # noqa: F811
+    capped, plain = _fixture(engine, cells=2)
+    _capped(engine, capped)
+    llm = SeqLLM([YES, YES])
+    sc.check(engine, llm, RUBRIC, run_id=_run(engine, "support_check"))
+    by_cell = dict(zip((capped, plain), llm.prompts, strict=True))
+    assert f"Stored value: strong: {CRIT.statuses['strong']}" in by_cell[capped]
+    assert CRIT.statuses["weak"] not in by_cell[capped]
+    assert f"Stored value: strong: {CRIT.statuses['strong']}" in by_cell[plain]  # its own status
+    versions = {(r[1], r[5]) for r in _answers(engine)}
+    assert versions == {(capped, sc.PRECAP_PROMPT_VERSION), (plain, sc.PROMPT_VERSION)}
+
+
+def test_old_version_answer_not_reused_for_capped_cell(engine) -> None:  # noqa: F811
+    (aid,) = _fixture(engine, cells=1)
+    first = SeqLLM([{sc.SUPPORTS: "no", sc.ABOUT: "yes"}])
+    sc.check(engine, first, RUBRIC, run_id=_run(engine, "support_check"))  # capped-rung era
+    with engine.connect() as conn:
+        assert sc.cell_supports(conn, [aid])[aid][0] == sc.REFUTED
+    _capped(engine, aid, precap="strong", status="strong")
+    with engine.connect() as conn:
+        assert sc.cell_supports(conn, [aid]) == {}  # the old answer is not mixed in
+    assert sc.summarise(engine, "judge-model").verdicts[sc.UNCHECKED] == 1
+    again = SeqLLM([YES])
+    counts = sc.check(engine, again, RUBRIC, run_id=_run(engine, "support_check"))
+    assert (counts.quotes, counts.skipped) == (1, 0)  # re-judged at the pre-cap version
+    with engine.connect() as conn:
+        assert sc.cell_supports(conn, [aid])[aid][0] == sc.CONFIRMED
+    assert sc.check(engine, SeqLLM([]), RUBRIC, run_id=_run(engine, "support_check")).skipped == 1
+
+
 def test_cells_filter_limits_estimate_and_check(engine) -> None:  # noqa: F811
     ids = _fixture(engine, cells=3)
     only = {ids[1]}
