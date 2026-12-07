@@ -144,7 +144,9 @@ def test_flag_endpoints_round_trip(flag_server: tuple[int, int]) -> None:
     form = urllib.parse.urlencode(
         {"entity": str(eid), "criterion": CRIT.id, "reason": "second", "source": "reader"}
     )
-    status, data = _req(port, "POST", "/api/flag", form.encode(), "application/x-www-form-urlencoded")
+    status, data = _req(
+        port, "POST", "/api/flag", form.encode(), "application/x-www-form-urlencoded"
+    )
     assert status == 200, data
     status, data = _req(port, "GET", "/api/flags")
     flags = json.loads(data)["flags"]
@@ -177,3 +179,29 @@ def test_flag_endpoints_absent_without_store(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_open_flag_store_in_fresh_interpreter(tmp_path: Path) -> None:
+    """r516: ``serve --scope`` opens the store in a fresh process; create_all must see every table
+    the metadata references (evidence -> attribute_value), not only those already imported."""
+    import os
+    import subprocess
+    import sys
+
+    db = tmp_path / "flags.sqlite"
+    env = {**os.environ, "DM_DATABASE_URL": f"sqlite:///{db}"}
+    code = (
+        "import sys; from pathlib import Path; from app.review_server import _open_flag_store; "
+        "_open_flag_store(Path(sys.argv[1]))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(EXAMPLE_SCOPE)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=Path(__file__).resolve().parent.parent,
+    )
+    assert proc.returncode == 0, proc.stderr
+    with sa.create_engine(f"sqlite:///{db}").connect() as conn:
+        assert sa.inspect(conn).has_table("cell_flag")
