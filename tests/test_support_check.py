@@ -431,3 +431,28 @@ def test_cli_cell_filter_and_unknown_id(monkeypatch, tmp_path: Path, engine) -> 
     assert res.exit_code == 2
     assert "999999" in res.output
     make.assert_not_called()
+
+
+def test_run_prompt_versions_lists_every_version_of_the_run(engine) -> None:  # noqa: F811
+    capped, _plain = _fixture(engine, cells=2)
+    _capped(engine, capped)
+    run_id = _run(engine, sc.STAGE)
+    assert sc.run_prompt_versions(engine, run_id) == []
+    sc.check(engine, SeqLLM([YES, YES]), RUBRIC, run_id=run_id)
+    assert sc.run_prompt_versions(engine, run_id) == sorted(
+        [sc.PRECAP_PROMPT_VERSION, sc.PROMPT_VERSION]
+    )
+
+
+def test_cli_record_lists_prompt_versions(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    _cli_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    with mock.patch.object(cli, "_make_support_check_llm", return_value=SeqLLM([YES])):
+        res = CliRunner().invoke(
+            cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--out", str(out)]
+        )
+    assert res.exit_code == 0, res.output
+    record = json.loads(out.read_text())
+    assert record["prompt_version"] == sc.PROMPT_VERSION
+    assert record["prompt_versions"] == [sc.PROMPT_VERSION]

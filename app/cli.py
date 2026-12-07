@@ -7791,6 +7791,7 @@ def run_support_check(
             raise
         _close_run(engine, run_id, FINISHED)
         summary = support_check_mod.summarise(engine, llm.model, rubric_version=rubric_version)
+        prompt_versions = support_check_mod.run_prompt_versions(engine, run_id)
         if cloud or named is not None:
             cost = cost_estimate.run_cost(engine, run_id)
     except SQLAlchemyError as exc:
@@ -7819,6 +7820,7 @@ def run_support_check(
             ),
             "cap_usd": cap if (cloud or named is not None) else None,
             "prompt_version": support_check_mod.PROMPT_VERSION,
+            "prompt_versions": prompt_versions,
             "estimate_usd": estimate,
             "cost_usd": cost,
             "quotes": counts.quotes,

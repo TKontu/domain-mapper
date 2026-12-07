@@ -475,6 +475,18 @@ class Summary:
         return f"cells {self.cells} " + " ".join(f"{k} {v}" for k, v in self.verdicts.items())
 
 
+def run_prompt_versions(engine: Engine, run_id: int) -> list[str]:
+    """Sorted distinct prompt versions of the answers one support-check run wrote.
+
+    A run judges uncapped cells at :data:`PROMPT_VERSION` and capped ones at
+    :data:`PRECAP_PROMPT_VERSION`, so a run record names each version it used."""
+    stmt = (
+        sa.select(SupportCheckRow.prompt_version).where(SupportCheckRow.run_id == run_id).distinct()
+    )
+    with engine.connect() as conn:
+        return sorted(conn.execute(stmt).scalars())
+
+
 def summarise(
     engine: Engine,
     judge_model: str,
