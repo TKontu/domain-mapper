@@ -4283,8 +4283,15 @@ def _assess_unit_hash(
     partial_support: bool = False,
     entity_identity: bool = False,
     before_sd04: datetime | None = None,
+    extractor_model: str | None = None,
+    verifier_model: str | None = None,
+    default_models: tuple[str, str] | None = None,
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``).
+
+    SA-10: ``extractor_model``/``verifier_model`` (the resolved model names) join only when
+    different from ``default_models`` (the settings' ``local_model``/``verifier_model``, i.e.
+    the models used with no override), so default-model units keep today's hash.
 
     With ``before_sd04`` (SD-07), the hash the code of before SD-04 gave on the chunks of that
     time: chunk ids and texts, no formal documents."""
@@ -4358,6 +4365,11 @@ def _assess_unit_hash(
         parts.append(["verify_prompt_version", verify_mod.PROMPT_VERSION])
     if pack.rubric.version is not None:  # PV-03: hash unchanged when unset
         parts.append(["rubric_version", pack.rubric.version])
+    if default_models is not None:  # SA-10: hash unchanged at the settings' default models
+        if extractor_model is not None and extractor_model != default_models[0]:
+            parts.append(["extractor", extractor_model])
+        if verifier_model is not None and verifier_model != default_models[1]:
+            parts.append(["verifier", verifier_model])
     formal = []
     if before_sd04 is None:
         formal = _entity_formal_documents(engine, entity_id, pack.scope.formal_documents)
@@ -4486,6 +4498,7 @@ def _run_assess_unit(
     temperature: float | None = None,
     partial_support: bool = False,
     entity_identity: bool = False,
+    default_models: tuple[str, str] | None = None,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -4516,6 +4529,8 @@ def _run_assess_unit(
             gate_ceiling=gate_ceiling, subject_match=subject_match,
             conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
             partial_support=partial_support, entity_identity=entity_identity,
+            extractor_model=llm.model, verifier_model=verify_llm.model,
+            default_models=default_models,
         )  # fmt: skip
         relabelled = functools.partial(
             _assessment_labels_changed, engine, pack, entity_id, criterion.id
@@ -4532,6 +4547,8 @@ def _run_assess_unit(
                 conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
                 partial_support=partial_support, entity_identity=entity_identity,
                 before_sd04=at,
+                extractor_model=llm.model, verifier_model=verify_llm.model,
+                default_models=default_models,
             )[0],
             relabelled=relabelled, formal_terms=pack.scope.formal_documents,
         )  # fmt: skip
@@ -4741,6 +4758,7 @@ def _run_assess_batch(
     temperature: float | None = None,
     partial_support: bool = False,
     entity_identity: bool = False,
+    default_models: tuple[str, str] | None = None,
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -4762,6 +4780,8 @@ def _run_assess_batch(
             calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
             subject_match=subject_match, conjunct_cap=conjunct_cap, temperature=temperature,
             partial_support=partial_support, entity_identity=entity_identity,
+            extractor_model=llm.model, verifier_model=verify_llm.model,
+            default_models=default_models,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
         relabelled = functools.partial(
@@ -4779,6 +4799,8 @@ def _run_assess_batch(
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
                     temperature=temperature, partial_support=partial_support,
                     entity_identity=entity_identity, before_sd04=at,
+                    extractor_model=llm.model, verifier_model=verify_llm.model,
+                    default_models=default_models,
                 )[0],
                 criterion,
             ),
@@ -4825,6 +4847,7 @@ def _run_assess_batch(
             gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
                 temperature=temperature,
                 partial_support=partial_support, entity_identity=entity_identity,
+                default_models=default_models,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -5126,6 +5149,7 @@ def run_assess(
             verify_llm = _make_verify_llm(
                 settings, engine, cloud=cloud, temperature=temperature, spend=spend
             )
+            default_models = (settings.local_model, settings.verifier_model)  # SA-10
             embedder = (
                 _make_embedder(settings, embedding_model) if embedding_model is not None else None
             )
@@ -5145,6 +5169,7 @@ def run_assess(
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
                     temperature=temperature,
                     partial_support=partial_support, entity_identity=entity_identity,
+                    default_models=default_models,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -5167,6 +5192,7 @@ def run_assess(
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
                     temperature=temperature,
                     partial_support=partial_support, entity_identity=entity_identity,
+                    default_models=default_models,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -5207,6 +5233,7 @@ def run_assess(
                 temperature=temperature,
                 partial_support=partial_support,
                 entity_identity=entity_identity,
+                default_models=default_models,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)

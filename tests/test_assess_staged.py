@@ -502,7 +502,9 @@ def test_cli_extractor_silent_is_not_addressed(engine) -> None:  # noqa: F811
     assert (row.abstain_reason, row.pipeline) == ("not_addressed", "staged")
 
 
-def test_cli_flat_path_prompt_and_hash_unchanged(engine) -> None:  # noqa: F811
+def test_cli_flat_path_prompt_and_hash_unchanged(engine, monkeypatch) -> None:  # noqa: F811
+    monkeypatch.setenv("DM_LOCAL_MODEL", "fake")  # SA-10: fakes run the settings default
+    monkeypatch.setenv("DM_VERIFIER_MODEL", "fake")
     eid, ids = seed(engine, "acme", ["Our general terms and conditions are published here."])
     llm = FakeLLM(
         {

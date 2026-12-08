@@ -318,7 +318,10 @@ def test_hashes_without_a_formal_document_are_those_of_the_base(
     engine,  # noqa: F811
     tmp_path,
     terms,
+    monkeypatch,
 ) -> None:
+    monkeypatch.setenv("DM_LOCAL_MODEL", "fake")  # SA-10: fakes run the settings default
+    monkeypatch.setenv("DM_VERIFIER_MODEL", "fake")
     eid, quoted = no_formal_document(engine)
     run = Run(tmp_path, quoted)
     run.terms = terms
