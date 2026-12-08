@@ -887,3 +887,35 @@ def test_presence_prompt_does_not_require_every_qualifier() -> None:
     assert "examples" in prompt and "not all required" in prompt
     assert "partner" in prompt  # someone else's offer still does not count
     assert assess_staged.PRESENCE_PROMPT_VERSION != "lm530-pr-v1"
+
+
+def test_quote_vote_keeps_each_sample_status_sa09(tmp_path) -> None:
+    """SA-09: a voted cell stores every sample's status, in call order."""
+    from core.assessment_store import AssessmentVoteRow, record_assessment
+    from core.runs import Run, create_all
+
+    ext = FakeLLM(_ext_json("standard", "q"), _ext_json("weak", "q q"), _ext_json("weak", "q q"))
+    out = _run(ext, FakeLLM(_ver_json("weak")), ISO, quote_vote=3)
+    assert out.votes == ("standard", "weak", "weak")
+    single = _run(FakeLLM(_ext_json("standard")), FakeLLM(_ver_json("standard")), ISO)
+    assert single.votes == ()
+
+    engine = sa.create_engine(f"sqlite:///{tmp_path}/v.sqlite")
+    create_all(engine)
+    with Session(engine) as session, session.begin():
+        run = Run(stage="assess", status="finished", started_at=datetime.now(UTC))
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    aid = record_assessment(
+        engine, entity_id=1, criterion_id=ISO.id, extraction=out.extraction, route=out.route,
+        rubric_version="v", extractor_model="e", verifier_model="v", run_id=run_id,
+        vote_statuses=out.votes,
+    )  # fmt: skip
+    with Session(engine) as session:
+        rows = session.scalars(
+            sa.select(AssessmentVoteRow)
+            .where(AssessmentVoteRow.assessment_id == aid)
+            .order_by(AssessmentVoteRow.sample)
+        ).all()
+    assert [(r.sample, r.status) for r in rows] == [(0, "standard"), (1, "weak"), (2, "weak")]

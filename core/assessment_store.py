@@ -280,6 +280,20 @@ class AssessmentRetrievalRow(Base):
     chunk_id: Mapped[int] = mapped_column(index=True)
 
 
+class AssessmentVoteRow(Base):
+    """SA-09: one extractor sample's status of a voted cell (``assess --staged --quote-vote N``).
+
+    ``sample`` is 0-based in call order; the assessment's own ``status`` is the vote's winner.
+    A new table, so ``create_all`` adds it to an existing database; unvoted cells have no rows.
+    """
+
+    __tablename__ = "assessment_vote"
+
+    assessment_id: Mapped[int] = mapped_column(sa.ForeignKey("assessment.id"), primary_key=True)
+    sample: Mapped[int] = mapped_column(primary_key=True)
+    status: Mapped[str] = mapped_column(sa.String(64))
+
+
 def record_assessment(
     engine: Engine,
     *,
@@ -300,6 +314,7 @@ def record_assessment(
     precap_status: str | None = None,
     cap_reason: str | None = None,
     own_abstain_reason: str | None = None,
+    vote_statuses: Sequence[str] = (),
 ) -> int:
     """Append one assessment and one evidence row per quote in one transaction; return its id.
 
@@ -337,6 +352,7 @@ def record_assessment(
             precap_status=precap_status,
             cap_reason=cap_reason,
             own_abstain_reason=own_abstain_reason,
+            vote_statuses=vote_statuses,
         )
 
 
@@ -360,6 +376,7 @@ def write_assessment(
     precap_status: str | None = None,
     cap_reason: str | None = None,
     own_abstain_reason: str | None = None,
+    vote_statuses: Sequence[str] = (),
 ) -> int:
     """:func:`record_assessment` inside the caller's ``session`` (flushes, does not commit).
 
@@ -418,6 +435,8 @@ def write_assessment(
         session.add(
             AssessmentRetrievalRow(assessment_id=assessment_id, chunk_id=chunk_id, rank=rank)
         )
+    for sample, status in enumerate(vote_statuses):
+        session.add(AssessmentVoteRow(assessment_id=assessment_id, sample=sample, status=status))
     return assessment_id
 
 
