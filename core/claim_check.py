@@ -312,6 +312,7 @@ def _entry_details(entry: Entry) -> dict[str, str | None]:
         "valid_from": entry.valid_from.isoformat() if entry.valid_from else None,
         "valid_until": entry.valid_until.isoformat() if entry.valid_until else None,
         "source_url": entry.source_url,
+        "scope": entry.scope_text or None,
     }
 
 
@@ -454,6 +455,26 @@ def record_checks(
     ]
     session.add_all(new)
     return len(new)
+
+
+def latest_checks(conn: sa.Connection, assessment_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """Newest ``claim_check`` per assessment id as one export ``register`` object; read-only.
+
+    The object is the stored ``details_json`` plus ``registry`` and ``outcome``. Ids without a
+    check are absent. Production caller: ``app.cli.run_export`` (one query per batch).
+    """
+    ids = list(assessment_ids)
+    if not ids:
+        return {}
+    row = ClaimCheckRow
+    out: dict[int, dict[str, Any]] = {}
+    for aid, registry, outcome, details in conn.execute(
+        sa.select(row.assessment_id, row.source_id, row.outcome, row.details_json)
+        .where(row.assessment_id.in_(ids))
+        .order_by(row.id)
+    ):
+        out[aid] = {"registry": registry, "outcome": outcome, **details}
+    return out
 
 
 def verify_claims(

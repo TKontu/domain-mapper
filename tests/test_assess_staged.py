@@ -867,7 +867,9 @@ def test_presence_not_stated_without_grounded_quote(parsed: object) -> None:
 
 def test_presence_no_chunks_is_not_stated_without_call() -> None:
     llm = FakeLLM({})
-    out = assess_staged.assess_staged(llm, FakeLLM({}), P_RUBRIC, PRESENCE, [], brief(), (), run_id=1)
+    out = assess_staged.assess_staged(
+        llm, FakeLLM({}), P_RUBRIC, PRESENCE, [], brief(), (), run_id=1
+    )
     assert out.extraction.status == "not_stated" and not llm.prompts
 
 

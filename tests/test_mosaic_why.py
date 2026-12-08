@@ -263,7 +263,10 @@ def test_presence_not_stated_cell_is_silent_not_evidenced() -> None:
     ]
     page = render_mosaic(presence_pack(), iter(SCORES), iter(rows))
     cells = re.findall(r'<td class="cell[^>]*data-status="(\w+)"[^>]*>', page)
-    tags = {m.group(1): m.group(0) for m in re.finditer(r'<td class="cell[^>]*data-status="(\w+)"[^>]*>', page)}
+    tags = {
+        m.group(1): m.group(0)
+        for m in re.finditer(r'<td class="cell[^>]*data-status="(\w+)"[^>]*>', page)
+    }
     assert set(cells) >= {"not_stated", "stated"}
     assert 'data-why="silent"' in tags["not_stated"]
     assert 'data-cell-state="not_stated"' in tags["not_stated"]

@@ -289,7 +289,6 @@ class JsonSchemaExportTest(unittest.TestCase):
                 self.assertEqual(set(schema.get("required", [])), required)
 
 
-
 class PresenceCriterionTest(MalformedPackTest):
     def setUp(self) -> None:
         from tests.presence_pack import presence_dir
