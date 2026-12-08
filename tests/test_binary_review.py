@@ -160,3 +160,13 @@ def test_build_rows_and_served_report(engine, tmp_path: Path) -> None:  # noqa: 
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_presence_not_stated_is_not_a_support_row(engine) -> None:  # noqa: F811
+    """PA-01: a presence ``not_stated`` cell states no claim: sampled like silent, no support row."""
+    eid, chunks = seed(engine, "acme", {"/x": ["Hello."]})
+    aid = _assess(engine, eid, "svc", "not_stated", None)
+    with Session(engine) as session, session.begin():
+        session.add(EvidenceRow(assessment_id=aid, chunk_id=chunks["/x"][0], quote="Hello", grounded=1))
+    (row,) = app_br.build_rows(engine, {}, {"svc": ["hello"]}, [(eid, "svc")], min_id=aid - 1)
+    assert row.stratum == "present"

@@ -874,3 +874,12 @@ def test_presence_no_chunks_is_not_stated_without_call() -> None:
 def test_presence_answer_left_out_of_canonical_json_for_graded() -> None:
     assert "answer" not in ISO.canonical_json()
     assert json.loads(PRESENCE.canonical_json())["answer"] == "presence"
+
+
+def test_presence_prompt_does_not_require_every_qualifier() -> None:
+    """PA-02: the extractor read the question's examples and qualifiers as all required and
+    answered not_stated for plain offers of the service; the prompt now says they illustrate."""
+    prompt = assess_staged.build_presence_prompt(PRESENCE, [(1, PAGE)])
+    assert "examples" in prompt and "not all required" in prompt
+    assert "partner" in prompt  # someone else's offer still does not count
+    assert assess_staged.PRESENCE_PROMPT_VERSION != "lm530-pr-v1"
