@@ -209,3 +209,30 @@ def test_a_date_field_is_unchanged_on_rerun(engine, tmp_path) -> None:
     assert "values stored 2 unchanged 0 empty 0" in first.output
     again = invoke("--apply", scope=pack)
     assert "values stored 0 unchanged 2 empty 0" in again.output
+
+
+def test_register_value_receipt_carries_source_fetch_utc_and_sha256(engine) -> None:
+    """REGTIER-02: each stored register value keeps source id, fetch UTC and file sha256,
+    and the export receipt carries them."""
+    import hashlib
+    from datetime import datetime
+
+    from core.attribute_store import attribute_value_receipts_many
+
+    pack = load_scope_pack(EXAMPLE)
+    source = next(s for s in pack.sources.sources if s.id == SOURCE)
+    path, _ = cli.register_params(pack.path, source)
+    digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    before = datetime.now(cli.UTC)
+    result = invoke("--apply")
+    assert result.exit_code == 0, result.output
+    with Session(engine) as session:
+        ids = list(session.scalars(sa.select(AttributeValueRow.id)))
+        receipts = attribute_value_receipts_many(session, ids)
+    assert len(receipts) == 3
+    for item in receipts.values():
+        receipt = item["receipt"]
+        assert receipt["register_source"] == SOURCE
+        assert receipt["register_sha256"] == digest
+        fetched = datetime.fromisoformat(receipt["register_fetched_utc"])
+        assert fetched.tzinfo is not None and fetched >= before.replace(microsecond=0)

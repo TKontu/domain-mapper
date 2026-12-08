@@ -47,6 +47,10 @@ class AttributeValueRow(Base):
     basis: Mapped[str | None] = mapped_column(sa.String(16))
     # SO-09: tier of a value read from a source without a chunk (``registry``); NULL otherwise.
     source_tier: Mapped[str | None] = mapped_column(sa.String(32))
+    # REGTIER-02: register receipt of a register-tier value (source id/URL, read UTC, file sha256).
+    register_source: Mapped[str | None] = mapped_column(sa.String(512))
+    register_fetched_utc: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    register_sha256: Mapped[str | None] = mapped_column(sa.String(64))
 
 
 def _checked_value(attribute: Attribute, value: object) -> Any:
@@ -126,6 +130,7 @@ def record_attribute_value(
     evidence_sources: Mapping[int, tuple[str | None, str | None]] | None = None,
     basis: str | None = None,
     source_tier: str | None = None,
+    register_receipt: tuple[str, datetime, str] | None = None,
 ) -> int:
     """Validate ``value`` and append one ``attribute_value`` row; return its id.
 
@@ -138,7 +143,8 @@ def record_attribute_value(
     :func:`core.assessment_store.record_assessment`; chunks absent from it are stored NULL.
     ``basis`` (SO-04) is checked by :func:`core.assessment_store.check_basis` first.
     ``source_tier`` (SO-09) is the tier of the value itself when it has no chunk, e.g. a register
-    value; it must be one of :data:`core.source_tier.SOURCE_TIERS`.
+    value; it must be one of :data:`core.source_tier.SOURCE_TIERS`. ``register_receipt``
+    (REGTIER-02) is ``(source id or URL, fetch UTC, response sha256)`` of a register value.
     """
     check_basis(basis)
     if source_tier is not None and source_tier not in SOURCE_TIERS:
@@ -154,6 +160,8 @@ def record_attribute_value(
         basis=basis,
         source_tier=source_tier,
     )
+    if register_receipt is not None:
+        row.register_source, row.register_fetched_utc, row.register_sha256 = register_receipt
     session.add(row)
     session.flush()
     sources = evidence_sources or {}
@@ -273,7 +281,9 @@ def attribute_value_receipts_many(
     session: Session, row_ids: Sequence[int]
 ) -> dict[int, dict[str, Any]]:
     """REGTIER-569: per ``attribute_value`` id with a value-level ``source_tier`` (SO-09), the
-    tier and a receipt ``{run_id, stage, recorded_utc}`` from the writing run.
+    tier and a receipt ``{run_id, stage, recorded_utc}`` from the writing run; a value with a
+    register receipt (REGTIER-02) adds ``register_source``, ``register_fetched_utc``,
+    ``register_sha256``.
 
     Read-only, one query; rows without ``source_tier`` are absent, and ``receipt`` is ``None``
     for a tiered row without a run. ``recorded_utc`` is the run's start (ISO 8601, UTC).
@@ -283,20 +293,37 @@ def attribute_value_receipts_many(
         return {}
     stmt = (
         sa.select(
-            AttributeValueRow.id, AttributeValueRow.source_tier, Run.id, Run.stage, Run.started_at
+            AttributeValueRow.id,
+            AttributeValueRow.source_tier,
+            Run.id,
+            Run.stage,
+            Run.started_at,
+            AttributeValueRow.register_source,
+            AttributeValueRow.register_fetched_utc,
+            AttributeValueRow.register_sha256,
         )
         .outerjoin(Run, AttributeValueRow.run_id == Run.id)
         .where(AttributeValueRow.id.in_(list(row_ids)), AttributeValueRow.source_tier.is_not(None))
     )
     result: dict[int, dict[str, Any]] = {}
-    for row_id, tier, run_id, stage, started in session.execute(stmt):
-        receipt = None
+    for row_id, tier, run_id, stage, started, reg_source, reg_utc, reg_sha in session.execute(stmt):
+        receipt: dict[str, Any] | None = None
         if run_id is not None:
             when = started if started.tzinfo else started.replace(tzinfo=UTC)
             receipt = {
                 "run_id": run_id,
                 "stage": stage,
                 "recorded_utc": when.astimezone(UTC).isoformat(),
+            }
+        if reg_source is not None:
+            fetched = None
+            if reg_utc is not None:
+                aware = reg_utc if reg_utc.tzinfo else reg_utc.replace(tzinfo=UTC)
+                fetched = aware.astimezone(UTC).isoformat()
+            receipt = (receipt or {}) | {
+                "register_source": reg_source,
+                "register_fetched_utc": fetched,
+                "register_sha256": reg_sha,
             }
         result[row_id] = {"source_tier": tier, "receipt": receipt}
     return result
