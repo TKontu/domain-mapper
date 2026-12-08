@@ -230,3 +230,15 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   prompt_version, per-cell flag control on the review server). Then assess the remaining in-scope
   entities, fix the extractor errors, and re-run M1 acceptance.
 - **Carried in:** `HANDOFF.md`, `todo.md` RD-00 row.
+
+## Op r545 knowable only (2026-12-08, operator; drafted by executor, operator-owned per D-002)
+
+- **Context:** LM r530 rubric ruling; the M1 review showed whole columns of "not stated" for
+  criteria no provider in scope discloses through any available source.
+- **Ruling:** a criterion, presence column or fact column is shown in the mosaic, entity pages,
+  export and disclosure rows only if at least one in-scope provider has evidence for it from an
+  available source (own site, formal documents, register, other public channel). Columns with no
+  provider evidenced are left out of the published review and out of disclosure n/N.
+- **Storage:** nothing is deleted or flagged; the rule is computed at render time
+  (`landscape mosaic --knowable-only`), so a column returns once any company discloses.
+- **Carried in:** `todo.md` RD-00 row, `docs/runs/M1-545.md`.
