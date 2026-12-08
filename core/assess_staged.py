@@ -113,6 +113,9 @@ class StagedOutcome:
     attribution: str | None = None
     """ES-01: :data:`ATTRIBUTION_GROUP` when the kept quotes are group statements (stored
     ``inferred``, route confidence at most ``medium``); ``None`` otherwise."""
+    votes: tuple[str, ...] = ()
+    """SA-09: each extractor sample's status in sample order when ``quote_vote`` > 1; empty for
+    a single call. Stored as ``assessment_vote`` rows."""
 
 
 def brief_abstain_reason(brief: CurrentBrief) -> str | None:
@@ -792,12 +795,14 @@ def assess_staged(
     extraction, attribution, why = _attributed(extraction, parsed, identity)
     if why is not None:  # ES-01: only other organisations' statements, no verifier call
         stored, routed, reason = _silent(extraction, why, extraction.rationale)
-        return StagedOutcome(stored, routed, reason, None, tuple(used), subject, omitted)
+        out = StagedOutcome(stored, routed, reason, None, tuple(used), subject, omitted)
+        return replace(out, votes=tuple(e.status for e, _, _ in samples) if quote_vote > 1 else ())
     outcome = _finish(
         verify_llm, rubric, criterion, extraction, used, items, run_id, headings, subject,
         conjunct_cap=conjunct_cap,
     )  # fmt: skip
-    return replace(_cap_group(outcome, attribution), omitted=omitted)
+    votes = tuple(e.status for e, _, _ in samples) if quote_vote > 1 else ()
+    return replace(_cap_group(outcome, attribution), omitted=omitted, votes=votes)
 
 
 # --- presence-answer criteria (LM r530 rubric ruling 1) ----------------------------------------
