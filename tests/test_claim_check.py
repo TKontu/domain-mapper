@@ -17,6 +17,7 @@ from core.claim_check import (
     find_source,
     normalise_name,
     register_params,
+    scope_filter,
 )
 from core.runs import create_all
 from core.scope_pack import ScopePackError, Source, load_scope_pack
@@ -300,3 +301,56 @@ def test_own_page_needs_grounded_own_site_evidence():
 
     assert _own_page([ev("marketing_page")]) and _own_page([ev("formal_document")])
     assert not _own_page([ev("third_party"), ev(None), ev("marketing_page", grounded=False)])
+
+
+# --- params.scope_filter: an entry counts for a criterion only if its scope names the term ----
+
+
+def scoped(rid, scope):
+    return AccreditationRecord("Reg", rid, "Arven Ltd", "XA", "active", scope, None, None, "u")
+
+
+def run_scoped(criterion_id, *records, complete=("XA",)):
+    check = RegisterCheck(
+        register=InMemoryAccreditationRegister(records),
+        sha256="ab",
+        complete_for=frozenset(complete),
+        scope_filter={"lab": "17025"},
+    )
+    outcome, details = check_claim(check, "Arven Ltd", SITE, TODAY, criterion_id=criterion_id)
+    return outcome, details["reason"], [m["register_id"] for m in details["matches"]], details
+
+
+def test_scope_term_keeps_only_entries_whose_scope_names_it():
+    outcome, reason, ids, details = run_scoped(
+        "lab", scoped("1", "ISO/IEC 17020 inspection"), scoped("2", "iso/iec 17025 testing")
+    )
+    assert (outcome, reason, ids, details["other_scope_ids"]) == (
+        "confirmed", "active_entry", ["2"], ["1"],
+    )  # fmt: skip
+
+
+def test_entry_of_another_scope_is_no_match():
+    assert run_scoped("lab", scoped("1", "ISO/IEC 17020 inspection"))[:3] == (
+        "not_found", "not_in_complete_register", [],
+    )  # fmt: skip
+    assert run_scoped("lab", scoped("1", "17020"), complete=())[:2] == (
+        "not_checkable", "register_not_complete",
+    )  # fmt: skip
+
+
+def test_criterion_without_a_term_matches_any_scope():
+    outcome, _, ids, details = run_scoped("other", scoped("1", "17020"))
+    assert (outcome, ids, "other_scope_ids" in details) == ("confirmed", ["1"], False)
+
+
+def test_scope_filter_params():
+    assert scope_filter(source()) == {}
+    terms = {"lab": "17025", "insp": "17020"}
+    assert scope_filter(source(params={"path": "r.csv", "scope_filter": terms})) == terms
+
+
+@pytest.mark.parametrize("terms", ["17025", {"lab": ""}, {"lab": 3}, ["lab"]])
+def test_bad_scope_filter_are_refused(terms):
+    with pytest.raises(ScopePackError, match=r"sources\.reg\.params\.scope_filter"):
+        scope_filter(source(params={"path": "r.csv", "scope_filter": terms}))

@@ -227,7 +227,9 @@ def test_null_statuses_come_from_the_scale(engine, pack):
     data = yaml.safe_load(path.read_text())
     next(s for s in data["status_scale"] if s["id"] == "weak")["value"] = None
     path.write_text(yaml.safe_dump(data))
-    assert "confirmed 1 not_found 0 contradicted 0 not_checkable 0 receipts 5" in verify(pack).output
+    assert (
+        "confirmed 1 not_found 0 contradicted 0 not_checkable 0 receipts 5" in verify(pack).output
+    )
 
 
 def test_pack_without_verify_with_checks_nothing(engine, pack):
@@ -288,3 +290,20 @@ def test_queries_do_not_grow_with_the_assessments(engine):
             add_assessment(session, eid, "weak")
     count()
     assert count() == small
+
+
+def test_scope_filter_reach_the_check(engine, pack):
+    terms = {"iso17100": "no such scope"}
+    change_source(pack, params={"path": "registers/certification_register.csv",
+                                "complete": True, "scope_filter": terms})  # fmt: skip
+    assert verify(pack).exit_code == 0
+    first = rows(engine)[0]
+    assert (first.outcome, first.details_json["other_scope_ids"]) == ("not_found", ["EX-0001"])
+
+
+def test_bad_scope_filter_exit_2_before_any_run(engine, pack):
+    change_source(pack, params={"path": "registers/certification_register.csv",
+                                "scope_filter": {"iso17100": ""}})  # fmt: skip
+    result = verify(pack)
+    assert result.exit_code == 2 and "scope_filter" in result.output
+    assert rows(engine) == [] and runs(engine) == []

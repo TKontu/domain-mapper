@@ -24,7 +24,7 @@ from __future__ import annotations
 import unicodedata
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from itertools import batched
 from pathlib import Path, PurePosixPath
@@ -97,6 +97,8 @@ class Entry(Protocol):
     def valid_until(self) -> date | None: ...
     @property
     def source_url(self) -> str: ...
+    @property
+    def scope_text(self) -> str: ...
 
 
 class Register(Protocol):
@@ -110,11 +112,14 @@ class RegisterCheck:
     """One ``verify_with`` source, opened, or the reason it was ``refused``.
 
     ``complete_for``: countries whose entries the pack declares complete; ``*`` is every country.
+    ``scope_filter``: criterion id -> text an entry's scope must contain (case-folded) to count for
+    that criterion; a criterion without a term takes any entry.
     """
 
     register: Register | None = None
     sha256: str | None = None
     complete_for: frozenset[str] = frozenset()
+    scope_filter: Mapping[str, str] = field(default_factory=dict)
     refused: str | None = None
 
 
@@ -158,15 +163,23 @@ def exact_entries(register: Register, name: str) -> list[Entry]:
 
 
 def check_claim(
-    check: RegisterCheck, name: str, presences: Iterable[tuple[str, str]], check_date: date
+    check: RegisterCheck,
+    name: str,
+    presences: Iterable[tuple[str, str]],
+    check_date: date,
+    *,
+    criterion_id: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Return ``(outcome, details)`` for one entity; ``presences`` are ``(country, type)`` pairs.
 
     An entry in another country than every known presence is not a match, but only when the
-    entity's own location is known.
+    entity's own location is known. An entry whose scope lacks the criterion's ``scope_filter``
+    text is not a match either (``other_scope_ids``).
     """
     matches: list[Entry] = []
     elsewhere: list[Entry] = []
+    other_scope: list[Entry] = []
+    term = check.scope_filter.get(criterion_id or "", "").casefold()
 
     def result(outcome: str, reason: str) -> tuple[str, dict[str, Any]]:
         return outcome, {
@@ -175,7 +188,7 @@ def check_claim(
             "register_sha256": check.sha256,
             "matches": [_entry_details(entry) for entry in matches],
             "other_country_ids": [entry.register_id for entry in elsewhere],
-        }
+        } | ({"other_scope_ids": [entry.register_id for entry in other_scope]} if term else {})
 
     if check.register is None:
         return result(NOT_CHECKABLE, check.refused or "no_source")
@@ -185,6 +198,9 @@ def check_claim(
     anywhere = {country for country, _ in known}
     located = {country for country, kind in known if kind in _LOCATED}
     for entry in exact_entries(check.register, name):
+        if term and term not in entry.scope_text.casefold():
+            other_scope.append(entry)
+            continue
         foreign = located and entry.country and entry.country.upper() not in anywhere
         (elsewhere if foreign else matches).append(entry)
 
@@ -307,6 +323,23 @@ def register_params(pack_dir: Path, source: Source) -> tuple[Path, frozenset[str
     return path, frozenset(c.upper() for c in source.countries) if complete else frozenset()
 
 
+def scope_filter(source: Source) -> dict[str, str]:
+    """Return ``source.params.scope_filter`` (criterion id -> required scope text), default empty.
+
+    Raises :class:`~core.scope_pack.ScopePackError` unless it maps ids to nonblank strings.
+    """
+    wanted = source.params.get("scope_filter", {})
+    ok = isinstance(wanted, dict) and all(
+        isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in wanted.items()
+    )
+    if not ok:
+        raise ScopePackError(
+            "sources.yaml",
+            f"sources.{source.id}.params.scope_filter must map criterion ids to nonblank text",
+        )
+    return dict(wanted)
+
+
 # --- store and loop -------------------------------------------------------------
 
 
@@ -379,6 +412,7 @@ def verify_claims(
                     names[row.entity_id],
                     presences.get(row.entity_id, ()),
                     check_date,
+                    criterion_id=criterion_id,
                 )
                 if row.status in no_claim:
                     details |= {"claim": False, "original_status": row.status}
