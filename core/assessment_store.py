@@ -155,6 +155,8 @@ class AssessmentRow(Base):
     route_confidence: Mapped[str | None] = mapped_column(sa.String(16))
     # CV-04 (D-009): why a silent row abstained (design §6.1); NULL for rows that did not.
     abstain_reason: Mapped[str | None] = mapped_column(sa.String(64))
+    # SA-07: the extractor's own abstain reason when a gate reason replaced ``abstain_reason``.
+    own_abstain_reason: Mapped[str | None] = mapped_column(sa.String(64))
     # CV-04: ``flat`` (today's chain) or ``staged``; nullable so older rows stay valid.
     pipeline: Mapped[str] = mapped_column(
         FlatDefaultPipeline(), nullable=True, default=PIPELINE_FLAT
@@ -297,6 +299,7 @@ def record_assessment(
     basis: str | None = None,
     precap_status: str | None = None,
     cap_reason: str | None = None,
+    own_abstain_reason: str | None = None,
 ) -> int:
     """Append one assessment and one evidence row per quote in one transaction; return its id.
 
@@ -333,6 +336,7 @@ def record_assessment(
             basis=basis,
             precap_status=precap_status,
             cap_reason=cap_reason,
+            own_abstain_reason=own_abstain_reason,
         )
 
 
@@ -355,6 +359,7 @@ def write_assessment(
     basis: str | None = None,
     precap_status: str | None = None,
     cap_reason: str | None = None,
+    own_abstain_reason: str | None = None,
 ) -> int:
     """:func:`record_assessment` inside the caller's ``session`` (flushes, does not commit).
 
@@ -382,6 +387,7 @@ def write_assessment(
         basis=basis,
         precap_status=precap_status,
         cap_reason=cap_reason,
+        own_abstain_reason=own_abstain_reason,
         run_id=run_id,
     )
     session.add(row)
@@ -454,6 +460,8 @@ class CurrentAssessment:
     precap_status: str | None = None
     """D-018: status before a cap lowered it (``assessment.precap_status``); None if uncapped."""
     cap_reason: str | None = None
+    own_abstain_reason: str | None = None
+    """SA-07: the extractor's own abstain reason (``assessment.own_abstain_reason``)."""
 
 
 def current_assessments(
@@ -581,6 +589,7 @@ def _iter_current(
                     basis=row.basis,
                     precap_status=row.precap_status,
                     cap_reason=row.cap_reason,
+                    own_abstain_reason=row.own_abstain_reason,
                 )
 
 
