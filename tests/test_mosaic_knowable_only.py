@@ -94,3 +94,19 @@ def test_review_root_writes_sidecar_beside_mosaic(tmp_path: Path) -> None:
     assert rc == 0, out
     sidecar = json.loads((root / "pages" / "mosaic.html.knowable.json").read_text("utf-8"))
     assert "public_terms" in sidecar["excluded_criteria"]
+
+
+REG = {"run_id": 3, "stage": "attributes-from-register", "recorded_utc": "2026-12-01T00:00:00Z"}
+
+
+def test_register_tier_with_receipt_is_knowable() -> None:
+    """REGTIER-569: a registry-tier value with a receipt is knowable; without one, or any other
+    tier without grounded evidence, it is not (D-017 gate for extracted values unchanged)."""
+    facts = {
+        "founded": {"value": "1999-01-01", "evidence": [], "source_tier": "registry", "receipt": REG},
+        "status": {"value": "active", "evidence": [], "source_tier": "registry"},
+        "p": {"value": 3, "evidence": [], "source_tier": "own_site", "receipt": REG},
+    }
+    rows = [{"entity_id": 7, "criterion_id": "x", "status": "silent", "facts": facts}]
+    k = knowable_columns([], ["founded", "status", "p"], rows, {"7"})
+    assert k.shown_attributes == ("founded",)

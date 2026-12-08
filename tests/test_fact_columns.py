@@ -141,3 +141,23 @@ def test_export_without_attributes_is_unchanged(engine, tmp_path) -> None:  # no
     out = tmp_path / "e.csv"
     assert _export(scope, out, "csv").exit_code == 0
     assert "fact." not in out.read_text(encoding="utf-8")
+
+
+def test_export_carries_register_tier_and_receipt(engine, tmp_path) -> None:  # noqa: F811
+    """REGTIER-569: a register value exports its tier and a receipt naming the writing run."""
+    entity = _seed(engine)
+    pack = load_scope_pack(EXAMPLE)
+    head = next(a for a in pack.attributes.attributes if a.id == "headcount")
+    rid = add_run(engine)
+    with Session(engine) as session, session.begin():
+        record_attribute_value(
+            session, entity, head, 40, run_id=rid, basis="stated", source_tier="registry"
+        )
+    out = tmp_path / "e.jsonl"
+    assert _export(EXAMPLE, out, "json").exit_code == 0
+    facts = json.loads(out.read_text(encoding="utf-8").splitlines()[0])["facts"]
+    fact = facts["headcount"]
+    assert fact["source_tier"] == "registry" and fact["evidence"] == []
+    assert fact["receipt"]["run_id"] == rid
+    assert fact["receipt"]["stage"] and fact["receipt"]["recorded_utc"]
+    assert "source_tier" not in facts["language_pairs"]  # chunk-evidenced value unchanged
