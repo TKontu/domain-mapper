@@ -178,7 +178,7 @@ class WebSearchSaveTest(_CliFixture):
         self.assertEqual(result.exit_code, 0, result.output)
         lines = result.stdout.splitlines()
         self.assertEqual(lines[:3], [f"{i}\thttps://example.org/{i}\tTitle {i}" for i in (1, 2, 3)])
-        self.assertEqual(lines[3:], ["saved 3 candidates"])
+        self.assertEqual(lines[3:], ["search returned 3 kept 3", "saved 3 candidates"])
         rows = self.rows()
         self.assertEqual([r.url for r in rows], [f"https://example.org/{i}" for i in (1, 2, 3)])
         self.assertEqual([r.name for r in rows], ["Title 1", "Title 2", "Title 3"])
@@ -188,11 +188,23 @@ class WebSearchSaveTest(_CliFixture):
             self.assertIsNone(r.country_hint)
             self.assertIsNone(r.source_id)
 
+    def test_save_records_returned_and_kept_counts(self) -> None:
+        """SA-03: backend returns more than --limit; stored kept < returned."""
+        with self.fake_urlopen(7):
+            result = self.invoke("--query", "web crawler", "--limit", "3", "--save")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("search returned 7 kept 3", result.stdout.splitlines())
+        rows = self.rows()
+        self.assertEqual(len(rows), 3)
+        for r in rows:
+            self.assertEqual(r.search_meta, {"returned": 7, "kept": 3})
+            self.assertLess(r.search_meta["kept"], r.search_meta["returned"])
+
     def test_save_zero_results(self) -> None:
         with self.fake_urlopen(0):
             result = self.invoke("--query", "nothing", "--save")
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(result.stdout.splitlines(), ["saved 0 candidates"])
+        self.assertEqual(result.stdout.splitlines(), ["search returned 0 kept 0", "saved 0 candidates"])
 
     def test_save_db_failure_exits_2_without_url(self) -> None:
         os.environ["DM_DATABASE_URL"] = "postgresql+psycopg://user:hunter2@db.invalid:1/x"
