@@ -124,6 +124,57 @@ def test_entity_page_marks_cell_state() -> None:
     assert re.findall(r'data-cell-state="([^"]+)"', page) == [EVIDENCED, NOT_STATED]
 
 
+def test_disclosure_count_shares_rate_rules() -> None:
+    from app.mosaic import UNVERIFIED
+    from core.cell_state import disclosure_count
+
+    assert disclosure_count({EVIDENCED: 1, INFERRED: 1, NOT_STATED: 2, NA: 5}) == (2, 4)
+    assert disclosure_count({UNVERIFIED: 1, EVIDENCED: 1}) == (1, 2)
+    assert disclosure_count({NA: 3}) == (0, 0)
+    assert disclosure_count({}) == (0, 0)
+
+
+def test_mosaic_rows_show_disclosed_count() -> None:
+    inferred = {
+        "entity_id": 2,
+        "criterion_id": "public_terms",
+        "status": "standard",
+        "basis": "inferred",
+    }
+    page = render_mosaic(load_scope_pack(EXAMPLE), iter(SCORES), iter([*EXPORT, inferred]))
+    got = re.findall(
+        r'<tr data-entity="([^"]+)"><th>[^\n]*\n<br><span[^>]*data-disclosed="(\d+)" data-applicable="(\d+)"'
+        r">disclosed \2/\3</span></th>",
+        page,
+    )
+    assert got == [
+        ("1", "1", "2"),
+        ("2", "1", "1"),
+        ("3", "0", "0"),
+        ("4", "0", "2"),
+        ("5", "1", "2"),
+    ]
+
+
+def test_mosaic_row_count_excludes_hidden_criteria() -> None:
+    page = render_mosaic(
+        load_scope_pack(EXAMPLE), iter(SCORES), iter(EXPORT), hidden={"public_terms"}
+    )
+    assert re.findall(r'data-disclosed="(\d+)" data-applicable="(\d+)"', page)[0] == ("1", "1")
+
+
+def test_entity_page_shows_count_and_rfq_total() -> None:
+    page = render_entity_page(
+        load_scope_pack(EXAMPLE),
+        SCORES[0],
+        {"iso17100": EXPORT[0], "public_terms": EXPORT[1]},
+        "index.html",
+    )
+    assert '<p class="disclosure" data-disclosed="1" data-applicable="2">disclosed 1/2</p>' in page
+    assert page.index('class="disclosure"') < page.index("<table>")
+    assert "<h2>Questions to ask (not publicly stated): 1</h2>" in page
+
+
 def test_presence_not_stated_status_is_not_stated_cell() -> None:
     """PA-01: a presence ``not_stated`` status is the not-stated cell, never evidenced."""
     assert cell_state("not_stated", None) == NOT_STATED
