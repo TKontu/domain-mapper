@@ -39,6 +39,7 @@ from core import support_check as sc
 from core.assess import NA, SILENT
 from core.assessment_store import CurrentAssessment, iter_current_assessments
 from core.entity_store import STATUS_MERGED
+from core.scope_pack import PRESENCE_NOT_STATED
 
 __all__ = ["STATUS_MERGED", "Conflict", "MergeError", "MergePlan", "cell_rank", "merge_entities"]
 
@@ -108,7 +109,7 @@ def cell_rank(publish: str, status: str, reason: str | None = None) -> tuple[int
 
     Published first, then non-silent, then not refuted by the judges, then status strength.
     """
-    non_silent = status not in (SILENT, NA, "")
+    non_silent = status not in (SILENT, NA, PRESENCE_NOT_STATED, "")  # PA-01
     return (
         publish == sc.PUBLISHED,
         non_silent,

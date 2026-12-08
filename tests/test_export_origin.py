@@ -110,3 +110,13 @@ def test_export_carries_cap_as_separate_limit(engine, tmp_path, fmt) -> None:  #
     else:
         assert (ok["origin_cap_reason"], ok["origin_precap_status"]) == (
             "gate_ceiling:not_in_inventory", "strong")  # fmt: skip
+
+
+def test_presence_not_stated_has_no_origin(engine, tmp_path) -> None:  # noqa: F811
+    """PA-01: a presence ``not_stated`` cell states no claim, so no origin even with a quote."""
+    rid = add_run(engine)
+    chunk = add_chunk(engine)
+    ns = cell(engine, rid, 4, status="not_stated", chunk=chunk)
+    out = tmp_path / "o.json"
+    assert invoke(out, "json").exit_code == 0
+    assert rows_of(out, "json")[ns]["origin"] is None
