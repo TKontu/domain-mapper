@@ -226,7 +226,9 @@ def test_injection_stays_inside_untrusted_block(page: str) -> None:
     assert prompt.index("[context: entity profile") > start
 
 
-def test_without_batch_staged_prompt_and_hash_unchanged(engine) -> None:  # noqa: F811
+def test_without_batch_staged_prompt_and_hash_unchanged(engine, monkeypatch) -> None:  # noqa: F811
+    monkeypatch.setenv("DM_LOCAL_MODEL", "fake")  # SA-10: fakes run the settings default
+    monkeypatch.setenv("DM_VERIFIER_MODEL", "fake")
     eid, ids = seed(engine, "acme", [ISO_TEXT])
     bid = store_brief(engine, eid, [offering(ids[0])])
     llm = FakeLLM(
