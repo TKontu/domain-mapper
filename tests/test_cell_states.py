@@ -47,8 +47,11 @@ def test_cell_state_from_stored_fields(
     assert row_cell_state({"status": status_id, "basis": basis}) == expected
 
 
-def test_register_not_listed_is_defined_but_never_derived() -> None:
-    assert CELL_STATES == (EVIDENCED, INFERRED, REGISTER_NOT_LISTED, NOT_STATED, NA)
+def test_register_states_are_not_derived_from_stored_fields() -> None:
+    # Register states come only from an export row's ``register`` key (test_register_cells).
+    assert CELL_STATES == (
+        EVIDENCED, INFERRED, "register_listed", REGISTER_NOT_LISTED, NOT_STATED, NA
+    )  # fmt: skip
     derived = {
         cell_state(s, b)
         for s in (None, "strong", "weak", "red_flag", "silent", "na", "other")

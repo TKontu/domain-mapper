@@ -121,7 +121,8 @@ def _export(tmp_path: Path, fmt: str) -> str:
     out = tmp_path / f"e.{fmt}"
     result = CliRunner().invoke(
         # CE-03: column positions are pinned on the example pack without attributes.
-        cli.app, ["export", "--scope", fact_free_example(), "--out", str(out), "--format", fmt]
+        cli.app,
+        ["export", "--scope", fact_free_example(), "--out", str(out), "--format", fmt],
     )
     assert result.exit_code == 0, result.output
     return out.read_text(encoding="utf-8")

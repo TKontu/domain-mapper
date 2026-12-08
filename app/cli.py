@@ -187,13 +187,14 @@ from core.boilerplate import strip_entity_boilerplate
 from core.brief_store import CurrentBrief, EntityBriefRow, current_briefs
 from core.candidate_list import CandidateListError, load_candidate_list
 from core.candidate_store import Candidate, NewCandidate, record_candidates
-from core.cell_state import cell_state
+from core.cell_state import cell_state, row_cell_state
 from core.chunk_store import ChunkRow
 from core.chunking import Chunk
 from core.claim_check import (
     OUTCOMES,
     RegisterCheck,
     find_source,
+    latest_checks,
     normalise_name,
     register_params,
     scope_filter,
@@ -4004,6 +4005,7 @@ def run_export(
                     if silent:
                         receipts = search_receipts(conn, silent, hints)
                     supports = support_check_mod.cell_supports(conn, [r.id for r in batch])
+                    checks = latest_checks(conn, [r.id for r in batch])
                     facts: dict[int, dict[str, Any]] = {}
                     if attr_ids:
                         with Session(bind=conn) as fact_session:
@@ -4055,6 +4057,9 @@ def run_export(
                                     obj["status"] = None
                                 obj["publish"], obj["withheld_reason"] = gate
                             obj["origin"] = origin
+                            if row.id in checks:  # SO-10: the cell's newest register check
+                                obj["register"] = checks[row.id]
+                                obj["cell_state"] = row_cell_state(obj)
                             if sectioned:
                                 obj["section"] = sections.get(row.criterion_id)
                             if attr_ids:
