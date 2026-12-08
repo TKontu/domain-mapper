@@ -1,0 +1,43 @@
+{
+ "totalResults": 1,
+ "companies": [
+  {
+   "businessId": {
+    "value": "0000001-9",
+    "registrationDate": "2001-04-23",
+    "source": "3"
+   },
+   "names": [
+    {
+     "name": "Old Example Oy (fictional)",
+     "type": "1",
+     "registrationDate": "1999-01-01",
+     "endDate": "2001-04-22",
+     "version": 2,
+     "source": "1"
+    },
+    {
+     "name": "Example Testing Oy (fictional)",
+     "type": "1",
+     "registrationDate": "2001-04-23",
+     "version": 1,
+     "source": "1"
+    },
+    {
+     "name": "Example Ltd (fictional)",
+     "type": "3",
+     "registrationDate": "2001-04-23",
+     "version": 1,
+     "source": "1"
+    }
+   ],
+   "mainBusinessLine": {
+    "type": "71202",
+    "typeCodeSet": "TOIMI4"
+   },
+   "companySituations": [],
+   "status": "2",
+   "tradeRegisterStatus": "1"
+  }
+ ]
+}

@@ -31,7 +31,7 @@ ENTITIES = [
     ("Gamma Translators Collective (fictional)", "XC"),  # 5: two entries: ambiguous
     ("Alpha Lingua Ltd (fictional)", "XB"),  # 6: same name, other country: unmatched
 ]
-COUNTS = "entities 6 matched 2 unmatched 3 ambiguous 1 values {} {} unchanged {} empty 1\n"
+COUNTS = "entities 6 matched 2 unmatched 3 ambiguous 1 values {} {} unchanged {} empty 1 by_identifier 0\n"
 
 
 @pytest.fixture
@@ -164,3 +164,48 @@ def test_unknown_register_field_and_source_exit_2(engine, tmp_path) -> None:
     path.write_text(yaml.safe_dump(data))
     result = invoke(scope=pack)
     assert result.exit_code == 2 and "shoe_size" in result.output
+
+
+def _identify(engine: Engine, entity_id: int, value: str, country: str, confidence: str) -> None:
+    from datetime import UTC, datetime
+
+    from core.entity_identifier_store import Identifier, record_identifier
+
+    with Session(engine) as session, session.begin():
+        session.add(Entity(id=entity_id, scope_id="example", name=f"Unrelated name {entity_id}",
+                           primary_domain=f"i{entity_id}.example", status="in_scope"))  # fmt: skip
+        session.flush()
+        record_identifier(session, Identifier(
+            entity_id=entity_id, country=country, scheme="business_id", value=value,
+            confidence=confidence, method="test", source="test",
+            checked_utc=datetime(2026, 1, 1, tzinfo=UTC),
+        ))  # fmt: skip
+
+
+def test_a_checkable_identifier_matches_without_name_or_presence(engine) -> None:
+    _identify(engine, 7, "XC-300", "XC", "high")  # id match beats the ambiguous name
+    _identify(engine, 8, "XA-100", "XA", "low")  # low confidence: never used
+    _identify(engine, 9, "XB-200", "XA", "medium")  # country disagrees with the entry: unused
+    result = invoke("--apply")
+    assert result.exit_code == 0, result.output
+    assert result.output == (
+        "entities 9 matched 3 unmatched 5 ambiguous 1 values stored 4 unchanged 0 empty 2"
+        " by_identifier 1\n"
+    )
+    assert (7, "owner_name", "Gamma Members (fictional)", "registry", "stated") in values(engine)
+
+
+def test_a_date_field_is_unchanged_on_rerun(engine, tmp_path) -> None:
+    pack = tmp_path / "pack"
+    shutil.copytree(EXAMPLE, pack)
+    path = pack / "attributes.yaml"
+    data = yaml.safe_load(path.read_text())
+    data["attributes"] = [
+        {"id": "founded", "label": "Founded", "type": "date", "register_field": "founded"}
+    ]
+    path.write_text(yaml.safe_dump(data))
+    first = invoke("--apply", scope=pack)
+    assert first.exit_code == 0, first.output
+    assert "values stored 2 unchanged 0 empty 0" in first.output
+    again = invoke("--apply", scope=pack)
+    assert "values stored 0 unchanged 2 empty 0" in again.output
