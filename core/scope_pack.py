@@ -223,6 +223,9 @@ class Criterion(_Model):
     # the thing (statuses ``stated``/``not_stated``); the inventory gate and gate ceiling are
     # skipped. Default ``graded`` leaves the canonical JSON unchanged.
     answer: Literal["graded", "presence"] = "graded"
+    # CE-02 (LM r530 ruling (4)): named section grouping this criterion within its topic in
+    # mosaic pages and the export. Unset leaves the canonical JSON and every output unchanged.
+    section: str | None = Field(default=None, min_length=1)
 
     def canonical_json(self) -> str:
         """Canonical JSON for unit hashes; ``requires``/``delivery`` are left out at defaults so
@@ -242,7 +245,18 @@ class Criterion(_Model):
             data.pop("formal_notice_max_age_years")
         if self.answer == "graded":
             data.pop("answer")
+        if self.section is None:
+            data.pop("section")
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def section_groups(criteria: list[Criterion]) -> list[tuple[str | None, list[Criterion]]]:
+    """CE-02: ``criteria`` grouped for display: unsectioned first, then each section in order of
+    first appearance; rubric order is kept within each group. Empty groups are left out."""
+    groups: dict[str | None, list[Criterion]] = {None: []}
+    for c in criteria:
+        groups.setdefault(c.section, []).append(c)
+    return [(name, items) for name, items in groups.items() if items]
 
 
 class Topic(_Model):

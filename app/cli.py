@@ -3732,6 +3732,10 @@ def run_export(
     RD-00 origin (D-017 auditable): every JSON object ends with ``origin`` and every CSV row with
     the ``EXPORT_ORIGIN_HEADER`` columns (:func:`_export_origin`), derived from the evidence
     already read with the row; null/empty for silent/na cells and cells without traceable quotes.
+
+    CE-02: when any rubric criterion names a ``section``, each JSON object ends with ``section``
+    and CSV with a final ``section`` column (null/empty for unsectioned criteria). Rows keep the
+    store's order; readers group by the column.
     """
     if format not in EXPORT_FORMATS:
         known = ", ".join(EXPORT_FORMATS)
@@ -3751,6 +3755,9 @@ def run_export(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
     hints = {c.id: list(c.retrieval_hints) for t in rubric.topics for c in t.criteria}
+    # CE-02: a ``section`` field/column only when the rubric names a section (else unchanged).
+    sections = {c.id: c.section for t in rubric.topics for c in t.criteria}
+    sectioned = any(v is not None for v in sections.values())
     tmp = Path(f"{out}.tmp")
     count = 0
     try:
@@ -3768,6 +3775,8 @@ def run_export(
                 if publish_gate:
                     header += ["publish", "withheld_reason"]
                 header += EXPORT_ORIGIN_HEADER
+                if sectioned:
+                    header.append("section")
                 writer.writerow(header)
             status_col = EXPORT_CSV_HEADER.index("status")
             summary = support_check_mod.PublishSummary() if publish_gate else None
@@ -3822,6 +3831,8 @@ def run_export(
                                     cells[status_col] = ""
                                 cells += [_csv_cell(gate[0]), _csv_cell(gate[1])]
                             cells += _origin_csv_cells(origin)
+                            if sectioned:
+                                cells.append(_csv_cell(sections.get(row.criterion_id)))
                             writer.writerow(cells)
                         else:
                             obj = _export_object(row, receipt, support)
@@ -3832,6 +3843,8 @@ def run_export(
                                     obj["status"] = None
                                 obj["publish"], obj["withheld_reason"] = gate
                             obj["origin"] = origin
+                            if sectioned:
+                                obj["section"] = sections.get(row.criterion_id)
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         count += 1
                 if summary is not None and writer is None:

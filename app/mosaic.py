@@ -43,7 +43,7 @@ from core.cell_state import (
     row_cell_state,
 )
 from core.eval_thresholds import UNGATED
-from core.scope_pack import PRESENCE_NOT_STATED, Criterion, ScopePack, Topic
+from core.scope_pack import PRESENCE_NOT_STATED, Criterion, ScopePack, Topic, section_groups
 from core.screen_store import STATUS_OUT_OF_SCOPE
 from core.support_check import UNVERIFIED
 
@@ -331,6 +331,15 @@ def _disclosed_attrs(states: Counter[str]) -> str:
     return f' data-disclosed="{n}" data-applicable="{total}">disclosed {n}/{total}'
 
 
+def _section_head(name: str, states: Counter[str]) -> str:
+    """Section heading attributes and text with its disclosed n/N (CE-02 / CE-01)."""
+    n, total = disclosure_count(states)
+    return (
+        f' data-disclosed="{n}" data-applicable="{total}">{_e(name)}'
+        f'<br><span class="why">disclosed {n}/{total}</span>'
+    )
+
+
 def render_mosaic(
     pack: ScopePack,
     scores_lines: Iterable[Mapping[str, Any]],
@@ -361,8 +370,10 @@ def render_mosaic(
     for row in export_lines:
         cells[(str(row.get("entity_id")), str(row.get("criterion_id")))] = row
     topics = pack.rubric.topics
-    shown = {t.id: [c for c in t.criteria if c.id not in hidden] for t in topics}
+    groups = {t.id: section_groups([c for c in t.criteria if c.id not in hidden]) for t in topics}
+    shown = {t.id: [c for _, items in groups[t.id] for c in items] for t in topics}
     marks = {t.id: _hidden_mark(len(t.criteria) - len(shown[t.id])) for t in topics}
+    sectioned = any(name is not None for g in groups.values() for name, _ in g)
     out = [
         "<!DOCTYPE html>",
         '<html><head><meta charset="utf-8">',
@@ -371,7 +382,7 @@ def render_mosaic(
         f"<h1>{_e(pack.scope.id)} {_e(pack.scope.version)}</h1>",
         *([f'<h2 class="filter">{_e(heading)}</h2>'] if heading is not None else []),
         "",  # the legend, known once every row is rendered
-        '<table><thead><tr><th rowspan="2">entity</th>',
+        f'<table><thead><tr><th rowspan="{3 if sectioned else 2}">entity</th>',
     ]
     legend_at = len(out) - 2
     counts: Counter[_Why] = Counter()
@@ -381,6 +392,19 @@ def render_mosaic(
             f' data-topic="{_e(topic.id)}">{_e(topic.label)}</th>'
         )
     out.append("</tr><tr>")
+    section_at: list[tuple[int, str, list[Criterion]]] = []
+    if sectioned:  # CE-02: one heading per section, unsectioned criteria first
+        for topic in topics:
+            out.append('<th class="topic"></th>')
+            for name, items in groups[topic.id]:
+                if name is None:
+                    out.append(f'<th class="section" colspan="{len(items)}"></th>')
+                    continue
+                out.append(f'<th class="section" colspan="{len(items)}" data-section="{_e(name)}"')
+                section_at.append((len(out), name, items))
+                out.append("")  # the section's disclosed n/N, known once every row is rendered
+                out.append("</th>")
+        out.append("</tr><tr>")
     rate_at: dict[str, int] = {}
     states: dict[str, Counter[str]] = {}
     for topic in topics:
@@ -427,6 +451,8 @@ def render_mosaic(
     out[legend_at] = _state_legend() + _legend(counts)
     for criterion_id, at in rate_at.items():
         out[at] = _rate_header(states[criterion_id])
+    for at, name, items in section_at:
+        out[at] = _section_head(name, sum((states[c.id] for c in items), Counter()))
     out.append("</tbody></table></body></html>\n")
     return "\n".join(out)
 
@@ -520,6 +546,7 @@ def render_entity_page(
     counts: Counter[_Why] = Counter()
     rfq: list[str] = []
     row_states: Counter[str] = Counter()
+    section_fill: list[tuple[int, str, Counter[str]]] = []
     for topic in pack.rubric.topics:
         ts = by_topic.get(topic.id, {})
         attrs, mark = _hidden_mark(sum(1 for c in topic.criteria if c.id in hidden))
@@ -528,13 +555,24 @@ def render_entity_page(
             f"{_e(topic.label)}: {_ratio(ts.get('score'))} / {_ratio(ts.get('coverage'))}"
             f"{mark}</th></tr>"
         )
-        for c in topic.criteria:
+        section_at: dict[str, int] = {}
+        section_states: dict[str, Counter[str]] = {}
+        for c in [c for _, items in section_groups(topic.criteria) for c in items]:
             if c.id in hidden:
                 continue
+            if c.section is not None and c.section not in section_at:  # CE-02 heading row
+                out.append(f'<tr data-section="{_e(c.section)}"><th class="section" colspan="6"')
+                section_at[c.section] = len(out)
+                out.append("")  # the section's disclosed n/N, known once its rows are rendered
+                out.append("</th></tr>")
+                section_states[c.section] = Counter()
+                section_fill.append((len(out) - 2, c.section, section_states[c.section]))
             row = cells_for_entity.get(c.id)
             why = _why(scores_line, topic, c, row)
             counts[why] += 1
             row_states[_state(why, row)] += 1
+            if c.section is not None:
+                section_states[c.section][_state(why, row)] += 1
             if _state(why, row) == NOT_STATED:
                 rfq.append(_rfq_item(c, row))
             first = f'<td>{_e(topic.id)}</td><td title="{_e(c.question)}">{_e(c.id)}</td>'
@@ -577,6 +615,8 @@ def render_entity_page(
                 f"<td>{f'<ul>{evidence}</ul>' if evidence else ''}"
                 f"{_published_origin(row)}</td></tr>"
             )
+    for at, name, states in section_fill:
+        out[at] = _section_head(name, states)
     out[legend_at] = _legend(counts) + f'\n<p class="disclosure"{_disclosed_attrs(row_states)}</p>'
     out.append("</tbody></table>")
     if rfq:
