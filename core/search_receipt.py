@@ -30,7 +30,7 @@ from typing import Any, Final
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
-from core.assessment_store import AssessmentRetrievalRow, AssessmentRow
+from core.assessment_store import AssessmentRetrievalRow, AssessmentRow, not_merged
 from core.binary_review import GATED_REASONS, hint_present, norm
 from core.chunk_store import ChunkRow
 from core.runs import Run
@@ -142,7 +142,10 @@ def search_receipts(
                 retrieved_n,
             )
             .join(Run, Run.id == AssessmentRow.run_id, isouter=True)
-            .where(AssessmentRow.id.in_(ids[start : start + BATCH]))
+            .where(
+                AssessmentRow.id.in_(ids[start : start + BATCH]),
+                not_merged(AssessmentRow.entity_id),
+            )
         ).all()
         by_entity: dict[int, set[str]] = {}
         for r in rows:

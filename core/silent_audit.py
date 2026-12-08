@@ -30,7 +30,7 @@ import sqlalchemy as sa
 from sqlalchemy import Engine
 
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, format_evidence, pack_chunks
-from core.assessment_store import AssessmentRow
+from core.assessment_store import AssessmentRow, not_merged
 from core.grounding import (
     VERBATIM_TIER_METHODS,
     ground_and_locate_precomputed,
@@ -136,6 +136,7 @@ def sample_cells(
         AssessmentRow.run_id == run_id,
         AssessmentRow.route_kind == "silent",
         AssessmentRow.abstain_reason.is_not(None),
+        not_merged(AssessmentRow.entity_id),
     )
     out: list[Cell] = []
     last: tuple[int, int] | None = None

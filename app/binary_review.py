@@ -23,7 +23,7 @@ from pathlib import Path
 import sqlalchemy as sa
 from sqlalchemy import Engine, create_engine
 
-from core.assessment_store import AssessmentRow, EvidenceRow
+from core.assessment_store import AssessmentRow, EvidenceRow, not_merged
 from core.binary_review import (
     Row,
     hint_present,
@@ -93,6 +93,7 @@ def build_rows(
                         AssessmentRow.entity_id == eid,
                         AssessmentRow.criterion_id == crit,
                         AssessmentRow.id > min_id,
+                        not_merged(AssessmentRow.entity_id),
                     )
                     .order_by(AssessmentRow.id.desc())
                     .limit(1)
