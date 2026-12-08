@@ -211,6 +211,8 @@ from core.entity_store import (
     EntityRef,
     count_entities_by_status,
     iter_entities,
+    not_merged_entity,
+    scope_entity_ids,
     undecided_line,
 )
 from core.eval_metrics import OVERALL, CriterionMetrics, compute_metrics
@@ -2484,13 +2486,7 @@ def run_presence_extract(
                         typer.echo(f"error: unknown entity {entity_id}", err=True)
                         raise typer.Exit(2)
             else:
-                ids = list(
-                    session.scalars(
-                        select(Entity.id)
-                        .where(Entity.scope_id == pack.scope.id)
-                        .order_by(Entity.id)
-                    )
-                )
+                ids = scope_entity_ids(session, pack.scope.id)
             matches = extract_presence(session, compiled, ids)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
@@ -4764,7 +4760,7 @@ def _run_assess_all(
 def _count_entities_without_brief(engine: Engine) -> int:
     """Entities with no ``entity_brief`` row (one COUNT query; CV-07-ALL residual)."""
     has_brief = select(EntityBriefRow.entity_id).where(EntityBriefRow.entity_id == Entity.id)
-    stmt = select(func.count()).select_from(Entity).where(~has_brief.exists())
+    stmt = select(func.count()).select_from(Entity).where(~has_brief.exists(), not_merged_entity())
     with engine.connect() as conn:
         return int(conn.execute(stmt).scalar_one())
 
