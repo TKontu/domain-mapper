@@ -536,6 +536,10 @@ def understand_entity(
         "pages_omitted": digest.pages_omitted,
         "chars_read": digest.chars,
         "abstain_reason": abstain,
+        # SA-06: grounding losses beside the kept items, so a sparse brief is explainable.
+        "proposed_items": len(raw_items),
+        "dropped_items": dropped_items,
+        "dropped_quotes": dropped_quotes,
     }
     if checklist:
         coverage.update(_checklist_coverage(parsed.get("checklist"), known, items))

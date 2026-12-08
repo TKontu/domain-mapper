@@ -1149,6 +1149,7 @@ def run_recall_estimate(format: str) -> None:
                     "segment": s.stratum[0],
                     "country": s.stratum[1],
                     "observed": s.observed,
+                    "pooled": s.pooled,
                     "by_channel": dict(s.by_channel),
                     "pairs": [
                         {
@@ -6808,7 +6809,9 @@ def web_search(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
     try:
-        results = search.search(SearchQuery(text=query, limit=limit, language=language, site=site))
+        results, returned = search.search_counted(
+            SearchQuery(text=query, limit=limit, language=language, site=site)
+        )
     except SearchError as exc:  # message omits base URL and query
         typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
         raise typer.Exit(1) from None
@@ -6816,9 +6819,18 @@ def web_search(
         typer.echo(f"{r.rank}\t{r.url}\t{r.title}")
     if not save:
         return
+    meta = {"returned": returned, "kept": len(results)}
+    typer.echo(f"search returned {returned} kept {len(results)}")
     found_at = datetime.now(UTC)
     rows = [
-        NewCandidate(name=r.title, url=r.url, channel="search", query=query, found_at=found_at)
+        NewCandidate(
+            name=r.title,
+            url=r.url,
+            channel="search",
+            query=query,
+            found_at=found_at,
+            search_meta=meta,
+        )
         for r in sorted(results, key=lambda r: r.rank)
     ]
     try:
@@ -7756,6 +7768,8 @@ def run_understand(
                 f"entity {d.entity_id} brief {brief_id} items {len(u.items)}"
                 f" roles {','.join(u.roles)} site_kind {u.site_kind}"
                 f" abstain {u.abstain_reason or '-'} dropped_quotes {u.dropped_quotes}"
+                f" dropped_items {u.dropped_items}"
+                f" proposed_items {u.coverage.get('proposed_items', '-')}"
             )
 
         try:

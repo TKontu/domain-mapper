@@ -151,8 +151,13 @@ class SearxngSearch:
         return results
 
     def search(self, query: SearchQuery) -> list[SearchResult]:
+        return self.search_counted(query)[0]
+
+    def search_counted(self, query: SearchQuery) -> tuple[list[SearchResult], int]:
+        """Like :meth:`search`, also returning how many results the backend sent (SA-03)."""
         out: list[SearchResult] = []
-        for entry in self._fetch(self._url(query)):
+        entries = self._fetch(self._url(query))
+        for entry in entries:
             if len(out) >= query.limit:
                 break
             if not isinstance(entry, dict) or not _is_http_url(entry.get("url")):
@@ -175,7 +180,7 @@ class SearxngSearch:
                     country=query.country if query.language else None,
                 )
             )
-        return out
+        return out, len(entries)
 
 
 def _conforms() -> Search:

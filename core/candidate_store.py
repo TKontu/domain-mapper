@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy import Engine
@@ -51,6 +52,8 @@ class Candidate(Base):
     found_at: Mapped[datetime] = mapped_column(UtcDateTime())
     # Indexed without a foreign key: the entity table lands with Resolve.
     resolved_entity_id: Mapped[int | None] = mapped_column(index=True)
+    # SA-03: per-query search counts, e.g. {"returned": 20, "kept": 10}; null for other channels.
+    search_meta: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +68,7 @@ class NewCandidate:
     country_hint: str | None = None
     segment_hint: str | None = None
     source_id: int | None = None
+    search_meta: dict[str, Any] | None = None
 
 
 def record_candidates(engine: Engine, rows: Sequence[NewCandidate]) -> int:
@@ -89,6 +93,7 @@ def record_candidates(engine: Engine, rows: Sequence[NewCandidate]) -> int:
                     query=r.query,
                     found_at=r.found_at,
                     resolved_entity_id=None,
+                    search_meta=r.search_meta,
                 )
                 for r in rows[start : start + _BATCH]
             )
