@@ -153,6 +153,7 @@ def test_details_hold_the_evidence():
                 "valid_from": None,
                 "valid_until": "2027-01-01",
                 "source_url": "https://r.example/1",
+                "scope": None,  # empty scope text
             }
         ],
         "other_country_ids": ["2"],

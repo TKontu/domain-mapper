@@ -40,6 +40,7 @@ from core.cell_state import (
     NOT_STATED,
     disclosure_count,
     disclosure_rate,
+    register_note,
     row_cell_state,
 )
 from core.eval_thresholds import UNGATED
@@ -334,11 +335,24 @@ def _cell(
         parts.append("</ul>")
     parts.append(_published_origin(row))
     note = f'<br><span class="why">{why_text}</span>' if why_text else ""
+    register, reg_attrs = _register_bits(row)
+    if register:
+        parts.insert(0, f"<p>{register}</p>")
+        note = f'<br><span class="register">{register}</span>'
     return (
-        f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}"{why_attrs}>'
+        f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}"{why_attrs}{reg_attrs}>'
         f'<details><summary>{_e(label)}{note}</summary><div class="pop">{"".join(parts)}</div>'
         f"</details>{flag}</td>"
     )
+
+
+def _register_bits(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Escaped register words and a ``data-register`` attribute (SO-10); empty without a check."""
+    register = row.get("register")
+    words = register_note(register if isinstance(register, Mapping) else None)
+    if words is None:
+        return "", ""
+    return _e(words), f' data-register="{_e(register.get("outcome"))}"'  # type: ignore[union-attr]
 
 
 def _disclosed_attrs(states: Counter[str]) -> str:
@@ -693,10 +707,13 @@ def render_entity_page(
                 for ev in row.get("evidence") or []
             )
             note = f'<br><span class="why">{_e(why.text)}</span>' if why.text else ""
+            register, reg_attrs = _register_bits(row)
+            if register:
+                note = f'<br><span class="register">{register}</span>'
             out.append(
                 f'<tr data-criterion="{_e(c.id)}">{first}'
                 f'<td{attrs} data-status="{_e(status)}" data-color="{_e(color)}"{why.attrs}'
-                f' data-cell-state="{row_cell_state(row)}">{_e(label)}{note}{flag}</td>'
+                f' data-cell-state="{row_cell_state(row)}"{reg_attrs}>{_e(label)}{note}{flag}</td>'
                 f"<td>{_e(row.get('confidence'))}</td><td>{_e(row.get('rationale'))}</td>"
                 f"<td>{f'<ul>{evidence}</ul>' if evidence else ''}"
                 f"{_published_origin(row)}</td></tr>"

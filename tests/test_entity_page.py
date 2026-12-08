@@ -18,7 +18,7 @@ from tests._fact_free_scope import fact_free_example
 EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
 # sha256 of render_mosaic(SCORES, EXPORT) without entity links; re-pinned by XP-307 (data-why).
 BASE_MOSAIC_SHA256 = (
-    "fdceb4c22a801561500ffd6052bd0b347cc768abe646726405e60586e067de3f"  # AG-07 header label
+    "08dd54da29e32927d9a8ad99cdf47115783697cb3d4e8fb42f3a2248fd9bc19e"  # SO-10 register_listed legend
 )
 
 SCORES = [
