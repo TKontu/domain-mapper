@@ -2250,11 +2250,13 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
             typer.echo("no attribute declares register_field")
             return
         register = _open_business_register(pack, source_id)
+        fetched_utc = datetime.now(UTC)  # REGTIER-02: the register bytes were read just now
     except (RegisterError, ScopePackError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
     counts = dict.fromkeys(("entities", "matched", "unmatched", "ambiguous"), 0)
     counts |= dict.fromkeys(("store", "unchanged", "empty", "by_identifier"), 0)
+    receipt = (source_id, fetched_utc, register.sha256)
     engine = _open_engine(settings)
     run_id: int | None = None
     try:
@@ -2264,10 +2266,10 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
         for ref in iter_entities(engine, pack.scope.id, batch=REGISTER_ATTRIBUTE_BATCH):
             batch.append(ref)
             if len(batch) == REGISTER_ATTRIBUTE_BATCH:
-                _register_batch(engine, batch, register, attributes, run_id, counts)
+                _register_batch(engine, batch, register, attributes, run_id, counts, receipt)
                 batch = []
         if batch:
-            _register_batch(engine, batch, register, attributes, run_id, counts)
+            _register_batch(engine, batch, register, attributes, run_id, counts, receipt)
         if run_id is not None:
             _close_run(engine, run_id, FINISHED)
     except SQLAlchemyError as exc:
@@ -2317,6 +2319,7 @@ def _register_batch(
     attributes: list[Attribute],
     run_id: int | None,
     counts: dict[str, int],
+    receipt: tuple[str, datetime, str],
 ) -> None:
     """Match and (when ``run_id`` is set) store one batch of entities in one transaction."""
     ids = [ref.id for ref in refs]
@@ -2354,6 +2357,7 @@ def _register_batch(
                         record_attribute_value(
                             session, ref.id, attribute, value, run_id=run_id,
                             basis=BASIS_STATED, source_tier="registry",
+                            register_receipt=receipt,
                         )  # fmt: skip
 
 
