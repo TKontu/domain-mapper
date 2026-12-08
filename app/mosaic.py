@@ -43,6 +43,7 @@ from core.cell_state import (
     row_cell_state,
 )
 from core.eval_thresholds import UNGATED
+from core.knowable import Knowable, knowable_columns
 from core.scope_pack import (
     PRESENCE_NOT_STATED,
     Attribute,
@@ -512,6 +513,33 @@ def render_mosaic(
         out[at] = _section_head(name, sum((states[c.id] for c in items), Counter()))
     out.append("</tbody></table></body></html>\n")
     return "\n".join(out)
+
+
+def knowable_only(
+    pack: ScopePack,
+    score_rows: Iterable[Mapping[str, Any]],
+    export_rows: Iterable[Mapping[str, Any]],
+    hidden: Collection[str] = (),
+) -> tuple[ScopePack, frozenset[str], Knowable]:
+    """'Op r545 knowable only': (pack without unknowable fact columns, hidden + unknowable
+    criterion ids, the split). In-scope entities are the ``score_rows`` not ``out_of_scope``;
+    recomputed on every render, nothing stored. Hidden criteria and their disclosure n/N go
+    together, so excluded columns also leave the row and section counts."""
+    entities = {
+        str(r.get("entity_id")) for r in score_rows if r.get("entity_status") != STATUS_OUT_OF_SCOPE
+    }
+    criteria = [c.id for t in pack.rubric.topics for c in t.criteria if c.id not in hidden]
+    attributes = pack.attributes.attributes
+    split = knowable_columns(criteria, [a.id for a in attributes], export_rows, entities)
+    keep = set(split.shown_attributes)
+    pruned = pack.model_copy(
+        update={
+            "attributes": pack.attributes.model_copy(
+                update={"attributes": [a for a in attributes if a.id in keep]}
+            )
+        }
+    )
+    return pruned, frozenset(hidden) | set(split.excluded_criteria), split
 
 
 def filter_by_segments(
