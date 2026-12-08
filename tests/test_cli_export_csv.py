@@ -51,6 +51,7 @@ HEADER = [
     "question_asked",
     "support",
     "support_judge",
+    "own_abstain_reason",
     *cli.EXPORT_ORIGIN_HEADER,
 ]
 
@@ -164,6 +165,7 @@ def test_csv_rows_with_counts_first_source_and_escaping(engine, tmp_path) -> Non
         "",
         "unchecked",
         "",
+        "",
     ]
     assert second[0] == str(b)
     assert second[13:-10] == [
@@ -179,6 +181,7 @@ def test_csv_rows_with_counts_first_source_and_escaping(engine, tmp_path) -> Non
         "",
         "",
         "unchecked",
+        "",
         "",
     ]
 
@@ -202,6 +205,7 @@ def test_csv_first_source_empty_when_snapshot_missing(engine, tmp_path) -> None:
         "",
         "",
         "unchecked",
+        "",
         "",
     ]
     data = out.read_bytes()
