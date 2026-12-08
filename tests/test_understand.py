@@ -969,3 +969,33 @@ def test_cli_local_verifier_preflight_uses_local_rates(engine, monkeypatch, loca
     if code == 2:
         assert "planned worst case for this run" in result.output
         assert fake.prompts == [] and _runs(engine) == 0
+
+
+def test_dropped_counts_stored_in_coverage_record(engine) -> None:
+    """SA-06: items failing grounding are counted in the stored coverage record."""
+    eid, ids = standard_site(engine)
+    svc = ids["/services/translation"][0]
+    run_core(
+        engine,
+        eid,
+        response(
+            [
+                item([(svc, SVC, ["first_person_action"]), (svc, "We never wrote this.", [])]),
+                item([(svc, "Invented sentence entirely.", [])]),
+                item([(999999, SVC, [])]),
+            ]
+        ),
+    )
+    [b] = briefs(engine)
+    cov = json.loads(b.coverage_json)
+    assert cov["proposed_items"] == 3
+    assert cov["dropped_items"] == 2
+    assert cov["dropped_quotes"] == 3
+
+
+def test_cli_prints_dropped_items(engine) -> None:
+    eid, _ = standard_site(engine)
+    fake = FakeLLM(response([item([(999999, SVC, [])])]))
+    result = invoke(fake, "--entity", str(eid))
+    assert result.exit_code == 0, result.output
+    assert "dropped_items 1" in result.output and "proposed_items 1" in result.output
