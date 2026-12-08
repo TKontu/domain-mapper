@@ -221,7 +221,8 @@ class EntityCrawlCliTest(unittest.TestCase):
         self.assertEqual(self.state.scrapes, [a_url, b_url])
         self.assertEqual(self.snapshots(), [(a_id, a_url), (b_id, b_url)])
         lines = result.stdout.splitlines()
-        self.assertEqual(len(lines), 2, result.stdout)
+        self.assertEqual(len(lines), 3, result.stdout)
+        self.assertEqual(lines[2], "pages by status: unscreened 2")  # CR-350
         self.assertTrue(lines[0].startswith(f"ok {a_url} snapshot="), lines[0])
         self.assertTrue(lines[1].startswith(f"ok {b_url} snapshot="), lines[1])
         self.assertNotIn("t.example.com", result.stdout)
@@ -633,7 +634,8 @@ class EntityCrawlCliTest(unittest.TestCase):
         self.assertEqual(self.state.scrapes, [home, missing])
         self.assertEqual(self.snapshots(), [(eid, home)])
         lines = result.stdout.splitlines()
-        self.assertEqual(len(lines), 2, result.stdout)
+        self.assertEqual(len(lines), 3, result.stdout)
+        self.assertEqual(lines[2], "pages by status: unscreened 1")  # CR-350
         self.assertTrue(lines[0].startswith(f"ok {home} snapshot="), lines[0])
         self.assertEqual(lines[1], f"skipped {missing} status=404")
 
@@ -966,7 +968,8 @@ class EntityCrawlCliTest(unittest.TestCase):
             self.crawl_units(), {str(a_id): (DONE, 1, runs[0]), str(b_id): (DONE, 1, runs[0])}
         )
         lines = result.stdout.splitlines()
-        self.assertEqual(len(lines), 2, result.stdout)
+        self.assertEqual(len(lines), 3, result.stdout)
+        self.assertEqual(lines[2], "pages by status: unscreened 2")  # CR-350
         self.assertTrue(lines[0].startswith("ok https://a.example.com/ snapshot="))
         self.assertTrue(lines[1].startswith("ok https://b.example.com/ snapshot="))
 
