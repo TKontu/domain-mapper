@@ -77,6 +77,8 @@ PRs touching `docs/decisions.md`, `ARCHITECTURE.md`, `.agent/config.toml`, `.cla
 - Respect each source's terms recorded in the scope pack's source catalogue; never automate a
   source whose terms bar automated access. The verification gate runs offline; live crawls and
   paid APIs run only when an item assigns them.
+- Before pushing, run `python3 scripts/leak_check.py` (private scope ids in outgoing diffs; a
+  "skipped" result is not a pass); `python3 scripts/install_hooks.py` installs it as a pre-push hook.
 
 ## Rounds
 
