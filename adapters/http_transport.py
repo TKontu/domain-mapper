@@ -29,7 +29,7 @@ from adapters.crawl_policy import MAX_ROBOTS_BYTES
 from adapters.fetcher import FetchError
 from adapters.firecrawl import Transport
 
-__all__ = ["get_robots", "make_post_transport"]
+__all__ = ["get_capped", "get_robots", "make_post_transport"]
 
 
 def _check_http(url: str) -> None:
@@ -85,3 +85,19 @@ def get_robots(url: str, *, user_agent: str, timeout_s: float) -> tuple[int, byt
     _check_http(url)
     request = urllib.request.Request(url, headers={"User-Agent": user_agent}, method="GET")
     return _request(request, timeout_s, MAX_ROBOTS_BYTES)
+
+
+def get_capped(url: str, *, user_agent: str, timeout_s: float, limit: int) -> tuple[int, bytes]:
+    """GET ``url`` following redirects; return ``(status, at most limit bytes)`` (DOSSIER-1).
+
+    Non-2xx bodies are dropped. Production caller: ``landscape dossier-sources`` (sitemaps,
+    robots.txt).
+    """
+    _check_http(url)
+    request = urllib.request.Request(url, headers={"User-Agent": user_agent}, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:  # noqa: S310
+            return int(response.status), response.read(limit)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return int(exc.code), b""
