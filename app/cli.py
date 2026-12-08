@@ -114,7 +114,7 @@ from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedde
 from adapters.fetcher import DEFAULT_MAX_BYTES, Fetcher, FetchError, TransientFetchError
 from adapters.firecrawl import FirecrawlFetcher
 from adapters.html_parser import HtmlParser
-from adapters.http_transport import get_robots, make_post_transport
+from adapters.http_transport import get_capped, get_robots, make_post_transport
 from adapters.llm import (
     LLM,
     DbTarget,
@@ -132,6 +132,7 @@ from adapters.pdf_text import TextLayerParser, TextLayerUnusable
 from adapters.registers import BusinessRecord, RegisterError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
+from app import dossier_sources
 from app.compare import CompareError, render_compare
 from app.market import render_market
 from app.matrix import render_matrix
@@ -210,6 +211,7 @@ from core.discovery_recall import (
     iter_candidate_urls,
     load_reference,
 )
+from core.dossier import DossierPrice
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
 from core.entity_identifier_store import (
     CONFIDENCES,
@@ -5962,6 +5964,144 @@ def recall_estimate_cmd(
 ) -> None:
     """Print per stratum: observed distinct domains and per channel-pair estimates."""
     run_recall_estimate(format)
+
+
+@app.command(
+    name="dossier-sources",
+    help="Per-entity source bundle, token report and dossier cost estimate (no model call).",
+)
+def dossier_sources_cmd(
+    scope: ScopeOpt,
+    out: Annotated[Path, typer.Option("--out", help="Output directory (private data).")],
+    status: Annotated[str, typer.Option("--status", help="Entity status to bundle.")] = "in_scope",
+    page_cap: Annotated[int, typer.Option("--page-cap", min=1, help="Pages per entity.")] = 40,
+    live: Annotated[
+        bool, typer.Option("--live/--stored-only", help="Fetch own-site sitemap pages live.")
+    ] = True,
+    model: Annotated[str, typer.Option("--model", help="Dossier model priced.")] = (
+        "deepseek-v4-flash"
+    ),
+    price_in: Annotated[float, typer.Option("--price-in", help="USD per Mtok input.")] = 0.5,
+    price_out: Annotated[float, typer.Option("--price-out", help="USD per Mtok output.")] = 2.0,
+    price_source: Annotated[str, typer.Option("--price-source", help="Price basis.")] = (
+        "DM_MODEL_RATES as recorded in docs/runs/M1-05.md (2026-12-07)"
+    ),
+    input_cap: Annotated[int, typer.Option("--input-cap", help="Max input tokens.")] = 100_000,
+    output_tokens: Annotated[int, typer.Option("--output-tokens")] = 8_000,
+    prompt_overhead: Annotated[int, typer.Option("--prompt-overhead")] = 2_000,
+) -> None:
+    """Write bundles under ``--out`` and print the totals; exit 2 on bad setup."""
+    run_dossier_sources(
+        scope,
+        out,
+        status=status,
+        page_cap=page_cap,
+        live=live,
+        price=DossierPrice(model, price_in, price_out, price_source),
+        input_cap=input_cap,
+        output_tokens=output_tokens,
+        prompt_overhead=prompt_overhead,
+    )
+
+
+def run_dossier_sources(
+    scope: Path,
+    out: Path,
+    *,
+    status: str,
+    page_cap: int,
+    live: bool,
+    price: DossierPrice,
+    input_cap: int,
+    output_tokens: int,
+    prompt_overhead: int,
+    web: dossier_sources.Web | None = None,
+) -> None:
+    """DOSSIER-1: stream each entity's bundle to ``out``; write ``report.json``; spend 0.
+
+    ``web`` replaces the live web (tests). Entities stream one at a time.
+    """
+    try:
+        pack = load_scope_pack(scope)
+    except ScopePackError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from None
+    settings = _load(scope)
+    terms = tuple(filter(None, map(fold_link_term, pack.scope.crawl.priority_links)))
+    if live and web is None:
+        web = _live_dossier_web()
+    sitemaps = getattr(web, "sitemaps", None)
+    engine = _open_engine(settings)
+    out.mkdir(parents=True, exist_ok=True)
+    reports: list[dossier_sources.EntityReport] = []
+    try:
+        with (out / "entities.jsonl").open("w", encoding="utf-8") as lines:
+            for entity in iter_entities(engine, pack.scope.id, status=status):
+                report = dossier_sources.build_entity(
+                    engine,
+                    entity,
+                    out,
+                    page_cap=page_cap,
+                    link_terms=terms,
+                    web=web if live else None,
+                    robots_sitemaps=sitemaps,
+                )
+                reports.append(report)
+                lines.write(json.dumps(dataclasses.asdict(report)) + "\n")
+                typer.echo(
+                    f"entity={entity.id} pages={report.pages} pdfs={report.pdfs} "
+                    f"tokens={report.tokens_before}->{report.tokens_after}"
+                    f"{' capped' if report.capped else ''}"
+                )
+    finally:
+        engine.dispose()
+    summary = dossier_sources.summarise(
+        reports,
+        price,
+        page_cap=page_cap,
+        input_cap=input_cap,
+        output_tokens=output_tokens,
+        prompt_overhead=prompt_overhead,
+    )
+    (out / "report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    typer.echo(json.dumps(summary, indent=2))
+
+
+def _live_dossier_web() -> dossier_sources.LiveWeb:
+    """The live :class:`app.dossier_sources.LiveWeb`: Firecrawl for HTML, direct GET for PDFs."""
+    fetcher = _make_fetcher()
+    parser = _ParserByType(None)
+    limiter = HostRateLimiter(CRAWL_MIN_INTERVAL_S, time.monotonic, time.sleep)
+
+    def get_bytes(url: str, limit: int) -> tuple[int, bytes]:
+        return get_capped(url, user_agent=USER_AGENT, timeout_s=_ROBOTS_TIMEOUT_S, limit=limit)
+
+    def parsed(url: str, f: Fetcher, kind: str) -> dossier_sources.Page:
+        result = f.fetch(url)
+        if not 200 <= result.status < 300:
+            raise NonSuccessStatusError(result.status)
+        doc = parser.parse(result.body_bytes, content_type=result.content_type, url=url)
+        return dossier_sources.page_from_body(
+            result.final_url, result.body_bytes, doc.markdown, kind
+        )
+
+    def pdf(url: str) -> dossier_sources.Page:
+        host = (urlsplit(url).hostname or "").lower()
+        documents = DocumentFetcher(
+            user_agent=USER_AGENT,
+            accept_redirect=lambda target: is_on_host(target, (host, www_counterpart(host))),
+        )
+        return parsed(url, documents, "pdf")
+
+    return dossier_sources.LiveWeb(
+        user_agent=USER_AGENT,
+        wait=limiter.wait,
+        set_interval=limiter.set_interval,
+        get_bytes=get_bytes,
+        fetch_html=lambda url: parsed(url, fetcher, "html"),
+        fetch_pdf=pdf,
+        echo=typer.echo,
+    )
 
 
 @app.command(name="resolve", help="Group unresolved candidates by normalised domain.")
