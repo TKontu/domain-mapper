@@ -132,6 +132,9 @@ row per check. It uses no network and changes no status. The source entry in `so
   the pack are refused.
 - `params.complete` (default false): true only if the file holds every entry for all of the source's
   `countries` (`"*"` is every country), withdrawn and suspended ones too. Only then can a missing name be `not_found`.
+- `params.scope_filter` (optional): criterion id → text. For that criterion an entry counts only if its
+  `scope_text` contains the text (case-folded); others are listed in `details_json.other_scope_ids`. Use
+  it when one file holds entries of several standards. A criterion without a term takes any entry.
 
 The file is UTF-8 CSV with exactly this header, one entry per row:
 

@@ -195,6 +195,7 @@ from core.claim_check import (
     find_source,
     normalise_name,
     register_params,
+    scope_filter,
     verify_claims,
 )
 from core.config import Settings, load_settings
@@ -2076,7 +2077,12 @@ def _open_claim_register(pack: ScopePack, source_id: str) -> RegisterCheck:
         return RegisterCheck(refused=source)
     path, complete_for = register_params(pack.path, source)
     register = CsvAccreditationRegister(path, name=source_id, fold=normalise_name)
-    return RegisterCheck(register=register, sha256=register.sha256, complete_for=complete_for)
+    return RegisterCheck(
+        register=register,
+        sha256=register.sha256,
+        complete_for=complete_for,
+        scope_filter=scope_filter(source),
+    )
 
 
 def run_verify_claims(scope: Path, check_date: date) -> None:
