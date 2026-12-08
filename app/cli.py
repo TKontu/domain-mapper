@@ -6807,7 +6807,9 @@ def web_search(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
     try:
-        results = search.search(SearchQuery(text=query, limit=limit, language=language, site=site))
+        results, returned = search.search_counted(
+            SearchQuery(text=query, limit=limit, language=language, site=site)
+        )
     except SearchError as exc:  # message omits base URL and query
         typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
         raise typer.Exit(1) from None
@@ -6815,9 +6817,18 @@ def web_search(
         typer.echo(f"{r.rank}\t{r.url}\t{r.title}")
     if not save:
         return
+    meta = {"returned": returned, "kept": len(results)}
+    typer.echo(f"search returned {returned} kept {len(results)}")
     found_at = datetime.now(UTC)
     rows = [
-        NewCandidate(name=r.title, url=r.url, channel="search", query=query, found_at=found_at)
+        NewCandidate(
+            name=r.title,
+            url=r.url,
+            channel="search",
+            query=query,
+            found_at=found_at,
+            search_meta=meta,
+        )
         for r in sorted(results, key=lambda r: r.rank)
     ]
     try:
