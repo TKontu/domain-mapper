@@ -107,6 +107,9 @@ class StagedOutcome:
     lowered it; ``None`` when no cap lowered it. Stored as ``assessment.precap_status``."""
     cap_reason: str | None = None
     """D-018: which cap lowered the status (:func:`cap_reason`); ``None`` when uncapped."""
+    own_abstain_reason: str | None = None
+    """SA-07: the extractor's own abstain reason when :func:`apply_ceiling` replaced
+    ``abstain_reason`` with the gate reason; stored as ``assessment.own_abstain_reason``."""
     attribution: str | None = None
     """ES-01: :data:`ATTRIBUTION_GROUP` when the kept quotes are group statements (stored
     ``inferred``, route confidence at most ``medium``); ``None`` otherwise."""
@@ -258,6 +261,8 @@ def _join_caps(first: str | None, second: str) -> str:
 def apply_ceiling(rubric: Rubric, outcome: StagedOutcome, ceiling: Ceiling) -> StagedOutcome:
     """Cap the stored status at ``ceiling.status`` and keep the gate reason on the outcome.
 
+    SA-07: the extractor's own ``abstain_reason`` is kept in ``own_abstain_reason``.
+
     An outcome ``--subject-match`` already stored silent with :data:`SUBJECT_NOT_DIRECT` is
     returned unchanged, keeping that reason.
     """
@@ -273,12 +278,16 @@ def apply_ceiling(rubric: Rubric, outcome: StagedOutcome, ceiling: Ceiling) -> S
         # D-018: keep the earliest pre-cap status (a conjunct cap may have lowered it already)
         return replace(
             outcome, extraction=extraction, route=route, abstain_reason=ceiling.reason,
+            own_abstain_reason=outcome.abstain_reason,
             precap_status=outcome.precap_status or status,
             cap_reason=_join_caps(
                 outcome.cap_reason, cap_reason(CAP_GATE_CEILING, ceiling.reason)
             ),
         )  # fmt: skip
-    return replace(outcome, extraction=extraction, route=route, abstain_reason=ceiling.reason)
+    return replace(
+        outcome, extraction=extraction, route=route, abstain_reason=ceiling.reason,
+        own_abstain_reason=outcome.abstain_reason,
+    )  # fmt: skip
 
 
 def item_chunk_ids(items: Sequence[CurrentOffering]) -> list[int]:
