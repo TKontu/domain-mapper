@@ -17,6 +17,7 @@ from core.entity_identifier_store import (
     Identifier,
     checkable,
     identifiers_many,
+    normalise_confidence,
     record_identifier,
 )
 from core.entity_store import Entity
@@ -135,6 +136,37 @@ def test_cli_loads_then_updates_neutral_counts(engine: Engine, tmp_path: Path) -
     assert result.exit_code == 0 and "loaded 0 updated 1" in result.output
     assert identifiers_many(engine, [a])[a][0].confidence == "medium"
     assert count(engine) == 2
+
+
+@pytest.mark.parametrize(
+    ("given", "stored"),
+    [
+        ("high", "high"),
+        (" Medium ", "medium"),
+        ("LOW", "low"),
+        ("not found", "name_matched_unconfirmed"),
+        ("Name-Only", "name_matched_unconfirmed"),
+        ("ambiguous", "ambiguous"),
+    ],
+)
+def test_normalise_confidence(given: str, stored: str) -> None:
+    assert normalise_confidence(given) == stored
+
+
+def test_normalise_confidence_refuses_unknown_without_echo() -> None:
+    with pytest.raises(ValueError) as err:
+        normalise_confidence("certain")
+    assert "certain" not in str(err.value)
+
+
+def test_cli_loads_the_csv_vocabulary(engine: Engine, tmp_path: Path) -> None:
+    a, b, c = add_entity(engine, "Acme"), add_entity(engine, "Beta"), add_entity(engine, "Gamma")
+    path = write_csv(tmp_path, [row(a, "High"), row(b, "not found", ""), row(c, "ambiguous", "")])
+    result = load(path)
+    assert result.exit_code == 0, result.output
+    assert "high 1" in result.output and "name_matched_unconfirmed 1" in result.output
+    assert "ambiguous 1" in result.output and "Acme" not in result.output
+    assert not checkable(identifiers_many(engine, [c])[c][0].confidence)
 
 
 @pytest.mark.parametrize("kind", ["unknown_entity", "bad_confidence", "bad_header"])

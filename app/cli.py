@@ -213,6 +213,7 @@ from core.entity_identifier_store import (
     CONFIDENCES,
     Identifier,
     check_identifier,
+    normalise_confidence,
     record_identifier,
 )
 from core.entity_store import (
@@ -2376,7 +2377,7 @@ def _parse_identifier_csv(path: Path) -> list[Identifier]:
                 country=rec["country"].strip(),
                 scheme="business_id",
                 value=rec["business_id"].strip(),
-                confidence=rec["confidence"].strip(),
+                confidence=normalise_confidence(rec["confidence"]),
                 method=rec["method"].strip(),
                 source=rec["source"].strip(),
                 checked_utc=checked,
