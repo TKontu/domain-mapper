@@ -2,8 +2,9 @@
 
 A criterion (graded or presence) or a fact attribute is *knowable* when at least one in-scope
 entity has evidence for it: a criterion cell in an evidenced, inferred or register-receipted
-state (:mod:`core.cell_state`), or a fact with at least one grounded evidence item. Columns with
-no such entity are left out of the published review. Computed at render time from export rows,
+state (:mod:`core.cell_state`), or a fact with at least one grounded evidence item or a
+``registry``-tier value with a receipt (REGTIER-569). Columns with no such entity are left out
+of the published review. Computed at render time from export rows,
 never stored, so a column returns as soon as any entity discloses.
 """
 
@@ -45,7 +46,10 @@ class Knowable:
 def _grounded_fact(fact: object) -> bool:
     if not isinstance(fact, Mapping) or fact.get("value") is None:
         return False
-    return any(isinstance(e, Mapping) and e.get("grounded") for e in fact.get("evidence") or [])
+    if any(isinstance(e, Mapping) and e.get("grounded") for e in fact.get("evidence") or []):
+        return True
+    # REGTIER-569: a register value has no chunk; its receipt names the run that read it.
+    return fact.get("source_tier") == "registry" and isinstance(fact.get("receipt"), Mapping)
 
 
 def knowable_columns(

@@ -179,6 +179,7 @@ from core.attribute_extract import (
 )
 from core.attribute_store import (
     attribute_evidence_many,
+    attribute_value_receipts_many,
     current_attribute_value_rows_many,
     current_attribute_values,
     current_attribute_values_many,
@@ -2889,9 +2890,9 @@ def _entity_facts(session: Session, entity_ids: Sequence[int]) -> dict[int, dict
     :func:`attribute_evidence_many`); entities without values are absent. Read-only.
     """
     many = current_attribute_value_rows_many(session, list(dict.fromkeys(entity_ids)))
-    evidence = attribute_evidence_many(
-        session, [row[0] for rows in many.values() for row in rows.values()]
-    )
+    row_ids = [row[0] for rows in many.values() for row in rows.values()]
+    evidence = attribute_evidence_many(session, row_ids)
+    tiers = attribute_value_receipts_many(session, row_ids)  # REGTIER-569
     return {
         entity_id: {
             key: {
@@ -2908,6 +2909,7 @@ def _entity_facts(session: Session, entity_ids: Sequence[int]) -> dict[int, dict
                     }
                     for e in evidence.get(row_id, [])
                 ],
+                **tiers.get(row_id, {}),
             }
             for key, (row_id, value, unit, basis) in sorted(values.items())
         }
@@ -4659,6 +4661,7 @@ def _run_assess_unit(
             precap_status=result.precap_status,
             cap_reason=result.cap_reason,
             own_abstain_reason=result.own_abstain_reason,
+            vote_statuses=result.votes,
         )
         return (chunks, shown, result.route, assessment_id, result.subject)
 

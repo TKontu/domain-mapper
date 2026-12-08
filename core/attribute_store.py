@@ -18,14 +18,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from core.assessment_store import CurrentEvidence, EvidenceRow, check_basis
-from core.runs import Base
+from core.runs import Base, Run
 from core.scope_pack import Attribute
 from core.source_tier import SOURCE_TIERS
 
@@ -266,6 +266,39 @@ def current_attribute_value_rows_many(
     result: dict[int, dict[str, tuple[int, Any, str | None, str | None]]] = {}
     for entity_id, attribute_id, row_id, value, unit, basis in session.execute(stmt):
         result.setdefault(entity_id, {})[attribute_id] = (row_id, value, unit, basis)
+    return result
+
+
+def attribute_value_receipts_many(
+    session: Session, row_ids: Sequence[int]
+) -> dict[int, dict[str, Any]]:
+    """REGTIER-569: per ``attribute_value`` id with a value-level ``source_tier`` (SO-09), the
+    tier and a receipt ``{run_id, stage, recorded_utc}`` from the writing run.
+
+    Read-only, one query; rows without ``source_tier`` are absent, and ``receipt`` is ``None``
+    for a tiered row without a run. ``recorded_utc`` is the run's start (ISO 8601, UTC).
+    Production caller: ``app.cli._entity_facts`` (export ``facts``).
+    """
+    if not row_ids:
+        return {}
+    stmt = (
+        sa.select(
+            AttributeValueRow.id, AttributeValueRow.source_tier, Run.id, Run.stage, Run.started_at
+        )
+        .outerjoin(Run, AttributeValueRow.run_id == Run.id)
+        .where(AttributeValueRow.id.in_(list(row_ids)), AttributeValueRow.source_tier.is_not(None))
+    )
+    result: dict[int, dict[str, Any]] = {}
+    for row_id, tier, run_id, stage, started in session.execute(stmt):
+        receipt = None
+        if run_id is not None:
+            when = started if started.tzinfo else started.replace(tzinfo=UTC)
+            receipt = {
+                "run_id": run_id,
+                "stage": stage,
+                "recorded_utc": when.astimezone(UTC).isoformat(),
+            }
+        result[row_id] = {"source_tier": tier, "receipt": receipt}
     return result
 
 
