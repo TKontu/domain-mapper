@@ -1149,6 +1149,7 @@ def run_recall_estimate(format: str) -> None:
                     "segment": s.stratum[0],
                     "country": s.stratum[1],
                     "observed": s.observed,
+                    "pooled": s.pooled,
                     "by_channel": dict(s.by_channel),
                     "pairs": [
                         {

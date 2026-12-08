@@ -7,10 +7,18 @@ and per channel pair, the Chapman estimator gives the population size
 ``(n1+1)(n2+1)(n1-m)(n2-m) / ((m+1)^2 (m+2))``; recall is distinct observed domains in the
 stratum (all channels) over ``N``. ``m == 0`` gives no estimate (reason ``"no overlap"``).
 
+Pooled stratum (SA-04, planner rule R565 from docs/runs/SA-01.md F-02): alongside the per-hint
+strata, one extra stratum :data:`POOLED` ignores hints and counts every candidate, so channels whose
+candidates carry no hints (e.g. ``search``, all in ``("*", "*")``) still pair with hinted channels.
+It is emitted last and flagged ``pooled=True``; its label uses angle brackets so it cannot be read
+as ``"*"``, and the flag disambiguates even if a raw hint ever equalled the label. Per-hint strata
+and their figures are unchanged.
+
 Assumptions (not modelled): independent channels, closed population, no capture heterogeneity.
 
 Scale: :func:`iter_candidate_observations` streams in id-keyed batches (<= 1000 rows);
-:func:`recapture_estimates` holds only distinct domain sets per stratum x channel.
+:func:`recapture_estimates` holds only distinct domain sets per stratum x channel, plus one
+pooled set per channel.
 Production caller: ``landscape recall-estimate``.
 """
 
@@ -28,6 +36,7 @@ from core.resolve import normalize_domain
 
 MAX_BATCH = 1000
 ANY = "*"
+POOLED = ("<all>", "<all>")
 
 Stratum = tuple[str, str]
 Observation = tuple[str, str, Stratum]
@@ -52,6 +61,7 @@ class StratumEstimate:
     observed: int
     by_channel: Mapping[str, int]
     pairs: tuple[PairEstimate, ...]
+    pooled: bool = False
 
 
 def chapman(n1: int, n2: int, m: int) -> tuple[float, float]:
@@ -61,31 +71,39 @@ def chapman(n1: int, n2: int, m: int) -> tuple[float, float]:
     return est, var
 
 
+def _stratum_estimate(stratum: Stratum, per: dict[str, set[str]], pooled: bool) -> StratumEstimate:
+    observed = len(set().union(*per.values()))
+    pairs = []
+    for a, b in combinations(sorted(per), 2):
+        n1, n2, m = len(per[a]), len(per[b]), len(per[a] & per[b])
+        if m == 0:
+            pairs.append(PairEstimate(a, b, n1, n2, m, None, None, None, "no overlap"))
+            continue
+        est, var = chapman(n1, n2, m)
+        pairs.append(PairEstimate(a, b, n1, n2, m, est, var, observed / est, None))
+    return StratumEstimate(
+        stratum=stratum,
+        observed=observed,
+        by_channel={ch: len(d) for ch, d in sorted(per.items())},
+        pairs=tuple(pairs),
+        pooled=pooled,
+    )
+
+
 def recapture_estimates(observations: Iterable[Observation]) -> list[StratumEstimate]:
-    """Estimate per stratum from ``(domain, channel, stratum)``; strata and pairs sorted."""
+    """Estimate per stratum from ``(domain, channel, stratum)``; strata and pairs sorted.
+
+    The hint-ignoring :data:`POOLED` stratum follows the sorted per-hint strata when any
+    observation exists.
+    """
     sets: dict[Stratum, dict[str, set[str]]] = {}
+    pooled: dict[str, set[str]] = {}
     for domain, channel, stratum in observations:
         sets.setdefault(stratum, {}).setdefault(channel, set()).add(domain)
-    out: list[StratumEstimate] = []
-    for stratum in sorted(sets):
-        per = sets[stratum]
-        observed = len(set().union(*per.values()))
-        pairs = []
-        for a, b in combinations(sorted(per), 2):
-            n1, n2, m = len(per[a]), len(per[b]), len(per[a] & per[b])
-            if m == 0:
-                pairs.append(PairEstimate(a, b, n1, n2, m, None, None, None, "no overlap"))
-                continue
-            est, var = chapman(n1, n2, m)
-            pairs.append(PairEstimate(a, b, n1, n2, m, est, var, observed / est, None))
-        out.append(
-            StratumEstimate(
-                stratum=stratum,
-                observed=observed,
-                by_channel={ch: len(d) for ch, d in sorted(per.items())},
-                pairs=tuple(pairs),
-            )
-        )
+        pooled.setdefault(channel, set()).add(domain)
+    out = [_stratum_estimate(st, sets[st], False) for st in sorted(sets)]
+    if pooled:
+        out.append(_stratum_estimate(POOLED, pooled, True))
     return out
 
 
