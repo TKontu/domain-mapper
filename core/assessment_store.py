@@ -36,7 +36,7 @@ from sqlalchemy.types import TypeDecorator
 import core.brief_store  # noqa: F401  (registers entity_brief/offering for the new FKs)
 from core.assess import Extraction
 from core.chunk_store import ChunkRow
-from core.entity_store import Entity
+from core.entity_store import Entity, not_merged_entity
 from core.quote_context import quote_context
 from core.runs import Base
 from core.snapshot_store import SnapshotRow
@@ -510,7 +510,7 @@ def iter_current_assessments(
 
 def merged_entities() -> sa.Select[Any]:
     """Ids of entities folded into another (RD-00 :mod:`core.entity_merge`); cells hidden."""
-    return sa.select(Entity.id).where(Entity.merged_into.is_not(None))
+    return sa.select(Entity.id).where(sa.not_(not_merged_entity()))
 
 
 def not_merged(entity_id: sa.orm.InstrumentedAttribute[int]) -> sa.ColumnElement[bool]:
