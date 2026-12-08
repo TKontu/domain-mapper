@@ -183,3 +183,26 @@ def test_cli_refuses_whole_file(engine: Engine, tmp_path: Path, kind: str) -> No
     result = load(path)
     assert result.exit_code == 2
     assert count(engine) == 0
+
+
+def row_no_source(entity_id: int, confidence: str, value: str = "") -> str:
+    return f"{entity_id},acme.example,{value},XX,Acme Oy,{confidence},register_lookup,,2026-12-01T12:00:00Z"
+
+
+def test_cli_loads_not_found_without_source(engine: Engine, tmp_path: Path) -> None:
+    a = add_entity(engine)
+    result = load(write_csv(tmp_path, [row_no_source(a, "not found")]))
+    assert result.exit_code == 0, result.output
+    stored = identifiers_many(engine, [a])[a][0]
+    assert (stored.confidence, stored.source, stored.value) == ("name_matched_unconfirmed", "", "")
+
+
+@pytest.mark.parametrize("confidence", ["high", "medium", "low", "ambiguous"])
+def test_cli_refuses_empty_source_otherwise(
+    engine: Engine, tmp_path: Path, confidence: str
+) -> None:
+    a, b = add_entity(engine, "Acme"), add_entity(engine, "Beta")
+    rows = [row(a), row_no_source(b, confidence, "0000000-0")]
+    result = load(write_csv(tmp_path, rows))
+    assert result.exit_code == 2
+    assert count(engine) == 0
