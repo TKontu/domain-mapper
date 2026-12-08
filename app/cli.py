@@ -7728,6 +7728,8 @@ def run_understand(
                 f"entity {d.entity_id} brief {brief_id} items {len(u.items)}"
                 f" roles {','.join(u.roles)} site_kind {u.site_kind}"
                 f" abstain {u.abstain_reason or '-'} dropped_quotes {u.dropped_quotes}"
+                f" dropped_items {u.dropped_items}"
+                f" proposed_items {u.coverage.get('proposed_items', '-')}"
             )
 
         try:
