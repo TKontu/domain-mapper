@@ -19,6 +19,7 @@ from core.scope_pack import load_scope_pack
 from core.search_receipt import BATCH, search_receipts
 from core.snapshot_store import SnapshotRow
 from core.verify import Route
+from tests._fact_free_scope import fact_free_example
 from tests.test_cli_scores_export import (  # noqa: F401  (engine is a fixture)
     EXAMPLE_SCOPE,
     VERSION,
@@ -119,7 +120,8 @@ def test_packed_is_null_without_omitted_chunks_and_empty_input_queries_nothing(e
 def _export(tmp_path: Path, fmt: str) -> str:
     out = tmp_path / f"e.{fmt}"
     result = CliRunner().invoke(
-        cli.app, ["export", "--scope", EXAMPLE_SCOPE, "--out", str(out), "--format", fmt]
+        # CE-03: column positions are pinned on the example pack without attributes.
+        cli.app, ["export", "--scope", fact_free_example(), "--out", str(out), "--format", fmt]
     )
     assert result.exit_code == 0, result.output
     return out.read_text(encoding="utf-8")
