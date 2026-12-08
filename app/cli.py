@@ -187,13 +187,14 @@ from core.boilerplate import strip_entity_boilerplate
 from core.brief_store import CurrentBrief, EntityBriefRow, current_briefs
 from core.candidate_list import CandidateListError, load_candidate_list
 from core.candidate_store import Candidate, NewCandidate, record_candidates
-from core.cell_state import cell_state
+from core.cell_state import cell_state, row_cell_state
 from core.chunk_store import ChunkRow
 from core.chunking import Chunk
 from core.claim_check import (
     OUTCOMES,
     RegisterCheck,
     find_source,
+    latest_checks,
     normalise_name,
     register_params,
     scope_filter,
@@ -603,6 +604,7 @@ def _crawl_entities(
     engine = _open_engine(settings)
     run_id: int | None = None
     skipped = 0
+    pages_by_status: dict[str, int] = {}
     try:
         # SO-11: skip screen-excluded entities; unscreened and borderline ones are crawled.
         entities = iter_entities(
@@ -629,7 +631,14 @@ def _crawl_entities(
         crawler = _Crawler(engine, fetcher, run_id=run_id, document_parser=document_parser)
         try:
             skipped = _run_crawl_entity_units(
-                engine, crawler, chain((first,), entities), pack.scope.id, policy, scheme, run_id
+                engine,
+                crawler,
+                chain((first,), entities),
+                pack.scope.id,
+                policy,
+                scheme,
+                run_id,
+                pages_by_status,
             )
         except SQLAlchemyError:
             raise  # closed best-effort below (CR-18)
@@ -646,6 +655,9 @@ def _crawl_entities(
         engine.dispose()
     if skipped:
         typer.echo(f"skipped {skipped}")
+    counts = ", ".join(f"{k} {v}" for k, v in sorted(pages_by_status.items()) if v)
+    if counts:  # CR-350: pages written this run per entity screen status at crawl time
+        typer.echo(f"pages by status: {counts}")
     if failed:
         raise typer.Exit(1)
 
@@ -662,6 +674,7 @@ def _run_crawl_entity_units(
     policy: CrawlPolicy,
     scheme: str,
     run_id: int,
+    pages_by_status: dict[str, int] | None = None,
 ) -> int:
     """RT-01: one :class:`core.runs.StageRunner` unit per entity under the crawl run ``run_id``.
 
@@ -672,6 +685,7 @@ def _run_crawl_entity_units(
     already ``done`` for the same hash is skipped (nothing fetched). An entity with any failed
     URL marks its unit failed (retried next time) and sets ``crawler.failed``; the rest
     continue. Entities stream one at a time. Returns the skipped count.
+    Pages written per entity are added to ``pages_by_status`` under the entity's status (CR-350).
     """
     off = {name for name in ("max_documents", "priority_links") if not getattr(policy, name)}
     policy_json = json.dumps(policy.model_dump(mode="json", exclude=off), sort_keys=True)
@@ -692,7 +706,15 @@ def _run_crawl_entity_units(
     def handle(key: str) -> None:
         nonlocal any_failed
         crawler.failed = False
-        _crawl_entity(crawler, current[key], policy, scheme)
+        entity = current[key]
+        before = crawler.pages
+        try:
+            _crawl_entity(crawler, entity, policy, scheme)
+        finally:
+            if pages_by_status is not None:
+                pages_by_status[entity.status] = (
+                    pages_by_status.get(entity.status, 0) + crawler.pages - before
+                )
         if crawler.failed:
             any_failed = True
             raise _EntityCrawlFailed(f"entity {key} had a failed URL")
@@ -937,6 +959,7 @@ class _Crawler:
         self.blob_store = FilesystemBlobStore(raw_store_root(os.environ))
         self.parser = _ParserByType(document_parser)
         self.failed = False
+        self.pages = 0  # CR-350: snapshots written by this crawler (successful ingests)
 
     def admit(self, url: str) -> bool:
         """Whether robots.txt allows ``url``; if so, wait for its host's turn first."""
@@ -979,6 +1002,7 @@ class _Crawler:
             detail = str(exc) if isinstance(exc, (FetchError, MineruError)) else ""
             typer.echo(f"error {url} {type(exc).__name__}{': ' + detail if detail else ''}")
             return None
+        self.pages += 1
         typer.echo(
             f"ok {url} snapshot={result.snapshot_id} chunks={result.chunks_written} "
             f"raw={result.raw_digest}"
@@ -3981,6 +4005,7 @@ def run_export(
                     if silent:
                         receipts = search_receipts(conn, silent, hints)
                     supports = support_check_mod.cell_supports(conn, [r.id for r in batch])
+                    checks = latest_checks(conn, [r.id for r in batch])
                     facts: dict[int, dict[str, Any]] = {}
                     if attr_ids:
                         with Session(bind=conn) as fact_session:
@@ -4032,6 +4057,9 @@ def run_export(
                                     obj["status"] = None
                                 obj["publish"], obj["withheld_reason"] = gate
                             obj["origin"] = origin
+                            if row.id in checks:  # SO-10: the cell's newest register check
+                                obj["register"] = checks[row.id]
+                                obj["cell_state"] = row_cell_state(obj)
                             if sectioned:
                                 obj["section"] = sections.get(row.criterion_id)
                             if attr_ids:

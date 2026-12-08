@@ -71,7 +71,9 @@ def test_entity_page_groups_with_section_heading_row() -> None:
     page = render_entity_page(_sectioned(), SCORES[0], {"iso17100": EXPORT[0]}, "index.html")
     order = re.findall(r'data-(?:criterion|section)="([^"]+)"', page)
     assert order[:3] == ["iso_plain", "Automation", "iso17100"]
-    assert re.search(r'data-section="Automation"><th[^>]*data-disclosed="1" data-applicable="1"', page)
+    assert re.search(
+        r'data-section="Automation"><th[^>]*data-disclosed="1" data-applicable="1"', page
+    )
 
 
 def _scope_with_section(tmp_path: Path) -> Path:

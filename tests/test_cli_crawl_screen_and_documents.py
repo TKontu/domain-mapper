@@ -53,6 +53,21 @@ class ScreenVerdictCrawlTest(unittest.TestCase):
         self.assertNotIn("https://out.example.com/", self.state.scrapes)
         self.assertIn("https://fresh.example.com/", self.state.scrapes)
 
+    def test_crawl_log_shows_pages_per_screen_status(self) -> None:
+        """CR-350: one summary line counts pages written per entity status, sorted."""
+        out, inside, border, _fresh, inside2 = self.seed(
+            [(SCOPE_ID, f"{n}.example.com") for n in ("out", "in", "border", "fresh", "in2")]
+        )
+        self.set_status(out, STATUS_OUT_OF_SCOPE)
+        self.set_status(inside, STATUS_IN_SCOPE)
+        self.set_status(inside2, STATUS_IN_SCOPE)
+        self.set_status(border, STATUS_BORDERLINE)
+        result = self.crawl()
+        self.assertEqual(result.exit_code, 0, result.output)
+        lines = [ln for ln in result.output.splitlines() if ln.startswith("pages by status:")]
+        self.assertEqual(lines, ["pages by status: borderline 1, in_scope 2, unscreened 1"])
+        self.assertNotIn("out_of_scope", result.output)
+
     def test_iter_entities_exclude_status_pages(self) -> None:
         ids = self.seed([(SCOPE_ID, f"{n}.example.com") for n in "abcde"])
         self.set_status(ids[1], STATUS_OUT_OF_SCOPE)
