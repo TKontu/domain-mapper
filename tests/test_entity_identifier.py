@@ -111,10 +111,15 @@ def write_csv(tmp_path: Path, rows: list[str]) -> Path:
     return path
 
 
-def row(entity_id: int, confidence: str = "high", value: str = "0000000-0") -> str:
+def row(
+    entity_id: int,
+    confidence: str = "high",
+    value: str = "0000000-0",
+    source: str = "https://register.example/x",
+) -> str:
     return (
         f"{entity_id},acme.example,{value},XX,Acme Oy,{confidence},register_lookup,"
-        "https://register.example/x,2026-12-01T12:00:00Z"
+        f"{source},2026-12-01T12:00:00Z"
     )
 
 
@@ -181,5 +186,23 @@ def test_cli_refuses_whole_file(engine: Engine, tmp_path: Path, kind: str) -> No
     if kind == "bad_header":
         path.write_text("a,b\n1,2\n", encoding="utf-8")
     result = load(path)
+    assert result.exit_code == 2
+    assert count(engine) == 0
+
+
+def test_cli_loads_not_found_with_empty_source(engine: Engine, tmp_path: Path) -> None:
+    a = add_entity(engine, "Acme")
+    result = load(write_csv(tmp_path, [row(a, "not found", "", "")]))
+    assert result.exit_code == 0, result.output
+    stored = identifiers_many(engine, [a])[a][0]
+    assert (stored.confidence, stored.source, stored.value) == ("name_matched_unconfirmed", "", "")
+
+
+@pytest.mark.parametrize("confidence", ["high", "medium", "low", "ambiguous"])
+def test_cli_refuses_empty_source_unless_not_found(
+    engine: Engine, tmp_path: Path, confidence: str
+) -> None:
+    a, b = add_entity(engine, "Acme"), add_entity(engine, "Beta")
+    result = load(write_csv(tmp_path, [row(a), row(b, confidence, source="")]))
     assert result.exit_code == 2
     assert count(engine) == 0

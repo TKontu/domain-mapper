@@ -104,6 +104,10 @@ def check_identifier(ident: Identifier) -> None:
         )
     for name in ("scheme", "method", "source"):
         if not str(getattr(ident, name) or "").strip():
+            # A negative lookup has no source document; method records what was searched.
+            # Such rows store source as "" (the column is NOT NULL).
+            if name == "source" and ident.confidence == "name_matched_unconfirmed":
+                continue
             raise ValueError(f"{name} must not be empty")
     # Not found in the register (or not told apart yet): possibly with no value.
     if not ident.value.strip() and ident.confidence not in (
@@ -149,7 +153,7 @@ def _record(session: Session, ident: Identifier) -> tuple[int, bool]:
     row.legal_name = ident.legal_name
     row.confidence = ident.confidence
     row.method = ident.method
-    row.source = ident.source
+    row.source = (ident.source or "").strip()
     row.receipt_sha256 = ident.receipt_sha256
     row.checked_utc = ident.checked_utc
     session.flush()
