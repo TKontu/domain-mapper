@@ -32,12 +32,12 @@ ENTITIES = [
     ("ALPHA LINGUA, Ltd. (Fictional)", "XA", "standard"),  # 1: active entry
     ("Beta Words (fictional)", "XB", "weak"),  # 2: withdrawn entry
     ("Delta Phrase", "XA", "weak"),  # 3: not in the register
-    ("Alpha Lingua", None, "weak"),  # 4: shorter name, no country
+    ("Alpha Lingua", None, "weak"),  # 4: shorter name, placed by its high identifier only
     ("Epsilon", "XA", "silent"),  # 5: no claim
     ("Zeta", "XA", "na"),  # 6: no claim
 ]
 SUMMARY = (
-    "assessments 6 confirmed 1 not_found 1 contradicted 1 not_checkable 1 receipts 2 stored {}\n"
+    "assessments 6 confirmed 1 not_found 2 contradicted 1 not_checkable 0 receipts 2 stored {}\n"
 )
 
 
@@ -132,7 +132,7 @@ def test_example_pack_end_to_end(engine):
         (1, "certification_register", "confirmed", "active_entry"),
         (2, "certification_register", "contradicted", "no_active_entry"),
         (3, "certification_register", "not_found", "not_in_complete_register"),
-        (4, "certification_register", "not_checkable", "country_unknown"),
+        (4, "certification_register", "not_found", "not_in_complete_register"),
         (5, "certification_register", "not_found", "not_in_complete_register"),
         (6, "certification_register", "not_found", "not_in_complete_register"),
     ]
@@ -145,13 +145,18 @@ def test_example_pack_end_to_end(engine):
         (True, "standard", "standard", "confirmed"),  # no own-page evidence: not lifted
         (True, "weak", "red_flag", "entry_withdrawn_or_suspended"),
         (True, "weak", "weak", "not_found"),  # already one above red_flag: kept
-        (True, "weak", "weak", "not_checkable"),
+        (True, "weak", "weak", "not_found"),
         (False, "silent", None, None),  # "checked, not listed"
         (False, "na", None, None),
     ]  # fmt: skip
     assert len(stored[0].details_json["register_sha256"]) == 64
     assert stored[0].details_json["check_date"] == "2026-06-15"
     assert stored[0].checked_at.tzinfo is not None
+    # SO-10 round 554: where the country came from.
+    assert [r.details_json["located_from"] for r in stored][2:4] == [
+        ["presence", "identifier"],
+        ["identifier"],
+    ]
     assert runs(engine) == ["finished"]
     with engine.connect() as conn:  # statuses do not change in this part
         assert conn.execute(sa.select(AssessmentRow.__table__)).all() == before
@@ -171,7 +176,7 @@ def test_changed_register_adds_rows(engine, pack):
     with path.open("a") as fh:
         fh.write("Reg,N-1,Delta Phrase,XA,active,,,,https://certs.example/n-1\n")
     result = verify(pack)
-    assert "confirmed 2 not_found 0" in result.output and result.output.endswith("stored 6\n")
+    assert "confirmed 2 not_found 1" in result.output and result.output.endswith("stored 6\n")
     assert [r.outcome for r in rows(engine) if r.assessment_id == 3] == ["not_found", "confirmed"]
 
 

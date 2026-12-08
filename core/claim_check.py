@@ -12,7 +12,10 @@ the assessment row itself keeps its status. No consumer reads ``adjusted_status`
 The rule (:func:`check_claim`) prefers ``not_checkable`` when in doubt. Only a name that is equal
 after :func:`normalise_name` matches; legal-form suffixes are kept, so ``X`` and ``X Ltd`` differ.
 Where an entity is comes from ``market_presence``: ``hq`` and ``site`` rows place it in a country,
-the other presence types only say that it works there.
+the other presence types only say that it works there. A checkable (high or medium) identifier
+places it in the identifier's country too, exactly as an ``hq`` row would (SO-10, round 554);
+low, ``name_matched_unconfirmed`` and ``ambiguous`` identifiers place nothing. Details record
+``located_from`` (``presence``, ``identifier``, both or neither).
 
 SO-10 (operator ruling "LM identifiers"): the ``entity_identifier`` store is read once per entity
 page. An entity also matches by the ``legal_name`` of any identifier that is not ``ambiguous``,
@@ -178,11 +181,13 @@ def check_claim(
     *,
     criterion_id: str | None = None,
     other_names: Iterable[str] = (),
+    identifier_countries: Iterable[str] = (),
 ) -> tuple[str, dict[str, Any]]:
     """Return ``(outcome, details)`` for one entity; ``presences`` are ``(country, type)`` pairs.
 
     ``other_names`` (identifier legal names) are matched as well as ``name``; an entry found under
-    several names counts once.
+    several names counts once. ``identifier_countries`` (of checkable identifiers) count as ``hq``
+    presences.
 
     An entry in another country than every known presence is not a match, but only when the
     entity's own location is known. An entry whose scope lacks the criterion's ``scope_filter``
@@ -200,8 +205,10 @@ def check_claim(
             "register_sha256": check.sha256,
             "matches": [_entry_details(entry) for entry in matches],
             "other_country_ids": [entry.register_id for entry in elsewhere],
+            "located_from": located_from,
         } | ({"other_scope_ids": [entry.register_id for entry in other_scope]} if term else {})
 
+    located_from: list[str] = []
     if check.register is None:
         return result(NOT_CHECKABLE, check.refused or "no_source")
     names: dict[str, str] = {}
@@ -211,6 +218,10 @@ def check_claim(
     if not names:
         return result(NOT_CHECKABLE, "name_unusable")
     known = list(presences)
+    by_presence = any(kind in _LOCATED for _, kind in known)
+    from_ids = [c.upper() for c in identifier_countries if c]
+    known += [(c, "hq") for c in from_ids]
+    located_from = (["presence"] if by_presence else []) + (["identifier"] if from_ids else [])
     anywhere = {country for country, _ in known}
     located = {country for country, kind in known if kind in _LOCATED}
     seen: set[tuple[str, str]] = set()
@@ -245,6 +256,33 @@ def check_claim(
     if "*" not in check.complete_for and not located & check.complete_for:
         return result(NOT_CHECKABLE, "country_not_covered")
     return result(NOT_FOUND, "not_in_complete_register")
+
+
+def check_entity(
+    check: RegisterCheck,
+    name: str,
+    presences: Iterable[tuple[str, str]],
+    identifiers: Iterable[Any],
+    check_date: date,
+    *,
+    criterion_id: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Check one entity with its identifier rows: names, located countries, then the gate."""
+    held = list(identifiers)
+    return gate_not_found(
+        *check_claim(
+            check,
+            name,
+            presences,
+            check_date,
+            criterion_id=criterion_id,
+            other_names=[
+                i.legal_name for i in held if i.legal_name and i.confidence != "ambiguous"
+            ],
+            identifier_countries=[i.country for i in held if checkable(i.confidence)],
+        ),
+        [i.confidence for i in held],
+    )
 
 
 def gate_not_found(
@@ -449,21 +487,13 @@ def verify_claims(
                 criterion_id=criterion_id,
                 rubric_version=pack.scope.version,
             ):
-                held = identifiers.get(row.entity_id, ())
-                outcome, details = gate_not_found(
-                    *check_claim(
-                        registers[registry],
-                        names[row.entity_id],
-                        presences.get(row.entity_id, ()),
-                        check_date,
-                        criterion_id=criterion_id,
-                        other_names=[
-                            i.legal_name
-                            for i in held
-                            if i.legal_name and i.confidence != "ambiguous"
-                        ],
-                    ),
-                    [i.confidence for i in held],
+                outcome, details = check_entity(
+                    registers[registry],
+                    names[row.entity_id],
+                    presences.get(row.entity_id, ()),
+                    identifiers.get(row.entity_id, ()),
+                    check_date,
+                    criterion_id=criterion_id,
                 )
                 if row.status in no_claim:
                     details |= {"claim": False, "original_status": row.status}

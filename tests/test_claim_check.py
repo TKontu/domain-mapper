@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
@@ -13,6 +14,7 @@ from core.claim_check import (
     ClaimCheckRow,
     RegisterCheck,
     check_claim,
+    check_entity,
     exact_entries,
     find_source,
     normalise_name,
@@ -154,6 +156,7 @@ def test_details_hold_the_evidence():
             }
         ],
         "other_country_ids": ["2"],
+        "located_from": ["presence"],
     }
 
 
@@ -354,3 +357,41 @@ def test_scope_filter_params():
 def test_bad_scope_filter_are_refused(terms):
     with pytest.raises(ScopePackError, match=r"sources\.reg\.params\.scope_filter"):
         scope_filter(source(params={"path": "r.csv", "scope_filter": terms}))
+
+
+# --- SO-10 round 554: a checkable identifier places the entity ---------------------
+
+
+def held(country="FI", confidence="high", legal_name=None):
+    return SimpleNamespace(country=country, confidence=confidence, legal_name=legal_name)
+
+
+def run_entity(*identifiers, presences=(), complete=("FI",)):
+    check = RegisterCheck(
+        register=InMemoryAccreditationRegister([rec(name="Someone Else Oy", country="FI")]),
+        sha256="ab",
+        complete_for=frozenset(complete),
+    )
+    outcome, details = check_entity(check, "Arven Oy", presences, identifiers, TODAY)
+    return outcome, details["reason"], details["located_from"]
+
+
+def test_high_identifier_places_the_entity_in_a_complete_register_country():
+    assert run_entity(held()) == ("not_found", "not_in_complete_register", ["identifier"])
+    assert run_entity(held(confidence="medium"))[:2] == ("not_found", "not_in_complete_register")
+
+
+@pytest.mark.parametrize("confidence", ["low", "name_matched_unconfirmed", "ambiguous"])
+def test_unconfirmed_identifier_places_nothing(confidence):
+    assert run_entity(held(confidence=confidence)) == ("not_checkable", "country_unknown", [])
+
+
+def test_identifier_country_the_register_is_not_complete_for():
+    assert run_entity(held(country="SE"))[:2] == ("not_checkable", "country_not_covered")
+
+
+def test_presence_path_is_unchanged():
+    got = run_entity(held(confidence="low"), presences=[("FI", "hq")])
+    assert got == ("not_checkable", "identifier_unconfirmed", ["presence"])
+    got = run_entity(held(), presences=[("FI", "site")])
+    assert got == ("not_found", "not_in_complete_register", ["presence", "identifier"])
