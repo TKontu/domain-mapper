@@ -39,10 +39,10 @@ DM_DATABASE_URL=sqlite+pysqlite:///.agent-runs/569/a1/m1.sqlite \
 | Measure | Value |
 | --- | --- |
 | entities (in_scope) | 22 |
-| pages kept in bundles | 692 (268 stored + 424 live from sitemaps) |
-| PDFs | 35 |
+| pages kept in bundles | 643 (692 emitted: 268 stored + 424 live from sitemaps; minus 49 duplicates dropped) |
+| PDFs | 35 (counted among emitted pages, includes dropped ones) |
 | duplicate pages dropped | 49 |
-| failed fetches / robots-skipped | 1 / 7 |
+| failed fetches / robots-skipped | 1 / 7 (robots-skipped not recorded in report.json; unverified) |
 | entities capped at 40 pages | 15 |
 | entities without usable sitemap pages | 7 (stored pages only) |
 | tokens before cleaning | 997,599 |

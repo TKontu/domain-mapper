@@ -29,7 +29,6 @@ import hashlib
 import io
 import json
 import statistics
-import urllib.robotparser
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -39,6 +38,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import Engine, text
 
+from adapters.crawl_policy import MAX_ROBOTS_BYTES, RobotsPolicy
 from core.dossier import (
     DossierPrice,
     EntityDeduper,
@@ -129,7 +129,7 @@ def stored_pages(engine: Engine, entity_id: int) -> Iterator[Page]:
                     parts.append(body[skip:])
                 end = max(end, stop)
         when = fetched if isinstance(fetched, datetime) else datetime.fromisoformat(str(fetched))
-        kind = "pdf" if "pdf" in ctype.lower() else "html"
+        kind = "pdf" if "pdf" in (ctype or "").lower() else "html"
         yield Page(url, "".join(parts), when.replace(tzinfo=when.tzinfo or UTC), sha, kind)
 
 
@@ -314,36 +314,43 @@ class LiveWeb:
         self._html = fetch_html
         self._pdf = fetch_pdf
         self._echo = echo
-        self._robots: dict[str, urllib.robotparser.RobotFileParser] = {}
+        self._sitemaps: dict[str, list[str]] = {}
+        self._delay_set: set[str] = set()
+        self._policy = RobotsPolicy(self._fetch_robots, user_agent)
 
-    def rules(self, url: str) -> urllib.robotparser.RobotFileParser:
+    def _fetch_robots(self, url: str) -> tuple[int, bytes]:
+        """RobotsPolicy fetch: rate-limited; records ``Sitemap:`` lines of a 2xx body."""
+        self._wait(url)
+        status, body = self._get(url, MAX_ROBOTS_BYTES)
+        if 200 <= status < 300:
+            origin = url.removesuffix("/robots.txt")
+            self._sitemaps[origin] = [
+                line.split(":", 1)[1].strip()
+                for line in body[:MAX_ROBOTS_BYTES].decode("utf-8", errors="replace").splitlines()
+                if line.lower().startswith("sitemap:") and line.split(":", 1)[1].strip()
+            ]
+        return status, body
+
+    def _check(self, url: str) -> bool:
+        """RFC 9309 decision from the project policy; applies the host's Crawl-delay once."""
+        allowed = self._policy.allowed(url)
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
-        if origin not in self._robots:
-            parser = urllib.robotparser.RobotFileParser()
-            self._wait(origin + "/robots.txt")
-            try:
-                status, body = self._get(origin + "/robots.txt", 512 * 1024)
-            except Exception:  # noqa: BLE001 - unreachable robots: allow, as the crawl does
-                status, body = 0, b""
-            if 200 <= status < 300:
-                parser.parse(body.decode("utf-8", errors="replace").splitlines())
-            elif status in (401, 403):
-                parser.parse(["User-agent: *", "Disallow: /"])
-            else:
-                parser.parse([])  # no rules: everything allowed
-            delay = parser.crawl_delay(self._ua)
+        if origin not in self._delay_set:
+            self._delay_set.add(origin)
+            delay = self._policy.crawl_delay(url)
             if delay:
                 self._set_interval(parts.hostname or "", float(delay))
-            self._robots[origin] = parser
-        return self._robots[origin]
+        return allowed
 
     def sitemaps(self, entity: EntityRef) -> list[str]:
         """``Sitemap:`` lines of the entity homepage's robots.txt."""
-        return list(self.rules(f"https://{entity.primary_domain}/").site_maps() or [])
+        url = f"https://{entity.primary_domain}/"
+        self._check(url)
+        return list(self._sitemaps.get(f"https://{entity.primary_domain}", []))
 
     def _admit(self, url: str) -> bool:
-        if not self.rules(url).can_fetch(self._ua, url):
+        if not self._check(url):
             self._echo(f"skipped {url} robots")
             return False
         self._wait(url)

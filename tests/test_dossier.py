@@ -235,6 +235,40 @@ class CliTest(unittest.TestCase):
         self.assertIsNotNone(web.page("https://e1.test/ok"))
         self.assertEqual(waits, ["https://e1.test/robots.txt", "https://e1.test/ok"])
 
+    def _robots_web(self, robots: object, waits: list[str]) -> LiveWeb:
+        def get_bytes(url: str, limit: int) -> tuple[int, bytes]:
+            if url.endswith("/robots.txt"):
+                if isinstance(robots, Exception):
+                    raise robots
+                assert isinstance(robots, tuple)
+                return robots
+            return (200, b"x")
+
+        def html(url: str) -> Page:
+            return dossier_sources.page_from_body(url, b"x", "x", "html")
+
+        return LiveWeb(
+            user_agent="ua",
+            wait=waits.append,
+            set_interval=lambda h, s: None,
+            get_bytes=get_bytes,
+            fetch_html=html,
+            fetch_pdf=html,
+            echo=lambda s: None,
+        )
+
+    def test_live_web_robots_5xx_disallows(self) -> None:
+        web = self._robots_web((503, b""), [])
+        self.assertIsNone(web.page("https://e1.test/ok"))
+
+    def test_live_web_robots_error_disallows(self) -> None:
+        web = self._robots_web(OSError("down"), [])
+        self.assertIsNone(web.page("https://e1.test/ok"))
+
+    def test_live_web_robots_404_allows(self) -> None:
+        web = self._robots_web((404, b""), [])
+        self.assertIsNotNone(web.page("https://e1.test/ok"))
+
 
 if __name__ == "__main__":
     unittest.main()
