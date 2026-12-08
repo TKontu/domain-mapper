@@ -3,11 +3,14 @@
 Operator ruling "LM identifiers" (HANDOFF.md): identifiers are loaded into their own store with a
 confidence and a receipt; "checked, not listed" may be said only for high or medium confidence
 (:func:`checkable`); an identifier not found in a register is stored as
-``name_matched_unconfirmed``. :func:`record_identifier` stores one idempotent
+``name_matched_unconfirmed``; an identifier the register lists for several candidates (to be told
+apart by accreditation scope or site) is stored as ``ambiguous``, which is not checkable.
+:func:`normalise_confidence` maps the CSV vocabulary to the stored one.
+:func:`record_identifier` stores one idempotent
 ``(entity_id, scheme, country)`` row; :func:`identifiers_many` reads rows for many entities in one
 query. The declarative base is ``core.runs.Base``, so ``core.runs.create_all`` creates the table.
-Producer: ``app.cli.run_identifiers_load``. Consumer: unwired by design, wired by an SO-10
-follow-up (step-2 name resolution / verify-claims).
+Producer: ``app.cli.run_identifiers_load``. Consumer: ``core.claim_check.verify_claims`` (legal
+name matching and the ``not_found`` gate).
 """
 
 from __future__ import annotations
@@ -23,7 +26,16 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from core.runs import Base
 
-CONFIDENCES = ("high", "medium", "low", "name_matched_unconfirmed")
+CONFIDENCES = ("high", "medium", "low", "name_matched_unconfirmed", "ambiguous")
+_INPUT_CONFIDENCE = {
+    "high": "high",
+    "medium": "medium",
+    "low": "low",
+    "not found": "name_matched_unconfirmed",
+    "name-only": "name_matched_unconfirmed",
+    "name_matched_unconfirmed": "name_matched_unconfirmed",
+    "ambiguous": "ambiguous",
+}
 _CHECKABLE = frozenset({"high", "medium"})
 _COUNTRY = re.compile(r"[A-Z]{2}")
 
@@ -68,6 +80,20 @@ def checkable(confidence: str) -> bool:
     return confidence in _CHECKABLE
 
 
+def normalise_confidence(text: str) -> str:
+    """Map an input confidence (case-insensitive, outer space stripped) to a stored one.
+
+    ``not found`` and ``name-only`` become ``name_matched_unconfirmed``; any value outside the
+    vocabulary raises ``ValueError`` without echoing it.
+    """
+    stored = _INPUT_CONFIDENCE.get(text.strip().casefold())
+    if stored is None:
+        raise ValueError(
+            "confidence must be one of high, medium, low, not found, name-only, ambiguous"
+        )
+    return stored
+
+
 def check_identifier(ident: Identifier) -> None:
     """Raise ``ValueError`` on a bad country, confidence, receipt or an empty required field."""
     if not isinstance(ident.country, str) or not _COUNTRY.fullmatch(ident.country):
@@ -79,9 +105,14 @@ def check_identifier(ident: Identifier) -> None:
     for name in ("scheme", "method", "source"):
         if not str(getattr(ident, name) or "").strip():
             raise ValueError(f"{name} must not be empty")
-    # Not found in the register: name-matched-unconfirmed, possibly with no value.
-    if not ident.value.strip() and ident.confidence != "name_matched_unconfirmed":
-        raise ValueError("value must not be empty unless confidence is name_matched_unconfirmed")
+    # Not found in the register (or not told apart yet): possibly with no value.
+    if not ident.value.strip() and ident.confidence not in (
+        "name_matched_unconfirmed",
+        "ambiguous",
+    ):
+        raise ValueError(
+            "value must not be empty unless confidence is name_matched_unconfirmed or ambiguous"
+        )
     if ident.receipt_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", ident.receipt_sha256):
         raise ValueError("receipt_sha256 must be 64 lowercase hex characters")
 
