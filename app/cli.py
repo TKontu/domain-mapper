@@ -132,6 +132,7 @@ from adapters.pdf_text import TextLayerParser, TextLayerUnusable
 from adapters.registers import BusinessRecord, RegisterError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
+from adapters.ytj_api import YtjApiRegister
 from app import dossier_sources
 from app.compare import CompareError, render_compare
 from app.market import render_market
@@ -2213,15 +2214,24 @@ def _register_attributes(pack: ScopePack) -> list[Attribute]:
     return found
 
 
-def _open_business_register(pack: ScopePack, source_id: str) -> CsvBusinessRegister:
-    """Open the ``business_csv`` file of ``source_id``; raise ``ScopePackError`` when refused."""
+def _open_business_register(
+    pack: ScopePack, source_id: str
+) -> CsvBusinessRegister | YtjApiRegister:
+    """Open the ``business_csv`` file or ``ytj_api`` register of ``source_id``.
+
+    Raise ``ScopePackError`` when refused.
+    """
     source = next((s for s in pack.sources.sources if s.id == source_id), None)
     if source is None:
         raise ScopePackError("sources.yaml", f"no source {source_id!r}")
-    if source.adapter != "business_csv":
-        raise ScopePackError("sources.yaml", f"source {source_id!r}: adapter must be business_csv")
+    if source.adapter not in ("business_csv", "ytj_api"):
+        raise ScopePackError(
+            "sources.yaml", f"source {source_id!r}: adapter must be business_csv or ytj_api"
+        )
     if not (source.access or "").strip() or not (source.licence or "").strip():
         raise ScopePackError("sources.yaml", f"source {source_id!r}: access and licence required")
+    if source.adapter == "ytj_api":
+        return YtjApiRegister(name=source_id)
     path, _complete = register_params(pack.path, source)
     return CsvBusinessRegister(path, name=source_id, fold=normalise_name)
 
@@ -2256,7 +2266,8 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
         raise typer.Exit(2) from None
     counts = dict.fromkeys(("entities", "matched", "unmatched", "ambiguous"), 0)
     counts |= dict.fromkeys(("store", "unchanged", "empty", "by_identifier"), 0)
-    receipt = (source_id, fetched_utc, register.sha256)
+    # REGTIER-02: a live register (ytj_api) gives each record its own receipt in the batch.
+    receipt = (source_id, fetched_utc, getattr(register, "sha256", ""))
     engine = _open_engine(settings)
     run_id: int | None = None
     try:
@@ -2299,7 +2310,7 @@ def _same_register_value(stored: object, value: object) -> bool:
 
 
 def _register_by_identifier(
-    register: CsvBusinessRegister, idents: Sequence[EntityIdentifierRow]
+    register: CsvBusinessRegister | YtjApiRegister, idents: Sequence[EntityIdentifierRow]
 ) -> BusinessRecord | None:
     """The one entry a checkable identifier names in its own country; None when not exactly one."""
     found = {
@@ -2315,7 +2326,7 @@ def _register_by_identifier(
 def _register_batch(
     engine: Engine,
     refs: list[EntityRef],
-    register: CsvBusinessRegister,
+    register: CsvBusinessRegister | YtjApiRegister,
     attributes: list[Attribute],
     run_id: int | None,
     counts: dict[str, int],
@@ -2345,6 +2356,12 @@ def _register_batch(
                 counts["ambiguous"] += 1
                 continue
             counts["matched"] += 1
+            value_receipt = receipt
+            if isinstance(register, YtjApiRegister):
+                live = register.receipt_for(hits[0].register_id)
+                if live is None:  # pragma: no cover - a live hit always has a receipt
+                    raise RegisterError(f"register {register.name}: no receipt")
+                value_receipt = (live.url, live.fetched_utc, live.sha256)
             for attribute in attributes:
                 value = getattr(hits[0], attribute.register_field or "")
                 if value is None or value == "":
@@ -2357,7 +2374,7 @@ def _register_batch(
                         record_attribute_value(
                             session, ref.id, attribute, value, run_id=run_id,
                             basis=BASIS_STATED, source_tier="registry",
-                            register_receipt=receipt,
+                            register_receipt=value_receipt,
                         )  # fmt: skip
 
 
