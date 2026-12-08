@@ -4659,6 +4659,7 @@ def _run_assess_unit(
             precap_status=result.precap_status,
             cap_reason=result.cap_reason,
             own_abstain_reason=result.own_abstain_reason,
+            vote_statuses=result.votes,
         )
         return (chunks, shown, result.route, assessment_id, result.subject)
 
