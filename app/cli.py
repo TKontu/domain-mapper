@@ -212,8 +212,11 @@ from core.discovery_recall import (
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
 from core.entity_identifier_store import (
     CONFIDENCES,
+    EntityIdentifierRow,
     Identifier,
     check_identifier,
+    checkable,
+    identifiers_many,
     normalise_confidence,
     record_identifier,
 )
@@ -2223,7 +2226,9 @@ def _open_business_register(pack: ScopePack, source_id: str) -> CsvBusinessRegis
 def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> None:
     """Fill register-declared attributes (SO-09) from a business register file; one count line.
 
-    Each entity of the pack's scope is matched to register entries by folded name
+    An entity with a checkable (high/medium) ``entity_identifier`` whose value is a register id
+    in the same country is matched to that entry (counted ``by_identifier``). Otherwise each
+    entity of the pack's scope is matched to register entries by folded name
     (:func:`core.claim_check.normalise_name`, as ``verify-claims``) in a country where it has an
     ``hq`` or ``site`` presence. Exactly one entry is a match; none (or no known country) is
     unmatched, several are ambiguous; neither is guessed. For each match and attribute with
@@ -2246,7 +2251,7 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
     counts = dict.fromkeys(("entities", "matched", "unmatched", "ambiguous"), 0)
-    counts |= dict.fromkeys(("store", "unchanged", "empty"), 0)
+    counts |= dict.fromkeys(("store", "unchanged", "empty", "by_identifier"), 0)
     engine = _open_engine(settings)
     run_id: int | None = None
     try:
@@ -2274,8 +2279,32 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
         f"{k} {counts[k]}" for k in ("entities", "matched", "unmatched", "ambiguous")
     )
     stored = f"{'stored' if apply else 'would_store'} {counts['store']}"
-    line = f"{entity_part} values {stored} unchanged {counts['unchanged']} empty {counts['empty']}"
+    line = (
+        f"{entity_part} values {stored} unchanged {counts['unchanged']} empty {counts['empty']}"
+        f" by_identifier {counts['by_identifier']}"
+    )
     typer.echo(line if apply else f"dry run: {line}")
+
+
+def _same_register_value(stored: object, value: object) -> bool:
+    """Equal values; a date also equals its stored ISO text."""
+    if isinstance(value, date) and isinstance(stored, str):
+        return stored == value.isoformat()
+    return stored == value
+
+
+def _register_by_identifier(
+    register: CsvBusinessRegister, idents: Sequence[EntityIdentifierRow]
+) -> BusinessRecord | None:
+    """The one entry a checkable identifier names in its own country; None when not exactly one."""
+    found = {
+        record.register_id: record
+        for ident in idents
+        if checkable(ident.confidence) and ident.value.strip()
+        for record in [register.lookup(ident.value.strip())]
+        if record is not None and record.country == ident.country
+    }
+    return next(iter(found.values())) if len(found) == 1 else None
 
 
 def _register_batch(
@@ -2288,13 +2317,21 @@ def _register_batch(
 ) -> None:
     """Match and (when ``run_id`` is set) store one batch of entities in one transaction."""
     ids = [ref.id for ref in refs]
+    idents = identifiers_many(engine, ids)
     with Session(engine) as session, session.begin():
         places = presences_many(session, ids)
         current = current_attribute_values_many(session, ids)
         for ref in refs:
             counts["entities"] += 1
-            countries = sorted({c for c, kind in places.get(ref.id, ()) if kind in ("hq", "site")})
-            hits = [r for c in countries for r in register.named(ref.name, c)]
+            by_id = _register_by_identifier(register, idents.get(ref.id, ()))
+            if by_id is not None:
+                counts["by_identifier"] += 1
+                hits = [by_id]
+            else:
+                countries = sorted(
+                    {c for c, kind in places.get(ref.id, ()) if kind in ("hq", "site")}
+                )
+                hits = [r for c in countries for r in register.named(ref.name, c)]
             if not hits:
                 counts["unmatched"] += 1
                 continue
@@ -2306,7 +2343,7 @@ def _register_batch(
                 value = getattr(hits[0], attribute.register_field or "")
                 if value is None or value == "":
                     counts["empty"] += 1
-                elif current.get(ref.id, {}).get(attribute.id) == value:
+                elif _same_register_value(current.get(ref.id, {}).get(attribute.id), value):
                     counts["unchanged"] += 1
                 else:
                     counts["store"] += 1
