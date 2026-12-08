@@ -508,9 +508,17 @@ def iter_current_assessments(
     return _iter_current(engine, entity_id, entity_ids, criterion_id, rubric_version, batch_size)
 
 
-def _merged_entities() -> sa.Select[Any]:
+def merged_entities() -> sa.Select[Any]:
     """Ids of entities folded into another (RD-00 :mod:`core.entity_merge`); cells hidden."""
     return sa.select(Entity.id).where(Entity.merged_into.is_not(None))
+
+
+def not_merged(entity_id: sa.orm.InstrumentedAttribute[int]) -> sa.ColumnElement[bool]:
+    """RV-06: true when ``entity_id`` (an assessment's entity column) is not a merged entity.
+
+    The one predicate every reader of current cells uses to drop cells left on a merged entity.
+    """
+    return sa.not_(entity_id.in_(merged_entities()))
 
 
 def _iter_current(
@@ -530,7 +538,7 @@ def _iter_current(
         )
         .label("rank")
     )
-    inner = sa.select(a.id, rank).where(a.entity_id.not_in(_merged_entities()))
+    inner = sa.select(a.id, rank).where(not_merged(a.entity_id))
     if entity_id is not None:
         inner = inner.where(a.entity_id == entity_id)
     if entity_ids is not None:

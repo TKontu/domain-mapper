@@ -25,7 +25,7 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
-from core.assessment_store import AssessmentRow, UtcDateTime
+from core.assessment_store import AssessmentRow, UtcDateTime, not_merged
 from core.entity_store import Entity
 from core.runs import Base
 
@@ -222,7 +222,11 @@ def queue(
         for key in counts:
             status = session.scalar(
                 sa.select(AssessmentRow.status)
-                .where(AssessmentRow.entity_id == key[0], AssessmentRow.criterion_id == key[1])
+                .where(
+                    AssessmentRow.entity_id == key[0],
+                    AssessmentRow.criterion_id == key[1],
+                    not_merged(AssessmentRow.entity_id),
+                )
                 .order_by(AssessmentRow.created_at.desc(), AssessmentRow.id.desc())
                 .limit(1)
             )
