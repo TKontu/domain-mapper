@@ -43,7 +43,14 @@ from core.cell_state import (
     row_cell_state,
 )
 from core.eval_thresholds import UNGATED
-from core.scope_pack import PRESENCE_NOT_STATED, Criterion, ScopePack, Topic, section_groups
+from core.scope_pack import (
+    PRESENCE_NOT_STATED,
+    Attribute,
+    Criterion,
+    ScopePack,
+    Topic,
+    section_groups,
+)
 from core.screen_store import STATUS_OUT_OF_SCOPE
 from core.support_check import UNVERIFIED
 
@@ -340,6 +347,31 @@ def _section_head(name: str, states: Counter[str]) -> str:
     )
 
 
+def _fact(entity_facts: Mapping[str, Any] | None, attribute_id: str) -> tuple[str, str, bool]:
+    """(text, first grounded quote or "", grounded) of one CE-03 fact; "not stated" when absent."""
+    fact = (entity_facts or {}).get(attribute_id)
+    if not isinstance(fact, Mapping) or fact.get("value") is None:
+        return "not stated", "", False
+    value = fact["value"]
+    text = ";".join(str(v) for v in value) if isinstance(value, list) else str(value)
+    if fact.get("unit"):
+        text += f" {fact['unit']}"
+    quotes = [e.get("quote") or "" for e in fact.get("evidence") or [] if e.get("grounded")]
+    return text, quotes[0] if quotes else "", bool(quotes)
+
+
+def _fact_attrs(attribute_id: str, quote: str, grounded: bool) -> str:
+    title = f' title="{_e(quote)}"' if quote else ""
+    return (
+        f' data-attribute="{_e(attribute_id)}" data-grounded="{"true" if grounded else "false"}"'
+        f"{title}"
+    )
+
+
+def _attribute_head(attribute: Attribute) -> str:
+    return attribute.label + (f" ({attribute.unit})" if attribute.unit else "")
+
+
 def render_mosaic(
     pack: ScopePack,
     scores_lines: Iterable[Mapping[str, Any]],
@@ -364,11 +396,18 @@ def render_mosaic(
     A gated export row withheld by the publish gate renders as unverified with reason and origin.
     ``names`` (private review only) maps entity id to (display name, domain): row headers show the
     name and a site link; ids, slugs and ``data-entity`` stay numeric.
+    CE-03: a pack with attributes gets a final "Facts" header group, one column per attribute
+    (pack order), cells from the export rows' ``facts`` ("not stated" when absent); facts are not
+    scored or counted in disclosure.
     """
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
     cells: dict[tuple[str, str], Mapping[str, Any]] = {}
+    facts: dict[str, Mapping[str, Any]] = {}
     for row in export_lines:
         cells[(str(row.get("entity_id")), str(row.get("criterion_id")))] = row
+        if isinstance(row.get("facts"), Mapping):
+            facts.setdefault(str(row.get("entity_id")), row["facts"])
+    attributes = pack.attributes.attributes  # CE-03 fact columns: never scored or disclosed
     topics = pack.rubric.topics
     groups = {t.id: section_groups([c for c in t.criteria if c.id not in hidden]) for t in topics}
     shown = {t.id: [c for _, items in groups[t.id] for c in items] for t in topics}
@@ -390,6 +429,11 @@ def render_mosaic(
         out.append(
             f'<th class="topic" colspan="{len(shown[topic.id]) + 1}"'
             f' data-topic="{_e(topic.id)}">{_e(topic.label)}</th>'
+        )
+    if attributes:
+        out.append(
+            f'<th class="facts" colspan="{len(attributes)}"'
+            f' rowspan="{2 if sectioned else 1}">Facts</th>'
         )
     out.append("</tr><tr>")
     section_at: list[tuple[int, str, list[Criterion]]] = []
@@ -418,6 +462,8 @@ def render_mosaic(
             out.append("")  # the disclosure rate, known once every row is rendered
             out.append("</th>")
             states[c.id] = Counter()
+    for a in attributes:
+        out.append(f'<th data-attribute="{_e(a.id)}">{_e(_attribute_head(a))}</th>')
     out.append("</tr></thead><tbody>")
     for line in scores_lines:
         entity = str(line.get("entity_id"))
@@ -446,6 +492,9 @@ def render_mosaic(
                 row_states[state] += 1
                 flag = "" if flag_action is None else flag_form(flag_action, entity, c.id)
                 out.append(_cell(row_or_none, scale, why, state, flag))
+        for a in attributes:
+            text, quote, grounded = _fact(facts.get(entity), a.id)
+            out.append(f"<td{_fact_attrs(a.id, quote, grounded)}>{_e(text)}</td>")
         out[head_at] = f'<br><span class="why"{_disclosed_attrs(row_states)}</span></th>'
         out.append("</tr>")
     out[legend_at] = _state_legend() + _legend(counts)
@@ -526,6 +575,7 @@ def render_entity_page(
     Criteria in ``hidden`` (FE-06 ``--hide-experimental``) are skipped. After the table, an RFQ
     list (CE-01) gives each ``not_stated`` criterion's question with its search receipt text.
     ``flag_action``, ``names`` and withheld rows are rendered as in :func:`render_mosaic`.
+    CE-03: a pack with attributes adds a Facts table (value, grounded quote) after the criteria.
     """
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
     entity = str(scores_line.get("entity_id"))
@@ -619,6 +669,23 @@ def render_entity_page(
         out[at] = _section_head(name, states)
     out[legend_at] = _legend(counts) + f'\n<p class="disclosure"{_disclosed_attrs(row_states)}</p>'
     out.append("</tbody></table>")
+    if pack.attributes.attributes:  # CE-03: facts, not judgements (no n/N, no RFQ)
+        entity_facts = next(
+            (r["facts"] for r in cells_for_entity.values() if isinstance(r.get("facts"), Mapping)),
+            None,
+        )
+        out.append(
+            '<section class="facts"><h2>Facts</h2><table><thead><tr><th>fact</th>'
+            "<th>value</th><th>evidence</th></tr></thead><tbody>"
+        )
+        for a in pack.attributes.attributes:
+            text, quote, grounded = _fact(entity_facts, a.id)
+            ev = f"<q>{_e(quote)}</q>" if quote else ""
+            out.append(
+                f"<tr{_fact_attrs(a.id, quote, grounded)}><th>{_e(_attribute_head(a))}</th>"
+                f"<td>{_e(text)}</td><td>{ev}</td></tr>"
+            )
+        out.append("</tbody></table></section>")
     if rfq:
         out += [
             f'<section class="rfq"><h2>Questions to ask (not publicly stated): {len(rfq)}</h2><ul>',
