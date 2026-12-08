@@ -3059,7 +3059,28 @@ def _scores_csv_row(obj: Mapping[str, Any], topic_ids: Sequence[str]) -> list[st
     for topic_id in topic_ids:
         topic = by_topic.get(topic_id, {})
         row.extend(_csv_cell(topic.get(field)) for field in _CSV_TOPIC_FIELDS)
+    if "stale_criteria" in obj:  # SA-08: additive last column (scores-export only)
+        row.append(_csv_cell(obj["stale_criteria"]))
     return row
+
+
+def _stale_criteria(
+    assessments: Iterable[CurrentAssessment], hashes: Mapping[str, str]
+) -> list[str]:
+    """SA-08: sorted criterion ids whose stored ``criterion_sha256`` differs from the pack's.
+
+    Rows without a stored hash (written before SA-08) and criteria no longer in the pack are not
+    listed: staleness is only claimed where it can be shown.
+    """
+    return sorted(
+        {
+            a.criterion_id
+            for a in assessments
+            if a.criterion_sha256 is not None
+            and a.criterion_id in hashes
+            and a.criterion_sha256 != hashes[a.criterion_id]
+        }
+    )
 
 
 def run_evidence_audit(
@@ -3107,6 +3128,9 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
     RFC 4180 row per entity under a header (always written) of ``entity_id, segments, layers,
     rubric_version`` then ``<topic_id>.<field>`` per rubric topic in rubric order, lists joined
     with ``;`` and ``None`` as an empty cell. Any other value exits 2 before setup.
+    SA-08: each object carries ``stale_criteria`` (and CSV a last ``stale_criteria`` column): the
+    criterion ids whose stored ``criterion_sha256`` differs from the pack criterion's
+    :meth:`~core.scope_pack.Criterion.canonical_sha256`; rows without a stored hash are not listed.
 
     Entities stream in ascending id via :func:`iter_entities` and are batched
     (``SCORES_EXPORT_BATCH`` ids) into one
@@ -3142,11 +3166,15 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
             raise typer.Exit(2) from None
         with handle:
             topic_ids = [topic.id for topic in pack.rubric.topics]
+            criterion_hashes = {
+                c.id: c.canonical_sha256() for t in pack.rubric.topics for c in t.criteria
+            }
             writer = csv.writer(handle, lineterminator="\n") if format == "csv" else None
             if writer is not None:
                 writer.writerow(
                     ["entity_id", "segments", "layers", "rubric_version"]
                     + [f"{tid}.{field}" for tid in topic_ids for field in _CSV_TOPIC_FIELDS]
+                    + ["stale_criteria"]
                 )
             engine = _open_engine(settings)
             try:
@@ -3182,6 +3210,9 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
                         obj["layers"] = layer_ids_for(pack.scope.layers, countries)
                         obj["countries"] = countries
                         obj["entity_status"] = statuses[entity_id]
+                        obj["stale_criteria"] = _stale_criteria(
+                            grouped.get(entity_id, ()), criterion_hashes
+                        )
                         if writer is None:
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         else:
@@ -4670,6 +4701,7 @@ def _run_assess_unit(
             cap_reason=result.cap_reason,
             own_abstain_reason=result.own_abstain_reason,
             vote_statuses=result.votes,
+            criterion_sha256=criterion.canonical_sha256(),
         )
         return (chunks, shown, result.route, assessment_id, result.subject)
 
@@ -4722,6 +4754,7 @@ def _run_assess_unit(
                     engine, [q.chunk_id for q in extraction.quotes], pack.scope.formal_documents
                 ),
                 basis=BASIS_STATED,
+                criterion_sha256=criterion.canonical_sha256(),
             )
         except (AssessError, LlmError, EmbeddingError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)

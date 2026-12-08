@@ -6,6 +6,7 @@ by `landscape schema` (SP-03).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -226,6 +227,10 @@ class Criterion(_Model):
     # CE-02 (LM r530 ruling (4)): named section grouping this criterion within its topic in
     # mosaic pages and the export. Unset leaves the canonical JSON and every output unchanged.
     section: str | None = Field(default=None, min_length=1)
+
+    def canonical_sha256(self) -> str:
+        """SA-08: hex sha256 of :meth:`canonical_json` (``assessment.criterion_sha256``)."""
+        return hashlib.sha256(self.canonical_json().encode("utf-8")).hexdigest()
 
     def canonical_json(self) -> str:
         """Canonical JSON for unit hashes; ``requires``/``delivery`` are left out at defaults so
