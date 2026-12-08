@@ -142,6 +142,9 @@ from app.mosaic import (
     render_entity_page,
     render_mosaic,
 )
+from app.mosaic import (
+    knowable_only as apply_knowable_only,
+)
 from core import assess as assess_mod
 from core import assess_staged, cost_estimate, inventory_verify, model_routing
 from core import attribute_extract as attribute_extract_mod
@@ -3262,6 +3265,7 @@ def run_mosaic(
     review_root: Path | None = None,
     entity_names_db: Path | None = None,
     neutral_ids: bool = False,
+    knowable_only: bool = False,
 ) -> None:
     """Write the FE-01 mosaic page for ``scores`` and ``export`` JSON Lines to ``out``.
 
@@ -3287,6 +3291,8 @@ def run_mosaic(
     ``entity_names_db`` (private review) is a sqlite entity store read for display names and
     domains; it is refused (exit 2) unless every output path is gitignored (``git check-ignore``).
     ``neutral_ids`` keeps ids anyway. Page ids, ``data-entity`` and flag values stay numeric.
+    ``knowable_only`` ('Op r545') drops columns no in-scope entity has evidence for
+    (:func:`app.mosaic.knowable_only`); excluded ids go to stderr and ``<out>.knowable.json``.
     """
     known_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED, STATUS_MERGED}
     for st in statuses or []:
@@ -3333,7 +3339,7 @@ def run_mosaic(
         return lines
 
     try:
-        if entity_dir is None:
+        if entity_dir is None and not knowable_only:
             page = render_mosaic(
                 pack,
                 score_lines(),
@@ -3350,6 +3356,22 @@ def run_mosaic(
     except ValueError as exc:  # includes json.JSONDecodeError
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from None
+    report: dict[str, Any] | None = None
+    if knowable_only:
+        pack, hidden, split = apply_knowable_only(pack, score_rows, export_rows, hidden)
+        report = split.report()
+        typer.echo("knowable-only excluded criteria: " + json.dumps(report), err=True)
+        if entity_dir is None:
+            page = render_mosaic(
+                pack,
+                score_rows,
+                export_rows,
+                heading=heading,
+                release=release,
+                hidden=hidden,
+                flag_action=flag_action,
+                names=names,
+            )
     if entity_dir is not None:
         rel_dir = Path(os.path.relpath(entity_dir.resolve(), out.resolve().parent)).as_posix()
         back = Path(os.path.relpath(out.resolve(), entity_dir.resolve())).as_posix()
@@ -3385,6 +3407,9 @@ def run_mosaic(
         )
     _write_atomic(out, page)
     typer.echo(f"wrote mosaic to {out}")
+    if report is not None:
+        sidecar = json.dumps(report, indent=2) + "\n"
+        _write_atomic(out.with_name(out.name + ".knowable.json"), sidecar)
     if review_root is not None:
         index = review_root / "pages.json"
         try:
@@ -6345,6 +6370,10 @@ def mosaic(
     neutral_ids: Annotated[
         bool, typer.Option("--neutral-ids", help="Keep neutral ids even with --entity-names-db.")
     ] = False,
+    knowable_only: Annotated[
+        bool,
+        typer.Option("--knowable-only", help="Drop columns no in-scope entity has evidence for."),
+    ] = False,
 ) -> None:
     """Write one self-contained mosaic HTML page (FE-01) to ``--out``; entity pages (FE-02)."""
     if (out is None) == (review_root is None):
@@ -6368,6 +6397,7 @@ def mosaic(
         review_root=review_root,
         entity_names_db=entity_names_db,
         neutral_ids=neutral_ids,
+        knowable_only=knowable_only,
     )
 
 
