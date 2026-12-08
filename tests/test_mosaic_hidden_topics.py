@@ -18,7 +18,7 @@ def test_mosaic_and_entity_topic_cells_marked(tmp_path: Path) -> None:
     assert f'<td class="topic" {MARK}>0.50 / 1.00 *</td>' in page
     assert '<td class="topic">1.00 / 1.00</td>' in page
     assert page.count("data-hidden-criteria") == 1
-    assert page.count('<th class="topic">score / coverage</th>') == 2
+    assert page.count('<th class="topic">score / coverage (scored/applicable)</th>') == 2
     (entity_page,) = list(ents.glob("*.html"))
     text = entity_page.read_text(encoding="utf-8")
     assert f'<th class="topic" colspan="6" {MARK}>' in text

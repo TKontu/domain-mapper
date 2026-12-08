@@ -191,6 +191,14 @@ def _ratio(value: object) -> str:
     return "-" if not isinstance(value, int | float) else f"{float(value):.2f}"
 
 
+def _counts(ts: dict[str, Any]) -> str:
+    """Return `` (scored/applicable)`` for a topic line, or "" when either count is missing."""
+    scored, applicable = ts.get("scored"), ts.get("applicable")
+    if not isinstance(scored, int) or not isinstance(applicable, int):
+        return ""
+    return f" ({scored}/{applicable})"
+
+
 def _hidden_mark(count: int) -> tuple[str, str]:
     """Return (attributes, suffix) marking a topic score that includes ``count`` hidden criteria."""
     if not count:
@@ -452,7 +460,7 @@ def render_mosaic(
     rate_at: dict[str, int] = {}
     states: dict[str, Counter[str]] = {}
     for topic in topics:
-        out.append('<th class="topic">score / coverage</th>')
+        out.append('<th class="topic">score / coverage (scored/applicable)</th>')
         for c in shown[topic.id]:
             attr, mark = _release_mark(release, c.id)
             out.append(
@@ -481,7 +489,7 @@ def render_mosaic(
             attrs, mark = marks[topic.id]
             out.append(
                 f'<td class="topic"{attrs}>{_ratio(ts.get("score"))} / '
-                f"{_ratio(ts.get('coverage'))}{mark}</td>"
+                f"{_ratio(ts.get('coverage'))}{_counts(ts)}{mark}</td>"
             )
             for c in shown[topic.id]:
                 row_or_none = cells.get((entity, c.id))
@@ -603,7 +611,7 @@ def render_entity_page(
         out.append(
             f'<tr data-topic="{_e(topic.id)}"><th class="topic" colspan="6"{attrs}>'
             f"{_e(topic.label)}: {_ratio(ts.get('score'))} / {_ratio(ts.get('coverage'))}"
-            f"{mark}</th></tr>"
+            f"{_counts(ts)}{mark}</th></tr>"
         )
         section_at: dict[str, int] = {}
         section_states: dict[str, Counter[str]] = {}
