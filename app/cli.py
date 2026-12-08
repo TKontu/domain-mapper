@@ -3771,6 +3771,7 @@ def _export_object(
         "receipt": None if receipt is None else receipt.to_dict(),
         "support": support[0] if support else support_check_mod.UNCHECKED,
         "support_judge": support[1] if support else None,
+        "own_abstain_reason": row.own_abstain_reason,  # SA-11: SA-07 extractor reason
     }
 
 
@@ -3806,6 +3807,7 @@ EXPORT_CSV_HEADER = (
     "question_asked",
     "support",
     "support_judge",
+    "own_abstain_reason",
 )
 
 
@@ -3921,6 +3923,7 @@ def _export_csv_row(
         ),
         support[0] if support else support_check_mod.UNCHECKED,
         support[1] if support else None,
+        row.own_abstain_reason,
     ]
     return [_csv_cell(value) for value in values]
 

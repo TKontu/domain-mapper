@@ -27,6 +27,7 @@ EXAMPLE_SCOPE = fact_free_example()
 KEYS = {
     "support",
     "support_judge",
+    "own_abstain_reason",
     "origin",
     "cell_state",
     "receipt",
@@ -154,6 +155,7 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
         "receipt": None,
         "support": "unchecked",
         "support_judge": None,
+        "own_abstain_reason": None,
         "origin": None,
     }
     assert second["evidence"] == [
