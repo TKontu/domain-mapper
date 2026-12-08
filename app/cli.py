@@ -83,6 +83,7 @@ import dataclasses
 import functools
 import hashlib
 import heapq
+import io
 import json
 import math
 import os
@@ -207,6 +208,12 @@ from core.discovery_recall import (
     load_reference,
 )
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
+from core.entity_identifier_store import (
+    CONFIDENCES,
+    Identifier,
+    check_identifier,
+    record_identifier,
+)
 from core.entity_store import (
     STATUS_MERGED,
     STATUS_UNSCREENED,
@@ -2325,6 +2332,99 @@ def run_presence_set(
     finally:
         engine.dispose()
     typer.echo(f"market_presence {row_id} entity {entity_id} {country} {presence_type}")
+
+
+IDENTIFIER_COLUMNS = (
+    "entity_id",
+    "domain",
+    "business_id",
+    "country",
+    "legal_name",
+    "confidence",
+    "method",
+    "source",
+    "checked_utc",
+)
+
+
+def _parse_identifier_csv(path: Path) -> list[Identifier]:
+    """Read and validate every row of an identifiers CSV; raise ``ValueError`` on the first bad one.
+
+    Messages name the line number and field only, never a name or value from the file.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"cannot read {path}: {exc.strerror}") from None
+    reader = csv.DictReader(io.StringIO(text))
+    if tuple(reader.fieldnames or ()) != IDENTIFIER_COLUMNS:
+        raise ValueError(f"header must be {','.join(IDENTIFIER_COLUMNS)}")
+    out: list[Identifier] = []
+    for line, rec in enumerate(reader, start=2):
+        try:
+            checked = datetime.fromisoformat(rec["checked_utc"].replace("Z", "+00:00"))
+            if checked.tzinfo is not None:
+                checked = checked.astimezone(UTC).replace(tzinfo=None)
+            ident = Identifier(
+                entity_id=int(rec["entity_id"]),
+                country=rec["country"].strip(),
+                scheme="business_id",
+                value=rec["business_id"].strip(),
+                confidence=rec["confidence"].strip(),
+                method=rec["method"].strip(),
+                source=rec["source"].strip(),
+                checked_utc=checked,
+                legal_name=rec["legal_name"].strip() or None,
+            )
+            check_identifier(ident)
+        except (ValueError, TypeError, AttributeError) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) and "must" in str(exc) else "bad value"
+            raise ValueError(f"line {line}: {reason}") from None
+        out.append(ident)
+    return out
+
+
+def run_identifiers_load(scope: Path, csv_path: Path) -> None:
+    """Load register identifiers (SO-10) from a CSV in one transaction; print neutral counts.
+
+    The whole file is validated first: a bad header, row, confidence or an entity id not in the
+    scope exits 2 and writes nothing. Output is counts only (D-003), never names or values.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    try:
+        idents = _parse_identifier_csv(csv_path)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    loaded = updated = 0
+    by_confidence = dict.fromkeys(CONFIDENCES, 0)
+    engine = _open_engine(settings)
+    try:
+        with Session(engine) as session, session.begin():
+            known = set(
+                session.scalars(
+                    select(Entity.id).where(
+                        Entity.scope_id == pack.scope.id,
+                        Entity.id.in_({i.entity_id for i in idents}),
+                    )
+                )
+            )
+            unknown = sorted({i.entity_id for i in idents} - known)
+            if unknown:
+                typer.echo(f"error: unknown entity ids {unknown}", err=True)
+                raise typer.Exit(2)
+            for ident in idents:
+                _, created = record_identifier(session, ident)
+                loaded += created
+                updated += not created
+                by_confidence[ident.confidence] += 1
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
+    counts = " ".join(f"{k} {v}" for k, v in by_confidence.items())
+    typer.echo(f"entity_identifier loaded {loaded} updated {updated}; {counts}")
 
 
 def run_presences(scope: Path, entity_id: int) -> None:
@@ -6111,6 +6211,15 @@ def verify_claims_cmd(
 ) -> None:
     """Store one ``claim_check`` row per checked assessment and print the counts."""
     run_verify_claims(scope, (check_date or datetime.now(UTC)).date())
+
+
+@app.command(name="identifiers-load", help="Load entity register identifiers from a CSV.")
+def identifiers_load(
+    scope: ScopeOpt,
+    csv_path: Annotated[Path, typer.Option("--csv", help="Identifiers CSV path.")],
+) -> None:
+    """Validate the whole CSV, then store every row in one transaction; print counts."""
+    run_identifiers_load(scope, csv_path)
 
 
 @app.command(name="presence-set", help="Record one manual market presence for an entity.")
