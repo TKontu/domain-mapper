@@ -132,7 +132,7 @@ def test_export_appends_receipt_key_and_csv_columns(engine, tmp_path) -> None:  
     rid, asked, gated = _seed(engine)
     add(engine, rid, 2, "iso17100", "strong")
     rows = {r["id"]: r for r in map(json.loads, _export(tmp_path, "json").splitlines())}
-    assert list(rows[asked])[-5:-3] == ["cell_state", "receipt"]
+    assert list(rows[asked])[-6:-4] == ["cell_state", "receipt"]
     assert rows[asked]["receipt"]["hint_present"] is True  # pack hint "certified"
     assert rows[asked]["receipt"]["question_asked"] is True
     assert rows[gated]["receipt"]["question_asked"] is False
@@ -141,8 +141,8 @@ def test_export_appends_receipt_key_and_csv_columns(engine, tmp_path) -> None:  
     reader = csv.reader(_export(tmp_path, "csv").splitlines())
     header = next(reader)
     assert header == [*cli.EXPORT_CSV_HEADER, *cli.EXPORT_ORIGIN_HEADER]
-    assert header[-16:-12] == ["cell_state", "pages_read", "hint_present", "question_asked"]
-    by_id = {r[0]: r[-15:-12] for r in reader}
+    assert header[-17:-13] == ["cell_state", "pages_read", "hint_present", "question_asked"]
+    by_id = {r[0]: r[-16:-13] for r in reader}
     assert by_id[str(asked)] == ["2", "True", "True"]
     assert by_id[str(gated)] == ["2", "False", "False"]
 
