@@ -2712,6 +2712,51 @@ def _attributes_csv_row(obj: Mapping[str, Any], attr_ids: Sequence[str]) -> list
     return row
 
 
+def _entity_facts(session: Session, entity_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """CE-03: per entity, attribute id -> ``{value, unit, basis, evidence}`` of current values.
+
+    Reads with the attributes-export readers (:func:`current_attribute_value_rows_many`,
+    :func:`attribute_evidence_many`); entities without values are absent. Read-only.
+    """
+    many = current_attribute_value_rows_many(session, list(dict.fromkeys(entity_ids)))
+    evidence = attribute_evidence_many(
+        session, [row[0] for rows in many.values() for row in rows.values()]
+    )
+    return {
+        entity_id: {
+            key: {
+                "value": value,
+                "unit": unit,
+                "basis": basis,
+                "evidence": [
+                    {
+                        "chunk_id": e.chunk_id,
+                        "quote": e.quote,
+                        "grounded": e.grounded,
+                        "source_tier": e.source_tier,
+                        "page_kind": e.page_kind,
+                    }
+                    for e in evidence.get(row_id, [])
+                ],
+            }
+            for key, (row_id, value, unit, basis) in sorted(values.items())
+        }
+        for entity_id, values in many.items()
+    }
+
+
+def _facts_csv_cells(facts: Mapping[str, Any] | None, attr_ids: Sequence[str]) -> list[str]:
+    """CE-03 CSV cells: the XP-03 attribute cells (:func:`_attributes_csv_row`) of ``facts``."""
+    facts = facts or {}
+    obj = {
+        "entity_id": "",
+        "attributes": {k: f["value"] for k, f in facts.items()},
+        "units": {k: f["unit"] for k, f in facts.items()},
+        "evidence": {k: f["evidence"] for k, f in facts.items()},
+    }
+    return _attributes_csv_row(obj, attr_ids)[1:]
+
+
 def _fmt_ratio(value: float | None) -> str:
     return "-" if value is None else f"{value:.4f}"
 
@@ -3737,6 +3782,11 @@ def run_export(
     CE-02: when any rubric criterion names a ``section``, each JSON object ends with ``section``
     and CSV with a final ``section`` column (null/empty for unsectioned criteria). Rows keep the
     store's order; readers group by the column.
+
+    CE-03: when the pack declares attributes, each JSON object ends with ``facts`` (attribute id
+    -> current value, unit, basis and evidence, :func:`_entity_facts`; absent attributes omitted)
+    and CSV with ``fact.<attr>.value/unit/evidence_count/grounded_count`` per pack attribute in
+    pack order (XP-03 cells). Facts are never scored. A pack without attributes: unchanged.
     """
     if format not in EXPORT_FORMATS:
         known = ", ".join(EXPORT_FORMATS)
@@ -3751,10 +3801,13 @@ def run_export(
             raise typer.Exit(2) from None
     settings = _load(scope)
     try:
-        rubric = load_scope_pack(scope).rubric
+        pack = load_scope_pack(scope)
     except ScopePackError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
+    rubric = pack.rubric
+    # CE-03: fact columns only when the pack declares attributes (else unchanged).
+    attr_ids = [a.id for a in pack.attributes.attributes]
     hints = {c.id: list(c.retrieval_hints) for t in rubric.topics for c in t.criteria}
     # CE-02: a ``section`` field/column only when the rubric names a section (else unchanged).
     sections = {c.id: c.section for t in rubric.topics for c in t.criteria}
@@ -3778,6 +3831,7 @@ def run_export(
                 header += EXPORT_ORIGIN_HEADER
                 if sectioned:
                     header.append("section")
+                header += [f"fact.{a}.{f}" for a in attr_ids for f in _CSV_ATTRIBUTE_FIELDS]
                 writer.writerow(header)
             status_col = EXPORT_CSV_HEADER.index("status")
             summary = support_check_mod.PublishSummary() if publish_gate else None
@@ -3799,6 +3853,10 @@ def run_export(
                     if silent:
                         receipts = search_receipts(conn, silent, hints)
                     supports = support_check_mod.cell_supports(conn, [r.id for r in batch])
+                    facts: dict[int, dict[str, Any]] = {}
+                    if attr_ids:
+                        with Session(bind=conn) as fact_session:
+                            facts = _entity_facts(fact_session, [r.entity_id for r in batch])
                     for row in batch:
                         receipt = receipts.get(row.id)
                         support = supports.get(row.id)
@@ -3834,6 +3892,8 @@ def run_export(
                             cells += _origin_csv_cells(origin)
                             if sectioned:
                                 cells.append(_csv_cell(sections.get(row.criterion_id)))
+                            if attr_ids:
+                                cells += _facts_csv_cells(facts.get(row.entity_id), attr_ids)
                             writer.writerow(cells)
                         else:
                             obj = _export_object(row, receipt, support)
@@ -3846,6 +3906,8 @@ def run_export(
                             obj["origin"] = origin
                             if sectioned:
                                 obj["section"] = sections.get(row.criterion_id)
+                            if attr_ids:
+                                obj["facts"] = facts.get(row.entity_id, {})
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         count += 1
                 if summary is not None and writer is None:

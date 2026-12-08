@@ -19,8 +19,10 @@ from core.chunk_store import ChunkRow
 from core.runs import Run, create_all
 from core.snapshot_store import SnapshotRow
 from core.verify import Route
+from tests._fact_free_scope import fact_free_example
 
-EXAMPLE_SCOPE = str(Path(__file__).resolve().parent.parent / "scopes" / "_example")
+# CE-03: pinned keys/headers use the example pack without attributes (no fact columns).
+EXAMPLE_SCOPE = fact_free_example()
 
 KEYS = {
     "support",

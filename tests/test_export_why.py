@@ -16,6 +16,7 @@ from core.assess import Extraction
 from core.assessment_store import iter_current_assessments, record_assessment
 from core.entity_store import Entity
 from core.verify import Route
+from tests._fact_free_scope import fact_free_example
 from tests.test_cli_scores_export import (  # noqa: F401  (engine is a fixture)
     EXAMPLE_SCOPE,
     VERSION,
@@ -45,9 +46,14 @@ def _seed(engine) -> None:  # noqa: ANN001, F811
     )
 
 
+def _scope(command: str) -> str:
+    """CE-03: ``export`` columns are pinned on the example pack without attributes."""
+    return fact_free_example() if command == "export" else EXAMPLE_SCOPE
+
+
 def _run(command: str, out: Path, *args: str) -> None:
     result = CliRunner().invoke(
-        cli.app, [command, "--scope", EXAMPLE_SCOPE, "--out", str(out), *args]
+        cli.app, [command, "--scope", _scope(command), "--out", str(out), *args]
     )
     assert result.exit_code == 0, result.output
 
