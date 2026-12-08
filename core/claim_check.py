@@ -14,6 +14,12 @@ after :func:`normalise_name` matches; legal-form suffixes are kept, so ``X`` and
 Where an entity is comes from ``market_presence``: ``hq`` and ``site`` rows place it in a country,
 the other presence types only say that it works there.
 
+SO-10 (operator ruling "LM identifiers"): the ``entity_identifier`` store is read once per entity
+page. An entity also matches by the ``legal_name`` of any identifier that is not ``ambiguous``,
+and ``not_found`` ("checked, not listed") is kept only when the entity has a checkable (high or
+medium) identifier; otherwise it becomes ``not_checkable`` with reason ``identifier_unconfirmed``
+(:func:`gate_not_found`). Rule G sees the gated outcome.
+
 Registers come in through :class:`Register`, a structural subset of the accreditation register
 adapter, because core does not import adapters (D-006); ``app.cli.run_verify_claims`` is the
 production caller and opens them.
@@ -35,6 +41,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from core.assessment_store import UtcDateTime, iter_current_assessments
+from core.entity_identifier_store import checkable, identifiers_many
 from core.entity_store import iter_entities
 from core.presence_store import presences_many
 from core.runs import Base
@@ -55,6 +62,7 @@ BATCH: Final = 500
 """Entities per page; a page holds at most as many assessments of one criterion."""
 
 _LOCATED = frozenset({"hq", "site"})
+_CONFIDENCE_RANK: Final = ("high", "medium", "low", "name_matched_unconfirmed", "ambiguous")
 _FIRST_LIMIT = 500
 
 
@@ -169,8 +177,12 @@ def check_claim(
     check_date: date,
     *,
     criterion_id: str | None = None,
+    other_names: Iterable[str] = (),
 ) -> tuple[str, dict[str, Any]]:
     """Return ``(outcome, details)`` for one entity; ``presences`` are ``(country, type)`` pairs.
+
+    ``other_names`` (identifier legal names) are matched as well as ``name``; an entry found under
+    several names counts once.
 
     An entry in another country than every known presence is not a match, but only when the
     entity's own location is known. An entry whose scope lacks the criterion's ``scope_filter``
@@ -192,12 +204,23 @@ def check_claim(
 
     if check.register is None:
         return result(NOT_CHECKABLE, check.refused or "no_source")
-    if not normalise_name(name):
+    names: dict[str, str] = {}
+    for candidate in (name, *other_names):
+        names.setdefault(normalise_name(candidate), candidate)
+    names.pop("", None)
+    if not names:
         return result(NOT_CHECKABLE, "name_unusable")
     known = list(presences)
     anywhere = {country for country, _ in known}
     located = {country for country, kind in known if kind in _LOCATED}
-    for entry in exact_entries(check.register, name):
+    seen: set[tuple[str, str]] = set()
+    entries: list[Entry] = []
+    for candidate in names.values():
+        for entry in exact_entries(check.register, candidate):
+            if (key := (entry.register, entry.register_id)) not in seen:
+                seen.add(key)
+                entries.append(entry)
+    for entry in entries:
         if term and term not in entry.scope_text.casefold():
             other_scope.append(entry)
             continue
@@ -222,6 +245,24 @@ def check_claim(
     if "*" not in check.complete_for and not located & check.complete_for:
         return result(NOT_CHECKABLE, "country_not_covered")
     return result(NOT_FOUND, "not_in_complete_register")
+
+
+def gate_not_found(
+    outcome: str, details: dict[str, Any], confidences: Iterable[str]
+) -> tuple[str, dict[str, Any]]:
+    """Keep ``not_found`` only with a checkable (high/medium) identifier confidence.
+
+    Otherwise ``not_found`` becomes ``not_checkable`` with reason ``identifier_unconfirmed`` and
+    ``identifier_confidence`` (the best one held, or ``none``). Other outcomes pass unchanged.
+    """
+    held = set(confidences)
+    if outcome != NOT_FOUND or any(checkable(c) for c in held):
+        return outcome, details
+    best = next((c for c in _CONFIDENCE_RANK if c in held), "none")
+    return NOT_CHECKABLE, details | {
+        "reason": "identifier_unconfirmed",
+        "identifier_confidence": best,
+    }
 
 
 def _entry_details(entry: Entry) -> dict[str, str | None]:
@@ -399,6 +440,7 @@ def verify_claims(
     for page in batched(iter_entities(engine, pack.scope.id, batch=BATCH), BATCH):
         names = {entity.id: entity.name for entity in page}
         presences = presences_many(engine, list(names))
+        identifiers = identifiers_many(engine, list(names))
         for criterion_id, registry in criteria:
             found: dict[int, tuple[str, dict[str, Any]]] = {}
             for row in iter_current_assessments(
@@ -407,12 +449,21 @@ def verify_claims(
                 criterion_id=criterion_id,
                 rubric_version=pack.scope.version,
             ):
-                outcome, details = check_claim(
-                    registers[registry],
-                    names[row.entity_id],
-                    presences.get(row.entity_id, ()),
-                    check_date,
-                    criterion_id=criterion_id,
+                held = identifiers.get(row.entity_id, ())
+                outcome, details = gate_not_found(
+                    *check_claim(
+                        registers[registry],
+                        names[row.entity_id],
+                        presences.get(row.entity_id, ()),
+                        check_date,
+                        criterion_id=criterion_id,
+                        other_names=[
+                            i.legal_name
+                            for i in held
+                            if i.legal_name and i.confidence != "ambiguous"
+                        ],
+                    ),
+                    [i.confidence for i in held],
                 )
                 if row.status in no_claim:
                     details |= {"claim": False, "original_status": row.status}
