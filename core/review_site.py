@@ -1,0 +1,546 @@
+"""STYLE-597: one coherent served review site around the capability map.
+
+Pure HTML builders (static HTML, inline CSS/JS, no external resources):
+
+* :func:`topbar` / :func:`wrap`: product title, tabs (Capability map, Mosaic, Matrix, Compare,
+  Method), search (provider, service, topic) and a light/dark toggle. :func:`wrap` injects the
+  shell into an already rendered page (mosaic, entity pages, matrix) between markers, so it is
+  idempotent and keeps every existing feature of the page (origin blocks, flag forms, filters);
+* :func:`render_cards`: small multiples, one compact card per provider grouped by country or
+  accreditation with a count per group; each card is a grid of squares, one per map column in a
+  fixed order, one row per topic family; a status legend with counts and a topic key, both
+  clickable to highlight across cards; filter and sort controls;
+* an evidence drill-down drawer shared by cards, matrix and compare: value and status, verbatim
+  quotes with the claim highlighted, source URL, snapshot date and tier, rule or model and
+  version, judge verdict, run id and, for criterion-backed cells, the flag form;
+* :func:`render_compare` and :func:`render_method` built from the same data, and
+  :func:`capabilities_section`, the full per-provider evidence list inserted into entity pages.
+
+Square states: offers/listed, inferred, not stated, n/a, unverified (:data:`STATES`). Every
+state word is derived from the cell, never from a model score.
+
+Production caller: ``landscape capability-map`` (``app/cli.py``).
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import Final
+
+from core.capability_map import (
+    GROUP_LABELS,
+    GROUPS,
+    OTHER_FAMILY,
+    PROFILE_MARKER,
+    Cell,
+    Column,
+    Provider,
+    provider_facets,
+)
+
+_HERE: Final = Path(__file__).parent
+PRODUCT: Final = "Provider landscape"
+TABS: Final = (
+    ("capability-map", "Capability map"),
+    ("mosaic", "Mosaic"),
+    ("capability-matrix", "Matrix"),
+    ("compare", "Compare"),
+    ("method", "Method"),
+)
+CARDS_ID: Final = "capability-map"
+MATRIX_ID: Final = "capability-matrix"
+COMPARE_ID: Final = "compare"
+METHOD_ID: Final = "method"
+SITE_MARK: Final = "<!-- review-site -->"
+CAPS_MARKER: Final = "<!-- capability-evidence -->"
+FLAG_ACTION: Final = "/api/flag"
+
+STATES: Final = ("offers", "inferred", "not_stated", "na", "unverified")
+STATE_WORDS: Final[Mapping[str, str]] = {
+    "offers": "Offers / listed",
+    "inferred": "Inferred",
+    "not_stated": "Not stated",
+    "na": "n/a",
+    "unverified": "Unverified",
+}
+_FILLED: Final = frozenset({"offers", "inferred"})
+
+Href = Callable[[str], str]
+
+
+def served_href(page_id: str) -> str:
+    """Sibling link of a page served as ``/p/<id>``."""
+    return page_id
+
+
+def _e(value: object) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def square_state(cell: Cell | None) -> str:
+    """The legend state of one map cell (``None``: no value)."""
+    if cell is None:
+        return "not_stated"
+    return {
+        "value": "offers",
+        "listed": "offers",
+        "not_listed": "not_stated",
+        "inferred": "inferred",
+        "na": "na",
+        "unverified": "unverified",
+    }.get(cell.state, "offers")
+
+
+# --- style and behaviour ----------------------------------------------------------------------
+
+CSS: Final = (_HERE / "review_site.css").read_text(encoding="utf-8")
+
+JS: Final = (_HERE / "review_site.js").read_text(encoding="utf-8")
+
+
+# --- shell ------------------------------------------------------------------------------------
+
+
+def topbar(active: str, *, title: str = PRODUCT, href: Href = served_href) -> str:
+    """The sticky top bar: title, tabs, search and theme toggle."""
+    tabs = "".join(
+        f'<a class="tab{" on" if pid == active else ""}" href="{_e(href(pid))}">{_e(label)}</a>'
+        for pid, label in TABS
+    )
+    return (
+        f'<header class="site-bar"><span class="brand">{_e(title)}</span><nav>{tabs}</nav>'
+        '<span class="grow"></span>'
+        f'<input id="rs-q" type="search" data-home="{_e(href(CARDS_ID))}"'
+        ' placeholder="Search provider, service or topic" aria-label="search">'
+        '<button type="button" onclick="rsTheme()" title="light / dark" aria-label="toggle theme">'
+        "\u25d0</button></header>"
+    )
+
+
+def wrap(page_html: str, active: str, *, title: str = PRODUCT, href: Href = served_href) -> str:
+    """``page_html`` with the site style, top bar and script injected (earlier copies replaced)."""
+    text = re.sub(re.escape(SITE_MARK) + ".*?" + re.escape(SITE_MARK), "", page_html, flags=re.S)
+    style = f"{SITE_MARK}<style>{CSS}</style>{SITE_MARK}"
+    bar = f"{SITE_MARK}{topbar(active, title=title, href=href)}{SITE_MARK}"
+    script = f"{SITE_MARK}<script>{JS}</script>{SITE_MARK}"
+    if "class='site-main'" not in text:  # legacy pages (mosaic, entity): one padded column
+        text = re.sub(r"(<body[^>]*>)", r"\1<main class='site-main'>", text, count=1)
+        text = text.replace("</body>", "</main></body>", 1)
+    text = text.replace("</head>", style + "</head>", 1) if "</head>" in text else style + text
+    m = re.search(r"<body[^>]*>", text)
+    text = text[: m.end()] + bar + text[m.end() :] if m else bar + text
+    idx = text.rfind("</body>")
+    return text[:idx] + script + text[idx:] if idx >= 0 else text + script
+
+
+def _page(title: str, body: str, active: str, *, href: Href, product: str) -> str:
+    doc = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{_e(title)}</title></head>"
+        f"<body><main class='site-main'>{body}</main></body></html>"
+    )
+    return wrap(doc, active, title=product, href=href)
+
+
+# --- data -------------------------------------------------------------------------------------
+
+
+def row_label(column: Column) -> str:
+    """Topic family of a column: its family for services/sectors, else its group label."""
+    if column.group in ("services", "sectors"):
+        fam = column.family or OTHER_FAMILY
+        return fam if column.group == "services" else f"{fam} (sectors)"
+    return GROUP_LABELS[column.group]
+
+
+def ordered_rows(columns: Sequence[Column]) -> list[tuple[str, list[int]]]:
+    """``(topic family, column indexes)`` in group order, families in first-appearance order."""
+    rows: dict[str, list[int]] = {}
+    for g in GROUPS:
+        for i, c in enumerate(columns):
+            if c.group == g:
+                rows.setdefault(row_label(c), []).append(i)
+    return list(rows.items())
+
+
+def _json_script(obj: object) -> str:
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+    raw = raw.replace("</", "<\\/").replace("<!--", "<\\!--")
+    return f'<script type="application/json" id="cap-data">{raw}</script>'
+
+
+def site_data(
+    columns: Sequence[Column], providers: Sequence[Provider], *, flag_action: str = FLAG_ACTION
+) -> dict[str, object]:
+    """The JSON the drill-down, compare and tooltip read: columns, providers and cells."""
+    rows = ordered_rows(columns)
+    row_of = {i: (f"r{n}", label) for n, (label, idxs) in enumerate(rows) for i in idxs}
+    facets = provider_facets(columns)
+    cells: dict[str, object] = {}
+    for i, c in enumerate(columns):
+        for p in providers:
+            cell = c.cells.get(p.entity_id)
+            if cell is None:
+                continue
+            cells[f"{p.entity_id}:{i}"] = {
+                "s": square_state(cell),
+                "v": cell.text,
+                "t": cell.title,
+                "h": cell.href,
+                "d": dict(cell.detail),
+            }
+    return {
+        "flag": flag_action,
+        "cols": [
+            {
+                "key": c.key,
+                "label": c.label,
+                "group": c.group,
+                "row": row_of[i][0],
+                "row_label": row_of[i][1],
+            }
+            for i, c in enumerate(columns)
+        ],  # fmt: skip
+        "providers": [
+            {
+                "id": p.entity_id,
+                "name": p.name,
+                "page": p.page,
+                "country": sorted(facets["country"].get(p.entity_id, set())),
+            }
+            for p in providers
+        ],
+        "cells": cells,
+        "order": [i for _label, idxs in rows for i in idxs],
+    }
+
+
+def _attr(values: Iterable[str]) -> str:
+    return _e(json.dumps(sorted(set(values)), ensure_ascii=False, separators=(",", ":")))
+
+
+def _search_text(columns: Sequence[Column], p: Provider) -> str:
+    words = [p.name]
+    for c in columns:
+        if p.entity_id in c.cells:
+            words += [c.label, row_label(c)]
+    return " ".join(dict.fromkeys(words))
+
+
+def _filter_select(columns: Sequence[Column], providers: Sequence[Provider]) -> str:
+    facets = provider_facets(columns)
+    opts = ['<option value="">All providers</option>']
+    for name, label in (
+        ("country", "Country"),
+        ("accredited", "Accredited"),
+        ("service", "Service"),
+        ("sector", "Sector"),
+    ):
+        vals = sorted({v for vs in facets[name].values() for v in vs})
+        if not vals:
+            continue
+        opts.append(f'<optgroup label="{label}">')
+        opts += [f'<option value="{name}={_e(v)}">{_e(label)}: {_e(v)}</option>' for v in vals]
+        opts.append("</optgroup>")
+    return f'<label>Filter<select id="rs-filter">{"".join(opts)}</select></label>'
+
+
+def _legend(counts: Mapping[str, int]) -> str:
+    items = "".join(
+        f'<button data-kind="state" data-val="{s}"><span class="sq st-{s}"></span>'
+        f'{_e(STATE_WORDS[s])} <span class="n">{counts.get(s, 0)}</span></button>'
+        for s in STATES
+    )
+    return f'<div><label>Status (click to highlight)</label><div class="legend">{items}</div></div>'
+
+
+def _topic_key(rows: Sequence[tuple[str, list[int]]]) -> str:
+    items = "".join(
+        f'<button data-kind="topic" data-val="r{n}">'
+        f'<span class="sq st-offers" style="opacity:.55"></span>{_e(label)}'
+        f' <span class="n">{len(idxs)}</span></button>'
+        for n, (label, idxs) in enumerate(rows)
+    )
+    head = "<label>Topic key (rows, click to highlight)</label>"
+    return f'<div>{head}<div class="topics">{items}</div></div>'
+
+
+def _card(columns: Sequence[Column], rows: Sequence[tuple[str, list[int]]], p: Provider) -> str:
+    facets = provider_facets(columns)
+    squares: list[str] = []
+    filled = 0
+    for n, (_label, idxs) in enumerate(rows):
+        for i in idxs:
+            state = square_state(columns[i].cells.get(p.entity_id))
+            filled += state in _FILLED
+            squares.append(
+                f'<span class="sq st-{state}" data-k="{p.entity_id}:{i}" data-s="{state}"'
+                f' data-r="r{n}"></span>'
+            )
+        squares.append('<span class="gap"></span>')
+    plus = f'<a class="plus" href="{_e(p.page)}" title="open entity page">+</a>' if p.page else ""
+    data = " ".join(
+        f'data-{k}="{_attr(facets[k].get(p.entity_id, set()))}"'
+        for k in ("country", "accredited", "service", "sector")
+    )
+    return (
+        f'<article class="card" data-name="{_e(p.name.casefold())}" data-filled="{filled}"'
+        f' data-search="{_e(_search_text(columns, p))}" {data}>'
+        f'<header><span title="{_e(p.name)}">{_e(p.name)}</span>{plus}</header>'
+        f'<div class="grid">{"".join(squares[:-1])}</div></article>'
+    )
+
+
+def render_cards(
+    columns: Sequence[Column],
+    providers: Sequence[Provider],
+    *,
+    title: str = "Capability map",
+    product: str = PRODUCT,
+    href: Href = served_href,
+) -> str:
+    """Small multiples page: one card per provider, grouped by country (switchable)."""
+    rows = ordered_rows(columns)
+    facets = provider_facets(columns)
+    counts: Counter[str] = Counter(
+        square_state(c.cells.get(p.entity_id)) for c in columns for p in providers
+    )
+    width = max((len(idxs) for _l, idxs in rows), default=1)
+    cards = {p.entity_id: _card(columns, rows, p) for p in providers}
+    ordered = sorted(providers, key=lambda p: p.name.casefold())
+
+    def grouping(by: str, key: Callable[[Provider], str], hidden: bool) -> str:
+        groups: dict[str, list[Provider]] = {}
+        for p in ordered:
+            groups.setdefault(key(p), []).append(p)
+        out = [f'<div class="grouping" data-by="{by}"{" hidden" if hidden else ""}>']
+        for name in sorted(groups, key=lambda g: (g == "not stated", g.casefold())):
+            members = groups[name]
+            out.append(
+                f'<section class="group"><div class="group-h"><h2>{_e(name)}</h2>'
+                f'<span class="n">{len(members)}</span></div><div class="cards">'
+                + "".join(cards[p.entity_id] for p in members)
+                + "</div></section>"
+            )
+        out.append("</div>")
+        return "".join(out)
+
+    def country(p: Provider) -> str:
+        vals = sorted(facets["country"].get(p.entity_id, set()))
+        return ", ".join(vals) if vals else "not stated"
+
+    def accredited(p: Provider) -> str:
+        vals = facets["accredited"].get(p.entity_id, set())
+        if "yes" in vals:
+            return "Listed in a register"
+        return "Checked, not listed" if vals else "No register check"
+
+    body = [
+        f"<h1>{_e(title)}: {len(providers)} providers, {len(columns)} columns side by side</h1>",
+        '<p class="lede">One card per provider; one square per column in a fixed order, one row'
+        " per topic family. Hover a square for its value and quote; click it for the evidence."
+        " Click a status or topic to highlight it across cards.</p>",
+        '<div class="controls">',
+        _filter_select(columns, providers),
+        '<label>Group by<select id="rs-group"><option value="country">Country</option>'
+        '<option value="accredited">Accreditation</option><option value="none">None</option>'
+        "</select></label>",
+        '<label>Sort<select id="rs-sort"><option value="az">A to Z</option>'
+        '<option value="filled">Most filled</option></select></label>',
+        _legend(counts),
+        _topic_key(rows),
+        "</div>",
+        f'<div style="--n:{width};--cw:{width * 12 + 20}px">',
+        grouping("country", country, False),
+        grouping("accredited", accredited, True),
+        grouping("none", lambda _p: "All providers", True),
+        "</div>",
+        _json_script(site_data(columns, providers)),
+    ]
+    return _page(title, "".join(body), CARDS_ID, href=href, product=product)
+
+
+def matrix_page(
+    table_html: str,
+    columns: Sequence[Column],
+    providers: Sequence[Provider],
+    *,
+    product: str = PRODUCT,
+    href: Href = served_href,
+) -> str:
+    """The providers x columns table (``render_map``) inside the site, every cell clickable."""
+    text = table_html.replace("<table>", '<div class="tablewrap"><table class="mx">', 1)
+    text = text.replace("</table>", "</table></div>", 1)
+    text = text.replace("<body>", "<body><main class='site-main'>", 1)
+    text = text.replace('<div class="filters">', '<div class="filters controls">', 1)
+    text = text.replace("</body>", _json_script(site_data(columns, providers)) + "</main></body>")
+    return wrap(text, MATRIX_ID, title=product, href=href)
+
+
+def render_compare(
+    columns: Sequence[Column],
+    providers: Sequence[Provider],
+    *,
+    product: str = PRODUCT,
+    href: Href = served_href,
+) -> str:
+    """Pick 2 to 4 providers and see every column side by side (client-side from the data)."""
+    ordered = sorted(providers, key=lambda p: p.name.casefold())
+    picks = []
+    for n in range(4):
+        opts = '<option value="">(none)</option>' + "".join(
+            f'<option value="{p.entity_id}"{" selected" if k == n and n < 2 else ""}>'
+            f"{_e(p.name)}</option>"
+            for k, p in enumerate(ordered)
+        )
+        picks.append(f'<label>Provider {n + 1}<select class="pick">{opts}</select></label>')
+    body = (
+        "<h1>Compare providers</h1>"
+        '<p class="lede">Every map column for up to four providers; click a cell for its evidence.'
+        "</p>"
+        f'<div class="controls">{"".join(picks)}'
+        '<label>Rows<span><input type="checkbox" id="rs-diff"> only differences</span></label>'
+        '</div><div class="tablewrap" id="rs-compare"></div>'
+        + _json_script(site_data(columns, providers))
+    )
+    return _page("Compare", body, COMPARE_ID, href=href, product=product)
+
+
+def render_method(
+    columns: Sequence[Column],
+    providers: Sequence[Provider],
+    report: Mapping[str, object],
+    *,
+    product: str = PRODUCT,
+    href: Href = served_href,
+) -> str:
+    """How the map is built: column rule, sources per group, states, models and fill."""
+    groups = Counter(c.group for c in columns)
+    counts: Counter[str] = Counter(
+        square_state(c.cells.get(p.entity_id)) for c in columns for p in providers
+    )
+    meta = {k: report.get(k) for k in ("model", "prompt_version", "families_prompt_version")}
+    states = "".join(
+        f'<li><span class="sq st-{s}"></span> <b>{_e(STATE_WORDS[s])}</b> ({counts.get(s, 0)}):'
+        f" {_e(_STATE_MEANING[s])}</li>"
+        for s in STATES
+    )
+    body = (
+        '<div class="method"><h1>Method</h1>'
+        f'<p class="lede">{len(providers)} providers, {len(columns)} columns. Statuses are'
+        " LLM-built from public sources and mechanically checked; nothing here is an expert"
+        " judgment.</p><h2>Columns</h2><ul>"
+        + "".join(
+            f"<li><b>{_e(GROUP_LABELS[g])}</b> ({groups.get(g, 0)}): {_e(_GROUP_SOURCE[g])}</li>"
+            for g in GROUPS
+        )
+        + f"</ul><p>Selection rule: {_e(report.get('rule', ''))}.</p>"
+        f"<h2>Square states</h2><ul class='legend' style='display:block'>{states}</ul>"
+        "<h2>Models and versions</h2><ul>"
+        + "".join(f"<li>{_e(k)}: {_e(v)}</li>" for k, v in meta.items() if v)
+        + "</ul><h2>What each conclusion rests on</h2><p>Click any square or cell: the drawer"
+        " shows the value, verbatim quotes, source URL with snapshot date and tier, the rule or"
+        " model and version, the judge verdict and the run id. Entity pages list the same"
+        " evidence in full, with register receipts, not-stated search receipts and the questions"
+        " to ask.</p></div>"
+    )
+    return _page("Method", body, METHOD_ID, href=href, product=product)
+
+
+_STATE_MEANING: Final[Mapping[str, str]] = {
+    "offers": "a judge-accepted, grounded quote states it, or a register lists the provider",
+    "inferred": "derived from stated facts rather than stated directly",
+    "not_stated": "no accepted source states it (a register check that did not list the"
+    " provider is shown here, with the check date)",
+    "na": "the column does not apply to this provider",
+    "unverified": "a value exists but its support was not confirmed",
+}
+_GROUP_SOURCE: Final[Mapping[str, str]] = {
+    "services": "dossier items accepted by a judge model and grounded verbatim in a quote,"
+    " grouped by an LLM-built taxonomy",
+    "sectors": "the same items, grouped into sectors served",
+    "facts": "country from a high/medium-confidence identifier; stored attribute facts",
+    "accreditation": "public register checks with check date and register digest",
+}
+
+
+# --- entity page ------------------------------------------------------------------------------
+
+
+def capabilities_section(columns: Sequence[Column], entity_id: int) -> str:
+    """Marker-wrapped full evidence of one provider: every topic family and column."""
+    out = [CAPS_MARKER, '<section class="caps"><h2>Capability map evidence</h2>']
+    for label, idxs in ordered_rows(columns):
+        have = [columns[i] for i in idxs if entity_id in columns[i].cells]
+        missing = [columns[i].label for i in idxs if entity_id not in columns[i].cells]
+        out.append(f"<section><h3>{_e(label)}</h3><ul>")
+        for c in have:
+            cell = c.cells[entity_id]
+            state = square_state(cell)
+            d = cell.detail
+            raw = d.get("quotes")
+            quotes: list[object] = list(raw) if isinstance(raw, list) else []
+            src = "".join(
+                f"<blockquote><mark>\u201c{_e(q.get('quote'))}\u201d</mark><br>"
+                f'<span class="src"><a href="{_e(q.get("url"))}">{_e(q.get("url"))}</a>'
+                f"{' · snapshot ' + _e(str(q.get('date'))[:10]) if q.get('date') else ''}"
+                f"{' · ' + _e(q.get('tier')) if q.get('tier') else ''}</span></blockquote>"
+                for q in quotes
+                if isinstance(q, Mapping)
+            )
+            how = " · ".join(
+                _e(f"{k}: {d[k]}")
+                for k in ("rule", "basis", "model", "judge_model", "verdict", "run_id",
+                          "check_date", "support")
+                if d.get(k)
+            )  # fmt: skip
+            out.append(
+                f'<li><span class="chip"><span class="sq st-{state}"></span>{_e(c.label)}</span>'
+                f" {_e(cell.text)}{src}"
+                + (f'<div class="src">{how}</div>' if how else "")
+                + (f'<div class="src">{_e(cell.title)}</div>' if not quotes and cell.title else "")
+                + "</li>"
+            )
+        out.append("</ul>")
+        if missing:
+            out.append(f'<p class="none">Not stated: {_e(", ".join(missing))}</p>')
+        out.append("</section>")
+    out.append("</section>")
+    out.append(CAPS_MARKER)
+    return "".join(out)
+
+
+def insert_section(page_html: str, section: str, marker: str = CAPS_MARKER) -> str:
+    """``page_html`` with ``section`` replacing an earlier copy, else after the profile/body."""
+    first = page_html.find(marker)
+    if first >= 0:
+        last = page_html.find(marker, first + len(marker))
+        if last >= 0:
+            return page_html[:first] + section + page_html[last + len(marker) :]
+    prof = page_html.rfind(PROFILE_MARKER)
+    if prof >= 0:
+        at = prof + len(PROFILE_MARKER)
+        return page_html[:at] + section + page_html[at:]
+    end = page_html.rfind("</body>")
+    if end < 0:
+        return page_html + section
+    return page_html[:end] + section + page_html[end:]
+
+
+def entity_page(
+    page_html: str,
+    columns: Sequence[Column],
+    entity_id: int,
+    *,
+    product: str = PRODUCT,
+    href: Href = served_href,
+) -> str:
+    """An entity page with its capability evidence and the site shell."""
+    text = insert_section(page_html, capabilities_section(columns, entity_id))
+    return wrap(text, "", title=product, href=href)

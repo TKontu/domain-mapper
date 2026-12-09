@@ -46,7 +46,7 @@ def test_map_registered_first_with_title(tmp_path: Path) -> None:
     _run(tmp_path, root)  # idempotent
     index = json.loads((root / "pages.json").read_text())
     assert list(index)[0] == "capability-map" and index["capability-map"] == "Capability map"
-    assert list(index)[1:] == ["1-ab", "2-ab", "mosaic"]
+    assert list(index)[1:] == ["1-ab", "2-ab", "mosaic", "capability-matrix", "compare", "method"]
     page = (root / "pages" / "capability-map.html").read_text()
     assert "Capability map" in page
     assert 'href="1-ab"' in page  # served as /p/<id>: sibling ids
@@ -69,5 +69,7 @@ def test_index_lists_map_first() -> None:
 
 def test_register_map_keeps_order() -> None:
     assert list(cm.register_map({"b": 1, "capability-map": "x", "a": 2})) == [
-        "capability-map", "b", "a"
+        "capability-map",
+        "b",
+        "a",
     ]
