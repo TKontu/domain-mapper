@@ -317,6 +317,7 @@ def _line_and_sites_pack(tmp_path: Path, extra_cells: dict[str, str] | None) -> 
          "register_field": "business_line"},
         {"id": "sites", "label": "Sites", "type": "str", "register_field": "sites"},
     ]  # fmt: skip
+    data.pop("implied_practices")  # its attribute is no longer declared
     path.write_text(yaml.safe_dump(data))
     if extra_cells is not None:
         csv_path = pack / "registers" / "business_register.csv"
