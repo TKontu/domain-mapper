@@ -6371,6 +6371,7 @@ def _live_dossier_web() -> dossier_sources.LiveWeb:
         fetch_html=lambda url: parsed(url, fetcher, "html"),
         fetch_pdf=pdf,
         echo=typer.echo,
+        get_robots=lambda url: get_robots(url, user_agent=USER_AGENT, timeout_s=_ROBOTS_TIMEOUT_S),
     )
 
 
