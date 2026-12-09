@@ -257,8 +257,8 @@ def test_live_register_value_carries_its_own_url_fetch_utc_and_response_sha256(
         return body
 
     class FakeHttpRegister(ytj_api.YtjApiRegister):
-        def __init__(self, *, name: str) -> None:
-            super().__init__(name=name, get=fake_get)
+        def __init__(self, *, name: str, offline: bool = False) -> None:
+            super().__init__(name=name, get=fake_get, offline=offline)
 
     monkeypatch.setattr(cli, "YtjApiRegister", FakeHttpRegister)
     pack = tmp_path / "pack"
@@ -354,3 +354,68 @@ def test_absent_business_line_and_sites_store_nothing(engine, tmp_path) -> None:
     assert result.exit_code == 0, result.output
     assert "values stored 0 unchanged 0 empty 4" in result.output
     assert values(engine) == []
+
+
+def _live_pack(tmp_path: Path) -> Path:
+    pack = tmp_path / "pack"
+    shutil.copytree(EXAMPLE, pack)
+    sources = pack / "sources.yaml"
+    data = yaml.safe_load(sources.read_text())
+    data["sources"].append({"id": "live_register", "role": "register", "adapter": "ytj_api",
+                            "countries": ["FI"], "access": "public", "licence": "CC BY 4.0"})  # fmt: skip
+    sources.write_text(yaml.safe_dump(data))
+    attrs = pack / "attributes.yaml"
+    adata = yaml.safe_load(attrs.read_text())
+    adata["attributes"] = [
+        {"id": "founded", "label": "Founded", "type": "date", "register_field": "founded"}
+    ]
+    attrs.write_text(yaml.safe_dump(adata))
+    return pack
+
+
+def _fake_live(monkeypatch, responses: dict[str, bytes | Exception]) -> list[str]:
+    from adapters import ytj_api
+
+    urls: list[str] = []
+
+    def fake_get(url: str) -> bytes:
+        urls.append(url)
+        result = responses[url.rsplit("=", 1)[1]]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    class FakeHttpRegister(ytj_api.YtjApiRegister):
+        def __init__(self, *, name: str, offline: bool = False) -> None:
+            super().__init__(name=name, get=fake_get, offline=offline)
+
+    monkeypatch.setattr(cli, "YtjApiRegister", FakeHttpRegister)
+    return urls
+
+
+def test_live_register_dry_run_makes_no_http_request(engine, tmp_path, monkeypatch) -> None:
+    """REGTIER-02 residual: a dry run reads no live register; it reports what it would fetch."""
+    urls = _fake_live(monkeypatch, {})
+    _identify(engine, 7, "0000001-9", "FI", "high")
+    result = CliRunner().invoke(cli.app, ["attributes-from-register", "--scope", str(_live_pack(tmp_path)),
+                                          "--source", "live_register"])  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert urls == []
+    assert result.output.startswith("dry run: ") and "would_fetch 1" in result.output
+    assert values(engine) == []
+
+
+def test_live_register_fetch_error_skips_entity_and_batch_continues(
+    engine, tmp_path, monkeypatch
+) -> None:
+    """REGTIER-02 residual: one entity's fetch error is skipped with a reason and counted."""
+    body = (Path(__file__).parent / "fixtures" / "ytj_v3" / "0000001-9.json").read_bytes()
+    _fake_live(monkeypatch, {"0000002-7": OSError("HTTP Error 503"), "0000001-9": body})
+    _identify(engine, 8, "0000002-7", "FI", "high")
+    _identify(engine, 7, "0000001-9", "FI", "high")
+    result = CliRunner().invoke(cli.app, ["attributes-from-register", "--scope", str(_live_pack(tmp_path)),
+                                          "--source", "live_register", "--apply"])  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert "skipped entity 8: register live_register: 0000002-7: fetch failed" in result.output
+    assert "values stored 1" in result.output and "fetch_errors 1" in result.output
+    assert [v[0] for v in values(engine)] == [7]
