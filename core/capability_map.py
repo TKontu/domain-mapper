@@ -36,6 +36,7 @@ from typing import Final
 TAXONOMY_PURPOSE: Final = "capability_taxonomy"
 PROMPT_VERSION: Final = "v1"  # PV-01: bump on any prompt-template change
 MIN_SHARE: Final = 0.30
+MAX_QUOTES: Final = 5  # STYLE-597: quotes per drill-down cell
 MIN_PROVIDERS: Final = 2  # LM r583: services/sectors shown when >= 2 providers offer them
 COUNT_GROUPS: Final = ("services", "sectors")
 OTHER_FAMILY: Final = "Other"
@@ -71,6 +72,11 @@ class Item:
     quote: str
     url: str
     retrieved_utc: str
+    model: str = ""
+    judge_model: str = ""
+    verdict: str = ""
+    judge_reason: str = ""
+    grounding_method: str = ""
 
 
 def item_id(row: Mapping[str, object]) -> str:
@@ -104,6 +110,11 @@ def load_items(lines: Iterable[str]) -> list[Item]:
                 quote=str(row.get("quote", "")),
                 url=str(row.get("url", "")),
                 retrieved_utc=str(row.get("retrieved_utc", "")),
+                model=str(row.get("model") or ""),
+                judge_model=str(row.get("judge_model") or ""),
+                verdict=str(row.get("verdict") or ""),
+                judge_reason=str(row.get("judge_reason") or ""),
+                grounding_method=str(row.get("grounding_method") or ""),
             ),
         )
     return list(out.values())
@@ -239,6 +250,9 @@ class Cell:
     title: str = ""
     href: str = ""
     state: str = "value"
+    # STYLE-597: what the value rests on (quotes, source, rule/model, judge, run id) for the
+    # evidence drill-down; never compared or hashed.
+    detail: Mapping[str, object] = field(default_factory=dict, compare=False, hash=False)
 
 
 @dataclass
@@ -273,28 +287,82 @@ def service_columns(
     cols: list[Column] = []
     for label, ids in taxonomy.get(group, {}).items():
         col = Column(group, f"{group}:{label}", label)
+        support: dict[int, list[Item]] = {}
         for iid in ids:
             item = by_id.get(iid)
-            if item is None or item.entity_id in col.cells:
-                continue
+            if item is not None:
+                support.setdefault(item.entity_id, []).append(item)
+        for eid, found in support.items():
+            item = found[0]
             text = "offers" if group == "services" else "serves"
-            col.cells[item.entity_id] = Cell(text, f"{item.text} — “{item.quote}”", item.url)
+            col.cells[eid] = Cell(
+                text, f"{item.text} — “{item.quote}”", item.url, detail=_item_detail(found)
+            )
         cols.append(col)
     return cols
 
 
-def _fact_value(fact: object) -> tuple[str, str, str] | None:
+def _item_detail(found: Sequence[Item]) -> dict[str, object]:
+    """Drill-down of a service/sector cell: its supporting items' quotes, model and judge."""
+    first = found[0]
+    return {
+        "statement": first.text,
+        "quotes": [
+            {"quote": i.quote, "url": i.url, "date": i.retrieved_utc} for i in found[:MAX_QUOTES]
+        ],
+        "rule": "dossier item accepted by the judge and grounded verbatim"
+        + (f" ({first.grounding_method})" if first.grounding_method else ""),
+        "model": first.model,
+        "judge_model": first.judge_model,
+        "verdict": first.verdict,
+        "judge_reason": first.judge_reason,
+        "item": first.id,
+    }
+
+
+def _fact_value(fact: object, row: Mapping[str, object] | None = None) -> Cell | None:
+    """A fact cell: ``inferred`` for an inferred basis, its evidence quotes in the drill-down."""
     if not isinstance(fact, Mapping):
         return None
     value = fact.get("value")
     if value in (None, "", []):
         return None
     text = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
-    evidence = fact.get("evidence") or []
-    href = ""
-    if isinstance(evidence, list) and evidence and isinstance(evidence[0], Mapping):
-        href = str(evidence[0].get("url") or evidence[0].get("source_url") or "")
-    return text, f"basis: {fact.get('basis') or 'stated'}", href
+    raw = fact.get("evidence") or []
+    evidence = [e for e in raw if isinstance(e, Mapping)] if isinstance(raw, list) else []
+    href = str(evidence[0].get("url") or evidence[0].get("source_url") or "") if evidence else ""
+    basis = str(fact.get("basis") or "stated")
+    detail: dict[str, object] = {
+        "basis": basis,
+        "rule": "stored attribute fact",
+        "quotes": [
+            {
+                "quote": e.get("quote", ""),
+                "url": e.get("url") or e.get("source_url") or "",
+                "date": e.get("fetched_at") or e.get("snapshot_date") or "",
+                "tier": e.get("source_tier") or "",
+            }
+            for e in evidence[:MAX_QUOTES]
+        ],
+        "why": "stated without a stored quote" if not evidence else "",
+    }
+    if row is not None:
+        detail.update(_row_origin(row))
+    state = "inferred" if basis == "inferred" else "value"
+    return Cell(text, f"basis: {basis}", href, state, detail)
+
+
+def _row_origin(row: Mapping[str, object]) -> dict[str, object]:
+    """Run, model and version of the export row a cell came from."""
+    return {
+        k: v
+        for k, v in {
+            "run_id": row.get("run_id"),
+            "model": row.get("extractor_model"),
+            "version": f"rubric {row['rubric_version']}" if row.get("rubric_version") else "",
+        }.items()
+        if v
+    }
 
 
 def fact_columns(
@@ -305,10 +373,15 @@ def fact_columns(
     country = Column("facts", "facts:country", "Country")
     for eid, ident in identifiers.items():
         if ident.get("confidence") in CHECKABLE_CONFIDENCE and ident.get("country"):
+            source = ident.get("source", "")
             country.cells[eid] = Cell(
                 ident["country"],
-                f"identifier ({ident.get('confidence')}): {ident.get('source', '')}",
-                ident.get("source", "") if ident.get("source", "").startswith("http") else "",
+                f"identifier ({ident.get('confidence')}): {source}",
+                source if source.startswith("http") else "",
+                detail={
+                    "rule": f"company identifier, confidence {ident.get('confidence')}",
+                    "why": f"identifier source: {source}",
+                },
             )
     cols: dict[str, Column] = {}
     for row in export_rows:  # every stored fact key of the pack becomes a candidate column
@@ -318,19 +391,31 @@ def fact_columns(
             continue
         for key in sorted(map(str, facts)):
             col = cols.setdefault(key, Column("facts", f"facts:{key}", key.replace("_", " ")))
-            got = _fact_value(facts.get(key))
+            got = _fact_value(facts.get(key), row)
             if got and eid not in col.cells:
-                col.cells[eid] = Cell(*got)
+                col.cells[eid] = got
     return [country, *cols.values()]
 
 
 def accreditation_cell(
-    register: Mapping[str, object] | None, identifier_confidence: str | None
+    register: Mapping[str, object] | None,
+    identifier_confidence: str | None,
+    row: Mapping[str, object] | None = None,
 ) -> Cell | None:
     """Listed (register + scope) / checked, not listed (high/medium id only) / blank."""
     if not isinstance(register, Mapping):
         return None
     outcome = register.get("outcome")
+    detail: dict[str, object] = {
+        "rule": "public register check",
+        "check_date": register.get("check_date", ""),
+        "register_sha256": register.get("register_sha256", ""),
+    }
+    if row is not None:
+        detail.update(_row_origin(row))
+        detail["criterion"] = str(row.get("criterion_id", ""))
+        if row.get("support"):
+            detail["support"] = str(row["support"])
     if outcome == "confirmed":
         raw = register.get("matches")
         matches = [m for m in raw if isinstance(m, Mapping)] if isinstance(raw, list) else []
@@ -338,13 +423,16 @@ def accreditation_cell(
         scopes = "; ".join(str(m.get("scope", "")) for m in matches if m.get("scope"))
         href = next((str(m["source_url"]) for m in matches if m.get("source_url")), "")
         title = f"{scopes} (checked {register.get('check_date', '')})".strip()
-        return Cell("listed: " + (", ".join(regs) or "register"), title, href, "listed")
+        detail["matches"] = [dict(m) for m in matches]
+        return Cell("listed: " + (", ".join(regs) or "register"), title, href, "listed", detail)
     if outcome == "not_found" and identifier_confidence in CHECKABLE_CONFIDENCE:
+        detail["why"] = "checked against the complete register; the provider is not listed"
         return Cell(
             "checked, not listed",
             f"register checked {register.get('check_date', '')}; not in the complete register",
             "",
             "not_listed",
+            detail,
         )
     return None
 
@@ -362,7 +450,7 @@ def accreditation_columns(
         crit = str(row.get("criterion_id", ""))
         col = cols.setdefault(crit, Column("accreditation", f"accreditation:{crit}", crit))
         eid = int(str(row["entity_id"]))
-        cell = accreditation_cell(register, identifiers.get(eid, {}).get("confidence"))
+        cell = accreditation_cell(register, identifiers.get(eid, {}).get("confidence"), row)
         if cell is not None and eid not in col.cells:
             col.cells[eid] = cell
     return [cols[k] for k in sorted(cols)]
@@ -607,6 +695,10 @@ function capToggle(th){
 FILTERS: Final = ("service", "sector", "country", "accredited")
 
 
+def _e(value: str) -> str:
+    return html.escape(value, quote=True)
+
+
 def _attr(values: Iterable[str]) -> str:
     """Facet values as an escaped JSON array: labels may contain any separator."""
     return html.escape(
@@ -624,12 +716,8 @@ def _segments(cols: Sequence[Column], group: str) -> list[tuple[str, list[Column
     return list(order.items())
 
 
-def render_map(
-    columns: Sequence[Column], providers: Sequence[Provider], *, title: str = "Capability map"
-) -> str:
-    """Static HTML grid with client-side filters (service, sector, country, accredited)."""
-    by_group = [(g, [c for c in columns if c.group == g]) for g in GROUPS]
-    by_group = [(g, cs) for g, cs in by_group if cs]
+def provider_facets(columns: Sequence[Column]) -> dict[str, dict[int, set[str]]]:
+    """Filter facets per provider: service, sector, country and accredited (yes/no)."""
     facets: dict[str, dict[int, set[str]]] = {k: {} for k in FILTERS}
     for c in columns:
         for eid, cell in c.cells.items():
@@ -642,6 +730,17 @@ def render_map(
             elif c.group == "accreditation":
                 yes = "yes" if cell.state == "listed" else "no"
                 facets["accredited"].setdefault(eid, set()).add(yes)
+    return facets
+
+
+def render_map(
+    columns: Sequence[Column], providers: Sequence[Provider], *, title: str = "Capability map"
+) -> str:
+    """Static HTML grid with client-side filters (service, sector, country, accredited)."""
+    by_group = [(g, [c for c in columns if c.group == g]) for g in GROUPS]
+    by_group = [(g, cs) for g, cs in by_group if cs]
+    facets = provider_facets(columns)
+    index = {id(c): i for i, c in enumerate(columns)}
     out = [
         "<!doctype html><html><head><meta charset='utf-8'>",
         f"<title>{html.escape(title)}</title><style>{_CSS}</style></head><body>",
@@ -697,22 +796,24 @@ def render_map(
         name = html.escape(p.name)
         if p.page:
             name = f'<a href="{html.escape(p.page, quote=True)}">{name}</a>'
-        out.append(f'<tr class="provider" {data}><td>{name}</td>')
+        search = f' data-search="{_e(p.name)}"'  # STYLE-597: top-bar search
+        out.append(f'<tr class="provider" {data}{search}><td>{name}</td>')
         for g, ss in segs:
             for fam, cs in ss:
                 fid = fam_ids.get((g, fam), "")
                 mark = f' data-fam="{fid}"' if fid else ""
                 for c in cs:
                     got = c.cells.get(p.entity_id)
+                    k = f' data-k="{p.entity_id}:{index[id(c)]}" data-r="{_e(c.family or c.group)}"'
                     if got is None:
-                        out.append(f'<td class="blank"{mark}></td>')
+                        out.append(f'<td class="blank k"{mark}{k} data-s="not_stated"></td>')
                         continue
                     cell = got
                     text = html.escape(cell.text)
                     if cell.href:
                         text = f'<a href="{html.escape(cell.href, quote=True)}">{text}</a>'
                     out.append(
-                        f'<td class="{cell.state}"{mark}'
+                        f'<td class="{cell.state} k"{mark}{k}'
                         f' title="{html.escape(cell.title, quote=True)}">{text}</td>'
                     )
                 if fid:

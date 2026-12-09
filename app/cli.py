@@ -154,7 +154,7 @@ from app.mosaic import (
     knowable_only as apply_knowable_only,
 )
 from core import assess as assess_mod
-from core import assess_staged, cost_estimate, inventory_verify, model_routing
+from core import assess_staged, cost_estimate, inventory_verify, model_routing, review_site
 from core import attribute_extract as attribute_extract_mod
 from core import capability_map as capability_map_mod
 from core import cell_flag as cell_flag_mod
@@ -6944,24 +6944,14 @@ def capability_map_cmd(
     out.mkdir(parents=True, exist_ok=True)
     pages_out = out / "pages"
     page_of: dict[int, str] = {}
+    sources: dict[int, Path] = {}
     if entity_pages is not None:
         pages_out.mkdir(exist_ok=True)
         for page in sorted(entity_pages.glob("*-*.html")):
             head = page.name.split("-", 1)[0]
-            if not head.isdigit() or int(head) not in ids:
-                continue
-            profile = capability_map_mod.render_profile(verified, int(head))
-            text = capability_map_mod.insert_profile(page.read_text(encoding="utf-8"), profile)
-            text = capability_map_mod.insert_map_link(text)
-            (pages_out / page.name).write_text(text, encoding="utf-8")
-            page_of[int(head)] = f"pages/{page.name}"
-    mosaics = [p for p in (entity_pages, pages_out) if p is not None]
-    for mosaic in dict.fromkeys(d / f"{_MOSAIC_PAGE}.html" for d in mosaics):
-        if mosaic.is_file():
-            pages_out.mkdir(exist_ok=True)
-            text = capability_map_mod.insert_map_link(mosaic.read_text(encoding="utf-8"))
-            (pages_out / mosaic.name).write_text(text, encoding="utf-8")
-            break
+            if head.isdigit() and int(head) in ids:
+                sources[int(head)] = page
+                page_of[int(head)] = f"pages/{page.name}"
     providers = [
         capability_map_mod.Provider(
             e, names.get(str(e), (f"entity {e}", ""))[0], page_of.get(e, "")
@@ -6977,15 +6967,40 @@ def capability_map_cmd(
     )
     capability_map_mod.assign_families(columns, dict(tax.get("families") or {}))
     kept = capability_map_mod.select_columns(columns, providers)
+    for eid, page in sources.items():  # STYLE-597: profile, map evidence and the site shell
+        profile = capability_map_mod.render_profile(verified, eid)
+        text = capability_map_mod.insert_profile(page.read_text(encoding="utf-8"), profile)
+        text = review_site.entity_page(capability_map_mod.insert_map_link(text), kept, eid)
+        (pages_out / page.name).write_text(text, encoding="utf-8")
+    mosaics = [p for p in (entity_pages, pages_out) if p is not None]
+    for mosaic in dict.fromkeys(d / f"{_MOSAIC_PAGE}.html" for d in mosaics):
+        if mosaic.is_file():
+            pages_out.mkdir(exist_ok=True)
+            text = capability_map_mod.insert_map_link(mosaic.read_text(encoding="utf-8"))
+            text = review_site.wrap(text, _MOSAIC_PAGE)
+            (pages_out / mosaic.name).write_text(text, encoding="utf-8")
+            break
     (out / "capability-map.html").write_text(
         capability_map_mod.render_map(kept, providers), encoding="utf-8"
     )
-    # CAPMAP-PAGE-594: the same grid as a registered review-server page (/p/<id>, sibling ids)
+    # CAPMAP-PAGE-594 / STYLE-597: the served site (/p/<id>, sibling ids): small-multiples map,
+    # matrix, compare and method pages
     served = [dataclasses.replace(p, page=Path(p.page).stem if p.page else "") for p in providers]
     pages_out.mkdir(exist_ok=True)
-    (pages_out / f"{capability_map_mod.MAP_PAGE_ID}.html").write_text(
-        capability_map_mod.render_map(kept, served), encoding="utf-8"
+    rule = (
+        f"services/sectors >= {capability_map_mod.MIN_PROVIDERS} providers;"
+        f" facts/accreditation min_share {capability_map_mod.MIN_SHARE}"
     )
+    site_pages = {
+        capability_map_mod.MAP_PAGE_ID: review_site.render_cards(kept, served),
+        review_site.MATRIX_ID: review_site.matrix_page(
+            capability_map_mod.render_map(kept, served, title="Matrix"), kept, served
+        ),
+        review_site.COMPARE_ID: review_site.render_compare(kept, served),
+        review_site.METHOD_ID: review_site.render_method(kept, served, {**tax, "rule": rule}),
+    }
+    for page_id, text in site_pages.items():
+        (pages_out / f"{page_id}.html").write_text(text, encoding="utf-8")
     index_path = out / "pages.json"
     try:
         index = json.loads(index_path.read_text(encoding="utf-8"))
@@ -6996,10 +7011,13 @@ def capability_map_cmd(
     index.update(
         {Path(p).stem: Path(p).stem for p in page_of.values() if Path(p).stem not in index}
     )
+    index.update(
+        {review_site.MATRIX_ID: "Matrix", review_site.COMPARE_ID: "Compare",
+         review_site.METHOD_ID: "Method"}
+    )  # fmt: skip
     _write_atomic(index_path, json.dumps(capability_map_mod.register_map(index), indent=2) + "\n")
     report: dict[str, object] = {
-        "rule": f"services/sectors >= {capability_map_mod.MIN_PROVIDERS} providers;"
-        f" facts/accreditation min_share {capability_map_mod.MIN_SHARE}",
+        "rule": rule,
         "columns_considered": len(columns),
         "columns_excluded": {
             g: sum(1 for c in columns if c.group == g and c not in kept)
