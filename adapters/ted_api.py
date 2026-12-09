@@ -13,6 +13,8 @@ passes :func:`adapters.http_transport.make_post_transport`). Responses over ``ma
 statuses and malformed JSON raise :class:`RegisterError`. Paging stops at ``limit`` awards, a
 short page, or ``max_pages``. Field and query names were confirmed by a live run
 (docs/runs/TEDLIVE-581.md); TED repeats ``classification-cpv`` per lot, so codes are de-duplicated.
+``winner-identifier`` (the winners' national registration numbers, de-duplicated) was confirmed
+by a public request in TMID-587; it lists ids per winner, not aligned with ``winner-name``.
 
 Production caller: ``landscape tender-awards`` (:func:`app.cli.run_tender_awards`).
 """
@@ -39,6 +41,7 @@ FIELDS: Final = (
     "notice-title",
     "buyer-name",
     "winner-name",
+    "winner-identifier",
     "buyer-country",
     "classification-cpv",
     "publication-date",
@@ -166,6 +169,7 @@ def _award(notice: object) -> TenderAward | None:
         value=_decimal(notice.get("total-value")),
         currency=_first(notice.get("total-value-cur")),
         source_url=url if url and url.startswith("https://") else NOTICE_URL + notice_id,
+        winner_ids=tuple(dict.fromkeys(_all(notice.get("winner-identifier")))),
     )
 
 

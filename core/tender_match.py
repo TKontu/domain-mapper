@@ -70,9 +70,17 @@ def normalise_supplier(name: str) -> str:
     return " ".join(words)
 
 
+_FI_VAT = re.compile(r"fi(\d{8})")
+
+
 def normalise_identifier(value: str) -> str:
-    """Compare identifiers without case, spaces, dashes or dots."""
-    return re.sub(r"[\s\-.]", "", value).casefold()
+    """Compare identifiers without case, spaces, dashes or dots.
+
+    A Finnish VAT form ``FI12345678`` folds to the business id digits, so it equals ``1234567-8``.
+    """
+    text = re.sub(r"[\s\-.]", "", value).casefold()
+    match = _FI_VAT.fullmatch(text)
+    return match.group(1) if match else text
 
 
 def match_award(

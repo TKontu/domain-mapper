@@ -8,8 +8,10 @@ LINGUA, Ltd. (Fictional)" and 4 "Alpha Lingua" share a folded name (ambiguous), 
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Mapping
 from datetime import date
+from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
@@ -220,3 +222,64 @@ def test_fetched_utc_taken_per_query(engine, monkeypatch):  # noqa: F811
     assert run("--apply").exit_code == 0
     assert captured["100001-2026"] == stamps[0]
     assert captured["100005-2024"] == stamps[1]
+
+
+# TMID-587: winner-id match and private unmatched log.
+
+
+def test_winner_id_is_passed_and_matched_by_id(engine, monkeypatch):  # noqa: F811
+    seen: list[tuple[object, tuple[str, ...]]] = []
+    real = cli.match_award
+
+    def spy(supplier, winner_ids, entities):
+        seen.append((supplier, tuple(winner_ids)))
+        return real(supplier, winner_ids, entities)
+
+    notice = _notice("100009-2026", "Renamed Oy", "2026-01-05")
+    notice["winner-identifier"] = ["FI12345678"]
+    _fake_with(monkeypatch, [notice])
+    monkeypatch.setattr(cli, "match_award", spy)
+    assert run().exit_code == 0
+    assert seen == [("Renamed Oy", ("FI12345678",))]
+
+
+def _git_repo(path: Path) -> Path:
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    (path / ".gitignore").write_text("private/\n")
+    (path / "tracked.csv").write_text("")
+    subprocess.run(["git", "-C", str(path), "add", ".gitignore", "tracked.csv"], check=True)
+    (path / "private").mkdir()
+    return path
+
+
+def test_unmatched_log_written_to_ignored_path(engine, monkeypatch, tmp_path):  # noqa: F811
+    nobody = _notice("100003-2025", "Nobody GmbH", "2025-01-02")
+    nobody["winner-identifier"] = ["DE111", "DE222"]
+    _fake_with(monkeypatch, [NOTICES[0], nobody])
+    log = _git_repo(tmp_path) / "private" / "unmatched.csv"
+    result = run("--unmatched-log", str(log))
+    assert result.exit_code == 0, result.output
+    assert log.read_text().splitlines() == [
+        "country,notice_id,supplier,normalised,winner_ids",
+        "FIN,100003-2025,Nobody GmbH,nobody,DE111;DE222",
+    ]
+
+
+@pytest.mark.parametrize("name", ["tracked.csv", "public.csv"])
+def test_unmatched_log_refuses_unignored_path(engine, calls, tmp_path, name):  # noqa: F811
+    log = _git_repo(tmp_path) / name
+    result = run("--unmatched-log", str(log))
+    assert result.exit_code != 0
+    assert "--unmatched-log" in result.stderr
+    if name == "tracked.csv":
+        assert log.read_text() == ""
+    else:
+        assert not log.exists()
+    assert calls == []
+
+
+def test_unmatched_log_refuses_path_outside_repo(engine, calls, tmp_path):  # noqa: F811
+    result = run("--unmatched-log", str(tmp_path / "u.csv"))
+    assert result.exit_code != 0
+    assert not (tmp_path / "u.csv").exists()
+    assert calls == []

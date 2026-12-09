@@ -2333,7 +2333,36 @@ def _tender_today() -> date:
     return datetime.now(UTC).date()
 
 
-def run_tender_match(scope: Path, apply: bool, limit: int, show_unmatched: bool = False) -> None:
+def _require_ignored_path(path: Path, option: str) -> None:
+    """Exit 1 unless ``path`` is git-ignored (so private rows never land in tracked files).
+
+    ``git check-ignore`` reports a tracked file as not ignored, and fails outside a work tree.
+    """
+    target = path.expanduser().resolve()
+    parent = target.parent
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(parent), "check-ignore", "-q", str(target)],
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        typer.echo(f"error: {option} cannot check git ignore: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    if not parent.is_dir() or done.returncode != 0:
+        typer.echo(
+            f"error: {option} {path} is not in a git-ignored location (or is tracked)", err=True
+        )
+        raise typer.Exit(1)
+
+
+def run_tender_match(
+    scope: Path,
+    apply: bool,
+    limit: int,
+    show_unmatched: bool = False,
+    unmatched_log: Path | None = None,
+) -> None:
     """Match TED award winners to scope entities and store a track record (TENDER-MATCH, r581).
 
     Every ``ted_api`` source of the pack runs its ``tender_query`` through :class:`TedSearch`
@@ -2341,7 +2370,7 @@ def run_tender_match(scope: Path, apply: bool, limit: int, show_unmatched: bool 
     (``years`` back from today) and at most ``limit`` awards per query. An award outside the
     window is counted ``outside_window``. Each other award is matched by
     :func:`core.tender_match.match_award` against the scope's entities: a checkable (high/medium)
-    identifier first (TED v3 exposes no winner id field yet, so none is passed), then the
+    identifier first (the award's TED ``winner-identifier`` values, TMID-587), then the
     normalized name; an ambiguous name is reported and not stored. With ``--apply`` each matched
     award is stored once per ``(entity, notice)`` as a ``third_party`` row with the notice URL and
     fetch UTC under one run row, so a rerun stores nothing new. A dry run writes nothing; the
@@ -2350,7 +2379,12 @@ def run_tender_match(scope: Path, apply: bool, limit: int, show_unmatched: bool 
     stderr; ``fetched_utc`` is taken per query fetch. A repeat ``(entity, notice)`` match is
     counted ``duplicate``, not again as ``matched_by_*``. ``show_unmatched`` prints each unmatched
     winner name and its normalized form to stderr, sorted and unique (TMDIAG-586).
+    ``unmatched_log`` writes each unmatched award with a winner as CSV (country, notice_id,
+    supplier, normalised, winner_ids joined by ``;``); the path must be git-ignored and untracked,
+    checked before any fetch (TMID-587). Rows are bounded by ``limit`` times the queries.
     """
+    if unmatched_log is not None:
+        _require_ignored_path(unmatched_log, "--unmatched-log")
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
     sources = [s for s in pack.sources.sources if s.tender_query is not None]
@@ -2386,6 +2420,7 @@ def run_tender_match(scope: Path, apply: bool, limit: int, show_unmatched: bool 
         0,
     )  # fmt: skip
     unmatched_names: set[str] = set()
+    unmatched_rows: list[tuple[str, str, str, str, str]] = []
     stored = 0
     engine = _open_engine(settings)
     run_id: int | None = None
@@ -2407,7 +2442,7 @@ def run_tender_match(scope: Path, apply: bool, limit: int, show_unmatched: bool 
             if not in_window(award.award_date, today, years):
                 counts["outside_window"] += 1
                 continue
-            match = match_award(award.supplier, (), entities)
+            match = match_award(award.supplier, award.winner_ids, entities)
             if match.outcome == "ambiguous":
                 counts["ambiguous"] += 1
                 typer.echo(
@@ -2418,8 +2453,16 @@ def run_tender_match(scope: Path, apply: bool, limit: int, show_unmatched: bool 
                 continue
             if match.outcome == "unmatched":
                 counts["unmatched"] += 1
-                if award.supplier and award.supplier.strip():
-                    unmatched_names.add(award.supplier.strip())
+                name = (award.supplier or "").strip()
+                if name:
+                    unmatched_names.add(name)
+                if name or award.winner_ids:
+                    unmatched_rows.append(
+                        (
+                            award.country, award.notice_id, name, normalise_supplier(name),
+                            ";".join(award.winner_ids),
+                        )
+                    )  # fmt: skip
                 continue
             key = (match.entity_ids[0], award.notice_id)
             if key in seen:
@@ -2459,6 +2502,11 @@ def run_tender_match(scope: Path, apply: bool, limit: int, show_unmatched: bool 
     if show_unmatched:
         for name in sorted(unmatched_names):
             typer.echo(f"unmatched {name} -> {normalise_supplier(name)}", err=True)
+    if unmatched_log is not None:
+        with unmatched_log.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle, lineterminator="\n")
+            writer.writerow(("country", "notice_id", "supplier", "normalised", "winner_ids"))
+            writer.writerows(unmatched_rows)
     line = " ".join(f"{k} {v}" for k, v in counts.items())
     line += f" {'stored' if apply else 'would_store'} {stored}"
     typer.echo(line if apply else f"dry run: {line}")
@@ -7353,9 +7401,16 @@ def tender_match(
             "--show-unmatched", help="Print unmatched winner names and normalized forms to stderr."
         ),
     ] = False,
+    unmatched_log: Annotated[
+        Path | None,
+        typer.Option(
+            "--unmatched-log",
+            help="Write unmatched winners as CSV to this git-ignored, untracked path.",
+        ),
+    ] = None,
 ) -> None:
     """Run the pack's tender queries, match winners to entities and print counts."""
-    run_tender_match(scope, apply, limit, show_unmatched)
+    run_tender_match(scope, apply, limit, show_unmatched, unmatched_log)
 
 
 @app.command(

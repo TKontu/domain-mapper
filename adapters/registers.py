@@ -125,6 +125,7 @@ class TenderAward:
     value: Decimal | None
     currency: str | None
     source_url: str
+    winner_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
