@@ -108,6 +108,7 @@ from sqlalchemy.orm import Session, aliased
 from adapters.accreditation_csv import CsvAccreditationRegister
 from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
 from adapters.business_csv import CsvBusinessRegister
+from adapters.ch_api import ChApiRegister
 from adapters.crawl_policy import HostRateLimiter, RobotsPolicy
 from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
@@ -2274,23 +2275,26 @@ def _register_attributes(pack: ScopePack) -> list[Attribute]:
 
 def _open_business_register(
     pack: ScopePack, source_id: str, *, live: bool = True
-) -> CsvBusinessRegister | YtjApiRegister:
-    """Open the ``business_csv`` file or ``ytj_api`` register of ``source_id``.
+) -> CsvBusinessRegister | YtjApiRegister | ChApiRegister:
+    """Open the ``business_csv`` file or ``ytj_api``/``ch_api`` register of ``source_id``.
 
-    ``live=False`` opens a ``ytj_api`` register offline (no HTTP; dry run).
+    ``live=False`` opens a ``ytj_api`` or ``ch_api`` register offline (no HTTP; dry run).
     Raise ``ScopePackError`` when refused.
     """
     source = next((s for s in pack.sources.sources if s.id == source_id), None)
     if source is None:
         raise ScopePackError("sources.yaml", f"no source {source_id!r}")
-    if source.adapter not in ("business_csv", "ytj_api"):
+    if source.adapter not in ("business_csv", "ytj_api", "ch_api"):
         raise ScopePackError(
-            "sources.yaml", f"source {source_id!r}: adapter must be business_csv or ytj_api"
+            "sources.yaml",
+            f"source {source_id!r}: adapter must be business_csv, ytj_api or ch_api",
         )
     if not (source.access or "").strip() or not (source.licence or "").strip():
         raise ScopePackError("sources.yaml", f"source {source_id!r}: access and licence required")
     if source.adapter == "ytj_api":
         return YtjApiRegister(name=source_id, offline=not live)
+    if source.adapter == "ch_api":
+        return ChApiRegister(name=source_id, offline=not live)
     path, _complete = register_params(pack.path, source)
     return CsvBusinessRegister(path, name=source_id, fold=normalise_name)
 
@@ -2527,10 +2531,10 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
     with ``source_tier`` ``registry`` and basis ``stated``, so a rerun stores nothing. Without
     ``--apply`` nothing is written (no run row). Entities are read in batches of
     :data:`REGISTER_ATTRIBUTE_BATCH`, one transaction per batch, under one run row. A bad source,
-    file or ``register_field`` exits 2 before the database is opened. A live ``ytj_api`` register
-    is not read in a dry run: identifier lookups are counted ``would_fetch`` instead. A fetch
-    error for one entity prints ``skipped entity N: <reason>``, is counted ``fetch_errors``, writes
-    nothing for that entity and the batch continues.
+    file or ``register_field`` exits 2 before the database is opened. A live ``ytj_api`` or
+    ``ch_api`` register is not read in a dry run: identifier lookups are counted ``would_fetch``
+    instead. A fetch error for one entity prints ``skipped entity N: <reason>``, is counted
+    ``fetch_errors``, writes nothing for that entity and the batch continues.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -2546,7 +2550,7 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
         raise typer.Exit(2) from None
     counts = dict.fromkeys(("entities", "matched", "unmatched", "ambiguous"), 0)
     counts |= dict.fromkeys(("store", "unchanged", "empty", "by_identifier", "fetch_errors"), 0)
-    # REGTIER-02: a live register (ytj_api) gives each record its own receipt in the batch.
+    # REGTIER-02: a live register (ytj_api, ch_api) gives each record its own receipt in the batch.
     receipt = (source_id, fetched_utc, getattr(register, "sha256", ""))
     engine = _open_engine(settings)
     run_id: int | None = None
@@ -2581,7 +2585,7 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
     )
     if counts["fetch_errors"]:
         line += f" fetch_errors {counts['fetch_errors']}"
-    if isinstance(register, YtjApiRegister) and not apply:
+    if isinstance(register, YtjApiRegister | ChApiRegister) and not apply:
         line += f" would_fetch {len(register.would_fetch)}"
     typer.echo(line if apply else f"dry run: {line}")
 
@@ -2594,7 +2598,8 @@ def _same_register_value(stored: object, value: object) -> bool:
 
 
 def _register_by_identifier(
-    register: CsvBusinessRegister | YtjApiRegister, idents: Sequence[EntityIdentifierRow]
+    register: CsvBusinessRegister | YtjApiRegister | ChApiRegister,
+    idents: Sequence[EntityIdentifierRow],
 ) -> BusinessRecord | None:
     """The one entry a checkable identifier names in its own country; None when not exactly one."""
     found = {
@@ -2610,7 +2615,7 @@ def _register_by_identifier(
 def _register_batch(
     engine: Engine,
     refs: list[EntityRef],
-    register: CsvBusinessRegister | YtjApiRegister,
+    register: CsvBusinessRegister | YtjApiRegister | ChApiRegister,
     attributes: list[Attribute],
     run_id: int | None,
     counts: dict[str, int],
@@ -2646,7 +2651,7 @@ def _register_batch(
                 continue
             counts["matched"] += 1
             value_receipt = receipt
-            if isinstance(register, YtjApiRegister):
+            if isinstance(register, YtjApiRegister | ChApiRegister):
                 live = register.receipt_for(hits[0].register_id)
                 if live is None:  # pragma: no cover - a live hit always has a receipt
                     raise RegisterError(f"register {register.name}: no receipt")
@@ -7422,7 +7427,7 @@ def tender_match(
 def attributes_from_register(
     scope: ScopeOpt,
     source: Annotated[
-        str, typer.Option("--source", help="Source id of a business_csv or ytj_api source.")
+        str, typer.Option("--source", help="Source id of a business_csv, ytj_api or ch_api source.")
     ],
     apply: Annotated[bool, typer.Option("--apply", help="Store the values.")] = False,
 ) -> None:
