@@ -56,7 +56,12 @@ def test_csv_gains_trailing_release_column(engine, tmp_path):
     result = invoke(out, "csv", "--gate-report", str(report))
     assert result.exit_code == 0, result.output
     rows = list(csv.reader(out.read_text(encoding="utf-8").splitlines()))
-    assert rows[0] == [*cli.EXPORT_CSV_HEADER, "release", *cli.EXPORT_ORIGIN_HEADER, "criterion_stale"]
+    assert rows[0] == [
+        *cli.EXPORT_CSV_HEADER,
+        "release",
+        *cli.EXPORT_ORIGIN_HEADER,
+        "criterion_stale",
+    ]
     crit = rows[0].index("criterion_id")
     assert {r[crit]: r[len(cli.EXPORT_CSV_HEADER)] for r in rows[1:]} == {
         "c1": "release",
