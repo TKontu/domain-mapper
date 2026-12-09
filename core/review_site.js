@@ -16,7 +16,7 @@ document.body.appendChild(drawer);
 function closeDrawer(){drawer.classList.remove('open');}
 document.addEventListener('keydown',function(e){if(e.key==='Escape')closeDrawer();});
 function host(u){var m=/^https?:\/\/([^\/]+)/.exec(u||'');return m?m[1]:'';}
-function link(u){if(!/^https?:\/\//i.test(String(u||'')))return esc(u||'');return '<a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a>':'';}
+function link(u){if(!/^https?:\/\//i.test(String(u||'')))return esc(u||'');return '<a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a>';}
 function marked(q,claim){var s=esc(q);if(!claim)return '<mark>'+s+'</mark>';
   var words=String(claim).toLowerCase().match(/[a-z\u00c0-\u024f0-9]{5,}/g)||[];
   words.forEach(function(w){s=s.replace(new RegExp('('+w.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+')','ig'),'<mark>$1</mark>');});

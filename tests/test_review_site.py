@@ -249,3 +249,19 @@ def test_matrix_search_and_select_filter_compose() -> None:
     # search pass defers to the matrix select filter, which also applies the search term
     assert "window.capFilter" in rs.JS
     assert "rs-q" in cm._JS and "data-search" in cm._JS
+
+
+def test_served_js_parses_with_node(tmp_path):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    for name, src in (("rs.js", rs.JS), ("cm.js", cm._JS)):
+        f = tmp_path / name
+        f.write_text(src, encoding="utf-8")
+        r = subprocess.run([node, "--check", str(f)], capture_output=True, text=True)
+        assert r.returncode == 0, f"{name}: {r.stderr}"
