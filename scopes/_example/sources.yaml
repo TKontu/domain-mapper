@@ -34,3 +34,12 @@ sources:
     params:
       base_url: "https://business.example/"
       path: registers/business_register.csv
+  - id: example_tenders
+    role: discovery
+    # Award notices matched to entities by `landscape tender-match` (TENDER-MATCH, r581).
+    adapter: ted_api
+    access: public
+    licence: EU open data (TED reuse policy)
+    tender_query:
+      cpv: ["79530000"] # translation services (public example)
+      years: 5

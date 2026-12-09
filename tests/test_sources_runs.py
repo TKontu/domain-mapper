@@ -34,7 +34,7 @@ def units(url: str) -> list[tuple]:
 def test_first_run_one_finished_run_and_done_unit(db_url, scope):  # noqa: F811
     result = invoke(scope)
     assert result.exit_code == 0, result.output
-    assert result.stdout == "inserted 4 updated 0 unchanged 0\n"
+    assert result.stdout == "inserted 5 updated 0 unchanged 0\n"
     assert runs(db_url) == [("sources", "finished")]
     assert units(db_url) == [("sources", "example", "done", 1)]
 
@@ -42,7 +42,7 @@ def test_first_run_one_finished_run_and_done_unit(db_url, scope):  # noqa: F811
 def test_unchanged_rerun_skips_unit(db_url, scope):  # noqa: F811
     assert invoke(scope).exit_code == 0
     # The pre-seed hash saw an empty table: one no-op pass, then reruns skip.
-    assert invoke(scope).stdout == "inserted 0 updated 0 unchanged 4\n"
+    assert invoke(scope).stdout == "inserted 0 updated 0 unchanged 5\n"
     with mock.patch("app.cli.seed_sources") as seeded:
         result = invoke(scope)
     seeded.assert_not_called()
@@ -58,7 +58,7 @@ def test_changed_pack_source_reruns_unit(db_url, scope):  # noqa: F811
     path.write_text(path.read_text().replace("licence: open (fictional)", "licence: changed"))
     result = invoke(scope)
     assert result.exit_code == 0, result.output
-    assert result.stdout == "inserted 0 updated 1 unchanged 3\n"
+    assert result.stdout == "inserted 0 updated 1 unchanged 4\n"
     assert [u[2] for u in units(db_url)].count("done") == 2
 
 
@@ -73,7 +73,7 @@ def test_deleted_source_row_reruns_unit(db_url, scope):  # noqa: F811
         engine.dispose()
     result = invoke(scope)
     assert result.exit_code == 0, result.output
-    assert result.stdout == "inserted 1 updated 0 unchanged 3\n"
+    assert result.stdout == "inserted 1 updated 0 unchanged 4\n"
 
 
 def test_seed_failure_fails_unit_and_run(db_url, scope):  # noqa: F811
