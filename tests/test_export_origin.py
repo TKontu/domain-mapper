@@ -57,7 +57,7 @@ def test_csv_origin_columns_last(engine, tmp_path) -> None:  # noqa: F811
     assert invoke(out, "csv", "--publish-gate").exit_code == 0
     header = out.read_text(encoding="utf-8").splitlines()[0].split(",")
     assert header == [*cli.EXPORT_CSV_HEADER, "publish", "withheld_reason",
-                      *cli.EXPORT_ORIGIN_HEADER]  # fmt: skip
+                      *cli.EXPORT_ORIGIN_HEADER, "criterion_stale"]  # fmt: skip
     rows = rows_of(out, "csv")
     ok = rows[ids["ok"]]
     assert (ok["origin_url"], ok["origin_quote"], ok["origin_quotes"], ok["origin_model"]) == (

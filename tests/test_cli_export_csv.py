@@ -53,6 +53,7 @@ HEADER = [
     "support_judge",
     "own_abstain_reason",
     *cli.EXPORT_ORIGIN_HEADER,
+    "criterion_stale",  # SA-08
 ]
 
 
@@ -151,7 +152,7 @@ def test_csv_rows_with_counts_first_source_and_escaping(engine, tmp_path) -> Non
     assert first[:12] == [str(a), "5", "c1", "strong", "", "'=SUM(1)", "1", "e", "v", "auto",
                           "accept", str(rid)]  # fmt: skip
     datetime.fromisoformat(first[12])
-    assert first[13:-10] == [
+    assert first[13:-11] == [
         "2",
         "1",
         "https://example.org/final",
@@ -168,7 +169,7 @@ def test_csv_rows_with_counts_first_source_and_escaping(engine, tmp_path) -> Non
         "",
     ]
     assert second[0] == str(b)
-    assert second[13:-10] == [
+    assert second[13:-11] == [
         "0",
         "0",
         "",
@@ -192,7 +193,7 @@ def test_csv_first_source_empty_when_snapshot_missing(engine, tmp_path) -> None:
     out = tmp_path / "current.csv"
     assert invoke(out, "csv").exit_code == 0
     [_, row] = read_rows(out)
-    assert row[13:-10] == [
+    assert row[13:-11] == [
         "1",
         "1",
         "",

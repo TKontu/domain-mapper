@@ -49,6 +49,7 @@ KEYS = {
     "precap_status",
     "cap_reason",
     "basis",
+    "criterion_stale",  # SA-08
 }
 
 
@@ -121,6 +122,7 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
     assert [row["id"] for row in rows] == [earlier_entity, later_entity]
     assert all(set(row) == KEYS for row in rows)
     first, second = rows
+    assert first.pop("criterion_stale") is False  # SA-08
     assert first == {
         "id": earlier_entity,
         "entity_id": 5,

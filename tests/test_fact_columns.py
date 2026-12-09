@@ -119,7 +119,7 @@ def test_export_json_and_csv_carry_facts(engine, tmp_path) -> None:  # noqa: F81
     assert _export(EXAMPLE, out, "csv").exit_code == 0
     rows = list(csv.reader(io.StringIO(out.read_text(encoding="utf-8"), newline="")))
     head = rows[0]
-    assert head[-4:] == [
+    assert head[-5:-1] == [
         "fact.ultimate_owner.value",
         "fact.ultimate_owner.unit",
         "fact.ultimate_owner.evidence_count",
