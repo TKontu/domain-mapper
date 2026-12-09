@@ -152,9 +152,17 @@ TAXONOMY_SCHEMA: Final[Mapping[str, object]] = {
 }
 
 
+def _prompt_field(s: str) -> str:
+    """One prompt field: whitespace runs (incl. newlines) -> one space, '|' -> '/'."""
+    return " ".join(str(s).replace("|", "/").split())
+
+
 def taxonomy_prompt(items: Sequence[Item]) -> str:
     """One prompt asking for 10-20 service labels and the sectors/industries served."""
-    lines = [f"{ref} | {i.kind} | {i.text}" for ref, i in zip(item_refs(items), items, strict=True)]
+    lines = [
+        f"{ref} | {_prompt_field(i.kind)} | {_prompt_field(i.text)}"
+        for ref, i in zip(item_refs(items), items, strict=True)
+    ]
     return (
         "You build a buyer-facing service taxonomy for a market of providers.\n"
         "Below are verified statements, one per line: id | kind | text.\n"
@@ -517,7 +525,8 @@ def _family_refs(taxonomy: Mapping[str, Mapping[str, object]]) -> dict[str, tupl
 def families_prompt(taxonomy: Mapping[str, Mapping[str, object]]) -> str:
     """One prompt asking to group every service and sector label into a few families."""
     lines = [
-        f"{ref} | {group[:-1]} | {label}" for ref, (group, label) in _family_refs(taxonomy).items()
+        f"{ref} | {group[:-1]} | {_prompt_field(label)}"
+        for ref, (group, label) in _family_refs(taxonomy).items()
     ]
     return (
         "You organise a buyer-facing capability map into a few collapsible families.\n"
