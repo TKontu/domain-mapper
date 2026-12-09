@@ -106,3 +106,18 @@ def test_pagination_stops_on_short_page_and_max_pages() -> None:
 
 def test_is_tender_source() -> None:
     assert isinstance(TedSearch(transport=FakeTransport([b"{}"])), TenderSource)
+
+
+def test_repeated_per_lot_cpv_codes_are_deduplicated() -> None:
+    # Live TED v3 (TEDLIVE-581) repeats classification-cpv once per lot.
+    page = {
+        "notices": [
+            {
+                "publication-number": "1-2026",
+                "classification-cpv": ["79530000", "79530000", "79540000", "79530000"],
+            }
+        ]
+    }
+    t = FakeTransport([json.dumps(page).encode()])
+    (award,) = TedSearch(transport=t).award_notices()
+    assert award.classification_codes == ("79530000", "79540000")
