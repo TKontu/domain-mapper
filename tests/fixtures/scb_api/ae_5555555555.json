@@ -1,0 +1,14 @@
+[
+  {"cfarNr": 10000001, "peOrgNr": "165555555555", "ben": "Huvudkontor",
+   "postAdress": {"gatuAdress": "Box 1", "coAdress": "", "postNr": "11122", "postOrt": "STOCKHOLM"},
+   "belagenhetsadress": {"lan": "01", "kommun": "0180", "bGatuAdress": "Exempelgatan 1", "bPostNr": "11122", "bPostOrt": "STOCKHOLM"},
+   "aeStat": 1, "anstKl": 4, "naringsgrenar": []},
+  {"cfarNr": 10000002, "peOrgNr": "165555555555", "ben": "Kontor Göteborg",
+   "postAdress": {"gatuAdress": "Västra gatan 2", "coAdress": "", "postNr": "41101", "postOrt": "GÖTEBORG"},
+   "belagenhetsadress": {"lan": "14", "kommun": "1480", "bGatuAdress": "", "bPostNr": "", "bPostOrt": ""},
+   "aeStat": 1, "anstKl": 3, "naringsgrenar": []},
+  {"cfarNr": 10000003, "peOrgNr": "165555555555", "ben": "Stängt kontor",
+   "postAdress": {"gatuAdress": "Gatan 3", "coAdress": "", "postNr": "21111", "postOrt": "MALMÖ"},
+   "belagenhetsadress": {"lan": "12", "kommun": "1280", "bGatuAdress": "Gatan 3", "bPostNr": "21111", "bPostOrt": "MALMÖ"},
+   "aeStat": 9, "anstKl": 1, "naringsgrenar": []}
+]

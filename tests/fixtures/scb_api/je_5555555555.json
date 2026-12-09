@@ -1,0 +1,22 @@
+{
+  "peOrgNr": "165555555555",
+  "orgNr": "5555555555",
+  "namn": "Exempelbolaget AB",
+  "postAdress": {"gatuAdress": "Exempelgatan 1", "coAdress": "", "postNr": "11122", "postOrt": "STOCKHOLM"},
+  "kommunSate": "0180",
+  "lanSate": "01",
+  "aeAnt": 3,
+  "anstKl": "5",
+  "ftgStat": "1",
+  "jurform": "49",
+  "startDat": "1999-03-01T00:00:00Z",
+  "slutDat": null,
+  "regDat": "1998-11-20T00:00:00Z",
+  "omsAr": 2025,
+  "omsKl": "6",
+  "bolStat": "0",
+  "naringsgrenar": [
+    {"rangordning": 2, "naringsgren": "71129", "andelProcent": 30, "avdelningsKod": "M"},
+    {"rangordning": 1, "naringsgren": "62010", "andelProcent": 70, "avdelningsKod": "J"}
+  ]
+}
