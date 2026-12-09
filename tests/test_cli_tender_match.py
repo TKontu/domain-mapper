@@ -1,0 +1,127 @@
+"""TENDER-MATCH (r581): ``landscape tender-match`` on the example pack; SQLite, fake TED transport.
+
+Synthetic awards only; no live HTTP. Entities come from the verify-claims fixture: 1 "ALPHA
+LINGUA, Ltd. (Fictional)" and 4 "Alpha Lingua" share a folded name (ambiguous), 2 "Beta Words
+(fictional)" and 3 "Delta Phrase" match by name.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from datetime import date
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
+from typer.testing import CliRunner
+
+from app import cli
+from core.tender_match import TenderAwardMatchRow
+from tests.test_cli_verify_claims import EXAMPLE, engine  # noqa: F401
+
+TODAY = date(2026, 12, 9)
+
+
+def _notice(nid: str, winner: str | None, published: str) -> dict[str, object]:
+    return {
+        "publication-number": nid,
+        "notice-title": {"eng": f"Synthetic translation tender {nid}"},
+        "buyer-name": {"eng": ["Example Agency"]},
+        "winner-name": {"eng": [winner]} if winner else None,
+        "buyer-country": ["FIN"],
+        "classification-cpv": ["79530000"],
+        "publication-date": f"{published}+01:00",
+        "links": {"html": {"ENG": f"https://ted.europa.eu/en/notice/-/detail/{nid}"}},
+    }
+
+
+NOTICES = [
+    _notice("100001-2026", "Beta Words Oy", "2026-03-04"),  # name -> 2
+    _notice("100002-2025", "Alpha Lingua Ltd", "2025-06-01"),  # ambiguous 1/4
+    _notice("100003-2025", "Nobody GmbH", "2025-01-02"),  # unmatched
+    _notice("100004-2020", "Beta Words AB", "2020-01-01"),  # older than 5 years
+    _notice("100005-2024", "DELTA PHRASE OYJ", "2024-05-01"),  # name -> 3
+    _notice("100006-2026", None, "2026-02-02"),  # no winner: unmatched
+]
+
+
+@pytest.fixture
+def calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    seen: list[dict[str, object]] = []
+
+    def fake(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        seen.append(json.loads(body))
+        return 200, json.dumps({"notices": NOTICES}).encode()
+
+    monkeypatch.setattr(cli, "_ted_transport", lambda: fake)
+    monkeypatch.setattr(cli, "_tender_today", lambda: TODAY)
+    return seen
+
+
+def run(*extra: str):
+    return CliRunner().invoke(cli.app, ["tender-match", "--scope", str(EXAMPLE), *extra])
+
+
+def stored(engine: Engine) -> list[tuple[int, str, str, str]]:  # noqa: F811
+    with Session(engine) as session:
+        return [
+            (r.entity_id, r.notice_id, r.matched_by, r.source_tier)
+            for r in session.scalars(
+                sa.select(TenderAwardMatchRow).order_by(TenderAwardMatchRow.id)
+            )
+        ]
+
+
+COUNTS = "awards 6 outside_window 1 matched_by_id 0 matched_by_name 2 ambiguous 1 unmatched 2 {}\n"
+
+
+def test_dry_run_prints_counts_and_stores_nothing(engine, calls):  # noqa: F811
+    result = run()
+    assert result.exit_code == 0, result.output
+    assert "ambiguous 100002-2025: entities 1,4" in result.stderr
+    assert result.stdout == "dry run: " + COUNTS.format("would_store 2")
+    assert stored(engine) == []
+    query = str(calls[0]["query"])
+    assert "classification-cpv IN (79530000)" in query
+    assert "publication-date>=20211209" in query
+
+
+def test_apply_stores_and_rerun_stores_nothing_new(engine, calls):  # noqa: F811
+    result = run("--apply")
+    assert result.exit_code == 0, result.output
+    assert result.stdout == COUNTS.format("stored 2")
+    assert stored(engine) == [
+        (2, "100001-2026", "name", "third_party"),
+        (3, "100005-2024", "name", "third_party"),
+    ]
+    with Session(engine) as session:
+        row = session.scalars(sa.select(TenderAwardMatchRow)).first()
+        assert row is not None and row.notice_url.endswith("/100001-2026")
+        assert row.source == "example_tenders" and row.fetched_utc is not None
+    again = run("--apply")
+    assert again.exit_code == 0, again.output
+    assert again.stdout == COUNTS.format("stored 0")
+    assert len(stored(engine)) == 2
+
+
+def test_limit_is_passed_to_ted(engine, calls):  # noqa: F811
+    assert run("--limit", "3").exit_code == 0
+    assert calls[0]["limit"] == 3
+
+
+def test_export_shows_track_record_with_notice_url(engine, calls, tmp_path):  # noqa: F811
+    assert run("--apply").exit_code == 0
+    out = tmp_path / "x.jsonl"
+    args = ["export", "--scope", str(EXAMPLE), "--format", "json", "--out", str(out)]
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 0, result.output
+    rows = [json.loads(t) for t in out.read_text().splitlines()]
+    by_entity = {r["entity_id"]: r for r in rows}
+    record = by_entity[2]["track_record"]
+    assert record["count"] == 1 and record["source_tier"] == "third_party"
+    assert record["newest"]["notice_id"] == "100001-2026"
+    assert record["newest"]["award_date"] == "2026-03-04"
+    assert record["newest"]["url"] == "https://ted.europa.eu/en/notice/-/detail/100001-2026"
+    assert "track_record" not in by_entity[1]

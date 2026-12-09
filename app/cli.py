@@ -130,7 +130,7 @@ from adapters.llm import (
 from adapters.mineru import MineruError, MineruParser
 from adapters.parser import ParsedDocument, ParseError
 from adapters.pdf_text import TextLayerParser, TextLayerUnusable
-from adapters.registers import BusinessRecord, RegisterError
+from adapters.registers import BusinessRecord, RegisterError, TenderAward
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from adapters.ted_api import MAX_BYTES as TED_MAX_BYTES
@@ -352,6 +352,16 @@ from core.source_tier import (
     chunk_sources,
     formal_documents,
     labels_changed,
+)
+from core.tender_match import (
+    AwardMatch,
+    MatchEntity,
+    in_window,
+    known_notices,
+    match_award,
+    record_award_match,
+    track_records_many,
+    window_start,
 )
 from core.understand import UnderstandError, store_understanding, understand_entity
 from core.verify import route, verify_extraction
@@ -2316,6 +2326,128 @@ def run_tender_awards(
         typer.echo(f"wrote {len(lines)} awards to {out}", err=True)
 
 
+def _tender_today() -> date:
+    """Today's UTC date for the tender track-record window (tests replace this)."""
+    return datetime.now(UTC).date()
+
+
+def run_tender_match(scope: Path, apply: bool, limit: int) -> None:
+    """Match TED award winners to scope entities and store a track record (TENDER-MATCH, r581).
+
+    Every ``ted_api`` source of the pack runs its ``tender_query`` through :class:`TedSearch`
+    (once per country, or once without a country filter), published since the window start
+    (``years`` back from today) and at most ``limit`` awards per query. An award outside the
+    window is counted ``outside_window``. Each other award is matched by
+    :func:`core.tender_match.match_award` against the scope's entities: a checkable (high/medium)
+    identifier first (TED v3 exposes no winner id field yet, so none is passed), then the
+    normalized name; an ambiguous name is reported and not stored. With ``--apply`` each matched
+    award is stored once per ``(entity, notice)`` as a ``third_party`` row with the notice URL and
+    fetch UTC under one run row, so a rerun stores nothing new. A dry run writes nothing; the
+    transport is the injected :func:`_ted_transport`. Unless the source list is empty, one count
+    line is printed.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    sources = [s for s in pack.sources.sources if s.tender_query is not None]
+    if not sources:
+        typer.echo("no source declares tender_query")
+        return
+    today = _tender_today()
+    ted = TedSearch(transport=_ted_transport(), max_bytes=TED_MAX_BYTES)
+    fetched: list[tuple[str, int, TenderAward]] = []
+    try:
+        for source in sources:
+            query = source.tender_query
+            assert query is not None  # filtered above
+            countries: list[str | None] = list(query.countries) or [None]
+            for country in countries:
+                awards = ted.award_notices(
+                    classification_codes=query.cpv,
+                    country=country,
+                    since=window_start(today, query.years),
+                    limit=limit,
+                )
+                fetched += [(source.id, query.years, a) for a in awards]
+    except RegisterError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    fetched_utc = datetime.now(UTC)
+    counts = dict.fromkeys(
+        ("awards", "outside_window", "matched_by_id", "matched_by_name", "ambiguous", "unmatched"),
+        0,
+    )
+    stored = 0
+    engine = _open_engine(settings)
+    run_id: int | None = None
+    try:
+        refs = list(iter_entities(engine, pack.scope.id))
+        idents = identifiers_many(engine, [r.id for r in refs])
+        entities = [
+            MatchEntity(
+                r.id,
+                r.name,
+                tuple(i.value for i in idents.get(r.id, ()) if checkable(i.confidence) and i.value),
+            )
+            for r in refs
+        ]
+        matches: list[AwardMatch] = []
+        seen: set[tuple[int, str]] = set()
+        for source_id, years, award in fetched:
+            counts["awards"] += 1
+            if not in_window(award.award_date, today, years):
+                counts["outside_window"] += 1
+                continue
+            match = match_award(award.supplier, (), entities)
+            if match.outcome == "ambiguous":
+                counts["ambiguous"] += 1
+                typer.echo(
+                    f"ambiguous {award.notice_id}: entities "
+                    + ",".join(str(e) for e in match.entity_ids),
+                    err=True,
+                )
+                continue
+            if match.outcome == "unmatched":
+                counts["unmatched"] += 1
+                continue
+            counts[f"matched_by_{match.outcome}"] += 1
+            key = (match.entity_ids[0], award.notice_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            matches.append(
+                AwardMatch(
+                    entity_id=key[0], notice_id=award.notice_id, notice_url=award.source_url,
+                    supplier=award.supplier, buyer=award.buyer, award_date=award.award_date,
+                    matched_by=match.outcome, source=source_id, fetched_utc=fetched_utc,
+                )
+            )  # fmt: skip
+        if apply:
+            run_id = _open_run(engine, "tender-match")
+        with Session(engine) as session, session.begin():
+            known = known_notices(session, [m.entity_id for m in matches])
+            for m in matches:
+                if (m.entity_id, m.notice_id) in known:
+                    continue
+                stored += 1
+                if run_id is not None:
+                    record_award_match(session, m, run_id)
+            if run_id is None:
+                session.rollback()
+        if run_id is not None:
+            _close_run(engine, run_id, FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    except BaseException as exc:
+        if run_id is not None:
+            _close_run_aborting(engine, run_id, exc)
+        raise
+    finally:
+        engine.dispose()
+    line = " ".join(f"{k} {v}" for k, v in counts.items())
+    line += f" {'stored' if apply else 'would_store'} {stored}"
+    typer.echo(line if apply else f"dry run: {line}")
+
+
 def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> None:
     """Fill register-declared attributes (SO-09) from a business register file; one count line.
 
@@ -4147,6 +4279,10 @@ def run_export(
     and CSV with ``fact.<attr>.value/unit/evidence_count/grounded_count`` per pack attribute in
     pack order (XP-03 cells). Facts are never scored. A pack without attributes: unchanged.
 
+    TENDER-MATCH (r581): a JSON object whose entity has matched TED awards dated within the last
+    five years carries ``track_record`` (count, newest award with notice URL, ``third_party``
+    tier; :func:`core.tender_match.track_records_many`); other objects and CSV are unchanged.
+
     SA-08: every JSON object ends with ``criterion_stale`` and every CSV row with a final
     ``criterion_stale`` column: true when the stored ``criterion_sha256`` differs from the pack
     criterion's canonical hash (:func:`_stale_criteria`); rows without a stored hash are false.
@@ -4220,6 +4356,10 @@ def run_export(
                     supports = support_check_mod.cell_supports(conn, [r.id for r in batch])
                     checks = latest_checks(conn, [r.id for r in batch])
                     facts: dict[int, dict[str, Any]] = {}
+                    with Session(bind=conn) as track_session:  # TENDER-MATCH (r581)
+                        tracks = track_records_many(
+                            track_session, [r.entity_id for r in batch], _tender_today()
+                        )
                     if attr_ids:
                         with Session(bind=conn) as fact_session:
                             facts = _entity_facts(fact_session, [r.entity_id for r in batch])
@@ -4279,6 +4419,8 @@ def run_export(
                                 obj["section"] = sections.get(row.criterion_id)
                             if attr_ids:
                                 obj["facts"] = facts.get(row.entity_id, {})
+                            if row.entity_id in tracks:
+                                obj["track_record"] = tracks[row.entity_id]
                             obj["criterion_stale"] = stale
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         count += 1
@@ -6905,6 +7047,20 @@ def tender_awards(
     run_tender_awards(
         cpv or [], keyword or [], country, since.date() if since else None, limit, out
     )
+
+
+@app.command(
+    name="tender-match",
+    help="Match TED award winners to scope entities as a third-party track record (dry run by"
+    " default).",
+)
+def tender_match(
+    scope: ScopeOpt,
+    apply: Annotated[bool, typer.Option("--apply", help="Store the matched awards.")] = False,
+    limit: Annotated[int, typer.Option("--limit", min=1, help="Maximum awards per query.")] = 250,
+) -> None:
+    """Run the pack's tender queries, match winners to entities and print counts."""
+    run_tender_match(scope, apply, limit)
 
 
 @app.command(

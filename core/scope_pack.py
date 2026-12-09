@@ -293,6 +293,34 @@ class Vocabulary(_Model):
     entries: list[VocabularyEntry] = Field(default_factory=list)
 
 
+class TenderQuery(_Model):
+    """TENDER-MATCH (r581): award notices to read for a ``ted_api`` source.
+
+    ``cpv`` are 8-digit CPV codes (an optional ``-check`` digit is allowed), ``countries`` are
+    uppercase ISO alpha-2 winner countries (empty: any), ``years`` is the track-record window.
+    """
+
+    cpv: list[str] = Field(min_length=1)
+    countries: list[str] = Field(default_factory=list)
+    years: StrictInt = Field(default=5, ge=1, le=20)
+
+    @field_validator("cpv")
+    @classmethod
+    def _valid_cpv(cls, codes: list[str]) -> list[str]:
+        for code in codes:
+            if not isinstance(code, str) or not re.fullmatch(r"\d{8}(?:-\d)?", code):
+                raise ValueError(f"CPV code must be 8 digits: {code!r}")
+        return codes
+
+    @field_validator("countries")
+    @classmethod
+    def _valid_countries(cls, codes: list[str]) -> list[str]:
+        for code in codes:
+            if not re.fullmatch(r"[A-Z]{2}", code):
+                raise ValueError(f"country must be uppercase ISO alpha-2: {code!r}")
+        return codes
+
+
 class Source(_Model):
     id: str
     role: Literal["discovery", "register", "verification"]
@@ -301,6 +329,7 @@ class Source(_Model):
     access: str | None = None
     licence: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
+    tender_query: TenderQuery | None = None  # TENDER-MATCH: only with adapter ted_api
 
 
 class Sources(_Model):
@@ -495,6 +524,11 @@ def _check(pack: ScopePack) -> None:
     for e in pack.vocabulary.entries:
         _known(e.segments, segments, "vocabulary.yaml", f"entries.{e.id}.segments")
     _unique((s.id for s in pack.sources.sources), "sources.yaml", "source")
+    for s in pack.sources.sources:
+        if (s.adapter == "ted_api") != (s.tender_query is not None):
+            raise ScopePackError(
+                "sources.yaml", f"source {s.id}: tender_query is required with adapter ted_api only"
+            )
     _unique((a.id for a in pack.attributes.attributes), "attributes.yaml", "attribute")
     for a in pack.attributes.attributes:
         _known(a.applies_to, segments, "attributes.yaml", f"attributes.{a.id}.applies_to")
