@@ -1,0 +1,249 @@
+"""Tender-award adapter for the TED Search API v3 (EU Publications Office open data).
+
+:class:`TedSearch` implements :class:`adapters.registers.TenderSource`: one anonymous
+``POST https://api.ted.europa.eu/v3/notices/search`` per page with an expert query built by
+:func:`build_query` (result notices, CPV codes, quoted full-text keywords, winner country,
+publication date). User input never reaches the query unescaped: CPV codes must be 8 digits
+(an optional ``-check`` digit is dropped), countries must be ISO 3166 alpha-2/alpha-3 letters
+(alpha-2 EU/EEA codes are mapped to TED's alpha-3), keywords lose quotes, backslashes and
+brackets and are wrapped in double quotes.
+
+``transport`` is an injected :data:`adapters.firecrawl.Transport` (tests pass a fake; the CLI
+passes :func:`adapters.http_transport.make_post_transport`). Responses over ``max_bytes``, non-2xx
+statuses and malformed JSON raise :class:`RegisterError`. Paging stops at ``limit`` awards, a
+short page, or ``max_pages``. Field names follow the TED v3 notice-field catalogue; a live run
+is owed to a later lane (docs/runs/FILL5-578.md).
+
+Production caller: ``landscape tender-awards`` (:func:`app.cli.run_tender_awards`).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Sequence
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from typing import Final
+
+from adapters.firecrawl import Transport
+from adapters.registers import DEFAULT_LIMIT, RegisterError, TenderAward
+
+API: Final = "https://api.ted.europa.eu/v3/notices/search"
+NOTICE_URL: Final = "https://ted.europa.eu/en/notice/-/detail/"
+MAX_BYTES: Final = 5_000_000
+PAGE_SIZE: Final = 50
+MAX_PAGES: Final = 20
+FIELDS: Final = (
+    "publication-number",
+    "notice-title",
+    "buyer-name",
+    "winner-name",
+    "buyer-country",
+    "classification-cpv",
+    "publication-date",
+    "total-value",
+    "total-value-cur",
+    "links",
+)
+_ALPHA2: Final = {
+    "AT": "AUT", "BE": "BEL", "BG": "BGR", "HR": "HRV", "CY": "CYP", "CZ": "CZE", "DK": "DNK",
+    "EE": "EST", "FI": "FIN", "FR": "FRA", "DE": "DEU", "GR": "GRC", "EL": "GRC", "HU": "HUN",
+    "IE": "IRL", "IT": "ITA", "LV": "LVA", "LT": "LTU", "LU": "LUX", "MT": "MLT", "NL": "NLD",
+    "PL": "POL", "PT": "PRT", "RO": "ROU", "SK": "SVK", "SI": "SVN", "ES": "ESP", "SE": "SWE",
+    "NO": "NOR", "IS": "ISL", "LI": "LIE", "CH": "CHE", "GB": "GBR", "UK": "GBR",
+}  # fmt: skip
+_CPV = re.compile(r"(\d{8})(?:-\d)?")
+_KEYWORD_DROP = re.compile(r'["\\()\[\]{}<>~]')
+
+
+def _country(value: str) -> str:
+    code = value.strip().upper()
+    if re.fullmatch(r"[A-Z]{3}", code):
+        return code
+    if code in _ALPHA2:
+        return _ALPHA2[code]
+    raise RegisterError(f"unsupported country code: {value!r}")
+
+
+def build_query(
+    *,
+    classification_codes: Sequence[str] = (),
+    keywords: Sequence[str] = (),
+    country: str | None = None,
+    since: date | None = None,
+) -> str:
+    """Return a TED expert query for result (award) notices matching every given filter."""
+    parts = ["form-type IN (result)"]
+    if classification_codes:
+        codes = []
+        for raw in classification_codes:
+            match = _CPV.fullmatch(raw.strip())
+            if match is None:
+                raise RegisterError(f"invalid CPV code: {raw!r}")
+            codes.append(match.group(1))
+        parts.append(f"classification-cpv IN ({' '.join(codes)})")
+    if keywords:
+        terms = []
+        for raw in keywords:
+            text = " ".join(_KEYWORD_DROP.sub(" ", raw).split())
+            if not text:
+                raise RegisterError(f"empty keyword: {raw!r}")
+            terms.append(f'"{text}"')
+        parts.append(f"FT ~ ({' OR '.join(terms)})")
+    if country is not None:
+        parts.append(f"winner-country IN ({_country(country)})")
+    if since is not None:
+        parts.append(f"publication-date>={since:%Y%m%d}")
+    return " AND ".join(parts)
+
+
+def _first(value: object) -> str | None:
+    """First non-empty text of a TED value: str, list, or language map (English preferred)."""
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, list):
+        for item in value:
+            text = _first(item)
+            if text:
+                return text
+        return None
+    if isinstance(value, dict):
+        for key in ("eng", "ENG", "en", *value.keys()):
+            if key in value:
+                text = _first(value[key])
+                if text:
+                    return text
+    return None
+
+
+def _all(value: object) -> tuple[str, ...]:
+    if isinstance(value, list):
+        return tuple(t for t in (_first(v) for v in value) if t)
+    text = _first(value)
+    return (text,) if text else ()
+
+
+def _date(value: object) -> date | None:
+    text = _first(value)
+    if text is None:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _decimal(value: object) -> Decimal | None:
+    text = _first(value)
+    if text is None:
+        return None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def _award(notice: object) -> TenderAward | None:
+    if not isinstance(notice, dict):
+        return None
+    notice_id = _first(notice.get("publication-number"))
+    if notice_id is None:
+        return None
+    links = notice.get("links")
+    url = _first(links.get("html")) if isinstance(links, dict) else None
+    return TenderAward(
+        notice_id=notice_id,
+        title=_first(notice.get("notice-title")) or "",
+        buyer=_first(notice.get("buyer-name")),
+        supplier=_first(notice.get("winner-name")),
+        country=_first(notice.get("buyer-country")) or "",
+        classification_codes=_all(notice.get("classification-cpv")),
+        award_date=_date(notice.get("publication-date")),
+        value=_decimal(notice.get("total-value")),
+        currency=_first(notice.get("total-value-cur")),
+        source_url=url if url and url.startswith("https://") else NOTICE_URL + notice_id,
+    )
+
+
+class TedSearch:
+    """Award notices read from the TED Search API v3 through an injected POST transport."""
+
+    def __init__(
+        self,
+        *,
+        transport: Transport,
+        name: str = "ted",
+        max_bytes: int = MAX_BYTES,
+        page_size: int = PAGE_SIZE,
+        max_pages: int = MAX_PAGES,
+    ) -> None:
+        if max_bytes < 1 or page_size < 1 or max_pages < 1:
+            raise ValueError("max_bytes, page_size and max_pages must be positive")
+        self.name = name
+        self._transport = transport
+        self._max_bytes = max_bytes
+        self._page_size = page_size
+        self._max_pages = max_pages
+
+    def _page(self, query: str, page: int, size: int) -> list[object]:
+        body = json.dumps(
+            {
+                "query": query,
+                "fields": list(FIELDS),
+                "page": page,
+                "limit": size,
+                "paginationMode": "PAGE_NUMBER",
+            }
+        ).encode()
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        try:
+            status, raw = self._transport(API, body, headers)
+        except Exception as exc:  # transport errors surface as the adapter error
+            raise RegisterError(f"TED request failed: {exc}") from exc
+        if not 200 <= status < 300:
+            raise RegisterError(f"TED returned HTTP {status}")
+        if len(raw) > self._max_bytes:
+            raise RegisterError(f"TED response exceeds {self._max_bytes} bytes")
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise RegisterError("TED response is not JSON") from exc
+        notices = data.get("notices", []) if isinstance(data, dict) else None
+        if not isinstance(notices, list):
+            raise RegisterError("TED response has no notices list")
+        return notices
+
+    def award_notices(
+        self,
+        *,
+        classification_codes: Sequence[str] = (),
+        keywords: Sequence[str] = (),
+        country: str | None = None,
+        since: date | None = None,
+        limit: int = DEFAULT_LIMIT,
+    ) -> list[TenderAward]:
+        if limit < 1:
+            return []
+        query = build_query(
+            classification_codes=classification_codes,
+            keywords=keywords,
+            country=country,
+            since=since,
+        )
+        awards: list[TenderAward] = []
+        size = min(self._page_size, limit)
+        for page in range(1, self._max_pages + 1):
+            notices = self._page(query, page, size)
+            for notice in notices:
+                award = _award(notice)
+                if award is not None:
+                    awards.append(award)
+                    if len(awards) >= limit:
+                        return awards
+            if len(notices) < size:
+                break
+        return awards
