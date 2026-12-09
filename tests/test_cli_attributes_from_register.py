@@ -319,6 +319,7 @@ def _live_pack(tmp_path: Path) -> Path:
     adata["attributes"] = [
         {"id": "founded", "label": "Founded", "type": "date", "register_field": "founded"}
     ]
+    adata.pop("implied_practices")  # its attribute is no longer declared
     attrs.write_text(yaml.safe_dump(adata))
     return pack
 
