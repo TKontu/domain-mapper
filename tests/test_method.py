@@ -400,6 +400,7 @@ def test_hostile_text_is_escaped(tmp_path) -> None:
 
     _pack(tmp_path, "scope.yaml", scope_change)
     _pack(tmp_path, "rubric.yaml", rubric_change)
+    _pack(tmp_path, "attributes.yaml", lambda d: d.pop("implied_practices"))  # renamed criterion
     scope = _pack(tmp_path, "sources.yaml", sources_change)
     keys = ("rubric_version", "extractor_model", "verifier_model", "decided_by")
     page = _page(

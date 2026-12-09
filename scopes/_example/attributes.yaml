@@ -1,4 +1,12 @@
 # Illustrative structured attributes (public).
+# SO-02 / Op r546 (3): practices a confirmed register check of a standard implies; stored as
+# `inferred` by `landscape infer-practices`, never as a stated value.
+implied_practices:
+  - id: iso17100_documented_process
+    criterion: iso17100
+    attributes:
+      documented_quality_process: true
+
 attributes:
   - id: headcount
     label: Headcount
@@ -23,3 +31,7 @@ attributes:
     label: Ultimate owner
     type: str
     register_field: ultimate_owner
+  - id: documented_quality_process
+    label: Documented quality process
+    type: bool
+

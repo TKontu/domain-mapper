@@ -27,7 +27,8 @@ HEADER = [
     "entity_id",
     *(
         f"{attr}.{field}"
-        for attr in ("headcount", "language_pairs", "pricing_model", "owner_name", "ultimate_owner")
+        for attr in ("headcount", "language_pairs", "pricing_model", "owner_name", "ultimate_owner",
+        "documented_quality_process")
         for field in ("value", "unit", "evidence_count", "grounded_count")
     ),
 ]
@@ -88,8 +89,8 @@ def test_csv_rows_in_pack_order_with_counts_and_empties(engine, tmp_path) -> Non
     assert result.exit_code == 0, result.output
     assert read_rows(out) == [
         HEADER,
-        [str(a), "12", "", "2", "1", "-3.5", "pairs", "0", "0", "", "", "", "", *[""] * 8],
-        [str(b), "", "", "", "", "", "", "", "", "'=x", "", "0", "0", *[""] * 8],
+        [str(a), "12", "", "2", "1", "-3.5", "pairs", "0", "0", "", "", "", "", *[""] * 12],
+        [str(b), "", "", "", "", "", "", "", "", "'=x", "", "0", "0", *[""] * 12],
     ]
     assert "revenue" not in out.read_text(encoding="utf-8")
     assert f"exported 2 entities to {out} (skipped 1 without attributes)" in result.output

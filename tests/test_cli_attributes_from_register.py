@@ -203,6 +203,7 @@ def test_a_date_field_is_unchanged_on_rerun(engine, tmp_path) -> None:
     data["attributes"] = [
         {"id": "founded", "label": "Founded", "type": "date", "register_field": "founded"}
     ]
+    data.pop("implied_practices")  # its attribute is no longer declared
     path.write_text(yaml.safe_dump(data))
     first = invoke("--apply", scope=pack)
     assert first.exit_code == 0, first.output
@@ -281,6 +282,7 @@ def test_live_register_value_carries_its_own_url_fetch_utc_and_response_sha256(
     adata["attributes"] = [
         {"id": "founded", "label": "Founded", "type": "date", "register_field": "founded"}
     ]
+    adata.pop("implied_practices")  # its attribute is no longer declared
     attrs.write_text(yaml.safe_dump(adata))
     _identify(engine, 7, "0000001-9", "FI", "high")
     before = datetime.now(cli.UTC)

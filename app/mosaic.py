@@ -380,6 +380,12 @@ def _fact(entity_facts: Mapping[str, Any] | None, attribute_id: str) -> tuple[st
     if fact.get("unit"):
         text += f" {fact['unit']}"
     quotes = [e.get("quote") or "" for e in fact.get("evidence") or [] if e.get("grounded")]
+    inference = fact.get("inference")
+    if fact.get("basis") == "inferred" and isinstance(inference, Mapping):
+        # SO-02 Op r546 (3): an inferred fact says so and names its rule and premises.
+        refs = ", ".join(str(p.get("source_ref")) for p in inference.get("premises") or [])
+        origin = f"inferred by {inference.get('rule')} from {refs}"
+        return f"{text} (inferred)", quotes[0] if quotes else origin, bool(quotes)
     return text, quotes[0] if quotes else "", bool(quotes)
 
 
