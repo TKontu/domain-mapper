@@ -4037,6 +4037,10 @@ def run_export(
     -> current value, unit, basis and evidence, :func:`_entity_facts`; absent attributes omitted)
     and CSV with ``fact.<attr>.value/unit/evidence_count/grounded_count`` per pack attribute in
     pack order (XP-03 cells). Facts are never scored. A pack without attributes: unchanged.
+
+    SA-08: every JSON object ends with ``criterion_stale`` and every CSV row with a final
+    ``criterion_stale`` column: true when the stored ``criterion_sha256`` differs from the pack
+    criterion's canonical hash (:func:`_stale_criteria`); rows without a stored hash are false.
     """
     if format not in EXPORT_FORMATS:
         known = ", ".join(EXPORT_FORMATS)
@@ -4062,6 +4066,7 @@ def run_export(
     # CE-02: a ``section`` field/column only when the rubric names a section (else unchanged).
     sections = {c.id: c.section for t in rubric.topics for c in t.criteria}
     sectioned = any(v is not None for v in sections.values())
+    criterion_hashes = {c.id: c.canonical_sha256() for t in rubric.topics for c in t.criteria}
     tmp = Path(f"{out}.tmp")
     count = 0
     try:
@@ -4082,6 +4087,7 @@ def run_export(
                 if sectioned:
                     header.append("section")
                 header += [f"fact.{a}.{f}" for a in attr_ids for f in _CSV_ATTRIBUTE_FIELDS]
+                header.append("criterion_stale")
                 writer.writerow(header)
             status_col = EXPORT_CSV_HEADER.index("status")
             summary = support_check_mod.PublishSummary() if publish_gate else None
@@ -4112,6 +4118,7 @@ def run_export(
                         receipt = receipts.get(row.id)
                         support = supports.get(row.id)
                         origin = _export_origin(row)
+                        stale = bool(_stale_criteria([row], criterion_hashes))
                         gate: tuple[str, str | None] | None = None
                         if summary is not None:
                             verdict, _, judges = support or (support_check_mod.UNCHECKED, "", ())
@@ -4145,6 +4152,7 @@ def run_export(
                                 cells.append(_csv_cell(sections.get(row.criterion_id)))
                             if attr_ids:
                                 cells += _facts_csv_cells(facts.get(row.entity_id), attr_ids)
+                            cells.append(_csv_cell(stale))
                             writer.writerow(cells)
                         else:
                             obj = _export_object(row, receipt, support)
@@ -4162,6 +4170,7 @@ def run_export(
                                 obj["section"] = sections.get(row.criterion_id)
                             if attr_ids:
                                 obj["facts"] = facts.get(row.entity_id, {})
+                            obj["criterion_stale"] = stale
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         count += 1
                 if summary is not None and writer is None:

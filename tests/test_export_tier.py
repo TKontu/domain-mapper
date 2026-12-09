@@ -106,7 +106,9 @@ def test_release_precedes_only_the_origin_csv_columns(engine, tmp_path) -> None:
     _add(engine, MARKETING)
     text = _export(tmp_path / "e.csv", "csv", "--gate-report", str(_gate(tmp_path)))
     header, row = csv.reader(text.splitlines())
-    n = len(cli.EXPORT_ORIGIN_HEADER)  # RD-00 origin columns follow release
+    n = (
+        len(cli.EXPORT_ORIGIN_HEADER) + 1
+    )  # SA-08 criterion_stale last; RD-00 origin columns follow release
     assert header[-11 - n : -n] == [
         "abstain_reason",
         "evidence_tiers",
