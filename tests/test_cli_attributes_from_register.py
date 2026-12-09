@@ -236,3 +236,69 @@ def test_register_value_receipt_carries_source_fetch_utc_and_sha256(engine) -> N
         assert receipt["register_sha256"] == digest
         fetched = datetime.fromisoformat(receipt["register_fetched_utc"])
         assert fetched.tzinfo is not None and fetched >= before.replace(microsecond=0)
+
+
+def test_live_register_value_carries_its_own_url_fetch_utc_and_response_sha256(
+    engine, tmp_path, monkeypatch
+) -> None:
+    """REGTIER-02 residual: a live API register (fake HTTP response) stores, per value, the
+    request URL, the fetch UTC and the sha256 of the raw response; the export receipt too."""
+    import hashlib
+    from datetime import datetime
+
+    from adapters import ytj_api
+    from core.attribute_store import attribute_value_receipts_many
+
+    body = (Path(__file__).parent / "fixtures" / "ytj_v3" / "0000001-9.json").read_bytes()
+    urls: list[str] = []
+
+    def fake_get(url: str) -> bytes:
+        urls.append(url)
+        return body
+
+    class FakeHttpRegister(ytj_api.YtjApiRegister):
+        def __init__(self, *, name: str) -> None:
+            super().__init__(name=name, get=fake_get)
+
+    monkeypatch.setattr(cli, "YtjApiRegister", FakeHttpRegister)
+    pack = tmp_path / "pack"
+    shutil.copytree(EXAMPLE, pack)
+    sources = pack / "sources.yaml"
+    data = yaml.safe_load(sources.read_text())
+    data["sources"].append(
+        {
+            "id": "live_register",
+            "role": "register",
+            "adapter": "ytj_api",
+            "countries": ["FI"],
+            "access": "public",
+            "licence": "CC BY 4.0",
+        }
+    )
+    sources.write_text(yaml.safe_dump(data))
+    attrs = pack / "attributes.yaml"
+    adata = yaml.safe_load(attrs.read_text())
+    adata["attributes"] = [
+        {"id": "founded", "label": "Founded", "type": "date", "register_field": "founded"}
+    ]
+    attrs.write_text(yaml.safe_dump(adata))
+    _identify(engine, 7, "0000001-9", "FI", "high")
+    before = datetime.now(cli.UTC)
+    result = CliRunner().invoke(cli.app, ["attributes-from-register", "--scope", str(pack),
+                                          "--source", "live_register", "--apply"])  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert "values stored 1" in result.output and "by_identifier 1" in result.output
+    url = "https://avoindata.prh.fi/opendata-ytj-api/v3/companies?businessId=0000001-9"
+    assert urls == [url]
+    with Session(engine) as session:
+        row = session.scalars(sa.select(AttributeValueRow)).one()
+        assert (row.entity_id, row.value_json, row.source_tier) == (7, "2001-04-23", "registry")
+        assert row.register_source == url
+        assert row.register_sha256 == hashlib.sha256(body).hexdigest()
+        assert row.register_fetched_utc is not None
+        receipts = attribute_value_receipts_many(session, [row.id])
+    receipt = receipts[row.id]["receipt"]
+    assert receipt["register_source"] == url
+    assert receipt["register_sha256"] == hashlib.sha256(body).hexdigest()
+    fetched = datetime.fromisoformat(receipt["register_fetched_utc"])
+    assert fetched.tzinfo is not None and fetched >= before.replace(microsecond=0)
