@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from adapters.business_csv import COLUMNS, CsvBusinessRegister
+from adapters.business_csv import COLUMNS, OPTIONAL_COLUMNS, CsvBusinessRegister
 
 from adapters.registers import BusinessRegister, RegisterError
 from core.claim_check import normalise_name
@@ -57,3 +57,27 @@ def test_refuses_bad_files(tmp_path, lines) -> None:
 def test_missing_file(tmp_path) -> None:
     with pytest.raises(RegisterError, match="cannot be read"):
         CsvBusinessRegister(tmp_path / "none.csv", name="b", fold=normalise_name)
+
+
+def test_reads_optional_business_line_and_sites(tmp_path) -> None:
+    header = ",".join(COLUMNS + OPTIONAL_COLUMNS)
+    other = "Reg,R-2,Alpha Ltd,XB,,,active,https://r.example/2,,,,"
+    path = write(tmp_path, header, ROW + ",71202 Testing,HELSINKI; TAMPERE", other)
+    register = CsvBusinessRegister(path, name="b", fold=normalise_name)
+    record = register.lookup("R-1")
+    assert record is not None
+    assert (record.business_line, record.sites) == ("71202 Testing", "HELSINKI; TAMPERE")
+    other = register.lookup("R-2")
+    assert other is not None and other.business_line is None and other.sites is None
+
+
+def test_old_files_have_no_business_line_or_sites(tmp_path) -> None:
+    record = CsvBusinessRegister(write(tmp_path, HEADER, ROW), name="b", fold=normalise_name)
+    found = record.lookup("R-1")
+    assert found is not None and found.business_line is None and found.sites is None
+
+
+def test_new_header_rows_need_all_cells(tmp_path) -> None:
+    header = ",".join(COLUMNS + OPTIONAL_COLUMNS)
+    with pytest.raises(RegisterError, match="row 2"):
+        CsvBusinessRegister(write(tmp_path, header, ROW), name="b", fold=normalise_name)

@@ -33,11 +33,69 @@
    ],
    "mainBusinessLine": {
     "type": "71202",
-    "typeCodeSet": "TOIMI4"
+    "descriptions": [
+     {
+      "languageCode": "1",
+      "description": "Tekninen testaus ja analysointi"
+     },
+     {
+      "languageCode": "3",
+      "description": "Technical testing and analysis"
+     }
+    ],
+    "typeCodeSet": "TOIMI4",
+    "registrationDate": "2001-04-23",
+    "source": "2"
    },
    "companySituations": [],
    "status": "2",
-   "tradeRegisterStatus": "1"
+   "tradeRegisterStatus": "1",
+   "addresses": [
+    {
+     "type": 1,
+     "street": "Esimerkkikatu 1",
+     "postCode": "00100",
+     "postOffices": [
+      {
+       "city": "HELSINKI",
+       "languageCode": "1",
+       "municipalityCode": "091"
+      },
+      {
+       "city": "HELSINGFORS",
+       "languageCode": "2",
+       "municipalityCode": "091"
+      }
+     ],
+     "registrationDate": "2001-04-23",
+     "source": "0"
+    },
+    {
+     "type": 2,
+     "postOfficeBox": "1",
+     "postCode": "33101",
+     "postOffices": [
+      {
+       "city": "TAMPERE",
+       "languageCode": "1",
+       "municipalityCode": "837"
+      }
+     ],
+     "registrationDate": "2001-04-23",
+     "source": "0"
+    },
+    {
+     "type": 2,
+     "postCode": "00101",
+     "postOffices": [
+      {
+       "city": "HELSINKI",
+       "languageCode": "1"
+      }
+     ],
+     "source": "0"
+    }
+   ]
   }
  ]
 }

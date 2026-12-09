@@ -73,6 +73,10 @@ class BusinessRecord:
     # SO-09: owner and ultimate owner as the register names them; None when not published.
     owner: str | None = None
     ultimate_owner: str | None = None
+    # ENRICH-PRH: main business line (code and description as published) and registered sites
+    # (address cities, "; "-joined); None when not published.
+    business_line: str | None = None
+    sites: str | None = None
 
 
 @dataclass(frozen=True)

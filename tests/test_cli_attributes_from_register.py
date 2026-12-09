@@ -304,6 +304,58 @@ def test_live_register_value_carries_its_own_url_fetch_utc_and_response_sha256(
     assert fetched.tzinfo is not None and fetched >= before.replace(microsecond=0)
 
 
+def _line_and_sites_pack(tmp_path: Path, extra_cells: dict[str, str] | None) -> Path:
+    """Example pack copy with business_line/sites attributes; ``None`` keeps the old file."""
+    pack = tmp_path / "pack"
+    shutil.copytree(EXAMPLE, pack)
+    path = pack / "attributes.yaml"
+    data = yaml.safe_load(path.read_text())
+    data["attributes"] = [
+        {"id": "business_line", "label": "Business line", "type": "str",
+         "register_field": "business_line"},
+        {"id": "sites", "label": "Sites", "type": "str", "register_field": "sites"},
+    ]  # fmt: skip
+    path.write_text(yaml.safe_dump(data))
+    if extra_cells is not None:
+        csv_path = pack / "registers" / "business_register.csv"
+        lines = csv_path.read_text().splitlines()
+        out = [lines[0] + ",business_line,sites"]
+        for line in lines[1:]:
+            rid = line.split(",")[1]
+            out.append(line + "," + extra_cells.get(rid, ","))
+        csv_path.write_text("\n".join(out) + "\n")
+    return pack
+
+
+def test_business_line_and_sites_are_stored_with_receipts(engine, tmp_path) -> None:
+    from core.attribute_store import attribute_value_receipts_many
+
+    pack = _line_and_sites_pack(
+        tmp_path, {"XA-100": "74300 Translation (fictional),XACITY; XATOWN"}
+    )
+    first = invoke("--apply", scope=pack)
+    assert first.exit_code == 0, first.output
+    assert "values stored 2 unchanged 0 empty 2" in first.output
+    assert values(engine) == [
+        (1, "business_line", "74300 Translation (fictional)", "registry", "stated"),
+        (1, "sites", "XACITY; XATOWN", "registry", "stated"),
+    ]
+    with Session(engine) as session:
+        ids = list(session.scalars(sa.select(AttributeValueRow.id)))
+        receipts = attribute_value_receipts_many(session, ids)
+    assert all(r["receipt"]["register_source"] == SOURCE for r in receipts.values())
+    again = invoke("--apply", scope=pack)
+    assert "values stored 0 unchanged 2 empty 2" in again.output
+
+
+def test_absent_business_line_and_sites_store_nothing(engine, tmp_path) -> None:
+    pack = _line_and_sites_pack(tmp_path, None)
+    result = invoke("--apply", scope=pack)
+    assert result.exit_code == 0, result.output
+    assert "values stored 0 unchanged 0 empty 4" in result.output
+    assert values(engine) == []
+
+
 def _live_pack(tmp_path: Path) -> Path:
     pack = tmp_path / "pack"
     shutil.copytree(EXAMPLE, pack)
