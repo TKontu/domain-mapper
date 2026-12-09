@@ -1,0 +1,16 @@
+{
+  "company_name": "EXAMPLE TEST COMPANY LIMITED",
+  "company_number": "00000006",
+  "company_status": "active",
+  "date_of_creation": "1990-01-15",
+  "jurisdiction": "england-wales",
+  "type": "ltd",
+  "sic_codes": ["62012", "71129"],
+  "registered_office_address": {
+    "address_line_1": "1 Example Street",
+    "locality": "Cardiff",
+    "postal_code": "CF14 3UZ",
+    "country": "Wales"
+  },
+  "links": {"self": "/company/00000006"}
+}
