@@ -499,4 +499,103 @@ def test_unknown_adapter_error_names_ch_api(engine, tmp_path) -> None:
     path.write_text(yaml.safe_dump(data))
     result = invoke("--apply", scope=pack)
     assert result.exit_code == 2
-    assert "business_csv, ytj_api or ch_api" in result.output
+    assert "business_csv, ytj_api, ch_api or scb_api" in result.output
+
+
+def _scb_pack(tmp_path: Path) -> Path:
+    pack = _live_pack(tmp_path)
+    sources = pack / "sources.yaml"
+    data = yaml.safe_load(sources.read_text())
+    data["sources"].append({"id": "se_register", "role": "register", "adapter": "scb_api",
+                            "countries": ["SE"], "access": "api key", "licence": "SCB terms"})  # fmt: skip
+    sources.write_text(yaml.safe_dump(data))
+    return pack
+
+
+def _fake_scb(monkeypatch, responses: dict[str, bytes | Exception]) -> list[str]:
+    from adapters import scb_api
+
+    urls: list[str] = []
+
+    def fake_get(url: str, key: str) -> bytes:
+        assert key == "test-key"
+        urls.append(url)
+        result = responses[url]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    class FakeScbRegister(scb_api.ScbApiRegister):
+        def __init__(self, *, name: str, offline: bool = False) -> None:
+            super().__init__(name=name, get=fake_get, key=lambda: "test-key", offline=offline)
+
+    monkeypatch.setattr(cli, "ScbApiRegister", FakeScbRegister)
+    return urls
+
+
+def _invoke_scb(pack: Path, *args: str):
+    return CliRunner().invoke(cli.app, ["attributes-from-register", "--scope", str(pack),
+                                        "--source", "se_register", *args])  # fmt: skip
+
+
+def test_scb_api_dry_run_makes_no_request_and_counts_invalid(engine, tmp_path, monkeypatch) -> None:
+    """SE01-PREP: a scb_api source opens offline in a dry run; a bad Luhn number is not fetched."""
+    urls = _fake_scb(monkeypatch, {})
+    _identify(engine, 7, "555555-5555", "SE", "high")
+    _identify(engine, 8, "555555-5554", "SE", "high")
+    result = _invoke_scb(_scb_pack(tmp_path))
+    assert result.exit_code == 0, result.output
+    assert urls == []
+    assert "would_fetch 1" in result.output and "invalid_ids 1" in result.output
+    assert values(engine) == []
+
+
+def test_scb_api_apply_stores_receipt_and_skips_fetch_error(engine, tmp_path, monkeypatch) -> None:
+    """SE01-PREP: live values carry the entity response receipt; a fetch error skips one entity."""
+    import hashlib
+
+    from adapters.scb_api import API
+
+    body = (Path(__file__).parent / "fixtures" / "scb_api" / "je_5555555555.json").read_bytes()
+    je = API + "juridiskaenheter/165555555555/full"
+    ae = API + "arbetsstallen/peorgnr/165555555555/full"
+    urls = _fake_scb(monkeypatch, {je: body, ae: b"[]",
+                                   API + "juridiskaenheter/165560000001/full": OSError("503")})  # fmt: skip
+    _identify(engine, 7, "555555-5555", "SE", "high")
+    _identify(engine, 8, "556000-0001", "SE", "high")
+    result = _invoke_scb(_scb_pack(tmp_path), "--apply")
+    assert result.exit_code == 0, result.output
+    assert "values stored 1" in result.output and "fetch_errors 1" in result.output
+    assert je in urls
+    with Session(engine) as session:
+        row = session.scalars(sa.select(AttributeValueRow)).one()
+    assert (row.entity_id, row.attribute_id, row.source_tier) == (7, "founded", "registry")
+    assert row.register_source == je
+    assert row.register_sha256 == hashlib.sha256(body).hexdigest()
+
+
+def test_scb_api_sites_value_carries_the_workplace_receipt(engine, tmp_path, monkeypatch) -> None:
+    """SE01-PREP: a ``sites`` value is receipted by the arbetsställe response, not the entity."""
+    import hashlib
+
+    from adapters.scb_api import API
+
+    fixtures = Path(__file__).parent / "fixtures" / "scb_api"
+    je, ae = (API + "juridiskaenheter/165555555555/full",
+              API + "arbetsstallen/peorgnr/165555555555/full")  # fmt: skip
+    ae_body = (fixtures / "ae_5555555555.json").read_bytes()
+    _fake_scb(monkeypatch, {je: (fixtures / "je_5555555555.json").read_bytes(), ae: ae_body})
+    pack = _scb_pack(tmp_path)
+    attrs = pack / "attributes.yaml"
+    adata = yaml.safe_load(attrs.read_text())
+    adata["attributes"] = [
+        {"id": "sites", "label": "Sites", "type": "str", "register_field": "sites"}
+    ]
+    attrs.write_text(yaml.safe_dump(adata))
+    _identify(engine, 7, "5555555555", "SE", "high")
+    result = _invoke_scb(pack, "--apply")
+    assert result.exit_code == 0, result.output
+    with Session(engine) as session:
+        row = session.scalars(sa.select(AttributeValueRow)).one()
+    assert row.attribute_id == "sites" and row.register_source == ae
+    assert row.register_sha256 == hashlib.sha256(ae_body).hexdigest()
