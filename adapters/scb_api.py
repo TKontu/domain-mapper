@@ -8,8 +8,8 @@ OpenAPI contract (``https://apiafr.scb.se/swagger/v1/swagger.json``, see docs/ru
   (``naringsgrenar[].naringsgren`` by ``rangordning``) as ``business_line`` and the employee size
   class (``anstKl``) as ``employees_band``;
 * ``/v1/arbetsstallen/peorgnr/{peOrgNr}/full`` (list of ``aeFullData``): the localities of the
-  active workplaces (``aeStat`` 1; ``belagenhetsadress.bPostOrt``, else ``postAdress.postOrt``)
-  as ``sites``.
+  active workplaces (``aeStat`` 1 or "1"; ``belagenhetsadress.bPostOrt``, else
+  ``postAdress.postOrt``) as ``sites``.
 
 ``peOrgNr`` is ``16`` followed by the 10-digit number (legal persons; Variabelbeskrivning). The
 number is normalised to ``NNNNNN-NNNN`` and Luhn-checked offline first: an invalid number makes
@@ -32,6 +32,7 @@ adapter ``scb_api``; offline in a dry run, live (receipts per value) with ``--ap
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import time
@@ -140,7 +141,7 @@ def _sites(workplaces: object) -> str | None:
         raise TypeError("workplace response is not a list of objects")
     places: set[str] = set()
     for w in workplaces:
-        if w.get("aeStat") != 1:
+        if str(w.get("aeStat", "")).strip() != "1":
             continue
         located = w.get("belagenhetsadress") or {}
         postal = w.get("postAdress") or {}
@@ -177,7 +178,7 @@ class ScbApiRegister:
     def _fetch(self, number: str, url: str, api_key: str) -> tuple[bytes, datetime]:
         try:
             body = self._get(url, api_key)
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise RegisterError(
                 f"register {self.name}: {number}: fetch failed ({type(exc).__name__})"
             ) from exc

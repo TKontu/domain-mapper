@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
+import json
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -90,10 +92,14 @@ def test_no_workplaces_leaves_sites_empty() -> None:
     assert register.receipt_for(NUMBER, "sites") is None
 
 
-@pytest.mark.parametrize("failing", [JE_URL, AE_URL])
-def test_fetch_error_raises_and_is_not_cached(failing: str) -> None:
+@pytest.mark.parametrize(
+    ("failing", "error"),
+    [(JE_URL, OSError("HTTP Error 503")), (AE_URL, OSError("HTTP Error 503")),
+     (JE_URL, http.client.IncompleteRead(b"x")), (AE_URL, http.client.RemoteDisconnected("x"))],
+)  # fmt: skip
+def test_fetch_error_raises_and_is_not_cached(failing: str, error: Exception) -> None:
     responses: dict[str, bytes | Exception] = {JE_URL: JE, AE_URL: AE}
-    responses[failing] = OSError("HTTP Error 503")
+    responses[failing] = error
     get = FakeGet(responses)
     register = _register(get)
     with pytest.raises(RegisterError, match="fetch failed"):
@@ -133,3 +139,12 @@ def test_dry_run_lists_would_fetch_without_credentials() -> None:
 
 def test_pacing_is_within_five_per_second() -> None:
     assert 1 / DELAY_S <= 5
+
+
+def test_workplace_status_as_string_counts_as_active() -> None:
+    places = json.loads(AE)
+    for place in places:
+        place["aeStat"] = str(place["aeStat"])
+    register = _register(FakeGet({JE_URL: JE, AE_URL: json.dumps(places).encode()}))
+    record = register.lookup(NUMBER)
+    assert record is not None and record.sites == "Göteborg; Stockholm"
