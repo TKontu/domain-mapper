@@ -113,6 +113,7 @@ from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
 from adapters.fetcher import DEFAULT_MAX_BYTES, Fetcher, FetchError, TransientFetchError
 from adapters.firecrawl import FirecrawlFetcher
+from adapters.firecrawl import Transport as PostTransport
 from adapters.html_parser import HtmlParser
 from adapters.http_transport import get_capped, get_robots, make_post_transport
 from adapters.llm import (
@@ -132,6 +133,8 @@ from adapters.pdf_text import TextLayerParser, TextLayerUnusable
 from adapters.registers import BusinessRecord, RegisterError
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
+from adapters.ted_api import MAX_BYTES as TED_MAX_BYTES
+from adapters.ted_api import TedSearch
 from adapters.ytj_api import YtjApiRegister
 from app import dossier_sources
 from app.compare import CompareError, render_compare
@@ -2236,6 +2239,39 @@ def _open_business_register(
         return YtjApiRegister(name=source_id, offline=not live)
     path, _complete = register_params(pack.path, source)
     return CsvBusinessRegister(path, name=source_id, fold=normalise_name)
+
+
+def _ted_transport() -> PostTransport:
+    """POST transport for the TED Search API (tests replace this factory)."""
+    return make_post_transport(max_bytes=TED_MAX_BYTES, timeout_s=30.0)
+
+
+def run_tender_awards(
+    cpv: list[str],
+    keyword: list[str],
+    country: str | None,
+    since: date | None,
+    limit: int,
+    out: Path | None,
+) -> None:
+    """Query TED award notices and emit one JSON object per award (TENDER-TED)."""
+    source = TedSearch(transport=_ted_transport(), max_bytes=TED_MAX_BYTES)
+    try:
+        awards = source.award_notices(
+            classification_codes=cpv, keywords=keyword, country=country, since=since, limit=limit
+        )
+    except RegisterError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    lines = [
+        json.dumps(dataclasses.asdict(award), default=str, ensure_ascii=False) for award in awards
+    ]
+    if out is None:
+        for line in lines:
+            typer.echo(line)
+    else:
+        out.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+        typer.echo(f"wrote {len(lines)} awards to {out}", err=True)
 
 
 def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> None:
@@ -6371,6 +6407,7 @@ def _live_dossier_web() -> dossier_sources.LiveWeb:
         fetch_html=lambda url: parsed(url, fetcher, "html"),
         fetch_pdf=pdf,
         echo=typer.echo,
+        get_robots=lambda url: get_robots(url, user_agent=USER_AGENT, timeout_s=_ROBOTS_TIMEOUT_S),
     )
 
 
@@ -6786,6 +6823,28 @@ def presences(
 ) -> None:
     """Print presence rows and the layers they place the entity in."""
     run_presences(scope, entity_id)
+
+
+@app.command(name="tender-awards", help="Query TED award notices and print them as JSON Lines.")
+def tender_awards(
+    cpv: Annotated[list[str] | None, typer.Option("--cpv", help="CPV code (repeatable).")] = None,
+    keyword: Annotated[
+        list[str] | None, typer.Option("--keyword", help="Full-text keyword (repeatable, OR).")
+    ] = None,
+    country: Annotated[
+        str | None, typer.Option("--country", help="Winner country, ISO alpha-2/alpha-3.")
+    ] = None,
+    since: Annotated[
+        datetime | None,
+        typer.Option("--since", formats=["%Y-%m-%d"], help="Published on/after YYYY-MM-DD."),
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, help="Maximum awards.")] = 25,
+    out: Annotated[Path | None, typer.Option("--out", help="Write JSON Lines here.")] = None,
+) -> None:
+    """Print matching award notices; entity matching is not done here."""
+    run_tender_awards(
+        cpv or [], keyword or [], country, since.date() if since else None, limit, out
+    )
 
 
 @app.command(
