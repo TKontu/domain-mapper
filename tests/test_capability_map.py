@@ -406,3 +406,23 @@ def test_profile_unsafe_url_renders_without_href() -> None:
     html_ = cm.render_profile(items, 1)
     assert "href=" not in html_ and "javascript" not in html_
     assert '<span class="cite"' in html_ and 'title="quote Risky"' in html_
+
+
+def _data_lines(prompt: str) -> list[str]:
+    return prompt.split("\n\n", 1)[1].split("\n")
+
+
+def test_taxonomy_prompt_escapes_pipes_and_newlines() -> None:
+    items = _items(_row(1, "service", "a | b\nc"), _row(2, "service", "plain"))
+    lines = _data_lines(cm.taxonomy_prompt(items))
+    assert len(lines) == len(items)
+    assert all(line.count(" | ") == 2 for line in lines)
+    assert lines[0].endswith(" | a / b c")
+
+
+def test_families_prompt_escapes_pipes_and_newlines() -> None:
+    tax = {"services": {"x|y\r\nz": [], "Calibration": []}, "sectors": {"Energy  \t Oil": []}}
+    lines = _data_lines(cm.families_prompt(tax))
+    assert len(lines) == 3
+    assert all(line.count(" | ") == 2 for line in lines)
+    assert lines[0] == "s1 | service | x/y z" and lines[2] == "c1 | sector | Energy Oil"
