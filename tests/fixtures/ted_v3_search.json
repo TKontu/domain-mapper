@@ -1,0 +1,20 @@
+{
+  "notices": [
+    {
+      "publication-number": "123456-2026",
+      "notice-title": {"eng": "Supply of synthetic widgets"},
+      "buyer-name": {"eng": ["Example Municipality"]},
+      "winner-name": {"eng": ["Widget Works Oy"]},
+      "buyer-country": ["FIN"],
+      "classification-cpv": ["42000000", "42100000"],
+      "publication-date": "2026-03-04+01:00",
+      "total-value": 125000.5,
+      "total-value-cur": ["EUR"],
+      "links": {"html": {"ENG": "https://ted.europa.eu/en/notice/-/detail/123456-2026"}}
+    },
+    {
+      "publication-number": "654321-2026"
+    }
+  ],
+  "totalNoticeCount": 2
+}
