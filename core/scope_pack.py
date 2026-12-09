@@ -319,8 +319,21 @@ class Attribute(_Model):
     register_field: str | None = None
 
 
+class ImpliedPractice(_Model):
+    """SO-02 / Op r546 (3): a ``confirmed`` register check of ``criterion`` implies these values.
+
+    ``attributes`` maps attribute id -> the implied value, stored as ``inferred`` by
+    ``landscape infer-practices`` with the rule ``id`` and the confirming check as origin.
+    """
+
+    id: str
+    criterion: str
+    attributes: dict[str, Any]
+
+
 class Attributes(_Model):
     attributes: list[Attribute] = Field(default_factory=list)
+    implied_practices: list[ImpliedPractice] = Field(default_factory=list)
 
 
 class Profile(_Model):
@@ -485,6 +498,13 @@ def _check(pack: ScopePack) -> None:
     _unique((a.id for a in pack.attributes.attributes), "attributes.yaml", "attribute")
     for a in pack.attributes.attributes:
         _known(a.applies_to, segments, "attributes.yaml", f"attributes.{a.id}.applies_to")
+    _unique((r.id for r in pack.attributes.implied_practices), "attributes.yaml", "rule")
+    attribute_ids = {a.id for a in pack.attributes.attributes}
+    criteria = {c.id for t in rubric.topics for c in t.criteria}
+    for r in pack.attributes.implied_practices:
+        where = f"implied_practices.{r.id}"
+        _known(r.attributes, attribute_ids, "attributes.yaml", f"{where}.attributes")
+        _known([r.criterion], criteria, "attributes.yaml", f"{where}.criterion")
     _unique((p.id for p in pack.profiles.profiles), "profiles.yaml", "profile")
     _unique((v.id for v in pack.views.views), "views.yaml", "view")
 

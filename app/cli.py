@@ -183,6 +183,9 @@ from core.attribute_extract import (
     store_attribute_extraction,
 )
 from core.attribute_store import (
+    _checked_value as _checked_attribute_value,
+)
+from core.attribute_store import (
     attribute_evidence_many,
     attribute_value_receipts_many,
     current_attribute_value_rows_many,
@@ -267,7 +270,9 @@ from core.gold_pick import (
     write_cells,
 )
 from core.gold_set import GoldSetError, load_gold_set
-from core.inference_store import Premise, record_inferred
+from core.implied_practice import STAGE as INFER_PRACTICES_STAGE
+from core.implied_practice import infer_practices
+from core.inference_store import Premise, inference_many, record_inferred
 from core.ingest import IngestResult, NonSuccessStatusError, ingest_page
 from core.keyword_search import search_chunks
 from core.links import (
@@ -2167,6 +2172,43 @@ def run_verify_claims(scope: Path, check_date: date) -> None:
     typer.echo(f"assessments {total} {' '.join(parts)}")
 
 
+def run_infer_practices(scope: Path) -> None:
+    """Store practices implied by confirmed register checks (SO-02, Op r546 step 3); one line.
+
+    Runs :func:`core.implied_practice.infer_practices` under one ``infer-practices`` run row:
+    the pack's ``implied_practices`` rules become ``inferred`` attribute values whose inference
+    premises name the confirming ``claim_check`` and the register receipt. Other outcomes imply
+    nothing; a rerun stores nothing new. A rule value its attribute rejects exits 2 before the
+    database is opened.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    attributes = {a.id: a for a in pack.attributes.attributes}
+    for rule in pack.attributes.implied_practices:
+        for attribute_id, value in rule.attributes.items():
+            try:
+                _checked_attribute_value(attributes[attribute_id], value)
+            except ValueError as exc:
+                typer.echo(f"error: implied_practices.{rule.id}: {exc}", err=True)
+                raise typer.Exit(2) from None
+    engine = _open_engine(settings)
+    run_id: int | None = None
+    try:
+        run_id = _open_run(engine, INFER_PRACTICES_STAGE)
+        counts = infer_practices(engine, pack, run_id)
+        _close_run(engine, run_id, FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    except BaseException as exc:
+        _close_run_aborting(engine, run_id, exc)
+        raise
+    finally:
+        engine.dispose()
+    typer.echo(
+        " ".join(f"{k} {counts[k]}" for k in ("confirmed", "other", "stored", "unchanged", "kept"))
+    )
+
+
 def run_attribute_set(scope: Path, entity_id: int, attribute_id: str, text: str) -> None:
     """Record one manual attribute value (AT-02) via ``record_attribute_value`` and commit.
 
@@ -2964,6 +3006,7 @@ def _entity_facts(session: Session, entity_ids: Sequence[int]) -> dict[int, dict
     row_ids = [row[0] for rows in many.values() for row in rows.values()]
     evidence = attribute_evidence_many(session, row_ids)
     tiers = attribute_value_receipts_many(session, row_ids)  # REGTIER-569
+    inferred = inference_many(session, "attribute_value", row_ids)  # SO-02 Op r546 (3)
     return {
         entity_id: {
             key: {
@@ -2981,10 +3024,27 @@ def _entity_facts(session: Session, entity_ids: Sequence[int]) -> dict[int, dict
                     for e in evidence.get(row_id, [])
                 ],
                 **tiers.get(row_id, {}),
+                **_inference_origin(inferred.get(row_id)),
             }
             for key, (row_id, value, unit, basis) in sorted(values.items())
         }
         for entity_id, values in many.items()
+    }
+
+
+def _inference_origin(records: Sequence[Any] | None) -> dict[str, Any]:
+    """``{"inference": {rule, version, ceiling, premises}}`` of a value's newest inference record;
+    empty when it has none (SO-02 Op r546 step 3: an inferred fact shows its origin)."""
+    if not records:
+        return {}
+    r = records[-1]
+    return {
+        "inference": {
+            "rule": r.rule_or_model,
+            "version": r.version,
+            "ceiling": r.ceiling,
+            "premises": [{"kind": p.kind, "source_ref": p.source_ref} for p in r.premises],
+        }
     }
 
 
@@ -6861,6 +6921,15 @@ def attributes_from_register(
 ) -> None:
     """Print matched/unmatched/ambiguous counts; with --apply, store new values (tier registry)."""
     run_attributes_from_register(scope, source, apply)
+
+
+@app.command(
+    name="infer-practices",
+    help="Store practices implied by confirmed register checks as inferred values.",
+)
+def infer_practices_cmd(scope: ScopeOpt) -> None:
+    """Print confirmed/other cells and stored/unchanged values."""
+    run_infer_practices(scope)
 
 
 @app.command(name="attributes", help="List the current attribute values of one entity.")

@@ -44,7 +44,7 @@ def _no_attributes() -> ScopePack:
 def test_mosaic_has_facts_group_after_criteria_in_pack_order() -> None:
     pack = load_scope_pack(EXAMPLE)
     page = render_mosaic(pack, iter(SCORES), iter(EXPORT))
-    assert re.search(r'<th class="facts" colspan="5"[^>]*>Facts</th>', page)
+    assert re.search(r'<th class="facts" colspan="6"[^>]*>Facts</th>', page)
     heads = re.findall(r'<th data-attribute="([^"]+)"[^>]*>([^<]*)', page)
     assert [h[0] for h in heads] == [a.id for a in pack.attributes.attributes]
     assert ("language_pairs", "Language pairs offered (pairs)") in heads
@@ -119,7 +119,7 @@ def test_export_json_and_csv_carry_facts(engine, tmp_path) -> None:  # noqa: F81
     assert _export(EXAMPLE, out, "csv").exit_code == 0
     rows = list(csv.reader(io.StringIO(out.read_text(encoding="utf-8"), newline="")))
     head = rows[0]
-    assert head[-5:-1] == [
+    assert head[-9:-5] == [
         "fact.ultimate_owner.value",
         "fact.ultimate_owner.unit",
         "fact.ultimate_owner.evidence_count",

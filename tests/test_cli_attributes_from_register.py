@@ -203,6 +203,7 @@ def test_a_date_field_is_unchanged_on_rerun(engine, tmp_path) -> None:
     data["attributes"] = [
         {"id": "founded", "label": "Founded", "type": "date", "register_field": "founded"}
     ]
+    data.pop("implied_practices")  # its attribute is no longer declared
     path.write_text(yaml.safe_dump(data))
     first = invoke("--apply", scope=pack)
     assert first.exit_code == 0, first.output
@@ -281,6 +282,7 @@ def test_live_register_value_carries_its_own_url_fetch_utc_and_response_sha256(
     adata["attributes"] = [
         {"id": "founded", "label": "Founded", "type": "date", "register_field": "founded"}
     ]
+    adata.pop("implied_practices")  # its attribute is no longer declared
     attrs.write_text(yaml.safe_dump(adata))
     _identify(engine, 7, "0000001-9", "FI", "high")
     before = datetime.now(cli.UTC)
@@ -315,6 +317,7 @@ def _line_and_sites_pack(tmp_path: Path, extra_cells: dict[str, str] | None) -> 
          "register_field": "business_line"},
         {"id": "sites", "label": "Sites", "type": "str", "register_field": "sites"},
     ]  # fmt: skip
+    data.pop("implied_practices")  # its attribute is no longer declared
     path.write_text(yaml.safe_dump(data))
     if extra_cells is not None:
         csv_path = pack / "registers" / "business_register.csv"
@@ -369,6 +372,7 @@ def _live_pack(tmp_path: Path) -> Path:
     adata["attributes"] = [
         {"id": "founded", "label": "Founded", "type": "date", "register_field": "founded"}
     ]
+    adata.pop("implied_practices")  # its attribute is no longer declared
     attrs.write_text(yaml.safe_dump(adata))
     return pack
 
