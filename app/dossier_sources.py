@@ -294,6 +294,9 @@ class LiveWeb:
 
     ``wait(url)`` is the shared per-host limiter; ``fetch_html``/``fetch_pdf`` return a parsed
     :class:`Page` or raise. ``get_bytes(url, limit)`` returns ``(status, body)``.
+    ``get_robots(url)`` returns ``(status, body, location)`` for one hop without following
+    redirects, so :class:`RobotsPolicy` applies the RFC 9309 hop limit (DOSSIER-569 residual);
+    without it robots.txt goes through ``get_bytes`` (no redirect handling of its own).
     """
 
     def __init__(
@@ -306,6 +309,7 @@ class LiveWeb:
         fetch_html: Callable[[str], Page],
         fetch_pdf: Callable[[str], Page],
         echo: Callable[[str], None],
+        get_robots: Callable[[str], tuple[int, bytes, str | None]] | None = None,
     ) -> None:
         self._ua = user_agent
         self._wait = wait
@@ -314,28 +318,42 @@ class LiveWeb:
         self._html = fetch_html
         self._pdf = fetch_pdf
         self._echo = echo
+        self._get_robots = get_robots
+        self._robots_origin = ""
         self._sitemaps: dict[str, list[str]] = {}
         self._delay_set: set[str] = set()
         self._policy = RobotsPolicy(self._fetch_robots, user_agent)
 
-    def _fetch_robots(self, url: str) -> tuple[int, bytes]:
-        """RobotsPolicy fetch: rate-limited; records ``Sitemap:`` lines of a 2xx body."""
+    def _fetch_robots(self, url: str) -> tuple[int, bytes, str | None]:
+        """RobotsPolicy fetch, one hop: rate-limited; records ``Sitemap:`` lines of a 2xx body.
+
+        Lines are stored under the origin being checked (not the redirect target's), so
+        :meth:`sitemaps` finds them after a robots.txt redirect.
+        """
         self._wait(url)
-        status, body = self._get(url, MAX_ROBOTS_BYTES)
+        location: str | None = None
+        if self._get_robots is not None:
+            status, body, location = self._get_robots(url)
+        else:
+            status, body = self._get(url, MAX_ROBOTS_BYTES)
         if 200 <= status < 300:
-            origin = url.removesuffix("/robots.txt")
+            origin = self._robots_origin or url.removesuffix("/robots.txt")
             self._sitemaps[origin] = [
                 line.split(":", 1)[1].strip()
                 for line in body[:MAX_ROBOTS_BYTES].decode("utf-8", errors="replace").splitlines()
                 if line.lower().startswith("sitemap:") and line.split(":", 1)[1].strip()
             ]
-        return status, body
+        return status, body, location
 
     def _check(self, url: str) -> bool:
         """RFC 9309 decision from the project policy; applies the host's Crawl-delay once."""
-        allowed = self._policy.allowed(url)
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
+        self._robots_origin = origin
+        try:
+            allowed = self._policy.allowed(url)
+        finally:
+            self._robots_origin = ""
         if origin not in self._delay_set:
             self._delay_set.add(origin)
             delay = self._policy.crawl_delay(url)
