@@ -73,3 +73,37 @@ assessment rows, so it has no entity page.
   id field.
 - The fill "before" figure counts `not_stated` cells as blank. They render as white cells with a
   "Not stated" label.
+
+## Ruling LM r583: services and sectors by provider count (round 583 / A2, CAPMAP-583)
+
+Loop-manager ruling (delegated under Op r471): service and sector columns no longer use the 30% bar.
+A service or sector is shown when at least 2 providers offer it (`MIN_PROVIDERS`). These columns are
+sorted by provider count, descending, with ties broken by label, and grouped under collapsible
+service families. Facts and accreditation keep the 30% bar (`MIN_SHARE`). Graded rubric criteria
+stay off the grid, on the entity pages.
+
+- Families: `landscape capability-taxonomy --scope S --out taxonomy.json --families` adds a
+  `families` mapping to an existing taxonomy file. It makes one extractor call (non-Anthropic, cap
+  0.5 USD). The prompt uses short refs (`s1..` for services, `c1..` for sectors). Validation
+  rejects unknown refs and any label placed in two families, and it deduplicates family labels by
+  whitespace and case. Labels that no family names go under "Other". `capability-map` assigns
+  services and sectors that are missing from the mapping to "Other" too.
+- Render: the grid header has three rows: group, family, and column. Clicking a family header
+  collapses its columns into a single count column, which shows how many of the family's services
+  the provider offers. Clicking again expands it. Filters are unchanged. Facet values are now a
+  JSON array in the `data-*` attribute, so labels that contain '|' can no longer split a facet
+  (review note on #1091).
+- Spend: one families call, 0.0064 USD, accepted on the first try. The run produced 8 families
+  and none were needed for "Other".
+
+| Grid (23 providers) | Columns before | Fill % before | Columns after | Fill % after |
+| --- | ---: | ---: | ---: | ---: |
+| Overall | 9 | 41.1 (85/207) | 49 | 19.1 (215/1127) |
+| Services | 3 | 33.3 (23/69) | 18 | 19.1 (79/414) |
+| Sectors | 1 | 30.4 (7/23) | 26 | 13.5 (81/598) |
+| Company facts | 3 | 46.4 (32/69) | 3 | 46.4 (32/69) |
+| Accreditation | 2 | 50.0 (23/46) | 2 | 50.0 (23/46) |
+
+Excluded after the change: 2 of 20 services and 11 of 37 sectors (each has 1 provider). Fill %
+falls because the ruling trades density for coverage. Filled cells rise from 85 to 215, and with
+families collapsed the visible grid is 8 count columns plus 5 others.

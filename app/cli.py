@@ -6578,16 +6578,28 @@ def dossier_render_cmd(
 
 @app.command(
     name="capability-taxonomy",
-    help="CAPMAP-582: cluster verified dossier items into services and sectors (one paid call).",
+    help="CAPMAP-582: cluster verified dossier items into services and sectors (one paid call);"
+    " --families adds service families to an existing taxonomy (CAPMAP-583, one paid call).",
 )
 def capability_taxonomy_cmd(
     scope: ScopeOpt,
-    items: Annotated[Path, typer.Option("--items", help="items.jsonl of dossier-extract.")],
     out: Annotated[Path, typer.Option("--out", help="taxonomy.json (private, untracked).")],
+    items: Annotated[
+        Path | None, typer.Option("--items", help="items.jsonl of dossier-extract.")
+    ] = None,
+    families: Annotated[
+        bool, typer.Option("--families", help="Add a families mapping to the --out taxonomy.")
+    ] = False,
     max_usd: Annotated[float, typer.Option("--max-usd", help="Run spend cap (USD).")] = 1.0,
     max_tokens: Annotated[int, typer.Option("--max-tokens", min=256)] = 16_000,
 ) -> None:
     """One extractor-model call proposes labels; assignments are validated mechanically."""
+    if families:
+        _capability_families(scope, out, max_usd=min(max_usd, 0.5), max_tokens=max_tokens)
+        return
+    if items is None:
+        typer.echo("error: --items is required without --families", err=True)
+        raise typer.Exit(2)
     settings = _load(scope)
     try:
         extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
@@ -6661,6 +6673,69 @@ def capability_taxonomy_cmd(
         f"services={len(taxonomy['services'])} sectors={len(taxonomy['sectors'])}"
         f" assigned={len(assigned)} usd={res.cost:.4f}"
     )
+
+
+def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: int) -> None:
+    """Add ``families`` to taxonomy ``out``: one extractor call, validated mechanically."""
+    settings = _load(scope)
+    try:
+        extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+    except model_routing.ModelRoutingError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    if extractor.family == "anthropic":
+        typer.echo("error: capability-taxonomy needs a non-Anthropic extractor model", err=True)
+        raise typer.Exit(2)
+    if not out.exists():
+        typer.echo(f"error: --families needs an existing taxonomy at {out}", err=True)
+        raise typer.Exit(2)
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    tax = {g: dict(doc.get(g) or {}) for g in ("services", "sectors")}
+    prompt = capability_map_mod.families_prompt(tax)
+    estimate = (
+        estimate_tokens(prompt) * extractor.rate_in + max_tokens * extractor.rate_out
+    ) / 1_000_000
+    typer.echo(f"estimate: up to {estimate:.4f} USD; model {extractor.model}; cap {max_usd:.4f}")
+    if estimate > max_usd:
+        typer.echo(f"error: estimate {estimate:.4f} USD exceeds cap {max_usd:.4f}", err=True)
+        raise typer.Exit(2)
+    engine = _open_engine(settings)
+    spend = RunSpend()
+    try:
+        try:
+            llm = _make_dossier_llm(
+                settings, engine, extractor, budget_usd=max_usd, spend=spend,
+                max_tokens=max_tokens,
+            )  # fmt: skip
+        except (ValueError, LlmError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        run_id = _open_run(engine, capability_map_mod.FAMILIES_PURPOSE)
+        try:
+            res = llm.complete(
+                prompt,
+                purpose=capability_map_mod.FAMILIES_PURPOSE,
+                run_id=run_id,
+                json_schema=capability_map_mod.FAMILIES_SCHEMA,
+            )
+        except LlmError as exc:
+            _close_run(engine, run_id, FAILED)
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        try:
+            fams = capability_map_mod.validate_families(res.parsed, tax)
+        except capability_map_mod.TaxonomyError as exc:
+            _close_run(engine, run_id, FAILED)
+            typer.echo(f"error: families rejected: {exc} (usd {res.cost:.4f})", err=True)
+            raise typer.Exit(2) from None
+        _close_run(engine, run_id, FINISHED)
+    finally:
+        engine.dispose()
+    doc["families"] = fams
+    doc["families_prompt_version"] = capability_map_mod.FAMILIES_PROMPT_VERSION
+    doc["families_usd"] = round(res.cost, 4)
+    out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    typer.echo(f"families={len(fams)} usd={res.cost:.4f}")
 
 
 def _identifiers(db: Path | None) -> dict[int, dict[str, str]]:
@@ -6750,12 +6825,14 @@ def capability_map_cmd(
         + capability_map_mod.fact_columns(rows, identifiers)
         + capability_map_mod.accreditation_columns(rows, identifiers)
     )
+    capability_map_mod.assign_families(columns, dict(tax.get("families") or {}))
     kept = capability_map_mod.select_columns(columns, providers)
     (out / "capability-map.html").write_text(
         capability_map_mod.render_map(kept, providers), encoding="utf-8"
     )
     report: dict[str, object] = {
-        "rule": "min_share_0.30",
+        "rule": f"services/sectors >= {capability_map_mod.MIN_PROVIDERS} providers;"
+        f" facts/accreditation min_share {capability_map_mod.MIN_SHARE}",
         "columns_considered": len(columns),
         "columns_excluded": {
             g: sum(1 for c in columns if c.group == g and c not in kept)

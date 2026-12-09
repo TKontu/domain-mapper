@@ -105,7 +105,9 @@ class RecaptureEstimatesTest(unittest.TestCase):
         pooled = res[2]
         self.assertEqual(pooled.observed, 4)
         (p,) = pooled.pairs
-        self.assertEqual((p.channel_a, p.channel_b, p.n1, p.n2, p.m), ("registry", "search", 2, 3, 1))
+        self.assertEqual(
+            (p.channel_a, p.channel_b, p.n1, p.n2, p.m), ("registry", "search", 2, 3, 1)
+        )
         self.assertAlmostEqual(p.estimate or 0, 5.0)
         self.assertAlmostEqual(p.recall or 0, 0.8)
 

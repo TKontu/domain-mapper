@@ -204,7 +204,9 @@ class WebSearchSaveTest(_CliFixture):
         with self.fake_urlopen(0):
             result = self.invoke("--query", "nothing", "--save")
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(result.stdout.splitlines(), ["search returned 0 kept 0", "saved 0 candidates"])
+        self.assertEqual(
+            result.stdout.splitlines(), ["search returned 0 kept 0", "saved 0 candidates"]
+        )
 
     def test_save_db_failure_exits_2_without_url(self) -> None:
         os.environ["DM_DATABASE_URL"] = "postgresql+psycopg://user:hunter2@db.invalid:1/x"

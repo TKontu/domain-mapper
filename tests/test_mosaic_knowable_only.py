@@ -103,7 +103,12 @@ def test_register_tier_with_receipt_is_knowable() -> None:
     """REGTIER-569: a registry-tier value with a receipt is knowable; without one, or any other
     tier without grounded evidence, it is not (D-017 gate for extracted values unchanged)."""
     facts = {
-        "founded": {"value": "1999-01-01", "evidence": [], "source_tier": "registry", "receipt": REG},
+        "founded": {
+            "value": "1999-01-01",
+            "evidence": [],
+            "source_tier": "registry",
+            "receipt": REG,
+        },
         "status": {"value": "active", "evidence": [], "source_tier": "registry"},
         "p": {"value": 3, "evidence": [], "source_tier": "own_site", "receipt": REG},
     }

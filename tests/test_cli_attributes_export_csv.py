@@ -27,8 +27,14 @@ HEADER = [
     "entity_id",
     *(
         f"{attr}.{field}"
-        for attr in ("headcount", "language_pairs", "pricing_model", "owner_name", "ultimate_owner",
-        "documented_quality_process")
+        for attr in (
+            "headcount",
+            "language_pairs",
+            "pricing_model",
+            "owner_name",
+            "ultimate_owner",
+            "documented_quality_process",
+        )
         for field in ("value", "unit", "evidence_count", "grounded_count")
     ),
 ]

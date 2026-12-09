@@ -35,7 +35,9 @@ def test_http_error_raises_register_error_and_is_not_cached() -> None:
     assert len(get.urls) == 2 and register.receipt_for(KEY) is None
 
 
-@pytest.mark.parametrize("body", [b"<html>not json</html>", b"\xff\xfe", b"[1, 2]", b'{"companies": [1]}'])
+@pytest.mark.parametrize(
+    "body", [b"<html>not json</html>", b"\xff\xfe", b"[1, 2]", b'{"companies": [1]}']
+)
 def test_malformed_body_raises_register_error(body: bytes) -> None:
     register = YtjApiRegister(name="r", get=FakeGet(body))
     with pytest.raises(RegisterError, match="bad response"):
