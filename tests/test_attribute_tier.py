@@ -157,8 +157,14 @@ def test_csv_is_the_same_with_and_without_labels(engine, tmp_path) -> None:  # n
     assert texts[0] == texts[1]
     header, row = csv.reader(texts[1].splitlines())
     fields = ("value", "unit", "evidence_count", "grounded_count")
-    ids = ("headcount", "language_pairs", "pricing_model", "owner_name", "ultimate_owner",
-        "documented_quality_process")
+    ids = (
+        "headcount",
+        "language_pairs",
+        "pricing_model",
+        "owner_name",
+        "ultimate_owner",
+        "documented_quality_process",
+    )
     assert header == ["entity_id", *(f"{a}.{f}" for a in ids for f in fields)]
     assert row == [str(eid), "42", "", "2", "1", *[""] * 20]
 

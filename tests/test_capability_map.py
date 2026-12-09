@@ -343,13 +343,16 @@ def test_assign_families_defaults_to_other() -> None:
 
 
 def test_map_groups_families_collapsibly_and_escapes_separator() -> None:
-    cols = [_col("services", "A|B", [1, 2]), _col("services", "C", [1, 2]),
-            cm.Column("facts", "facts:country", "Country", {1: cm.Cell("FI")})]
+    cols = [
+        _col("services", "A|B", [1, 2]),
+        _col("services", "C", [1, 2]),
+        cm.Column("facts", "facts:country", "Country", {1: cm.Cell("FI")}),
+    ]
     cm.assign_families(cols, {"Fam": {"services": ["A|B"], "sectors": []}})
     page = cm.render_map(cols, PROVIDERS[:3])
     assert 'class="family"' in page and "capToggle" in page and 'data-fam="' in page
     assert "</span>Fam (1)<" in page and "</span>Other (1)<" in page
-    assert "data-service=\"[&quot;A|B&quot;,&quot;C&quot;]\"" in page
+    assert 'data-service="[&quot;A|B&quot;,&quot;C&quot;]"' in page
     assert "JSON.parse" in page and "split('|')" not in page
     assert 'data-country="[&quot;FI&quot;]"' in page
 
@@ -383,3 +386,16 @@ def test_cli_taxonomy_families_rejects_unknown(monkeypatch, tmp_path: Path, engi
         ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(out), "--families"],
     )
     assert res.exit_code == 2 and "families" not in json.loads(out.read_text())
+
+
+def test_group_header_spans_visible_columns_only() -> None:
+    """R585 review: hidden family count columns must not widen the group header."""
+    providers = [cm.Provider(entity_id=i, name=f"P{i}", page="") for i in (1, 2)]
+    cols = [
+        cm.Column(group="services", key=f"s{k}", label=f"S{k}", family="Fam",
+                  cells={1: cm.Cell(text="x"), 2: cm.Cell(text="x")})
+        for k in (1, 2)
+    ]  # fmt: skip
+    page = cm.render_map(cols, providers)
+    assert 'data-group="services" colspan="2"' in page
+    assert "g.colSpan" in page

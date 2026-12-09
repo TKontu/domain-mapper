@@ -593,7 +593,10 @@ function capFilter(){
 function capToggle(th){
   var fam=th.getAttribute('data-fam'),open=th.getAttribute('data-open')!=='0';
   th.setAttribute('data-open',open?'0':'1');
-  th.colSpan=open?1:parseInt(th.getAttribute('data-n'),10);
+  var n=parseInt(th.getAttribute('data-n'),10);
+  th.colSpan=open?1:n;
+  var g=document.querySelector('th.group[data-group="'+th.getAttribute('data-g')+'"]');
+  if(g){g.colSpan=g.colSpan+(open?1-n:n-1);}
   th.firstChild.textContent=open?'\u25b8 ':'\u25be ';
   document.querySelectorAll('[data-fam="'+fam+'"]').forEach(function(e){
     if(e===th)return;
@@ -661,8 +664,11 @@ def render_map(
     segs = [(g, _segments(cs, g)) for g, cs in by_group]
     out.append("</div><table><thead><tr><th rowspan='3'>Provider</th>")
     for g, ss in segs:
-        span = sum(len(cs) + (1 if fam else 0) for fam, cs in ss)
-        out.append(f'<th class="group" colspan="{span}">{html.escape(GROUP_LABELS[g])}</th>')
+        span = sum(len(cs) for _fam, cs in ss)  # visible columns; count columns start hidden
+        out.append(
+            f'<th class="group" data-group="{g}" colspan="{span}">'
+            f"{html.escape(GROUP_LABELS[g])}</th>"
+        )
     out.append("</tr><tr>")
     fam_ids: dict[tuple[str, str], str] = {}
     for g, ss in segs:
@@ -672,7 +678,8 @@ def render_map(
                 continue
             fid = fam_ids.setdefault((g, fam), f"f{len(fam_ids) + 1}")
             out.append(
-                f'<th class="family" data-fam="{fid}" data-n="{len(cs)}" colspan="{len(cs)}"'
+                f'<th class="family" data-fam="{fid}" data-g="{g}" data-n="{len(cs)}"'
+                f' colspan="{len(cs)}"'
                 f' onclick="capToggle(this)" title="click to collapse or expand">'
                 f"<span>▾ </span>{html.escape(fam)} ({len(cs)})</th>"
             )

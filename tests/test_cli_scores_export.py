@@ -120,8 +120,20 @@ def test_two_screened_entities_match_scores_json(engine, tmp_path) -> None:
     assert result.exit_code == 0, result.output
     lines = out.read_text(encoding="utf-8").splitlines()
     assert [json.loads(line) for line in lines] == [
-        {**scores_json(a), "layers": [], "countries": [], "entity_status": "in_scope", "stale_criteria": []},
-        {**scores_json(b), "layers": [], "countries": [], "entity_status": "in_scope", "stale_criteria": []},
+        {
+            **scores_json(a),
+            "layers": [],
+            "countries": [],
+            "entity_status": "in_scope",
+            "stale_criteria": [],
+        },
+        {
+            **scores_json(b),
+            "layers": [],
+            "countries": [],
+            "entity_status": "in_scope",
+            "stale_criteria": [],
+        },
     ]
     assert result.stdout == f"exported 2 entities to {out} (skipped 0 without screen result)\n"
     assert not Path(f"{out}.tmp").exists()

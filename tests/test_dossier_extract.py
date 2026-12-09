@@ -238,7 +238,13 @@ def test_judge_error_keeps_grounded_counts() -> None:
 
     ext = FakeLLM("m", [_extract_reply()])
     out = dx.run_entity(
-        1, PAGES, extractor=ext, judge=Broken("j", []), run_id=1, link_terms=(), input_cap=10**5,
+        1,
+        PAGES,
+        extractor=ext,
+        judge=Broken("j", []),
+        run_id=1,
+        link_terms=(),
+        input_cap=10**5,
         catch=(LlmError,),
     )
     assert out.grounded == 2 and out.accepted == 0 and out.error and "judge" in out.error
