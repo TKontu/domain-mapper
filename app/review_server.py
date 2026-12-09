@@ -87,9 +87,12 @@ def _open_flag_store(scope: Path) -> FlagStore:
 _ANCHOR = "anchor · "
 
 
-def _index_key(item: tuple[str, str]) -> tuple[bool, str]:
-    """Anchor cells (GS-06 ``anchor · `` title) first; otherwise by page id as before."""
-    return (not item[1].startswith(_ANCHOR), item[0])
+_FIRST = "capability-map"  # CAPMAP-PAGE-594: the capability map heads the index
+
+
+def _index_key(item: tuple[str, str]) -> tuple[bool, bool, str]:
+    """Capability map, then anchor cells (GS-06 ``anchor · `` title), then by page id."""
+    return (item[0] != _FIRST, not item[1].startswith(_ANCHOR), item[0])
 
 
 def _check_bind(host: str, allow_any_lan: bool) -> None:
