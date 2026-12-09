@@ -11,8 +11,8 @@ brackets and are wrapped in double quotes.
 ``transport`` is an injected :data:`adapters.firecrawl.Transport` (tests pass a fake; the CLI
 passes :func:`adapters.http_transport.make_post_transport`). Responses over ``max_bytes``, non-2xx
 statuses and malformed JSON raise :class:`RegisterError`. Paging stops at ``limit`` awards, a
-short page, or ``max_pages``. Field names follow the TED v3 notice-field catalogue; a live run
-is owed to a later lane (docs/runs/FILL5-578.md).
+short page, or ``max_pages``. Field and query names were confirmed by a live run
+(docs/runs/TEDLIVE-581.md); TED repeats ``classification-cpv`` per lot, so codes are de-duplicated.
 
 Production caller: ``landscape tender-awards`` (:func:`app.cli.run_tender_awards`).
 """
@@ -161,7 +161,7 @@ def _award(notice: object) -> TenderAward | None:
         buyer=_first(notice.get("buyer-name")),
         supplier=_first(notice.get("winner-name")),
         country=_first(notice.get("buyer-country")) or "",
-        classification_codes=_all(notice.get("classification-cpv")),
+        classification_codes=tuple(dict.fromkeys(_all(notice.get("classification-cpv")))),
         award_date=_date(notice.get("publication-date")),
         value=_decimal(notice.get("total-value")),
         currency=_first(notice.get("total-value-cur")),
