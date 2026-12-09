@@ -154,6 +154,7 @@ from app.mosaic import (
 from core import assess as assess_mod
 from core import assess_staged, cost_estimate, inventory_verify, model_routing
 from core import attribute_extract as attribute_extract_mod
+from core import capability_map as capability_map_mod
 from core import cell_flag as cell_flag_mod
 from core import dossier_extract as dossier_extract_mod
 from core import entity_merge as entity_merge_mod
@@ -6431,6 +6432,202 @@ def dossier_render_cmd(
         page.write_text(dossier_extract_mod.insert_section(text, section), encoding="utf-8")
         written += 1
     typer.echo(f"pages updated: {written}")
+
+
+@app.command(
+    name="capability-taxonomy",
+    help="CAPMAP-582: cluster verified dossier items into services and sectors (one paid call).",
+)
+def capability_taxonomy_cmd(
+    scope: ScopeOpt,
+    items: Annotated[Path, typer.Option("--items", help="items.jsonl of dossier-extract.")],
+    out: Annotated[Path, typer.Option("--out", help="taxonomy.json (private, untracked).")],
+    max_usd: Annotated[float, typer.Option("--max-usd", help="Run spend cap (USD).")] = 1.0,
+    max_tokens: Annotated[int, typer.Option("--max-tokens", min=256)] = 16_000,
+) -> None:
+    """One extractor-model call proposes labels; assignments are validated mechanically."""
+    settings = _load(scope)
+    try:
+        extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+    except model_routing.ModelRoutingError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    if extractor.family == "anthropic":
+        typer.echo("error: capability-taxonomy needs a non-Anthropic extractor model", err=True)
+        raise typer.Exit(2)
+    verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
+    if not verified:
+        typer.echo("error: no verified items", err=True)
+        raise typer.Exit(2)
+    prompt = capability_map_mod.taxonomy_prompt(verified)
+    estimate = (
+        estimate_tokens(prompt) * extractor.rate_in + max_tokens * extractor.rate_out
+    ) / 1_000_000
+    typer.echo(
+        f"estimate: {len(verified)} items, up to {estimate:.4f} USD; model {extractor.model};"
+        f" cap {max_usd:.4f} USD"
+    )
+    if estimate > max_usd:
+        typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
+        raise typer.Exit(2)
+    engine = _open_engine(settings)
+    spend = RunSpend()
+    try:
+        try:
+            llm = _make_dossier_llm(
+                settings, engine, extractor, budget_usd=max_usd, spend=spend,
+                max_tokens=max_tokens,
+            )  # fmt: skip
+        except (ValueError, LlmError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        run_id = _open_run(engine, capability_map_mod.TAXONOMY_PURPOSE)
+        try:
+            res = llm.complete(
+                prompt,
+                purpose=capability_map_mod.TAXONOMY_PURPOSE,
+                run_id=run_id,
+                json_schema=capability_map_mod.TAXONOMY_SCHEMA,
+            )
+        except LlmError as exc:
+            _close_run(engine, run_id, FAILED)
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        try:
+            taxonomy = capability_map_mod.validate_taxonomy(
+                capability_map_mod.resolve_refs(res.parsed, verified), verified
+            )
+        except capability_map_mod.TaxonomyError as exc:
+            _close_run(engine, run_id, FAILED)
+            typer.echo(f"error: taxonomy rejected: {exc} (usd {res.cost:.4f})", err=True)
+            raise typer.Exit(2) from None
+        _close_run(engine, run_id, FINISHED)
+    finally:
+        engine.dispose()
+    assigned = {i for ids in taxonomy["services"].values() for i in ids}
+    doc = {
+        "prompt_version": capability_map_mod.PROMPT_VERSION,
+        "model": extractor.model,
+        "usd": round(res.cost, 4),
+        "items": len(verified),
+        "service_items_assigned": len(assigned),
+        **taxonomy,
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    typer.echo(
+        f"services={len(taxonomy['services'])} sectors={len(taxonomy['sectors'])}"
+        f" assigned={len(assigned)} usd={res.cost:.4f}"
+    )
+
+
+def _identifiers(db: Path | None) -> dict[int, dict[str, str]]:
+    """Entity id -> best identifier (country, confidence, source) from sqlite ``db``."""
+    if db is None:
+        return {}
+    rank = {"high": 0, "medium": 1}
+    raw = str(db).removeprefix("sqlite:///")
+    try:
+        con = sqlite3.connect(f"file:{raw}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT entity_id, country, confidence, source FROM entity_identifier"
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+    out: dict[int, dict[str, str]] = {}
+    for eid, country, conf, source in rows:
+        cur = out.get(int(eid))
+        if cur is None or rank.get(str(conf), 9) < rank.get(cur["confidence"], 9):
+            out[int(eid)] = {
+                "country": str(country), "confidence": str(conf), "source": str(source or ""),
+            }  # fmt: skip
+    return out
+
+
+@app.command(
+    name="capability-map",
+    help="CAPMAP-582: write the buyer capability map grid and entity-page profiles.",
+)
+def capability_map_cmd(
+    items: Annotated[Path, typer.Option("--items", help="items.jsonl of dossier-extract.")],
+    taxonomy: Annotated[Path, typer.Option("--taxonomy", help="capability-taxonomy output.")],
+    export: Annotated[Path, typer.Option("--export", help="export JSON Lines (facts, register).")],
+    out: Annotated[Path, typer.Option("--out", help="Output directory (gitignored).")],
+    entity_pages: Annotated[
+        Path | None, typer.Option("--entity-pages", help="Existing <id>-*.html pages to extend.")
+    ] = None,
+    entity_names_db: Annotated[
+        Path | None,
+        typer.Option("--entity-names-db", help="sqlite store: names and identifiers (private)."),
+    ] = None,
+    before_mosaic: Annotated[
+        Path | None, typer.Option("--before-mosaic", help="Old mosaic page for fill before.")
+    ] = None,
+) -> None:
+    """Grid ``capability-map.html``, profiled entity pages and ``fill.json`` under ``--out``."""
+    verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
+    tax = json.loads(taxonomy.read_text(encoding="utf-8"))
+    try:  # re-validate: the file may be stale against the items
+        groups = capability_map_mod.validate_taxonomy(
+            {g: [{"label": k, "item_ids": v} for k, v in dict(tax.get(g) or {}).items()]
+             for g in ("services", "sectors")},
+            verified,
+        )  # fmt: skip
+    except capability_map_mod.TaxonomyError as exc:
+        typer.echo(f"error: taxonomy does not match items: {exc}", err=True)
+        raise typer.Exit(2) from None
+    rows = [json.loads(x) for x in export.read_text(encoding="utf-8").splitlines() if x.strip()]
+    ids = sorted({int(r["entity_id"]) for r in rows} | {i.entity_id for i in verified})
+    names = _private_entity_names(entity_names_db, [out]) if entity_names_db is not None else {}
+    out.mkdir(parents=True, exist_ok=True)
+    pages_out = out / "pages"
+    page_of: dict[int, str] = {}
+    if entity_pages is not None:
+        pages_out.mkdir(exist_ok=True)
+        for page in sorted(entity_pages.glob("*-*.html")):
+            head = page.name.split("-", 1)[0]
+            if not head.isdigit() or int(head) not in ids:
+                continue
+            profile = capability_map_mod.render_profile(verified, int(head))
+            text = capability_map_mod.insert_profile(page.read_text(encoding="utf-8"), profile)
+            (pages_out / page.name).write_text(text, encoding="utf-8")
+            page_of[int(head)] = f"pages/{page.name}"
+    providers = [
+        capability_map_mod.Provider(
+            e, names.get(str(e), (f"entity {e}", ""))[0], page_of.get(e, "")
+        )
+        for e in ids
+    ]
+    identifiers = _identifiers(entity_names_db)
+    columns = (
+        capability_map_mod.service_columns(groups, verified, "services")
+        + capability_map_mod.service_columns(groups, verified, "sectors")
+        + capability_map_mod.fact_columns(rows, identifiers)
+        + capability_map_mod.accreditation_columns(rows, identifiers)
+    )
+    kept = capability_map_mod.select_columns(columns, providers)
+    (out / "capability-map.html").write_text(
+        capability_map_mod.render_map(kept, providers), encoding="utf-8"
+    )
+    report: dict[str, object] = {
+        "rule": "min_share_0.30",
+        "columns_considered": len(columns),
+        "columns_excluded": {
+            g: sum(1 for c in columns if c.group == g and c not in kept)
+            for g in capability_map_mod.GROUPS
+        },
+        "after": capability_map_mod.fill(kept, providers),
+        "entity_pages": len(page_of),
+    }
+    if before_mosaic is not None:
+        report["before"] = capability_map_mod.fill_from_mosaic(
+            before_mosaic.read_text(encoding="utf-8")
+        )
+    (out / "fill.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    typer.echo(json.dumps(report, indent=2))
 
 
 def _live_dossier_web() -> dossier_sources.LiveWeb:
