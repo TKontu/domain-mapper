@@ -3,8 +3,9 @@
 :class:`TedSearch` implements :class:`adapters.registers.TenderSource`: one anonymous
 ``POST https://api.ted.europa.eu/v3/notices/search`` per page with an expert query built by
 :func:`build_query` (result notices, CPV codes, quoted full-text keywords, winner country,
-publication date). User input never reaches the query unescaped: CPV codes must be 8 digits
-(an optional ``-check`` digit is dropped), countries must be ISO 3166 alpha-2/alpha-3 letters
+publication date, optionally bounded by ``until``). User input never reaches the query
+unescaped: CPV codes must be 8 digits (an optional ``-check`` digit is dropped), countries
+must be ISO 3166 alpha-2/alpha-3 letters
 (alpha-2 EU/EEA codes are mapped to TED's alpha-3), keywords lose quotes, backslashes and
 brackets and are wrapped in double quotes.
 
@@ -82,8 +83,12 @@ def build_query(
     keywords: Sequence[str] = (),
     country: str | None = None,
     since: date | None = None,
+    until: date | None = None,
 ) -> str:
-    """Return a TED expert query for result (award) notices matching every given filter."""
+    """Return a TED expert query for result (award) notices matching every given filter.
+
+    ``since`` and ``until`` bound the publication date inclusively (``until`` is optional).
+    """
     parts = ["form-type IN (result)"]
     if classification_codes:
         codes = []
@@ -105,6 +110,8 @@ def build_query(
         parts.append(f"winner-country IN ({_country(country)})")
     if since is not None:
         parts.append(f"publication-date>={since:%Y%m%d}")
+    if until is not None:
+        parts.append(f"publication-date<={until:%Y%m%d}")
     return " AND ".join(parts)
 
 
@@ -259,6 +266,7 @@ class TedSearch:
         country: str | None = None,
         since: date | None = None,
         limit: int = DEFAULT_LIMIT,
+        until: date | None = None,
     ) -> list[TenderAward]:
         if limit < 1:
             return []
@@ -267,6 +275,7 @@ class TedSearch:
             keywords=keywords,
             country=country,
             since=since,
+            until=until,
         )
         awards: list[TenderAward] = []
         size = min(self._page_size, limit)
