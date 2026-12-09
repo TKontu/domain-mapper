@@ -74,7 +74,10 @@ def stored(engine: Engine) -> list[tuple[int, str, str, str]]:  # noqa: F811
         ]
 
 
-COUNTS = "awards 6 outside_window 1 matched_by_id 0 matched_by_name 2 ambiguous 1 unmatched 2 {}\n"
+COUNTS = (
+    "awards 6 outside_window 1 matched_by_id 0 matched_by_name 2 ambiguous 1 unmatched 2"
+    " duplicate 0 {}\n"
+)
 
 
 def test_dry_run_prints_counts_and_stores_nothing(engine, calls):  # noqa: F811
@@ -125,3 +128,95 @@ def test_export_shows_track_record_with_notice_url(engine, calls, tmp_path):  # 
     assert record["newest"]["award_date"] == "2026-03-04"
     assert record["newest"]["url"] == "https://ted.europa.eu/en/notice/-/detail/100001-2026"
     assert "track_record" not in by_entity[1]
+
+
+# TMDIAG-586: diagnostics.
+
+
+def _fake_with(monkeypatch: pytest.MonkeyPatch, notices: list[dict[str, object]]) -> None:
+    def fake(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        return 200, json.dumps({"notices": notices}).encode()
+
+    monkeypatch.setattr(cli, "_ted_transport", lambda: fake)
+    monkeypatch.setattr(cli, "_tender_today", lambda: TODAY)
+
+
+def test_duplicate_award_is_counted_once(engine, monkeypatch):  # noqa: F811
+    dup = _notice("100001-2026", "Beta Words Oy", "2026-03-04")
+    _fake_with(monkeypatch, [NOTICES[0], dup])
+    result = run()
+    assert result.exit_code == 0, result.output
+    assert result.stdout == (
+        "dry run: awards 2 outside_window 0 matched_by_id 0 matched_by_name 1 ambiguous 0"
+        " unmatched 0 duplicate 1 would_store 1\n"
+    )
+
+
+def test_per_country_awards_line_unfiltered(engine, calls):  # noqa: F811
+    result = run()
+    assert result.exit_code == 0, result.output
+    assert "country - awards 6\n" in result.stderr
+
+
+def test_per_country_awards_line_per_country(engine, monkeypatch):  # noqa: F811
+    _fake_with(monkeypatch, NOTICES[:2])
+    _two_country_pack(monkeypatch)
+    result = run()
+    assert result.exit_code == 0, result.output
+    assert "country FI awards 2\ncountry SE awards 2\n" in result.stderr
+
+
+def test_show_unmatched_lists_sorted_unique_names(engine, monkeypatch):  # noqa: F811
+    extra = _notice("100007-2025", "Nobody GmbH", "2025-02-02")
+    other = _notice("100008-2025", "Acme Translations Oy", "2025-02-03")
+    _fake_with(monkeypatch, [*NOTICES, extra, other])
+    result = run("--show-unmatched")
+    assert result.exit_code == 0, result.output
+    lines = [x for x in result.stderr.splitlines() if x.startswith("unmatched ")]
+    assert lines == [
+        "unmatched Acme Translations Oy -> acme translations",
+        "unmatched Nobody GmbH -> nobody",
+    ]
+    assert "unmatched Nobody" not in run().stderr
+
+
+def _two_country_pack(monkeypatch: pytest.MonkeyPatch) -> None:
+    pack = cli._load_pack_or_exit(EXAMPLE)
+    source = next(s for s in pack.sources.sources if s.tender_query is not None)
+    assert source.tender_query is not None
+    query = source.tender_query.model_copy(update={"countries": ["FI", "SE"]})
+    source_copy = source.model_copy(update={"tender_query": query})
+    sources = pack.sources.model_copy(update={"sources": [source_copy]})
+    patched = pack.model_copy(update={"sources": sources})
+    monkeypatch.setattr(cli, "_load_pack_or_exit", lambda scope: patched)
+
+
+def test_fetched_utc_taken_per_query(engine, monkeypatch):  # noqa: F811
+    batches = iter([[NOTICES[0]], [NOTICES[4]]])
+
+    def fake(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        return 200, json.dumps({"notices": next(batches)}).encode()
+
+    monkeypatch.setattr(cli, "_ted_transport", lambda: fake)
+    monkeypatch.setattr(cli, "_tender_today", lambda: TODAY)
+    _two_country_pack(monkeypatch)
+    stamps: list[object] = []
+    real = cli.datetime
+
+    class Clock:
+        @staticmethod
+        def now(tz=None):
+            value = real(2026, 12, 9, 10, len(stamps), tzinfo=tz)
+            stamps.append(value)
+            return value
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    captured: dict[str, object] = {}
+
+    def record(session, m, run_id):
+        captured[m.notice_id] = m.fetched_utc
+
+    monkeypatch.setattr(cli, "record_award_match", record)
+    assert run("--apply").exit_code == 0
+    assert captured["100001-2026"] == stamps[0]
+    assert captured["100005-2024"] == stamps[1]

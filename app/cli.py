@@ -360,6 +360,7 @@ from core.tender_match import (
     in_window,
     known_notices,
     match_award,
+    normalise_supplier,
     record_award_match,
     track_records_many,
     window_start,
@@ -2332,7 +2333,7 @@ def _tender_today() -> date:
     return datetime.now(UTC).date()
 
 
-def run_tender_match(scope: Path, apply: bool, limit: int) -> None:
+def run_tender_match(scope: Path, apply: bool, limit: int, show_unmatched: bool = False) -> None:
     """Match TED award winners to scope entities and store a track record (TENDER-MATCH, r581).
 
     Every ``ted_api`` source of the pack runs its ``tender_query`` through :class:`TedSearch`
@@ -2345,7 +2346,10 @@ def run_tender_match(scope: Path, apply: bool, limit: int) -> None:
     award is stored once per ``(entity, notice)`` as a ``third_party`` row with the notice URL and
     fetch UTC under one run row, so a rerun stores nothing new. A dry run writes nothing; the
     transport is the injected :func:`_ted_transport`. Unless the source list is empty, one count
-    line is printed.
+    line is printed. Each query also prints ``country XX awards N`` (``-`` when unfiltered) to
+    stderr; ``fetched_utc`` is taken per query fetch. A repeat ``(entity, notice)`` match is
+    counted ``duplicate``, not again as ``matched_by_*``. ``show_unmatched`` prints each unmatched
+    winner name and its normalized form to stderr, sorted and unique (TMDIAG-586).
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -2355,7 +2359,7 @@ def run_tender_match(scope: Path, apply: bool, limit: int) -> None:
         return
     today = _tender_today()
     ted = TedSearch(transport=_ted_transport(), max_bytes=TED_MAX_BYTES)
-    fetched: list[tuple[str, int, TenderAward]] = []
+    fetched: list[tuple[str, int, datetime, TenderAward]] = []
     try:
         for source in sources:
             query = source.tender_query
@@ -2368,15 +2372,20 @@ def run_tender_match(scope: Path, apply: bool, limit: int) -> None:
                     since=window_start(today, query.years),
                     limit=limit,
                 )
-                fetched += [(source.id, query.years, a) for a in awards]
+                fetched_utc = datetime.now(UTC)
+                typer.echo(f"country {country or '-'} awards {len(awards)}", err=True)
+                fetched += [(source.id, query.years, fetched_utc, a) for a in awards]
     except RegisterError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
-    fetched_utc = datetime.now(UTC)
     counts = dict.fromkeys(
-        ("awards", "outside_window", "matched_by_id", "matched_by_name", "ambiguous", "unmatched"),
+        (
+            "awards", "outside_window", "matched_by_id", "matched_by_name", "ambiguous",
+            "unmatched", "duplicate",
+        ),
         0,
-    )
+    )  # fmt: skip
+    unmatched_names: set[str] = set()
     stored = 0
     engine = _open_engine(settings)
     run_id: int | None = None
@@ -2393,7 +2402,7 @@ def run_tender_match(scope: Path, apply: bool, limit: int) -> None:
         ]
         matches: list[AwardMatch] = []
         seen: set[tuple[int, str]] = set()
-        for source_id, years, award in fetched:
+        for source_id, years, fetched_utc, award in fetched:
             counts["awards"] += 1
             if not in_window(award.award_date, today, years):
                 counts["outside_window"] += 1
@@ -2409,12 +2418,15 @@ def run_tender_match(scope: Path, apply: bool, limit: int) -> None:
                 continue
             if match.outcome == "unmatched":
                 counts["unmatched"] += 1
+                if award.supplier and award.supplier.strip():
+                    unmatched_names.add(award.supplier.strip())
                 continue
-            counts[f"matched_by_{match.outcome}"] += 1
             key = (match.entity_ids[0], award.notice_id)
             if key in seen:
+                counts["duplicate"] += 1
                 continue
             seen.add(key)
+            counts[f"matched_by_{match.outcome}"] += 1
             matches.append(
                 AwardMatch(
                     entity_id=key[0], notice_id=award.notice_id, notice_url=award.source_url,
@@ -2444,6 +2456,9 @@ def run_tender_match(scope: Path, apply: bool, limit: int) -> None:
         raise
     finally:
         engine.dispose()
+    if show_unmatched:
+        for name in sorted(unmatched_names):
+            typer.echo(f"unmatched {name} -> {normalise_supplier(name)}", err=True)
     line = " ".join(f"{k} {v}" for k, v in counts.items())
     line += f" {'stored' if apply else 'would_store'} {stored}"
     typer.echo(line if apply else f"dry run: {line}")
@@ -7332,9 +7347,15 @@ def tender_match(
     scope: ScopeOpt,
     apply: Annotated[bool, typer.Option("--apply", help="Store the matched awards.")] = False,
     limit: Annotated[int, typer.Option("--limit", min=1, help="Maximum awards per query.")] = 250,
+    show_unmatched: Annotated[
+        bool,
+        typer.Option(
+            "--show-unmatched", help="Print unmatched winner names and normalized forms to stderr."
+        ),
+    ] = False,
 ) -> None:
     """Run the pack's tender queries, match winners to entities and print counts."""
-    run_tender_match(scope, apply, limit)
+    run_tender_match(scope, apply, limit, show_unmatched)
 
 
 @app.command(
