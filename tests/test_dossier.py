@@ -270,5 +270,69 @@ class CliTest(unittest.TestCase):
         self.assertIsNotNone(web.page("https://e1.test/ok"))
 
 
+class LiveWebRobotsRedirectTest(unittest.TestCase):
+    """DOSSIER-569 residual: robots.txt redirects follow RFC 9309 via RobotsPolicy."""
+
+    def _web(
+        self, hops: dict[str, tuple[int, bytes, str | None]], waits: list[str], echoes: list[str]
+    ) -> LiveWeb:
+        def get_robots(url: str) -> tuple[int, bytes, str | None]:
+            return hops[url]
+
+        def html(url: str) -> Page:
+            return dossier_sources.page_from_body(url, b"x", "x", "html")
+
+        return LiveWeb(
+            user_agent="ua",
+            wait=waits.append,
+            set_interval=lambda h, s: None,
+            get_bytes=lambda url, limit: (200, b"x"),
+            fetch_html=html,
+            fetch_pdf=html,
+            echo=echoes.append,
+            get_robots=get_robots,
+        )
+
+    def test_301_then_200_records_sitemaps_for_original_origin(self) -> None:
+        waits: list[str] = []
+        hops = {
+            "https://e1.test/robots.txt": (301, b"", "https://www.e1.test/robots.txt"),
+            "https://www.e1.test/robots.txt": (
+                200,
+                b"User-agent: *\nDisallow: /private\nSitemap: https://www.e1.test/s.xml\n",
+                None,
+            ),
+        }
+        web = self._web(hops, waits, [])
+        entity = dossier_sources.EntityRef(1, "e1.test", "E", "in_scope")
+        self.assertEqual(web.sitemaps(entity), ["https://www.e1.test/s.xml"])
+        self.assertEqual(waits, ["https://e1.test/robots.txt", "https://www.e1.test/robots.txt"])
+        self.assertIsNone(web.page("https://e1.test/private/x"))
+        self.assertIsNotNone(web.page("https://e1.test/ok"))
+
+    def test_six_redirects_disallow_host(self) -> None:
+        hops: dict[str, tuple[int, bytes, str | None]] = {
+            f"https://e1.test/r{i}/robots.txt": (301, b"", f"https://e1.test/r{i + 1}/robots.txt")
+            for i in range(10)
+        }
+        hops["https://e1.test/robots.txt"] = (301, b"", "https://e1.test/r0/robots.txt")
+        echoes: list[str] = []
+        waits: list[str] = []
+        web = self._web(hops, waits, echoes)
+        self.assertIsNone(web.page("https://e1.test/ok"))
+        self.assertIn("skipped https://e1.test/ok robots", echoes)
+        self.assertEqual(len(waits), 6)
+
+    def test_redirect_loop_disallows(self) -> None:
+        hops = {
+            "https://e1.test/robots.txt": (302, b"", "https://www.e1.test/robots.txt"),
+            "https://www.e1.test/robots.txt": (302, b"", "https://e1.test/robots.txt"),
+        }
+        echoes: list[str] = []
+        web = self._web(hops, [], echoes)
+        self.assertIsNone(web.page("https://e1.test/ok"))
+        self.assertIn("skipped https://e1.test/ok robots", echoes)
+
+
 if __name__ == "__main__":
     unittest.main()
