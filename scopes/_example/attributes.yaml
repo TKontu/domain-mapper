@@ -34,4 +34,3 @@ attributes:
   - id: documented_quality_process
     label: Documented quality process
     type: bool
-
