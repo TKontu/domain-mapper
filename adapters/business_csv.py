@@ -1,9 +1,11 @@
 """Business register read from a local export file (SO-09); no network.
 
 The file is UTF-8 CSV (RFC 4180, a byte order mark is accepted) whose header is exactly
-:data:`COLUMNS`, the fields of :class:`~adapters.registers.BusinessRecord` in order. ``founded``,
-``employees_band``, ``owner`` and ``ultimate_owner`` may be empty; ``founded`` is ``YYYY-MM-DD``;
-``country`` is a two-letter code; ``register_id`` is unique in the file. Anything else, a blank
+:data:`COLUMNS`, or :data:`COLUMNS` followed by :data:`OPTIONAL_COLUMNS` (ENRICH-PRH: business line
+and sites); the fields of :class:`~adapters.registers.BusinessRecord` in order. ``founded``,
+``employees_band``, ``owner``, ``ultimate_owner``, ``business_line`` and ``sites`` may be
+empty; ``founded`` is ``YYYY-MM-DD``; ``country`` is a two-letter code; ``register_id`` is
+unique in the file. Anything else, a blank
 line included, raises :class:`~adapters.registers.RegisterError` with the row number (the header
 is row 1), and a file without entries is refused: a skipped row would read as "not registered".
 
@@ -47,6 +49,8 @@ COLUMNS: Final = (
     "owner",
     "ultimate_owner",
 )
+# ENRICH-PRH: optional trailing columns; a file has all of them or none.
+OPTIONAL_COLUMNS: Final = ("business_line", "sites")
 
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _COUNTRY = re.compile(r"[A-Z]{2}")
@@ -79,11 +83,15 @@ class CsvBusinessRegister(BusinessRegister):
         reader = csv.reader(lines, strict=True)
         row = 1
         try:
-            if tuple(next(reader, ())) != COLUMNS:
-                raise ValueError(f"the header must be {','.join(COLUMNS)}")
+            header = tuple(next(reader, ()))
+            if header not in (COLUMNS, COLUMNS + OPTIONAL_COLUMNS):
+                raise ValueError(
+                    f"the header must be {','.join(COLUMNS)}, optionally followed by "
+                    f"{','.join(OPTIONAL_COLUMNS)}"
+                )
             row = 2
             for cells in reader:
-                record = _record(cells)
+                record = _record(cells, header)
                 if record.register_id in self._by_id:
                     raise ValueError(f"repeats register_id {record.register_id!r}")
                 folded = _require_text(self._fold(record.name), "name")
@@ -130,10 +138,14 @@ def _lines(file: BinaryIO, update: Callable[[bytes], None]) -> Iterator[str]:
         encoding = "utf-8"
 
 
-def _record(cells: list[str]) -> BusinessRecord:
-    if len(cells) != len(COLUMNS):
-        raise ValueError(f"has {len(cells)} cells, expected {len(COLUMNS)}")
-    cell = dict(zip(COLUMNS, (c.strip() for c in cells), strict=True))
+def _record(cells: list[str], header: tuple[str, ...] | None = None) -> BusinessRecord:
+    """One record; without ``header`` the width picks :data:`COLUMNS` with or without optionals."""
+    if header is None:
+        full = COLUMNS + OPTIONAL_COLUMNS
+        header = full if len(cells) == len(full) else COLUMNS
+    if len(cells) != len(header):
+        raise ValueError(f"has {len(cells)} cells, expected {len(header)}")
+    cell = dict(zip(header, (c.strip() for c in cells), strict=True))
     country = cell["country"].upper()
     if not _COUNTRY.fullmatch(country):
         raise ValueError(f"country must be a two-letter code, got {cell['country']!r}")
@@ -148,6 +160,8 @@ def _record(cells: list[str]) -> BusinessRecord:
         source_url=_require_text(cell["source_url"], "source_url"),
         owner=cell["owner"] or None,
         ultimate_owner=cell["ultimate_owner"] or None,
+        business_line=cell.get("business_line") or None,
+        sites=cell.get("sites") or None,
     )
 
 
