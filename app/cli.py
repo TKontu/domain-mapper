@@ -92,7 +92,7 @@ import subprocess
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from itertools import chain, islice
 from pathlib import Path
@@ -2360,6 +2360,48 @@ def _require_ignored_path(path: Path, option: str) -> None:
         raise typer.Exit(1)
 
 
+TED_SPLIT_MAX_DEPTH = 6
+
+
+def _ted_split_fetch(
+    ted: TedSearch,
+    cpv: Sequence[str],
+    country: str | None,
+    start: date,
+    today: date,
+    limit: int,
+) -> tuple[list[TenderAward], int, int]:
+    """Fetch one country's awards, bisecting the date window while capped (TEDSPLIT-591).
+
+    The first query is exactly the unsplit one (no upper date bound). When a query returns
+    ``limit`` awards, its inclusive ``[lo, hi]`` publication-date window is split in two halves and
+    each half is queried, recursively, until a slice returns fewer than ``limit``, spans one day,
+    or reaches depth :data:`TED_SPLIT_MAX_DEPTH`. Returns the leaf awards (a notice id repeated
+    across slices kept once), the number of leaf slices, and how many leaf slices still hit
+    the limit.
+    """
+    leaves = capped = 0
+
+    def visit(lo: date, hi: date, until: date | None, depth: int) -> list[TenderAward]:
+        nonlocal leaves, capped
+        got = ted.award_notices(
+            classification_codes=cpv, country=country, since=lo, until=until, limit=limit
+        )
+        full = len(got) >= limit
+        if not full or lo >= hi or depth >= TED_SPLIT_MAX_DEPTH:
+            leaves += 1
+            capped += full
+            return got
+        mid = lo + (hi - lo) // 2
+        left = visit(lo, mid, mid, depth + 1)
+        right = visit(mid + timedelta(days=1), hi, hi, depth + 1)
+        seen = {a.notice_id for a in left}
+        return left + [a for a in right if a.notice_id not in seen]
+
+    awards = visit(start, max(start, today), None, 0)
+    return awards, leaves, capped
+
+
 def run_tender_match(
     scope: Path,
     apply: bool,
@@ -2386,6 +2428,9 @@ def run_tender_match(
     ``unmatched_log`` writes each unmatched award with a winner as CSV (country, notice_id,
     supplier, normalised, winner_ids joined by ``;``); the path must be git-ignored and untracked,
     checked before any fetch (TMID-587). Rows are bounded by ``limit`` times the queries.
+    A country query that returns exactly ``limit`` awards is re-run over bisected publication-date
+    windows by :func:`_ted_split_fetch` (TEDSPLIT-591); its line then adds ``slices N`` and, when
+    a slice still hit the limit, ``capped N``. An uncapped query is requested exactly as before.
     """
     if unmatched_log is not None:
         _require_ignored_path(unmatched_log, "--unmatched-log")
@@ -2404,14 +2449,16 @@ def run_tender_match(
             assert query is not None  # filtered above
             countries: list[str | None] = list(query.countries) or [None]
             for country in countries:
-                awards = ted.award_notices(
-                    classification_codes=query.cpv,
-                    country=country,
-                    since=window_start(today, query.years),
-                    limit=limit,
+                awards, slices, capped = _ted_split_fetch(
+                    ted, query.cpv, country, window_start(today, query.years), today, limit
                 )
                 fetched_utc = datetime.now(UTC)
-                typer.echo(f"country {country or '-'} awards {len(awards)}", err=True)
+                line = f"country {country or '-'} awards {len(awards)}"
+                if slices > 1:
+                    line += f" slices {slices}" + (f" capped {capped}" if capped else "")
+                elif capped:
+                    line += " capped 1"
+                typer.echo(line, err=True)
                 fetched += [(source.id, query.years, fetched_utc, a) for a in awards]
     except RegisterError as exc:
         typer.echo(f"error: {exc} (after {ted.requests} TED requests)", err=True)

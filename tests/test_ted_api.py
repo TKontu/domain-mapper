@@ -14,7 +14,6 @@ from adapters.registers import RegisterError, TenderSource
 from adapters.ted_api import API, TedSearch, build_query
 
 
-
 @pytest.fixture(autouse=True)
 def _no_real_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("adapters.ted_api.time.sleep", lambda _s: None)
@@ -52,6 +51,18 @@ def test_query_builder_cpv_keyword_country_since() -> None:
     assert 'FT ~ ("steel beam")' in q
     assert "winner-country IN (FIN)" in q
     assert "publication-date>=20260102" in q
+
+
+def test_query_builder_until_adds_upper_date_bound() -> None:
+    query = build_query(since=date(2024, 1, 1), until=date(2024, 6, 30))
+    assert query.endswith("publication-date>=20240101 AND publication-date<=20240630")
+    assert "<=" not in build_query(since=date(2024, 1, 1))
+
+
+def test_award_notices_passes_until() -> None:
+    t = FakeTransport([b'{"notices": []}'])
+    TedSearch(transport=t).award_notices(until=date(2025, 2, 3))
+    assert "publication-date<=20250203" in str(t.calls[0]["query"])
 
 
 @pytest.mark.parametrize(

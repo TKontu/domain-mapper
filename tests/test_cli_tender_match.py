@@ -8,6 +8,7 @@ LINGUA, Ltd. (Fictional)" and 4 "Alpha Lingua" share a folded name (ambiguous), 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Mapping
 from datetime import date
@@ -288,3 +289,59 @@ def test_unmatched_log_refuses_path_outside_repo(engine, calls, tmp_path):  # no
     assert result.exit_code != 0
     assert not (tmp_path / "u.csv").exists()
     assert calls == []
+
+
+# TEDSPLIT-591: a capped country query is split by publication-date window.
+
+
+def _windowed_fake(monkeypatch: pytest.MonkeyPatch, notices: list[dict[str, object]]):
+    queries: list[str] = []
+
+    def fake(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        query = str(json.loads(body)["query"])
+        queries.append(query)
+        lo = re.search(r"publication-date>=(\d{8})", query)
+        hi = re.search(r"publication-date<=(\d{8})", query)
+        keep = [
+            n
+            for n in notices
+            if (lo is None or str(n["publication-date"])[:10].replace("-", "") >= lo.group(1))
+            and (hi is None or str(n["publication-date"])[:10].replace("-", "") <= hi.group(1))
+        ]
+        return 200, json.dumps({"notices": keep}).encode()
+
+    monkeypatch.setattr(cli, "_ted_transport", lambda: fake)
+    monkeypatch.setattr(cli, "_tender_today", lambda: TODAY)
+    return queries
+
+
+def test_capped_country_splits_by_date_without_duplicates(engine, monkeypatch):  # noqa: F811
+    queries = _windowed_fake(monkeypatch, NOTICES)
+    result = run("--limit", "2")
+    assert result.exit_code == 0, result.output
+    assert "<=" not in queries[0]
+    assert len(queries) > 1
+    line = next(x for x in result.stderr.splitlines() if x.startswith("country - "))
+    assert line.startswith("country - awards 5 slices ")
+    assert "capped" not in line
+    assert result.stdout.startswith("dry run: awards 5 outside_window 0 ")
+    assert "duplicate 0" in result.stdout
+
+
+def test_uncapped_country_makes_one_query(engine, monkeypatch):  # noqa: F811
+    queries = _windowed_fake(monkeypatch, NOTICES)
+    result = run()
+    assert result.exit_code == 0, result.output
+    assert len(queries) == 1 and "<=" not in queries[0]
+    assert "country - awards 5\n" in result.stderr
+
+
+def test_split_stops_at_floor_and_reports_capped(engine, monkeypatch):  # noqa: F811
+    same_day = [_notice(f"2000{i}-2026", "Nobody GmbH", "2026-03-04") for i in range(3)]
+    queries = _windowed_fake(monkeypatch, same_day)
+    result = run("--limit", "2")
+    assert result.exit_code == 0, result.output
+    assert len(queries) <= 1 + 2 * 6
+    line = next(x for x in result.stderr.splitlines() if x.startswith("country - "))
+    assert line.endswith(" capped 1"), line
+    assert line.startswith("country - awards 2 slices ")
