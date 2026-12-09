@@ -121,3 +121,30 @@ def test_repeated_per_lot_cpv_codes_are_deduplicated() -> None:
     t = FakeTransport([json.dumps(page).encode()])
     (award,) = TedSearch(transport=t).award_notices()
     assert award.classification_codes == ("79530000", "79540000")
+
+
+# TMID-587: winner identifiers and paging beyond 50.
+
+
+def test_winner_identifier_field_requested_and_parsed() -> None:
+    page = {
+        "notices": [
+            {
+                "publication-number": "2-2026",
+                "winner-identifier": ["1234567-8", "1234567-8", "FI87654321"],
+            },
+            {"publication-number": "3-2026"},
+        ]
+    }
+    t = FakeTransport([json.dumps(page).encode()])
+    first, second = TedSearch(transport=t).award_notices()
+    assert "winner-identifier" in t.calls[0]["fields"]  # type: ignore[operator]
+    assert first.winner_ids == ("1234567-8", "FI87654321")
+    assert second.winner_ids == ()
+
+
+def test_limit_above_page_size_fetches_second_page() -> None:
+    t = FakeTransport([_page(50), _page(50, 50), _page(50, 100)])
+    awards = TedSearch(transport=t).award_notices(limit=80)
+    assert len(awards) == 80
+    assert [(c["page"], c["limit"]) for c in t.calls] == [(1, 50), (2, 50)]

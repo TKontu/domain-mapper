@@ -107,3 +107,14 @@ def test_awards_older_than_window_excluded() -> None:
     assert not in_window(date(2021, 12, 8), today)
     assert not in_window(None, today)
     assert window_start(date(2028, 2, 29)) == date(2023, 2, 28)
+
+
+@pytest.mark.parametrize("given", ["1234567-8", "12345678", "FI12345678", "fi 1234567-8"])
+def test_finnish_business_id_forms_match(given: str) -> None:
+    m = match_award("Nobody", [given], ENTITIES)
+    assert (m.outcome, m.entity_ids) == ("id", (1,))
+
+
+def test_prefixed_entity_identifier_matches_hyphenated_winner() -> None:
+    entities = [MatchEntity(9, "Other", ("FI12345678",))]
+    assert match_award(None, ["1234567-8"], entities).entity_ids == (9,)
