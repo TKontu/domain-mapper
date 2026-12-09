@@ -152,6 +152,7 @@ from core import assess as assess_mod
 from core import assess_staged, cost_estimate, inventory_verify, model_routing
 from core import attribute_extract as attribute_extract_mod
 from core import cell_flag as cell_flag_mod
+from core import dossier_extract as dossier_extract_mod
 from core import entity_merge as entity_merge_mod
 from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
@@ -212,7 +213,7 @@ from core.discovery_recall import (
     iter_candidate_urls,
     load_reference,
 )
-from core.dossier import DossierPrice
+from core.dossier import DossierPrice, estimate_tokens
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
 from core.entity_identifier_store import (
     CONFIDENCES,
@@ -3075,7 +3076,28 @@ def _scores_csv_row(obj: Mapping[str, Any], topic_ids: Sequence[str]) -> list[st
     for topic_id in topic_ids:
         topic = by_topic.get(topic_id, {})
         row.extend(_csv_cell(topic.get(field)) for field in _CSV_TOPIC_FIELDS)
+    if "stale_criteria" in obj:  # SA-08: additive last column (scores-export only)
+        row.append(_csv_cell(obj["stale_criteria"]))
     return row
+
+
+def _stale_criteria(
+    assessments: Iterable[CurrentAssessment], hashes: Mapping[str, str]
+) -> list[str]:
+    """SA-08: sorted criterion ids whose stored ``criterion_sha256`` differs from the pack's.
+
+    Rows without a stored hash (written before SA-08) and criteria no longer in the pack are not
+    listed: staleness is only claimed where it can be shown.
+    """
+    return sorted(
+        {
+            a.criterion_id
+            for a in assessments
+            if a.criterion_sha256 is not None
+            and a.criterion_id in hashes
+            and a.criterion_sha256 != hashes[a.criterion_id]
+        }
+    )
 
 
 def run_evidence_audit(
@@ -3123,6 +3145,9 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
     RFC 4180 row per entity under a header (always written) of ``entity_id, segments, layers,
     rubric_version`` then ``<topic_id>.<field>`` per rubric topic in rubric order, lists joined
     with ``;`` and ``None`` as an empty cell. Any other value exits 2 before setup.
+    SA-08: each object carries ``stale_criteria`` (and CSV a last ``stale_criteria`` column): the
+    criterion ids whose stored ``criterion_sha256`` differs from the pack criterion's
+    :meth:`~core.scope_pack.Criterion.canonical_sha256`; rows without a stored hash are not listed.
 
     Entities stream in ascending id via :func:`iter_entities` and are batched
     (``SCORES_EXPORT_BATCH`` ids) into one
@@ -3158,11 +3183,15 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
             raise typer.Exit(2) from None
         with handle:
             topic_ids = [topic.id for topic in pack.rubric.topics]
+            criterion_hashes = {
+                c.id: c.canonical_sha256() for t in pack.rubric.topics for c in t.criteria
+            }
             writer = csv.writer(handle, lineterminator="\n") if format == "csv" else None
             if writer is not None:
                 writer.writerow(
                     ["entity_id", "segments", "layers", "rubric_version"]
                     + [f"{tid}.{field}" for tid in topic_ids for field in _CSV_TOPIC_FIELDS]
+                    + ["stale_criteria"]
                 )
             engine = _open_engine(settings)
             try:
@@ -3198,6 +3227,9 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
                         obj["layers"] = layer_ids_for(pack.scope.layers, countries)
                         obj["countries"] = countries
                         obj["entity_status"] = statuses[entity_id]
+                        obj["stale_criteria"] = _stale_criteria(
+                            grouped.get(entity_id, ()), criterion_hashes
+                        )
                         if writer is None:
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         else:
@@ -4686,6 +4718,7 @@ def _run_assess_unit(
             cap_reason=result.cap_reason,
             own_abstain_reason=result.own_abstain_reason,
             vote_statuses=result.votes,
+            criterion_sha256=criterion.canonical_sha256(),
         )
         return (chunks, shown, result.route, assessment_id, result.subject)
 
@@ -4738,6 +4771,7 @@ def _run_assess_unit(
                     engine, [q.chunk_id for q in extraction.quotes], pack.scope.formal_documents
                 ),
                 basis=BASIS_STATED,
+                criterion_sha256=criterion.canonical_sha256(),
             )
         except (AssessError, LlmError, EmbeddingError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
@@ -6089,6 +6123,196 @@ def run_dossier_sources(
     )
     (out / "report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command(
+    name="dossier-extract",
+    help="DOSSIER-2: business model & services per entity bundle; grounded, judged (paid).",
+)
+def dossier_extract_cmd(
+    scope: ScopeOpt,
+    bundles: Annotated[Path, typer.Option("--bundles", help="Stage-1 bundle directory.")],
+    out: Annotated[Path, typer.Option("--out", help="Output directory (private data).")],
+    max_usd: Annotated[float, typer.Option("--max-usd", help="Run spend cap (USD).")] = 6.0,
+    input_cap: Annotated[int, typer.Option("--input-cap", help="Input tokens per entity.")] = (
+        100_000
+    ),
+    entity: Annotated[
+        list[int] | None, typer.Option("--entity", help="Only these entity ids.")
+    ] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Print the estimate only.")] = False,
+    judge_max_tokens: Annotated[
+        int, typer.Option("--judge-max-tokens", min=256, help="Judge output token limit.")
+    ] = 4_000,
+) -> None:
+    """Print the estimate, stop above ``--max-usd``; else extract, ground and judge."""
+    run_dossier_extract(
+        scope, bundles, out, max_usd=max_usd, input_cap=input_cap, entities=entity,
+        dry_run=dry_run, judge_max_tokens=judge_max_tokens,
+    )  # fmt: skip
+
+
+DOSSIER_EXTRACT_MAX_TOKENS = 16_000
+DOSSIER_JUDGE_CALLS = 2  # estimate basis: up to 16 grounded items in batches of 8
+
+
+def _make_dossier_llm(
+    settings: Settings,
+    db: DbTarget,
+    named: model_routing.NamedModel,
+    *,
+    budget_usd: float,
+    spend: RunSpend,
+    max_tokens: int,
+) -> LLM:
+    """Named model at its provider endpoint, capped per run; the test seam."""
+    return build_named_llm(
+        settings, named, db=db, budget_usd=budget_usd, timeout=settings.llm_timeout_s,
+        spend=spend, max_tokens=max_tokens,
+    )  # fmt: skip
+
+
+def run_dossier_extract(
+    scope: Path,
+    bundles: Path,
+    out: Path,
+    *,
+    max_usd: float,
+    input_cap: int,
+    entities: list[int] | None = None,
+    dry_run: bool = False,
+    judge_max_tokens: int = 4_000,
+) -> None:
+    """Write ``items.jsonl`` and ``report.json`` under ``out``; exit 2 on bad setup or estimate."""
+    try:
+        pack = load_scope_pack(scope)
+    except ScopePackError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from None
+    settings = _load(scope)
+    try:
+        judges = model_routing.check_independence(settings, model_routing.JUDGE)
+        extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+    except model_routing.ModelRoutingError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    judge = judges[0]
+    for m in (extractor, judge):
+        if m.rate_in <= 0 or m.rate_out <= 0:
+            typer.echo(f"error: {m.setting} ({m.model}) needs DM_MODEL_RATES > 0", err=True)
+            raise typer.Exit(2)
+    ids = sorted(int(p.name) for p in bundles.iterdir() if p.is_dir() and p.name.isdigit())
+    if entities:
+        ids = [i for i in ids if i in set(entities)]
+    loaded = {i: dossier_extract_mod.load_bundle(bundles / str(i)) for i in ids}
+    tokens = [sum(estimate_tokens(p.text) for p in pages) for pages in loaded.values()]
+    estimate = dossier_extract_mod.estimate_usd(
+        tokens, input_cap=input_cap, extract_rates=(extractor.rate_in, extractor.rate_out),
+        judge_rates=(judge.rate_in, judge.rate_out), judge_out=judge_max_tokens,
+        extract_out=DOSSIER_EXTRACT_MAX_TOKENS, judge_calls=DOSSIER_JUDGE_CALLS,
+    )  # fmt: skip
+    typer.echo(
+        f"estimate: {len(ids)} entities, up to {estimate:.4f} USD; extractor {extractor.model}"
+        f" (family {extractor.family}), judge {judge.model} (family {judge.family});"
+        f" input cap {input_cap}; cap {max_usd:.4f} USD"
+    )
+    if estimate > max_usd:
+        typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
+        raise typer.Exit(2)
+    if dry_run:
+        return
+    terms = tuple(filter(None, map(fold_link_term, pack.scope.crawl.priority_links)))
+    engine = _open_engine(settings)
+    spend = RunSpend()
+    out.mkdir(parents=True, exist_ok=True)
+    outcomes: list[dossier_extract_mod.EntityOutcome] = []
+    try:
+        try:
+            ext_llm = _make_dossier_llm(
+                settings, engine, extractor, budget_usd=max_usd, spend=spend,
+                max_tokens=DOSSIER_EXTRACT_MAX_TOKENS,
+            )  # fmt: skip
+            judge_llm = _make_dossier_llm(
+                settings, engine, judge, budget_usd=max_usd, spend=spend,
+                max_tokens=judge_max_tokens,
+            )  # fmt: skip
+        except (ValueError, LlmError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        run_id = _open_run(engine, dossier_extract_mod.EXTRACT_PURPOSE)
+        with (out / "items.jsonl").open("w", encoding="utf-8") as lines:
+            for entity_id, pages in loaded.items():
+                try:
+                    outcome = dossier_extract_mod.run_entity(
+                        entity_id, pages, extractor=ext_llm, judge=judge_llm, run_id=run_id,
+                        link_terms=terms, input_cap=input_cap, catch=(LlmError,),
+                    )  # fmt: skip
+                except LlmError as exc:
+                    outcome = dossier_extract_mod.EntityOutcome(entity_id, error=str(exc)[:200])
+                outcomes.append(outcome)
+                for item in outcome.items:
+                    lines.write(json.dumps(dossier_extract_mod.item_row(item)) + "\n")
+                typer.echo(
+                    f"entity={entity_id} proposed={outcome.proposed} grounded={outcome.grounded}"
+                    f" accepted={outcome.accepted} pages={outcome.pages_used}"
+                    f" dropped_pages={outcome.pages_dropped}"
+                    + (f" error={outcome.error}" if outcome.error else "")
+                )
+        _close_run(engine, run_id, FINISHED)
+    finally:
+        engine.dispose()
+    report = {
+        "entities": len(outcomes),
+        "extractor": extractor.model,
+        "judge": judge.model,
+        "input_cap": input_cap,
+        "estimate_usd": round(estimate, 4),
+        "proposed": sum(o.proposed for o in outcomes),
+        "invalid": sum(o.invalid for o in outcomes),
+        "grounded": sum(o.grounded for o in outcomes),
+        "ungrounded_dropped": sum(len(o.items) - o.grounded for o in outcomes),
+        "accepted": sum(o.accepted for o in outcomes),
+        "entities_with_accepted": sum(o.accepted > 0 for o in outcomes),
+        "errors": sum(o.error is not None for o in outcomes),
+        "pages_dropped_by_cap": sum(o.pages_dropped for o in outcomes),
+        "tokens_in": sum(o.tokens_in for o in outcomes),
+        "tokens_out": sum(o.tokens_out for o in outcomes),
+        "spend_usd": round(spend.total, 4),
+        "per_entity": [
+            {"entity_id": o.entity_id, "proposed": o.proposed, "grounded": o.grounded,
+             "accepted": o.accepted, "tokens_in": o.tokens_in, "tokens_out": o.tokens_out,
+             "usd": round(o.cost_usd, 4), "error": o.error}
+            for o in outcomes
+        ],
+    }  # fmt: skip
+    (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    typer.echo(json.dumps({k: v for k, v in report.items() if k != "per_entity"}, indent=2))
+
+
+@app.command(
+    name="dossier-render",
+    help="DOSSIER-2: add the Business model & services section to private entity pages.",
+)
+def dossier_render_cmd(
+    items: Annotated[Path, typer.Option("--items", help="items.jsonl of dossier-extract.")],
+    pages: Annotated[Path, typer.Option("--pages", help="Entity page directory (<id>-*.html).")],
+) -> None:
+    """Insert (or replace) the section in each ``<id>-*.html`` page; only accepted items."""
+    by_entity: dict[int, list[dict[str, object]]] = {}
+    for line in items.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            row = json.loads(line)
+            by_entity.setdefault(int(row["entity_id"]), []).append(row)
+    written = 0
+    for page in sorted(pages.glob("*-*.html")):
+        head = page.name.split("-", 1)[0]
+        if not head.isdigit():
+            continue
+        section = dossier_extract_mod.render_section(by_entity.get(int(head), []))
+        text = page.read_text(encoding="utf-8")
+        page.write_text(dossier_extract_mod.insert_section(text, section), encoding="utf-8")
+        written += 1
+    typer.echo(f"pages updated: {written}")
 
 
 def _live_dossier_web() -> dossier_sources.LiveWeb:

@@ -265,8 +265,16 @@ def test_live_register_value_carries_its_own_url_fetch_utc_and_response_sha256(
     shutil.copytree(EXAMPLE, pack)
     sources = pack / "sources.yaml"
     data = yaml.safe_load(sources.read_text())
-    data["sources"].append({"id": "live_register", "role": "register", "adapter": "ytj_api",
-                            "countries": ["FI"], "access": "public", "licence": "CC BY 4.0"})  # fmt: skip
+    data["sources"].append(
+        {
+            "id": "live_register",
+            "role": "register",
+            "adapter": "ytj_api",
+            "countries": ["FI"],
+            "access": "public",
+            "licence": "CC BY 4.0",
+        }
+    )
     sources.write_text(yaml.safe_dump(data))
     attrs = pack / "attributes.yaml"
     adata = yaml.safe_load(attrs.read_text())
