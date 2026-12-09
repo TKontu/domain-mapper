@@ -13,6 +13,13 @@ import pytest
 from adapters.registers import RegisterError, TenderSource
 from adapters.ted_api import API, TedSearch, build_query
 
+
+
+@pytest.fixture(autouse=True)
+def _no_real_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("adapters.ted_api.time.sleep", lambda _s: None)
+
+
 FIXTURE = Path(__file__).parent / "fixtures" / "ted_v3_search.json"
 
 
@@ -148,3 +155,42 @@ def test_limit_above_page_size_fetches_second_page() -> None:
     awards = TedSearch(transport=t).award_notices(limit=80)
     assert len(awards) == 80
     assert [(c["page"], c["limit"]) for c in t.calls] == [(1, 50), (2, 50)]
+
+
+class RateLimitedTransport:
+    """Returns HTTP 429 for the first ``limited`` calls, then a short page."""
+
+    def __init__(self, limited: int) -> None:
+        self.limited = limited
+        self.calls = 0
+
+    def __call__(self, url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        self.calls += 1
+        if self.calls <= self.limited:
+            return 429, b"{}"
+        return 200, _page(1)
+
+
+def test_http_429_is_retried_with_backoff() -> None:
+    sleeps: list[float] = []
+    t = RateLimitedTransport(limited=2)
+    awards = TedSearch(transport=t, sleep=sleeps.append).award_notices()
+    assert len(awards) == 1
+    assert t.calls == 3
+    assert len(sleeps) == 2 and sleeps[1] > sleeps[0] > 0
+
+
+def test_http_429_gives_up_after_bounded_retries() -> None:
+    sleeps: list[float] = []
+    t = RateLimitedTransport(limited=100)
+    with pytest.raises(RegisterError, match="429"):
+        TedSearch(transport=t, sleep=sleeps.append, max_retries=3).award_notices()
+    assert t.calls == 4 and len(sleeps) == 3
+
+
+def test_pages_are_paced() -> None:
+    sleeps: list[float] = []
+    t = FakeTransport([_page(10), _page(10, 10), _page(3, 20)])
+    TedSearch(transport=t, page_size=10, sleep=sleeps.append, pace=1.0).award_notices(limit=50)
+    assert len(t.calls) == 3
+    assert sleeps == [1.0, 1.0]

@@ -2410,8 +2410,9 @@ def run_tender_match(
                 typer.echo(f"country {country or '-'} awards {len(awards)}", err=True)
                 fetched += [(source.id, query.years, fetched_utc, a) for a in awards]
     except RegisterError as exc:
-        typer.echo(f"error: {exc}", err=True)
+        typer.echo(f"error: {exc} (after {ted.requests} TED requests)", err=True)
         raise typer.Exit(1) from exc
+    typer.echo(f"ted requests {ted.requests}", err=True)
     counts = dict.fromkeys(
         (
             "awards", "outside_window", "matched_by_id", "matched_by_name", "ambiguous",
