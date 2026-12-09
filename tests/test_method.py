@@ -266,6 +266,7 @@ def test_sources_without_params(tmp_path) -> None:
         "example_trade_register",
         "certification_register",
         "example_business_register",
+        "example_tenders",
     ]
     assert "not recorded" in rows[0][1] and "web_search" in rows[0][1]
     assert "open (fictional)" in rows[1][1] and "register_csv" in rows[1][1]

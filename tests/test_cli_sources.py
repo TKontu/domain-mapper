@@ -40,10 +40,10 @@ def invoke(scope: Path):
 def test_first_run_inserts_then_rerun_unchanged(db_url, scope):
     first = invoke(scope)
     assert first.exit_code == 0, first.output
-    assert first.stdout == "inserted 4 updated 0 unchanged 0\n"
+    assert first.stdout == "inserted 5 updated 0 unchanged 0\n"
     second = invoke(scope)
     assert second.exit_code == 0, second.output
-    assert second.stdout == "inserted 0 updated 0 unchanged 4\n"
+    assert second.stdout == "inserted 0 updated 0 unchanged 5\n"
 
 
 def test_changed_pack_updates(db_url, scope):
@@ -52,7 +52,7 @@ def test_changed_pack_updates(db_url, scope):
     path.write_text(path.read_text().replace("licence: open (fictional)", "licence: changed"))
     result = invoke(scope)
     assert result.exit_code == 0, result.output
-    assert result.stdout == "inserted 0 updated 1 unchanged 3\n"
+    assert result.stdout == "inserted 0 updated 1 unchanged 4\n"
 
 
 def test_bad_pack_exits_2(db_url, scope):
