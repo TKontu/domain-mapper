@@ -634,11 +634,13 @@ def render_profile(items: Sequence[Item], entity_id: int) -> str:
     if not cited:
         parts.append("No verified dossier items for this provider.")
     for item in cited:
+        url = safe_url(item.url)
+        tag = "a" if url else "span"
+        href = f' href="{html.escape(url, quote=True)}"' if url else ""
         parts.append(
-            f'<a class="cite" data-item="{html.escape(item.id, quote=True)}"'
-            f' href="{html.escape(safe_url(item.url), quote=True)}"'
+            f'<{tag} class="cite" data-item="{html.escape(item.id, quote=True)}"{href}'
             f' title="{html.escape(item.quote, quote=True)}">'
-            f"{html.escape(_sentence(item.text))}</a> "
+            f"{html.escape(_sentence(item.text))}</{tag}> "
         )
     parts.append("</p></section>")
     parts.append(PROFILE_MARKER)

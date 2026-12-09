@@ -399,3 +399,10 @@ def test_group_header_spans_visible_columns_only() -> None:
     page = cm.render_map(cols, providers)
     assert 'data-group="services" colspan="2"' in page
     assert "g.colSpan" in page
+
+
+def test_profile_unsafe_url_renders_without_href() -> None:
+    items = _items(_row(1, "service", "Risky", url="javascript:alert(1)"))
+    html_ = cm.render_profile(items, 1)
+    assert "href=" not in html_ and "javascript" not in html_
+    assert '<span class="cite"' in html_ and 'title="quote Risky"' in html_

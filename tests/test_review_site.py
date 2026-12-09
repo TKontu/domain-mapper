@@ -218,7 +218,7 @@ def test_non_http_urls_render_as_plain_text() -> None:
 def test_matrix_cells_carry_state() -> None:
     cols = _columns()
     page = rs.matrix_page(cm.render_map(cols, PROVIDERS, title="Matrix"), cols, PROVIDERS)
-    table = page.split('<table class="mx">', 1)[1].split('</table>', 1)[0]
+    table = page.split('<table class="mx">', 1)[1].split("</table>", 1)[0]
     tds = re.findall(r'<td class="[^"]*\bk\b[^"]*"[^>]*>', table)
     assert tds and all(re.search(r'data-s="(%s)"' % "|".join(rs.STATES), td) for td in tds)
     assert any('data-s="offers"' in td for td in tds)
