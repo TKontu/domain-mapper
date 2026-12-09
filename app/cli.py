@@ -2201,7 +2201,9 @@ def run_infer_practices(scope: Path) -> None:
         raise
     finally:
         engine.dispose()
-    typer.echo(" ".join(f"{k} {counts[k]}" for k in ("confirmed", "other", "stored", "unchanged")))
+    typer.echo(
+        " ".join(f"{k} {counts[k]}" for k in ("confirmed", "other", "stored", "unchanged", "kept"))
+    )
 
 
 def run_attribute_set(scope: Path, entity_id: int, attribute_id: str, text: str) -> None:

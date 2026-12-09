@@ -32,7 +32,7 @@ def infer(scope: Path = EXAMPLE):
     return CliRunner().invoke(cli.app, ["infer-practices", "--scope", str(scope)])
 
 
-def values(engine: Engine) -> list[AttributeValueRow]:
+def values(engine: Engine) -> list[AttributeValueRow]:  # noqa: F811
     with Session(engine) as session:
         return list(session.scalars(sa.select(AttributeValueRow).order_by(AttributeValueRow.id)))
 
@@ -65,7 +65,7 @@ def test_confirmed_cell_gives_inferred_value_with_origin(engine):  # noqa: F811
         ).one()
     result = infer()
     assert result.exit_code == 0, result.output
-    assert result.output == "confirmed 1 other 5 stored 1 unchanged 0\n"
+    assert result.output == "confirmed 1 other 5 stored 1 unchanged 0 kept 0\n"
     stored = values(engine)
     # Only entity 1 is confirmed; not_found / contradicted cells imply nothing.
     assert [(v.entity_id, v.attribute_id, v.value_json, v.basis) for v in stored] == [
@@ -103,7 +103,7 @@ def test_not_checkable_gives_nothing(engine, pack):  # noqa: F811
 def test_no_checks_gives_nothing(engine):  # noqa: F811
     result = infer()
     assert result.exit_code == 0, result.output
-    assert result.output == "confirmed 0 other 0 stored 0 unchanged 0\n"
+    assert result.output == "confirmed 0 other 0 stored 0 unchanged 0 kept 0\n"
     assert values(engine) == []
 
 
@@ -112,7 +112,7 @@ def test_rerun_is_idempotent(engine):  # noqa: F811
     assert infer().exit_code == 0
     result = infer()
     assert result.exit_code == 0, result.output
-    assert result.output == "confirmed 1 other 5 stored 0 unchanged 1\n"
+    assert result.output == "confirmed 1 other 5 stored 0 unchanged 1 kept 0\n"
     assert len(values(engine)) == 1
 
 
@@ -121,7 +121,8 @@ def test_export_facts_show_inferred_with_origin(engine, tmp_path):  # noqa: F811
     assert infer().exit_code == 0
     out = tmp_path / "x.jsonl"
     result = CliRunner().invoke(
-        cli.app, ["export", "--scope", str(EXAMPLE), "--format", "json", "--out", str(out), "--entity", "1"]
+        cli.app,
+        ["export", "--scope", str(EXAMPLE), "--format", "json", "--out", str(out), "--entity", "1"],
     )
     assert result.exit_code == 0, result.output
     line = next(json.loads(t) for t in out.read_text().splitlines() if '"facts"' in t)
@@ -150,3 +151,17 @@ def test_knowable_only_keeps_and_marks_inferred_fact(engine, tmp_path):  # noqa:
     assert text == "True (inferred)"
     assert title.startswith(f"inferred by {RULE} from claim_check:")
     assert grounded is False
+
+
+def test_stated_value_is_never_superseded(engine):  # noqa: F811
+    """An inference does not replace a stated value, even a contrary one."""
+    from core.attribute_store import record_attribute_value
+
+    attribute = next(a for a in load_scope_pack(EXAMPLE).attributes.attributes if a.id == ATTRIBUTE)
+    with Session(engine) as session, session.begin():
+        record_attribute_value(session, 1, attribute, False, basis="stated")
+    assert verify().exit_code == 0
+    result = infer()
+    assert result.exit_code == 0, result.output
+    assert result.output == "confirmed 1 other 5 stored 0 unchanged 0 kept 1\n"
+    assert [(v.value_json, v.basis) for v in values(engine)] == [(False, "stated")]

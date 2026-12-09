@@ -66,11 +66,14 @@ def _premises(check: ClaimCheckRow) -> list[Premise]:
 
 
 def infer_practices(engine: Engine, pack: ScopePack, run_id: int | None) -> Counter[str]:
-    """Store implied practices; return counts ``confirmed``, ``other``, ``stored``, ``unchanged``.
+    """Store implied practices; return the stored, unchanged and kept counts per run.
 
     ``confirmed``/``other`` count checked cells per rule; ``stored``/``unchanged`` count values.
+    ``kept`` counts values left alone because the current value is not inferred: an inference
+    never supersedes a stated, grounded or register value.
     """
-    counts: Counter[str] = Counter(dict.fromkeys(("confirmed", "other", "stored", "unchanged"), 0))
+    keys = ("confirmed", "other", "stored", "unchanged", "kept")
+    counts: Counter[str] = Counter(dict.fromkeys(keys, 0))
     rules = pack.attributes.implied_practices
     if not rules:
         return counts
@@ -105,6 +108,9 @@ def infer_practices(engine: Engine, pack: ScopePack, run_id: int | None) -> Coun
                     premises = _premises(check)
                     for attribute_id, value in rule.attributes.items():
                         now = current.get(entity_id, {}).get(attribute_id)
+                        if now is not None and now[3] != BASIS_INFERRED:
+                            counts["kept"] += 1
+                            continue
                         if now is not None and _same(now, value, records, rule.id, premises):
                             counts["unchanged"] += 1
                             continue
