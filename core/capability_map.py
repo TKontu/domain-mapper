@@ -636,7 +636,7 @@ def render_profile(items: Sequence[Item], entity_id: int) -> str:
     for item in cited:
         parts.append(
             f'<a class="cite" data-item="{html.escape(item.id, quote=True)}"'
-            f' href="{html.escape(item.url, quote=True)}"'
+            f' href="{html.escape(safe_url(item.url), quote=True)}"'
             f' title="{html.escape(item.quote, quote=True)}">'
             f"{html.escape(_sentence(item.text))}</a> "
         )
@@ -670,9 +670,10 @@ _CSS = (
 )
 _JS = """
 function capFilter(){
+  var q=document.getElementById('rs-q'),term=(q&&q.value||'').toLowerCase().trim();
   var f={};document.querySelectorAll('.filters select').forEach(function(s){f[s.name]=s.value;});
   document.querySelectorAll('tr.provider').forEach(function(r){
-    var ok=true;
+    var ok=!term||(r.getAttribute('data-search')||'').toLowerCase().indexOf(term)>=0;
     for(var k in f){if(!f[k])continue;
       var v=JSON.parse(r.getAttribute('data-'+k)||'[]');
       if(v.indexOf(f[k])<0){ok=false;}}
@@ -697,6 +698,29 @@ FILTERS: Final = ("service", "sector", "country", "accredited")
 
 def _e(value: str) -> str:
     return html.escape(value, quote=True)
+
+
+_SAFE_URL_RE: Final = re.compile(r"https?://", re.I)
+
+
+def safe_url(url: object) -> str:
+    """``url`` if its scheme is http or https, else ``""`` (never rendered as a link)."""
+    text = url if isinstance(url, str) else ""
+    return text if _SAFE_URL_RE.match(text) else ""
+
+
+def square_state(cell: Cell | None) -> str:
+    """The legend state of one map cell (``None``: no value)."""
+    if cell is None:
+        return "not_stated"
+    return {
+        "value": "offers",
+        "listed": "offers",
+        "not_listed": "not_stated",
+        "inferred": "inferred",
+        "na": "na",
+        "unverified": "unverified",
+    }.get(cell.state, "offers")
 
 
 def _attr(values: Iterable[str]) -> str:
@@ -810,10 +834,10 @@ def render_map(
                         continue
                     cell = got
                     text = html.escape(cell.text)
-                    if cell.href:
+                    if safe_url(cell.href):
                         text = f'<a href="{html.escape(cell.href, quote=True)}">{text}</a>'
                     out.append(
-                        f'<td class="{cell.state} k"{mark}{k}'
+                        f'<td class="{_e(cell.state)} k"{mark}{k} data-s="{square_state(cell)}"'
                         f' title="{html.escape(cell.title, quote=True)}">{text}</td>'
                     )
                 if fid:

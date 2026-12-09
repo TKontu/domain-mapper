@@ -43,11 +43,11 @@ Cost 0 USD (no model calls; rendering only).
 
 ## Evidence
 
-Screenshots (untracked, private data) under `/work/domain-mapper/.agent-runs/597/a2/shots/`,
-headless Chromium via playwright 1.56.0 (`.agent-runs/597/a2/shot.py`, the CAPMAP-593 method),
+Screenshots (untracked, private data) under `.agent-runs/<round>/`,
+headless Chromium via playwright 1.56.0 (a local screenshot script, the CAPMAP-593 method),
 pages served by `app.review_server serve` from a scratch re-render
-(`.agent-runs/597/a2/m1`, inputs as CAPMAP-PAGE-594: items 571/a7, taxonomy 583/a2, export
-`scopes/fa/review/m1/export.jsonl`, names db copy of 583/a2):
+(inputs as CAPMAP-PAGE-594: items, taxonomy, a private scope export and a names db copy,
+all from earlier private runs):
 
 | Shot | Shows |
 | --- | --- |

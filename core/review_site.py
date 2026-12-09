@@ -37,10 +37,11 @@ from core.capability_map import (
     GROUPS,
     OTHER_FAMILY,
     PROFILE_MARKER,
-    Cell,
     Column,
     Provider,
     provider_facets,
+    safe_url,
+    square_state,
 )
 
 _HERE: Final = Path(__file__).parent
@@ -78,22 +79,14 @@ def served_href(page_id: str) -> str:
     return page_id
 
 
+def _link(url: object) -> str:
+    """A link for an http(s) URL; any other scheme renders as plain escaped text."""
+    text = _e(url)
+    return f'<a href="{text}">{text}</a>' if safe_url(url) else text
+
+
 def _e(value: object) -> str:
     return html.escape("" if value is None else str(value), quote=True)
-
-
-def square_state(cell: Cell | None) -> str:
-    """The legend state of one map cell (``None``: no value)."""
-    if cell is None:
-        return "not_stated"
-    return {
-        "value": "offers",
-        "listed": "offers",
-        "not_listed": "not_stated",
-        "inferred": "inferred",
-        "na": "na",
-        "unverified": "unverified",
-    }.get(cell.state, "offers")
 
 
 # --- style and behaviour ----------------------------------------------------------------------
@@ -192,7 +185,7 @@ def site_data(
                 "s": square_state(cell),
                 "v": cell.text,
                 "t": cell.title,
-                "h": cell.href,
+                "h": safe_url(cell.href),
                 "d": dict(cell.detail),
             }
     return {
@@ -488,7 +481,7 @@ def capabilities_section(columns: Sequence[Column], entity_id: int) -> str:
             quotes: list[object] = list(raw) if isinstance(raw, list) else []
             src = "".join(
                 f"<blockquote><mark>\u201c{_e(q.get('quote'))}\u201d</mark><br>"
-                f'<span class="src"><a href="{_e(q.get("url"))}">{_e(q.get("url"))}</a>'
+                f'<span class="src">{_link(q.get("url"))}'
                 f"{' · snapshot ' + _e(str(q.get('date'))[:10]) if q.get('date') else ''}"
                 f"{' · ' + _e(q.get('tier')) if q.get('tier') else ''}</span></blockquote>"
                 for q in quotes
