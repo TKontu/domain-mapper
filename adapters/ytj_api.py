@@ -8,7 +8,9 @@ nothing and name matching never guesses. Responses are cached per id for the lif
 
 ``get`` is injectable (tests pass a fake); the default does an HTTP GET with an identified user
 agent, a timeout and :data:`DELAY_S` seconds between requests. Memory: one response per looked-up
-id is kept as a record, the raw bytes are not.
+id is kept as a record, the raw bytes are not. A failed fetch or a malformed response raises
+:class:`RegisterError` and is not cached. With ``offline=True`` (the command's dry run) nothing is
+fetched: every lookup is None and its id is added to :attr:`~YtjApiRegister.would_fetch`.
 
 Production caller: ``landscape attributes-from-register`` for a source with adapter
 ``ytj_api`` (:func:`app.cli.run_attributes_from_register`).
@@ -64,17 +66,23 @@ class YtjApiRegister:
         name: str,
         get: Callable[[str], bytes] = _http_get,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        offline: bool = False,
     ) -> None:
         self.name = _require_text(name, "name")
         self._get = get
         self._clock = clock
         self._records: dict[str, BusinessRecord | None] = {}
         self._receipts: dict[str, RegisterReceipt] = {}
+        self._offline = offline
+        self.would_fetch: set[str] = set()
 
     def lookup(self, register_id: str) -> BusinessRecord | None:
         key = _require_text(register_id, "register_id")
         if key in self._records:
             return self._records[key]
+        if self._offline:  # dry run: never a live request; remember what would be fetched
+            self.would_fetch.add(key)
+            return None
         url = API + key
         try:
             body = self._get(url)
