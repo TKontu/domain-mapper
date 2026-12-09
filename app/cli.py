@@ -3963,6 +3963,10 @@ def run_mosaic(
             typer.echo(f"error: cannot create {entity_dir}: {exc.strerror or exc}", err=True)
             raise typer.Exit(2) from None
         registered: dict[str, str] = {}
+        with_map = (
+            review_root is not None
+            and (entity_dir / f"{capability_map_mod.MAP_PAGE_ID}.html").is_file()
+        )
         by_entity: dict[str, dict[str, dict[str, object]]] = {}
         for row in export_rows:
             by_entity.setdefault(str(row.get("entity_id")), {})[str(row.get("criterion_id"))] = row
@@ -3971,6 +3975,8 @@ def run_mosaic(
             text = render_entity_page(
                 pack, line, by_entity.get(entity, {}), back, hidden, flag_action, names
             )
+            if with_map:  # CAPMAP-PAGE-594: keep the map link across re-renders
+                text = capability_map_mod.insert_map_link(text)
             _write_atomic(entity_dir / f"{entity_slug(entity)}.html", text)
             label = names[entity][0] if names and entity in names else f"entity {entity}"
             registered[entity_slug(entity)] = label
@@ -3985,6 +3991,8 @@ def run_mosaic(
             flag_action=flag_action,
             names=names,
         )
+        if with_map:
+            page = capability_map_mod.insert_map_link(page)
     _write_atomic(out, page)
     typer.echo(f"wrote mosaic to {out}")
     if report is not None:
@@ -3999,7 +4007,10 @@ def run_mosaic(
         if not isinstance(existing, dict):
             existing = {}
         existing.update({_MOSAIC_PAGE: "mosaic", **registered})
-        _write_atomic(index, json.dumps(existing, indent=2, sort_keys=True) + "\n")
+        ordered = dict(sorted(existing.items()))
+        if capability_map_mod.MAP_PAGE_ID in ordered:  # CAPMAP-PAGE-594: map stays first
+            ordered = capability_map_mod.register_map(ordered)
+        _write_atomic(index, json.dumps(ordered, indent=2) + "\n")
         typer.echo(f"registered {1 + len(registered)} pages in {index}")
 
 
@@ -6926,8 +6937,16 @@ def capability_map_cmd(
                 continue
             profile = capability_map_mod.render_profile(verified, int(head))
             text = capability_map_mod.insert_profile(page.read_text(encoding="utf-8"), profile)
+            text = capability_map_mod.insert_map_link(text)
             (pages_out / page.name).write_text(text, encoding="utf-8")
             page_of[int(head)] = f"pages/{page.name}"
+    mosaics = [p for p in (entity_pages, pages_out) if p is not None]
+    for mosaic in dict.fromkeys(d / f"{_MOSAIC_PAGE}.html" for d in mosaics):
+        if mosaic.is_file():
+            pages_out.mkdir(exist_ok=True)
+            text = capability_map_mod.insert_map_link(mosaic.read_text(encoding="utf-8"))
+            (pages_out / mosaic.name).write_text(text, encoding="utf-8")
+            break
     providers = [
         capability_map_mod.Provider(
             e, names.get(str(e), (f"entity {e}", ""))[0], page_of.get(e, "")
@@ -6946,6 +6965,23 @@ def capability_map_cmd(
     (out / "capability-map.html").write_text(
         capability_map_mod.render_map(kept, providers), encoding="utf-8"
     )
+    # CAPMAP-PAGE-594: the same grid as a registered review-server page (/p/<id>, sibling ids)
+    served = [dataclasses.replace(p, page=Path(p.page).stem if p.page else "") for p in providers]
+    pages_out.mkdir(exist_ok=True)
+    (pages_out / f"{capability_map_mod.MAP_PAGE_ID}.html").write_text(
+        capability_map_mod.render_map(kept, served), encoding="utf-8"
+    )
+    index_path = out / "pages.json"
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        index = {}
+    if not isinstance(index, dict):
+        index = {}
+    index.update(
+        {Path(p).stem: Path(p).stem for p in page_of.values() if Path(p).stem not in index}
+    )
+    _write_atomic(index_path, json.dumps(capability_map_mod.register_map(index), indent=2) + "\n")
     report: dict[str, object] = {
         "rule": f"services/sectors >= {capability_map_mod.MIN_PROVIDERS} providers;"
         f" facts/accreditation min_share {capability_map_mod.MIN_SHARE}",

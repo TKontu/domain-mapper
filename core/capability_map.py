@@ -721,3 +721,37 @@ def render_map(
         out.append("</tr>")
     out.append(f"</tbody></table><script>{_JS}</script></body></html>")
     return "\n".join(out)
+
+
+# --- review-server registration (CAPMAP-PAGE-594) ---------------------------------------------
+
+MAP_PAGE_ID: Final = "capability-map"
+MAP_TITLE: Final = "Capability map"
+MAP_LINK_MARKER: Final = "<!-- capability-map-link -->"
+
+
+def map_link(href: str = MAP_PAGE_ID) -> str:
+    """Marker-wrapped nav link to the capability map (review-server sibling id by default)."""
+    return (
+        f'{MAP_LINK_MARKER}<p class="capability-map-link">'
+        f'<a href="{html.escape(href, quote=True)}">{MAP_TITLE}</a></p>{MAP_LINK_MARKER}'
+    )
+
+
+def insert_map_link(page_html: str, href: str = MAP_PAGE_ID) -> str:
+    """``page_html`` with the map link replacing an earlier one, else right after ``<body>``."""
+    link = map_link(href)
+    first = page_html.find(MAP_LINK_MARKER)
+    if first >= 0:
+        last = page_html.find(MAP_LINK_MARKER, first + len(MAP_LINK_MARKER))
+        if last >= 0:
+            return page_html[:first] + link + page_html[last + len(MAP_LINK_MARKER) :]
+    m = re.search(r"<body[^>]*>", page_html)
+    if m is None:
+        return link + "\n" + page_html
+    return page_html[: m.end()] + "\n" + link + "\n" + page_html[m.end() :]
+
+
+def register_map(index: Mapping[str, object]) -> dict[str, object]:
+    """``pages.json`` index with the capability map as its first entry, others kept in order."""
+    return {MAP_PAGE_ID: MAP_TITLE, **{k: v for k, v in index.items() if k != MAP_PAGE_ID}}
