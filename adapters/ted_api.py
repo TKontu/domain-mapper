@@ -10,11 +10,14 @@ brackets and are wrapped in double quotes.
 
 ``transport`` is an injected :data:`adapters.firecrawl.Transport` (tests pass a fake; the CLI
 passes :func:`adapters.http_transport.make_post_transport`). Responses over ``max_bytes``, non-2xx
-statuses and malformed JSON raise :class:`RegisterError`. Paging stops at ``limit`` awards, a
-short page, or ``max_pages``. Field and query names were confirmed by a live run
-(docs/runs/TEDLIVE-581.md); TED repeats ``classification-cpv`` per lot, so codes are de-duplicated.
-``winner-identifier`` (the winners' national registration numbers, de-duplicated) was confirmed
-by a public request in TMID-587; it lists ids per winner, not aligned with ``winner-name``.
+statuses and malformed JSON raise :class:`RegisterError`. Requests are paced ``pace`` seconds
+apart across one instance, and HTTP 429 is retried up to ``max_retries`` times with doubling
+backoff (TEDM1-588: an unpaced burst over FI+Nordic queries was rate-limited after ~10 pages).
+Paging stops at ``limit`` awards, a short page, or ``max_pages``. Field and query names were
+confirmed by a live run (docs/runs/TEDLIVE-581.md); TED repeats ``classification-cpv`` per lot,
+so codes are de-duplicated. ``winner-identifier`` (the winners' national registration numbers,
+de-duplicated) was confirmed by a public request in TMID-587; it lists ids per winner, not
+aligned with ``winner-name``.
 
 Production caller: ``landscape tender-awards`` (:func:`app.cli.run_tender_awards`).
 """
@@ -23,7 +26,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Final
@@ -36,6 +40,9 @@ NOTICE_URL: Final = "https://ted.europa.eu/en/notice/-/detail/"
 MAX_BYTES: Final = 5_000_000
 PAGE_SIZE: Final = 50
 MAX_PAGES: Final = 20
+PACE_SECONDS: Final = 1.0
+MAX_RETRIES: Final = 3
+BACKOFF_SECONDS: Final = 5.0
 FIELDS: Final = (
     "publication-number",
     "notice-title",
@@ -184,6 +191,10 @@ class TedSearch:
         max_bytes: int = MAX_BYTES,
         page_size: int = PAGE_SIZE,
         max_pages: int = MAX_PAGES,
+        sleep: Callable[[float], None] | None = None,
+        pace: float = PACE_SECONDS,
+        max_retries: int = MAX_RETRIES,
+        backoff: float = BACKOFF_SECONDS,
     ) -> None:
         if max_bytes < 1 or page_size < 1 or max_pages < 1:
             raise ValueError("max_bytes, page_size and max_pages must be positive")
@@ -192,6 +203,28 @@ class TedSearch:
         self._max_bytes = max_bytes
         self._page_size = page_size
         self._max_pages = max_pages
+        self._sleep = sleep if sleep is not None else time.sleep
+        self._pace = pace
+        self._max_retries = max_retries
+        self._backoff = backoff
+        self._sent = False
+        self.requests = 0
+
+    def _post(self, body: bytes, headers: dict[str, str]) -> tuple[int, bytes]:
+        for attempt in range(self._max_retries + 1):
+            if attempt:
+                self._sleep(self._backoff * 2 ** (attempt - 1))
+            elif self._sent and self._pace > 0:
+                self._sleep(self._pace)
+            self._sent = True
+            self.requests += 1
+            try:
+                status, raw = self._transport(API, body, headers)
+            except Exception as exc:  # transport errors surface as the adapter error
+                raise RegisterError(f"TED request failed: {exc}") from exc
+            if status != 429:
+                return status, raw
+        return status, raw
 
     def _page(self, query: str, page: int, size: int) -> list[object]:
         body = json.dumps(
@@ -204,10 +237,7 @@ class TedSearch:
             }
         ).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        try:
-            status, raw = self._transport(API, body, headers)
-        except Exception as exc:  # transport errors surface as the adapter error
-            raise RegisterError(f"TED request failed: {exc}") from exc
+        status, raw = self._post(body, headers)
         if not 200 <= status < 300:
             raise RegisterError(f"TED returned HTTP {status}")
         if len(raw) > self._max_bytes:
