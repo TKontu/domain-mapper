@@ -423,3 +423,80 @@ def test_live_register_fetch_error_skips_entity_and_batch_continues(
     assert "skipped entity 8: register live_register: 0000002-7: fetch failed" in result.output
     assert "values stored 1" in result.output and "fetch_errors 1" in result.output
     assert [v[0] for v in values(engine)] == [7]
+
+
+def _ch_pack(tmp_path: Path) -> Path:
+    pack = _live_pack(tmp_path)
+    sources = pack / "sources.yaml"
+    data = yaml.safe_load(sources.read_text())
+    data["sources"].append({"id": "uk_register", "role": "register", "adapter": "ch_api",
+                            "countries": ["GB"], "access": "api key", "licence": "OGL v3.0"})  # fmt: skip
+    sources.write_text(yaml.safe_dump(data))
+    return pack
+
+
+def _fake_ch(monkeypatch, responses: dict[str, bytes]) -> list[str]:
+    from adapters import ch_api
+
+    urls: list[str] = []
+
+    def fake_get(url: str, key: str) -> bytes:
+        assert key == "test-key"
+        urls.append(url)
+        return responses[url.rsplit("/", 1)[1]]
+
+    class FakeChRegister(ch_api.ChApiRegister):
+        def __init__(self, *, name: str, offline: bool = False) -> None:
+            super().__init__(name=name, get=fake_get, key=lambda: "test-key", offline=offline)
+
+    monkeypatch.setattr(cli, "ChApiRegister", FakeChRegister)
+    return urls
+
+
+def _invoke_ch(pack: Path, *args: str):
+    return CliRunner().invoke(cli.app, ["attributes-from-register", "--scope", str(pack),
+                                        "--source", "uk_register", *args])  # fmt: skip
+
+
+def test_ch_api_dry_run_makes_no_http_request(engine, tmp_path, monkeypatch) -> None:
+    """UK-01-WIRE: a ch_api source opens offline in a dry run; it reports would_fetch."""
+    urls = _fake_ch(monkeypatch, {})
+    _identify(engine, 7, "00000006", "GB", "high")
+    result = _invoke_ch(_ch_pack(tmp_path))
+    assert result.exit_code == 0, result.output
+    assert urls == []
+    assert result.output.startswith("dry run: ") and "would_fetch 1" in result.output
+    assert values(engine) == []
+
+
+def test_ch_api_apply_stores_a_receipt_per_record(engine, tmp_path, monkeypatch) -> None:
+    """UK-01-WIRE: live ch_api values carry their own request URL, fetch UTC and sha256."""
+    import hashlib
+
+    from adapters.ch_api import API
+
+    body = (Path(__file__).parent / "fixtures" / "ch_api" / "00000006.json").read_bytes()
+    urls = _fake_ch(monkeypatch, {"00000006": body})
+    _identify(engine, 7, "00000006", "GB", "high")
+    result = _invoke_ch(_ch_pack(tmp_path), "--apply")
+    assert result.exit_code == 0, result.output
+    assert "values stored 1" in result.output and "by_identifier 1" in result.output
+    assert urls == [API + "00000006"]
+    with Session(engine) as session:
+        row = session.scalars(sa.select(AttributeValueRow)).one()
+    assert (row.entity_id, row.attribute_id, row.source_tier) == (7, "founded", "registry")
+    assert row.register_source == API + "00000006"
+    assert row.register_sha256 == hashlib.sha256(body).hexdigest()
+    assert row.register_fetched_utc is not None
+
+
+def test_unknown_adapter_error_names_ch_api(engine, tmp_path) -> None:
+    pack = tmp_path / "pack"
+    shutil.copytree(EXAMPLE, pack)
+    path = pack / "sources.yaml"
+    data = yaml.safe_load(path.read_text())
+    next(s for s in data["sources"] if s["id"] == SOURCE)["adapter"] = "accreditation_csv"
+    path.write_text(yaml.safe_dump(data))
+    result = invoke("--apply", scope=pack)
+    assert result.exit_code == 2
+    assert "business_csv, ytj_api or ch_api" in result.output

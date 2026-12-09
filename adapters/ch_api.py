@@ -16,7 +16,8 @@ missing key in live mode raises :class:`RegisterError`. With ``offline=True`` no
 and no key is needed: every lookup is None and its number is added to
 :attr:`~ChApiRegister.would_fetch`.
 
-Production caller: none yet (CLI wiring is a later UK-01 item).
+Production caller: ``landscape attributes-from-register`` (:mod:`app.cli`) for a source with
+adapter ``ch_api``; offline in a dry run, live (one receipt per record) with ``--apply``.
 """
 
 from __future__ import annotations
