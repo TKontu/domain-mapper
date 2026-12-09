@@ -5,8 +5,14 @@ Pure helpers, no I/O beyond what callers pass in:
 * item ids and loading of accepted dossier items (``items.jsonl`` of ``dossier-extract``);
 * the service/sector taxonomy prompt and its mechanical validation (unknown item ids are
   rejected, labels deduplicated, a service item belongs to at most one service);
-* the capability-map grid: column groups services / sectors / company facts / accreditation,
-  each column kept only when >= 30% of providers have a value (Op r545 knowable-only, extended);
+* the capability-map grid: column groups services / sectors / company facts / accreditation.
+  Services and sectors (LM r583) are kept when at least ``MIN_PROVIDERS`` (2) providers offer
+  them and are sorted by provider count, descending, ties by label; facts and accreditation keep
+  the >= 30% rule (Op r545 knowable-only, extended). Graded rubric criteria are not on the grid;
+* service families (CAPMAP-583): a second taxonomy call groups every service and sector label
+  into one family, validated mechanically (unknown refs rejected, a label in at most one family,
+  family labels deduplicated, unassigned labels go to "Other"); the grid groups service and
+  sector columns under collapsible family headers;
 * accreditation cells: listed (register + scope), "checked, not listed" only with a high/medium
   identifier (LM r546), else blank;
 * a per-provider profile paragraph assembled deterministically from that entity's accepted items,
@@ -30,6 +36,11 @@ from typing import Final
 TAXONOMY_PURPOSE: Final = "capability_taxonomy"
 PROMPT_VERSION: Final = "v1"  # PV-01: bump on any prompt-template change
 MIN_SHARE: Final = 0.30
+MIN_PROVIDERS: Final = 2  # LM r583: services/sectors shown when >= 2 providers offer them
+COUNT_GROUPS: Final = ("services", "sectors")
+OTHER_FAMILY: Final = "Other"
+FAMILIES_PURPOSE: Final = "capability_families"
+FAMILIES_PROMPT_VERSION: Final = "v1"  # PV-01
 GROUPS: Final = ("services", "sectors", "facts", "accreditation")
 GROUP_LABELS: Final = {
     "services": "Services",
@@ -236,6 +247,7 @@ class Column:
     key: str
     label: str
     cells: dict[int, Cell] = field(default_factory=dict)
+    family: str = ""
 
 
 @dataclass(frozen=True)
@@ -356,10 +368,134 @@ def accreditation_columns(
     return [cols[k] for k in sorted(cols)]
 
 
+def keep_by_count(column: Column, providers: Sequence[Provider]) -> bool:
+    """True when at least :data:`MIN_PROVIDERS` of ``providers`` have a value in ``column``."""
+    ids = {p.entity_id for p in providers}
+    return sum(1 for e in column.cells if e in ids) >= MIN_PROVIDERS
+
+
 def select_columns(columns: Sequence[Column], providers: Sequence[Provider]) -> list[Column]:
-    """Columns that pass the >= 30% rule, in group order."""
-    kept = [c for c in columns if keep_column(c, providers)]
-    return sorted(kept, key=lambda c: GROUPS.index(c.group))
+    """Columns on the grid, in group order.
+
+    Services and sectors: >= ``MIN_PROVIDERS`` providers, by provider count descending, ties by
+    label. Other groups: the >= 30% rule, in input order.
+    """
+    kept = [
+        c
+        for c in columns
+        if (keep_by_count(c, providers) if c.group in COUNT_GROUPS else keep_column(c, providers))
+    ]
+    ids = {p.entity_id for p in providers}
+
+    def order(c: Column) -> tuple[int, int, str]:
+        if c.group not in COUNT_GROUPS:
+            return (GROUPS.index(c.group), 0, "")
+        count = sum(1 for e in c.cells if e in ids)
+        return (GROUPS.index(c.group), -count, c.label.casefold())
+
+    return sorted(kept, key=order)
+
+
+# --- families ---------------------------------------------------------------------------------
+
+FAMILIES_SCHEMA: Final[Mapping[str, object]] = {
+    "type": "object",
+    "properties": {
+        "families": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "ids": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["label", "ids"],
+            },
+        }
+    },
+    "required": ["families"],
+}
+
+
+def _family_refs(taxonomy: Mapping[str, Mapping[str, object]]) -> dict[str, tuple[str, str]]:
+    """Prompt ref -> (group, label): services ``s1..``, sectors ``c1..`` in taxonomy order."""
+    out: dict[str, tuple[str, str]] = {}
+    for group, prefix in (("services", "s"), ("sectors", "c")):
+        for k, label in enumerate(taxonomy.get(group, {}), start=1):
+            out[f"{prefix}{k}"] = (group, str(label))
+    return out
+
+
+def families_prompt(taxonomy: Mapping[str, Mapping[str, object]]) -> str:
+    """One prompt asking to group every service and sector label into a few families."""
+    lines = [
+        f"{ref} | {group[:-1]} | {label}" for ref, (group, label) in _family_refs(taxonomy).items()
+    ]
+    return (
+        "You organise a buyer-facing capability map into a few collapsible families.\n"
+        "Below are service and sector labels, one per line: id | kind | label.\n"
+        "Group them into 4 to 10 short, distinct family labels a buyer would recognise"
+        " (e.g. 'Testing and inspection', 'Industrial sectors'). Put every id in exactly one"
+        " family. Do not invent ids.\n"
+        'Return JSON {"families":[{"label":..,"ids":[..]}]}.\n\n' + "\n".join(lines)
+    )
+
+
+def validate_families(
+    parsed: object, taxonomy: Mapping[str, Mapping[str, object]]
+) -> dict[str, dict[str, list[str]]]:
+    """``{family: {"services": [labels], "sectors": [labels]}}``; raise :class:`TaxonomyError`.
+
+    Unknown refs and a label in two families reject the answer; family labels are deduplicated
+    by whitespace and case; labels no family names go to :data:`OTHER_FAMILY`.
+    """
+    if not isinstance(parsed, Mapping) or not isinstance(parsed.get("families"), list):
+        raise TaxonomyError("families: not a list")
+    refs = _family_refs(taxonomy)
+    names: dict[str, str] = {}
+    out: dict[str, dict[str, list[str]]] = {}
+    seen: set[str] = set()
+    for entry in parsed["families"]:
+        if not isinstance(entry, Mapping):
+            raise TaxonomyError("families: entry is not an object")
+        label = re.sub(r"\s+", " ", str(entry.get("label", ""))).strip()
+        ids = entry.get("ids")
+        if not label or not isinstance(ids, list):
+            raise TaxonomyError("families: entry needs a label and ids")
+        unknown = sorted({str(i) for i in ids} - set(refs))
+        if unknown:
+            raise TaxonomyError(f"families: unknown ids {unknown[:5]}")
+        key = names.setdefault(_fold(label), label)
+        bucket = out.setdefault(key, {"services": [], "sectors": []})
+        for ref in map(str, ids):
+            if ref in seen:
+                if refs[ref][1] in bucket[refs[ref][0]]:
+                    continue
+                raise TaxonomyError(f"families: {ref} assigned to more than one family")
+            seen.add(ref)
+            group, member = refs[ref]
+            bucket[group].append(member)
+    rest = [refs[r] for r in refs if r not in seen]
+    if rest:
+        key = names.get(_fold(OTHER_FAMILY), OTHER_FAMILY)
+        bucket = out.setdefault(key, {"services": [], "sectors": []})
+        for group, member in rest:
+            bucket[group].append(member)
+    return {k: v for k, v in out.items() if v["services"] or v["sectors"]}
+
+
+def assign_families(
+    columns: Sequence[Column], families: Mapping[str, Mapping[str, Sequence[str]]]
+) -> None:
+    """Set ``family`` on service and sector columns; unknown labels go to ``Other``."""
+    of: dict[tuple[str, str], str] = {}
+    for fam, groups in families.items():
+        for group in COUNT_GROUPS:
+            for label in groups.get(group, ()):
+                of.setdefault((group, str(label)), fam)
+    for c in columns:
+        if c.group in COUNT_GROUPS:
+            c.family = of.get((c.group, c.label), OTHER_FAMILY)
 
 
 def fill(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, object]:
@@ -441,6 +577,8 @@ _CSS = (
     "th,td{border:1px solid #ddd;padding:2px 4px}th.group{background:#eef}"
     "td.blank{background:#fafafa}td.value{background:#dff3df}td.listed{background:#bfe6bf}"
     "td.not_listed{background:#f6e7c8}.filters select{margin-right:1em}"
+    "th.family{background:#f4f4ff;cursor:pointer;white-space:nowrap}"
+    "td.famsum{background:#e8f4e8;text-align:center}.famhidden{display:none}"
 )
 _JS = """
 function capFilter(){
@@ -448,16 +586,39 @@ function capFilter(){
   document.querySelectorAll('tr.provider').forEach(function(r){
     var ok=true;
     for(var k in f){if(!f[k])continue;
-      var v=(r.getAttribute('data-'+k)||'').split('|');
+      var v=JSON.parse(r.getAttribute('data-'+k)||'[]');
       if(v.indexOf(f[k])<0){ok=false;}}
     r.style.display=ok?'':'none';});
+}
+function capToggle(th){
+  var fam=th.getAttribute('data-fam'),open=th.getAttribute('data-open')!=='0';
+  th.setAttribute('data-open',open?'0':'1');
+  th.colSpan=open?1:parseInt(th.getAttribute('data-n'),10);
+  th.firstChild.textContent=open?'\u25b8 ':'\u25be ';
+  document.querySelectorAll('[data-fam="'+fam+'"]').forEach(function(e){
+    if(e===th)return;
+    var sum=e.classList.contains('famsum');
+    e.classList.toggle('famhidden',open?!sum:sum);});
 }
 """
 FILTERS: Final = ("service", "sector", "country", "accredited")
 
 
 def _attr(values: Iterable[str]) -> str:
-    return html.escape("|".join(sorted(set(values))), quote=True)
+    """Facet values as an escaped JSON array: labels may contain any separator."""
+    return html.escape(
+        json.dumps(sorted(set(values)), ensure_ascii=False, separators=(",", ":")), quote=True
+    )
+
+
+def _segments(cols: Sequence[Column], group: str) -> list[tuple[str, list[Column]]]:
+    """Family segments of one group's columns, in first-appearance order."""
+    if group not in COUNT_GROUPS:
+        return [("", list(cols))]
+    order: dict[str, list[Column]] = {}
+    for c in cols:
+        order.setdefault(c.family or OTHER_FAMILY, []).append(c)
+    return list(order.items())
 
 
 def render_map(
@@ -497,12 +658,32 @@ def render_map(
             )
             + "</select></label>"
         )
-    out.append("</div><table><thead><tr><th rowspan='2'>Provider</th>")
-    for g, cs in by_group:
-        out.append(f'<th class="group" colspan="{len(cs)}">{html.escape(GROUP_LABELS[g])}</th>')
+    segs = [(g, _segments(cs, g)) for g, cs in by_group]
+    out.append("</div><table><thead><tr><th rowspan='3'>Provider</th>")
+    for g, ss in segs:
+        span = sum(len(cs) + (1 if fam else 0) for fam, cs in ss)
+        out.append(f'<th class="group" colspan="{span}">{html.escape(GROUP_LABELS[g])}</th>')
     out.append("</tr><tr>")
-    for _g, cs in by_group:
-        out.extend(f"<th>{html.escape(c.label)}</th>" for c in cs)
+    fam_ids: dict[tuple[str, str], str] = {}
+    for g, ss in segs:
+        for fam, cs in ss:
+            if not fam:
+                out.append(f'<th colspan="{len(cs)}" rowspan="1"></th>')
+                continue
+            fid = fam_ids.setdefault((g, fam), f"f{len(fam_ids) + 1}")
+            out.append(
+                f'<th class="family" data-fam="{fid}" data-n="{len(cs)}" colspan="{len(cs)}"'
+                f' onclick="capToggle(this)" title="click to collapse or expand">'
+                f"<span>▾ </span>{html.escape(fam)} ({len(cs)})</th>"
+            )
+    out.append("</tr><tr>")
+    for g, ss in segs:
+        for fam, cs in ss:
+            fid = fam_ids.get((g, fam), "")
+            mark = f' data-fam="{fid}"' if fid else ""
+            out.extend(f"<th{mark}>{html.escape(c.label)}</th>" for c in cs)
+            if fid:
+                out.append(f'<th class="famsum famhidden" data-fam="{fid}">count</th>')
     out.append("</tr></thead><tbody>")
     for p in providers:
         data = " ".join(f'data-{k}="{_attr(facets[k].get(p.entity_id, set()))}"' for k in FILTERS)
@@ -510,20 +691,26 @@ def render_map(
         if p.page:
             name = f'<a href="{html.escape(p.page, quote=True)}">{name}</a>'
         out.append(f'<tr class="provider" {data}><td>{name}</td>')
-        for _g, cs in by_group:
-            for c in cs:
-                got = c.cells.get(p.entity_id)
-                if got is None:
-                    out.append('<td class="blank"></td>')
-                    continue
-                cell = got
-                text = html.escape(cell.text)
-                if cell.href:
-                    text = f'<a href="{html.escape(cell.href, quote=True)}">{text}</a>'
-                out.append(
-                    f'<td class="{cell.state}" title="{html.escape(cell.title, quote=True)}">'
-                    f"{text}</td>"
-                )
+        for g, ss in segs:
+            for fam, cs in ss:
+                fid = fam_ids.get((g, fam), "")
+                mark = f' data-fam="{fid}"' if fid else ""
+                for c in cs:
+                    got = c.cells.get(p.entity_id)
+                    if got is None:
+                        out.append(f'<td class="blank"{mark}></td>')
+                        continue
+                    cell = got
+                    text = html.escape(cell.text)
+                    if cell.href:
+                        text = f'<a href="{html.escape(cell.href, quote=True)}">{text}</a>'
+                    out.append(
+                        f'<td class="{cell.state}"{mark}'
+                        f' title="{html.escape(cell.title, quote=True)}">{text}</td>'
+                    )
+                if fid:
+                    n = sum(1 for c in cs if p.entity_id in c.cells)
+                    out.append(f'<td class="famsum famhidden"{mark}>{n or ""}</td>')
         out.append("</tr>")
     out.append(f"</tbody></table><script>{_JS}</script></body></html>")
     return "\n".join(out)

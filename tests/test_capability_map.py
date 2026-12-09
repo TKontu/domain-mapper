@@ -158,7 +158,8 @@ def test_map_html_has_filters_and_fill() -> None:
     page = cm.render_map(cols, providers)
     for name in cm.FILTERS:
         assert f'<select name="{name}"' in page
-    assert "capFilter" in page and 'data-country="FI"' in page and 'data-accredited="yes"' in page
+    assert "capFilter" in page and 'data-country="[&quot;FI&quot;]"' in page
+    assert 'data-accredited="[&quot;yes&quot;]"' in page
     stats = cm.fill(cols, providers)
     assert stats["overall"] == {"columns": 3, "cells": 12, "filled": 4, "pct": 33.3}
     groups = stats["groups"]
@@ -240,8 +241,8 @@ def test_cli_taxonomy_rejects_unknown_ids(monkeypatch, tmp_path: Path, engine) -
 def test_cli_map_writes_grid_pages_and_fill(tmp_path: Path) -> None:
     items = _write_items(tmp_path / "items.jsonl")
     s1, s2, bm = (i.id for i in items)
-    tax = {"services": {"Failure analysis": [s1], "Calibration": [s2]},
-           "sectors": {"Energy": [bm]}}  # fmt: skip
+    tax = {"services": {"Failure analysis": [s1, s2]}, "sectors": {"Energy": [bm]},
+           "families": {"Lab work": {"services": ["Failure analysis"], "sectors": []}}}  # fmt: skip
     (tmp_path / "tax.json").write_text(json.dumps(tax))
     export = [
         {"entity_id": 1, "criterion_id": "c17025", "facts": {"founded": {"value": "1990"}},
@@ -265,6 +266,120 @@ def test_cli_map_writes_grid_pages_and_fill(tmp_path: Path) -> None:
     assert "Failure analysis" in grid and "listed: REG" in grid and 'select name="sector"' in grid
     assert "checked, not listed" not in grid  # no identifier confidence -> blank
     assert "crit" not in grid  # rubric criteria stay on entity pages
+    assert "</span>Lab work (1)<" in grid  # >= 2 providers; 1-provider sector Energy dropped
+    assert ">Energy<" not in grid
     assert "Failure analysis." in (out / "pages" / "1-aa.html").read_text()
     fill = json.loads((out / "fill.json").read_text())
     assert fill["before"]["pct"] == 0.0 and fill["after"]["overall"]["pct"] > 0
+
+
+# --- CAPMAP-583: services and sectors by provider count, families ----------------------------
+
+
+def _col(group: str, label: str, eids: list[int]) -> cm.Column:
+    return cm.Column(group, f"{group}:{label}", label, {e: cm.Cell("offers") for e in eids})
+
+
+def test_services_and_sectors_kept_at_two_providers() -> None:
+    assert cm.MIN_PROVIDERS == 2
+    one, two = _col("services", "One", [1]), _col("services", "Two", [1, 2])
+    sec = _col("sectors", "S", [3, 4])
+    kept = cm.select_columns([one, two, sec], PROVIDERS)  # 2/10 = 20% < 30%, still kept
+    assert [c.key for c in kept] == ["services:Two", "sectors:S"]
+
+
+def test_count_groups_sorted_by_provider_count_then_label() -> None:
+    cols = [_col("services", "b", [1, 2]), _col("services", "a", [1, 2]),
+            _col("services", "z", [1, 2, 3])]  # fmt: skip
+    assert [c.label for c in cm.select_columns(cols, PROVIDERS)] == ["z", "a", "b"]
+
+
+def test_facts_and_accreditation_keep_30_percent() -> None:
+    assert cm.MIN_SHARE == 0.30
+    cols = [_col("facts", "f", [1, 2]), _col("accreditation", "a", [1, 2]),
+            _col("facts", "g", [1, 2, 3])]  # fmt: skip
+    assert [c.key for c in cm.select_columns(cols, PROVIDERS)] == ["facts:g"]
+
+
+TAX = {"services": {"Calibration": ["x"], "Testing": ["y"], "Audit": ["z"]},
+       "sectors": {"Energy": ["x"]}}  # fmt: skip
+
+
+def test_family_prompt_uses_refs_and_validation_maps_back() -> None:
+    prompt = cm.families_prompt(TAX)
+    assert "s1 | service | Calibration" in prompt and "c1 | sector | Energy" in prompt
+    fam = cm.validate_families(
+        {"families": [{"label": "Measurement", "ids": ["s1", "s2"]},
+                      {"label": " measurement ", "ids": []},
+                      {"label": "Industries", "ids": ["c1"]}]},
+        TAX,
+    )  # fmt: skip
+    assert fam == {
+        "Measurement": {"services": ["Calibration", "Testing"], "sectors": []},
+        "Industries": {"services": [], "sectors": ["Energy"]},
+        "Other": {"services": ["Audit"], "sectors": []},
+    }
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"families": [{"label": "A", "ids": ["s9"]}]},
+        {"families": [{"label": "A", "ids": ["s1"]}, {"label": "B", "ids": ["s1"]}]},
+        {"families": [{"label": "", "ids": ["s1"]}]},
+        {"nope": []},
+    ],
+)
+def test_family_validation_rejects(reply: object) -> None:
+    with pytest.raises(cm.TaxonomyError):
+        cm.validate_families(reply, TAX)
+
+
+def test_assign_families_defaults_to_other() -> None:
+    cols = [_col("services", "Calibration", [1, 2]), _col("services", "New", [1, 2]),
+            _col("facts", "f", [1, 2, 3])]  # fmt: skip
+    cm.assign_families(cols, {"M": {"services": ["Calibration"], "sectors": []}})
+    assert [c.family for c in cols] == ["M", "Other", ""]
+
+
+def test_map_groups_families_collapsibly_and_escapes_separator() -> None:
+    cols = [_col("services", "A|B", [1, 2]), _col("services", "C", [1, 2]),
+            cm.Column("facts", "facts:country", "Country", {1: cm.Cell("FI")})]
+    cm.assign_families(cols, {"Fam": {"services": ["A|B"], "sectors": []}})
+    page = cm.render_map(cols, PROVIDERS[:3])
+    assert 'class="family"' in page and "capToggle" in page and 'data-fam="' in page
+    assert "</span>Fam (1)<" in page and "</span>Other (1)<" in page
+    assert "data-service=\"[&quot;A|B&quot;,&quot;C&quot;]\"" in page
+    assert "JSON.parse" in page and "split('|')" not in page
+    assert 'data-country="[&quot;FI&quot;]"' in page
+
+
+def test_cli_taxonomy_families_adds_validated_mapping(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _cli_setup(monkeypatch, engine)
+    out = tmp_path / "tax.json"
+    out.write_text(json.dumps({"usd": 0.1, **TAX}))
+    reply = {"families": [{"label": "Lab", "ids": ["s1", "s2", "c1"]}]}
+    fake = FakeLLM("deepseek-v4-flash", [reply])
+    monkeypatch.setattr(cli, "_make_dossier_llm", lambda s, db, named, **kw: fake)
+    res = CliRunner().invoke(
+        cli.app,
+        ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(out), "--families"],
+    )
+    assert res.exit_code == 0, res.output
+    doc = json.loads(out.read_text())
+    assert doc["services"] == TAX["services"] and doc["usd"] == 0.1
+    assert doc["families"]["Other"] == {"services": ["Audit"], "sectors": []}
+    assert fake.purposes == [cm.FAMILIES_PURPOSE]
+
+
+def test_cli_taxonomy_families_rejects_unknown(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _cli_setup(monkeypatch, engine)
+    out = tmp_path / "tax.json"
+    out.write_text(json.dumps(TAX))
+    fake = FakeLLM("deepseek-v4-flash", [{"families": [{"label": "X", "ids": ["s99"]}]}])
+    monkeypatch.setattr(cli, "_make_dossier_llm", lambda s, db, named, **kw: fake)
+    res = CliRunner().invoke(
+        cli.app,
+        ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(out), "--families"],
+    )
+    assert res.exit_code == 2 and "families" not in json.loads(out.read_text())
