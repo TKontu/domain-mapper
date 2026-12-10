@@ -273,6 +273,49 @@ def test_cli_map_writes_grid_pages_and_fill(tmp_path: Path) -> None:
     assert fill["before"]["pct"] == 0.0 and fill["after"]["overall"]["pct"] > 0
 
 
+def test_cli_map_writes_minimal_page_for_provider_without_page(monkeypatch, tmp_path: Path) -> None:
+    """CAPMAP-PAGE-603: verified items but no rubric page -> minimal linked entity page."""
+    items = _write_items(tmp_path / "items.jsonl")
+    s1, s2, bm = (i.id for i in items)
+    tax = {"services": {"Failure analysis": [s1, s2]}, "sectors": {}}
+    (tmp_path / "tax.json").write_text(json.dumps(tax))
+    (tmp_path / "export.jsonl").write_text(json.dumps({"entity_id": 1, "facts": {}}))
+    (tmp_path / "names.db").write_text("")
+    names = {"1": ("Alpha Lab", ""), "2": ('Beta <&"> Lab', "")}
+    monkeypatch.setattr(cli, "_private_entity_names", lambda db, outs: names)
+    monkeypatch.setattr(cli, "_identifiers", lambda db: {})
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    src = b"<html><body><h1>crit</h1></body></html>"
+    (pages / "1-aa.html").write_bytes(src)
+
+    def run(out: Path) -> None:
+        res = CliRunner().invoke(
+            cli.app, ["capability-map", "--items", str(tmp_path / "items.jsonl"),
+                      "--taxonomy", str(tmp_path / "tax.json"), "--export",
+                      str(tmp_path / "export.jsonl"), "--out", str(out), "--entity-pages",
+                      str(pages), "--entity-names-db", str(tmp_path / "names.db")],
+        )  # fmt: skip
+        assert res.exit_code == 0, res.output
+
+    out = tmp_path / "out"
+    run(out)
+    assert (pages / "1-aa.html").read_bytes() == src
+    page = (out / "pages" / "2-profile.html").read_text()
+    assert "Beta &lt;&amp;&quot;&gt; Lab" in page and 'Beta <&"> Lab' not in page
+    assert "Calibration." in page and "Serves energy utilities." in page
+    assert cm.NO_ASSESSMENT in page
+    grid = (out / "capability-map.html").read_text()
+    assert '<a href="pages/2-profile.html">Beta &lt;&amp;&quot;&gt; Lab</a>' in grid
+    assert '<a href="pages/1-aa.html">Alpha Lab</a>' in grid
+    # a provider without verified items gets no minimal page
+    (tmp_path / "items.jsonl").write_text(json.dumps(_row(1, "service", "Failure analysis")))
+    (tmp_path / "tax.json").write_text(json.dumps({"services": {}, "sectors": {}}))
+    solo = tmp_path / "solo"
+    run(solo)
+    assert not (solo / "pages" / "2-profile.html").exists()
+
+
 # --- CAPMAP-583: services and sectors by provider count, families ----------------------------
 
 

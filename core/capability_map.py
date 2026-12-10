@@ -656,6 +656,19 @@ def render_profile(items: Sequence[Item], entity_id: int) -> str:
     return "".join(parts)
 
 
+NO_ASSESSMENT: Final = "No rubric assessment for this provider."
+
+
+def minimal_entity_page(name: str, items: Sequence[Item], entity_id: int) -> str:
+    """CAPMAP-PAGE-603: a page for a provider with verified items but no rubric entity page."""
+    title = html.escape(name)
+    return (
+        f'<!doctype html><html><head><meta charset="utf-8"><title>{title}</title></head>'
+        f"<body>\n<h1>{title}</h1>\n{render_profile(items, entity_id)}\n"
+        f"<p>{NO_ASSESSMENT}</p>\n</body></html>\n"
+    )
+
+
 def insert_profile(page_html: str, profile: str) -> str:
     """``page_html`` with ``profile`` replacing an earlier one, else right after ``<body>``."""
     first = page_html.find(PROFILE_MARKER)

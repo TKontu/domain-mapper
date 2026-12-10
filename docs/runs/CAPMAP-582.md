@@ -58,7 +58,8 @@ not-applicable cells are blank.
 
 Columns considered: 62. Excluded by the 30% rule: services 17, sectors 36, facts 0, accreditation 0.
 There are 23 providers after against 22 before: one entity has verified dossier items but no
-assessment rows, so it has no entity page.
+assessment rows, so it has no entity page. r603 CAPMAP-PAGE-603: `capability-map --entity-pages`
+now writes a minimal linked page (`pages/<id>-profile.html`) for such a provider; not re-rendered.
 
 ## Residuals
 
