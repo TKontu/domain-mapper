@@ -621,3 +621,16 @@ def test_scb_api_sites_value_carries_the_workplace_receipt(engine, tmp_path, mon
         row = session.scalars(sa.select(AttributeValueRow)).one()
     assert row.attribute_id == "sites" and row.register_source == ae
     assert row.register_sha256 == hashlib.sha256(ae_body).hexdigest()
+
+
+def test_ch_api_skips_identifiers_of_other_countries(engine, tmp_path, monkeypatch) -> None:
+    """UK01-LIVE-645: a FI/SE identifier is never sent to Companies House (no request, no count)."""
+    urls = _fake_ch(monkeypatch, {})
+    _identify(engine, 7, "0000000-6", "FI", "high")
+    dry = _invoke_ch(_ch_pack(tmp_path))
+    assert dry.exit_code == 0, dry.output
+    assert "would_fetch 0" in dry.output
+    monkeypatch.setenv("COMPANIES_HOUSE_API_KEY", "test-key")
+    applied = _invoke_ch(_ch_pack(tmp_path / "b"), "--apply")
+    assert applied.exit_code == 0, applied.output
+    assert urls == [] and "by_identifier 0" in applied.output
