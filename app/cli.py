@@ -2851,6 +2851,7 @@ def _parse_identifier_csv(path: Path) -> list[Identifier]:
     if tuple(reader.fieldnames or ()) != IDENTIFIER_COLUMNS:
         raise ValueError(f"header must be {','.join(IDENTIFIER_COLUMNS)}")
     out: list[Identifier] = []
+    lines_by_key: dict[tuple[int, str, str], list[int]] = {}
     for line, rec in enumerate(reader, start=2):
         try:
             checked = datetime.fromisoformat(rec["checked_utc"].replace("Z", "+00:00"))
@@ -2872,6 +2873,13 @@ def _parse_identifier_csv(path: Path) -> list[Identifier]:
             reason = str(exc) if isinstance(exc, ValueError) and "must" in str(exc) else "bad value"
             raise ValueError(f"line {line}: {reason}") from None
         out.append(ident)
+        key = (ident.entity_id, ident.scheme, ident.country)
+        lines_by_key.setdefault(key, []).append(line)
+    dups = [lines for lines in lines_by_key.values() if len(lines) > 1]
+    if dups:
+        # record_identifier upserts on (entity, scheme, country): a repeat would silently win.
+        groups = "; ".join(",".join(map(str, lines)) for lines in dups)
+        raise ValueError(f"duplicate identifier key on lines {groups}")
     return out
 
 

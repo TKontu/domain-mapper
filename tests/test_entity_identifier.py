@@ -183,3 +183,22 @@ def test_cli_refuses_whole_file(engine: Engine, tmp_path: Path, kind: str) -> No
     result = load(path)
     assert result.exit_code == 2
     assert count(engine) == 0
+
+
+def test_cli_refuses_duplicate_key_naming_lines_only(engine: Engine, tmp_path: Path) -> None:
+    a, b = add_entity(engine, "Acme"), add_entity(engine, "Beta")
+    path = write_csv(tmp_path, [row(a), row(b), row(a, "medium", "1111111-1")])
+    result = load(path)
+    assert result.exit_code == 2
+    assert "duplicate identifier key on lines 2,4" in result.output
+    assert "Acme" not in result.output and "1111111-1" not in result.output
+    assert count(engine) == 0
+
+
+def test_cli_rows_differing_only_in_key_load(engine: Engine, tmp_path: Path) -> None:
+    a, b = add_entity(engine, "Acme"), add_entity(engine, "Beta")
+    other_country = row(a).replace(",XX,", ",YY,")
+    result = load(write_csv(tmp_path, [row(a), row(b), other_country]))
+    assert result.exit_code == 0, result.output
+    assert "loaded 3 updated 0" in result.output
+    assert count(engine) == 3
