@@ -86,3 +86,15 @@ def test_out_still_works_without_review_root(tmp_path: Path) -> None:
     out = tmp_path / "m.html"
     assert _run(tmp_path, "--out", str(out)).exit_code == 0
     assert out.is_file()
+
+
+def test_rerender_without_names_keeps_served_titles(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    s1, s2 = entity_slug("1"), entity_slug("2")
+    (root / "pages.json").write_text(json.dumps({s1: "Example One", s2: ""}), encoding="utf-8")
+    assert _run(tmp_path, "--review-root", str(root)).exit_code == 0
+    index = json.loads((root / "pages.json").read_text(encoding="utf-8"))
+    assert index[s1] == "Example One"
+    assert index[s2] == "entity 2"
+    assert index[entity_slug("3")] == "entity 3"
