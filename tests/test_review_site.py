@@ -265,3 +265,24 @@ def test_served_js_parses_with_node(tmp_path):
         f.write_text(src, encoding="utf-8")
         r = subprocess.run([node, "--check", str(f)], capture_output=True, text=True)
         assert r.returncode == 0, f"{name}: {r.stderr}"
+
+
+def test_entity_page_fact_line_shows_register_receipt() -> None:
+    """CAPMAP-613: an entity-page fact line carries the fact receipt, not only its run id."""
+    fact = {
+        "value": "FI",
+        "receipt": {
+            "run_id": 7,
+            "stage": "register",
+            "register_source": "https://avoindata.prh.fi/x",
+            "register_fetched_utc": "2026-12-01T00:00:00Z",
+            "register_sha256": "ab" * 32,
+        },
+    }
+    cell = cm._fact_value(fact)
+    assert cell is not None
+    cols = [cm.Column("facts", "country", "Country", {1: cell})]
+    html_out = rs.capabilities_section(cols, 1)
+    assert '<a href="https://avoindata.prh.fi/x">' in html_out
+    assert "sha256: " + "ab" * 32 in html_out
+    assert "run_id: 7" in html_out and "stage: register" in html_out
