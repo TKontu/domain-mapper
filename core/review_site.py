@@ -490,9 +490,19 @@ def capabilities_section(columns: Sequence[Column], entity_id: int) -> str:
             how = " · ".join(
                 _e(f"{k}: {d[k]}")
                 for k in ("rule", "basis", "model", "judge_model", "verdict", "run_id",
-                          "check_date", "support")
+                          "stage", "fetched", "check_date", "support")
                 if d.get(k)
             )  # fmt: skip
+            receipt = " · ".join(
+                part
+                for part in (
+                    f"register: {_link(d['source'])}" if d.get("source") else "",
+                    _e(f"sha256: {d['sha256']}") if d.get("sha256") else "",
+                )
+                if part
+            )
+            if receipt:
+                how = f"{how} · {receipt}" if how else receipt
             out.append(
                 f'<li><span class="chip"><span class="sq st-{state}"></span>{_e(c.label)}</span>'
                 f" {_e(cell.text)}{src}"
