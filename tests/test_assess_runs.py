@@ -34,7 +34,7 @@ def test_first_run_one_done_unit_then_rerun_skips(engine) -> None:
     eid, ids = seed(engine, "acme", [TEXT])
     first = invoke(FakeLLM(_grounded(ids)), "--entity", str(eid), "--criterion", CRIT)
     assert first.exit_code == 0, first.output
-    assert first.output.splitlines()[0] == "status strong checks pass chunks 1"
+    assert first.output.splitlines()[0] == "status strong checks pass chunks 1 omitted 0"
     assert runs(engine) == [("assess", FINISHED)]
     assert units(engine) == [("assess", f"{eid}:{CRIT}", DONE)]
 

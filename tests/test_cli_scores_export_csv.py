@@ -34,7 +34,7 @@ def topic_ids() -> list[str]:
 
 def header() -> list[str]:
     base = ["entity_id", "segments", "layers", "rubric_version"]
-    return base + [f"{tid}.{f}" for tid in topic_ids() for f in FIELDS]
+    return base + [f"{tid}.{f}" for tid in topic_ids() for f in FIELDS] + ["stale_criteria"]
 
 
 def expected_row(obj: dict) -> list[str]:
@@ -45,7 +45,7 @@ def expected_row(obj: dict) -> list[str]:
     by = {t["topic_id"]: t for t in obj["topics"]}
     for tid in topic_ids():
         row += [cell(by[tid][f]) for f in FIELDS]
-    return row
+    return row + [""]  # SA-08 stale_criteria
 
 
 def read_rows(out: Path) -> list[list[str]]:

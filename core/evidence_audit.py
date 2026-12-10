@@ -23,7 +23,7 @@ import sqlalchemy as sa
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
-from core.assessment_store import AssessmentRetrievalRow, AssessmentRow, EvidenceRow
+from core.assessment_store import AssessmentRetrievalRow, AssessmentRow, EvidenceRow, not_merged
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
 from core.snapshot_store import SnapshotRow
@@ -103,7 +103,7 @@ def sample_current_ids(
         )
         .label("rank")
     )
-    inner = sa.select(a.id, rank)
+    inner = sa.select(a.id, rank).where(not_merged(a.entity_id))
     if scope_id is not None:
         inner = inner.join(Entity, Entity.id == a.entity_id).where(Entity.scope_id == scope_id)
     if rubric_version is not None:

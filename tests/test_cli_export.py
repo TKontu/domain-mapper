@@ -16,13 +16,21 @@ from app import cli
 from core.assess import Extraction, Quote
 from core.assessment_store import AssessmentRow, record_assessment
 from core.chunk_store import ChunkRow
-from core.snapshot_store import SnapshotRow
 from core.runs import Run, create_all
+from core.snapshot_store import SnapshotRow
 from core.verify import Route
+from tests._fact_free_scope import fact_free_example
 
-EXAMPLE_SCOPE = str(Path(__file__).resolve().parent.parent / "scopes" / "_example")
+# CE-03: pinned keys/headers use the example pack without attributes (no fact columns).
+EXAMPLE_SCOPE = fact_free_example()
 
 KEYS = {
+    "support",
+    "support_judge",
+    "own_abstain_reason",
+    "origin",
+    "cell_state",
+    "receipt",
     "id",
     "entity_id",
     "criterion_id",
@@ -38,6 +46,10 @@ KEYS = {
     "created_at",
     "evidence",
     "abstain_reason",
+    "precap_status",
+    "cap_reason",
+    "basis",
+    "criterion_stale",  # SA-08
 }
 
 
@@ -110,6 +122,7 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
     assert [row["id"] for row in rows] == [earlier_entity, later_entity]
     assert all(set(row) == KEYS for row in rows)
     first, second = rows
+    assert first.pop("criterion_stale") is False  # SA-08
     assert first == {
         "id": earlier_entity,
         "entity_id": 5,
@@ -137,6 +150,15 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
             }
         ],
         "abstain_reason": None,
+        "precap_status": None,
+        "cap_reason": None,
+        "basis": None,
+        "cell_state": "evidenced",
+        "receipt": None,
+        "support": "unchecked",
+        "support_judge": None,
+        "own_abstain_reason": None,
+        "origin": None,
     }
     assert second["evidence"] == [
         {

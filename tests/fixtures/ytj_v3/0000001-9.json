@@ -1,0 +1,101 @@
+{
+ "totalResults": 1,
+ "companies": [
+  {
+   "businessId": {
+    "value": "0000001-9",
+    "registrationDate": "2001-04-23",
+    "source": "3"
+   },
+   "names": [
+    {
+     "name": "Old Example Oy (fictional)",
+     "type": "1",
+     "registrationDate": "1999-01-01",
+     "endDate": "2001-04-22",
+     "version": 2,
+     "source": "1"
+    },
+    {
+     "name": "Example Testing Oy (fictional)",
+     "type": "1",
+     "registrationDate": "2001-04-23",
+     "version": 1,
+     "source": "1"
+    },
+    {
+     "name": "Example Ltd (fictional)",
+     "type": "3",
+     "registrationDate": "2001-04-23",
+     "version": 1,
+     "source": "1"
+    }
+   ],
+   "mainBusinessLine": {
+    "type": "71202",
+    "descriptions": [
+     {
+      "languageCode": "1",
+      "description": "Tekninen testaus ja analysointi"
+     },
+     {
+      "languageCode": "3",
+      "description": "Technical testing and analysis"
+     }
+    ],
+    "typeCodeSet": "TOIMI4",
+    "registrationDate": "2001-04-23",
+    "source": "2"
+   },
+   "companySituations": [],
+   "status": "2",
+   "tradeRegisterStatus": "1",
+   "addresses": [
+    {
+     "type": 1,
+     "street": "Esimerkkikatu 1",
+     "postCode": "00100",
+     "postOffices": [
+      {
+       "city": "HELSINKI",
+       "languageCode": "1",
+       "municipalityCode": "091"
+      },
+      {
+       "city": "HELSINGFORS",
+       "languageCode": "2",
+       "municipalityCode": "091"
+      }
+     ],
+     "registrationDate": "2001-04-23",
+     "source": "0"
+    },
+    {
+     "type": 2,
+     "postOfficeBox": "1",
+     "postCode": "33101",
+     "postOffices": [
+      {
+       "city": "TAMPERE",
+       "languageCode": "1",
+       "municipalityCode": "837"
+      }
+     ],
+     "registrationDate": "2001-04-23",
+     "source": "0"
+    },
+    {
+     "type": 2,
+     "postCode": "00101",
+     "postOffices": [
+      {
+       "city": "HELSINKI",
+       "languageCode": "1"
+      }
+     ],
+     "source": "0"
+    }
+   ]
+  }
+ ]
+}

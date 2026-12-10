@@ -15,7 +15,8 @@ quote each, customers, site kind) and zero or more inventory items (pack offerin
   establish* when :func:`core.source_tier.tier_ceiling` for its source is ``medium`` or higher.
   ``high``: a ``registry``/``formal_document`` quote, or quotes from two different pages, one
   carrying a marker and one that can establish. ``medium``: one quote that carries a marker and
-  can establish. ``low``: anything else grounded. With a ``verifier`` (CV-06,
+  can establish. ``low``: anything else grounded. A SO-09 formal notice (``formal_notices``)
+  can establish ``medium`` only, never count toward ``high``. With a ``verifier`` (CV-06,
   :mod:`core.inventory_verify`) one blind call checks every inventory quote; relations are
   lowered and confidence recomputed over verifier-confirmed (``self``) quotes, and per-quote
   verdicts go to ``verifier_json``. Without one, ``verifier_json`` is ``"[]"`` and every
@@ -38,7 +39,8 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime
 from typing import Final, Protocol
 
 import sqlalchemy as sa
@@ -60,7 +62,7 @@ from core.grounding import (
 from core.inventory_verify import QuoteVerdict
 from core.scope_pack import Offering
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
-from core.source_tier import chunk_sources, tier_ceiling
+from core.source_tier import chunk_pages, chunk_sources, tier_ceiling
 
 PURPOSE: Final = "understand"
 STAGE: Final = "understand"
@@ -142,6 +144,9 @@ class GroundedQuote:
     snapshot_id: int
     source_tier: str | None
     page_kind: str | None
+    formal_notice: bool = False
+    """SO-09: a dated ``third_party`` quote within its criterion's age limit
+    (:func:`formal_notice_eligible`); counts with ``formal_track_record`` (ceiling ``medium``)."""
 
 
 @dataclass(frozen=True)
@@ -341,11 +346,30 @@ def _digest_chunks(engine: Engine, digest: SiteDigest) -> dict[int, tuple[int, s
     return out
 
 
+def formal_notice_eligible(
+    source_tier: str | None,
+    source_date: datetime | date | None,
+    max_age_years: int | None,
+    today: date,
+) -> bool:
+    """SO-09 (D-014, 1B): a ``third_party`` quote with a known source date at most
+    ``max_age_years`` before ``today``; ``max_age_years`` ``None`` (criterion flag off) or an
+    undated quote is never eligible."""
+    if source_tier != "third_party" or max_age_years is None or source_date is None:
+        return False
+    day = source_date.date() if isinstance(source_date, datetime) else source_date
+    try:
+        oldest = today.replace(year=today.year - max_age_years)
+    except ValueError:  # 29 February
+        oldest = today.replace(year=today.year - max_age_years, day=28)
+    return oldest <= day <= today
+
+
 def _confidence(quotes: Sequence[GroundedQuote]) -> str:
     def marked(q: GroundedQuote) -> bool:
         return any(m != "dedicated_section" for m in q.markers)
 
-    def establishes(q: GroundedQuote) -> bool:
+    def establishes(q: GroundedQuote, *, notices: bool) -> bool:
         if q.source_tier is None:
             return False
         pages = len({x.snapshot_id for x in quotes})
@@ -355,15 +379,17 @@ def _confidence(quotes: Sequence[GroundedQuote]) -> str:
             independent_quotes=max(1, pages),
             non_section_marker=marked(q),
             entity_is_actor="first_person_action" in q.markers,
+            formal_track_record=notices and q.formal_notice,
         )
         return cap is None or cap in ("medium", "high")
 
     if any(q.source_tier in ("registry", "formal_document") for q in quotes):
         return "high"
+    # A formal notice never helps reach ``high`` (D-014): the two-page rule counts it as today.
     if len({q.snapshot_id for q in quotes}) >= 2:
-        if any(marked(q) for q in quotes) and any(establishes(q) for q in quotes):
+        if any(marked(q) for q in quotes) and any(establishes(q, notices=False) for q in quotes):
             return "high"
-    if any(marked(q) and establishes(q) for q in quotes):
+    if any(marked(q) and establishes(q, notices=True) for q in quotes):
         return "medium"
     return "low"
 
@@ -382,13 +408,19 @@ def understand_entity(
     verifier: LLM | None = None,
     checklist: bool = False,
     formal_terms: Sequence[str] = (),
+    formal_notices: Mapping[str, int] | None = None,
+    today: date | None = None,
 ) -> Understanding:
     """One model call over ``digest``; parse, ground, and decide confidence by rule.
 
     With ``verifier`` one more call (:func:`core.inventory_verify.verify_inventory`) checks all
     inventory quotes blind; an unparseable verifier answer is retried once with the same inputs
     (the extractor call is never repeated), and a second bad answer raises
-    :class:`UnderstandError`. ``formal_terms`` is the pack's ``formal_documents`` (SO-06)."""
+    :class:`UnderstandError`. ``formal_terms`` is the pack's ``formal_documents`` (SO-06).
+    ``formal_notices`` (SO-09) is :func:`core.scope_pack.formal_notice_ages`: an item of an
+    offering listed there marks its eligible ``third_party`` quotes (source date: the snapshot's
+    ``fetched_at``, compared with ``today``, default the UTC date) as formal notices. Empty or
+    ``None``: no snapshot dates are read and confidence is as before SO-09."""
     prompt = build_prompt(digest.text, offerings, checklist=checklist)
     result = llm.complete(
         prompt,
@@ -401,6 +433,9 @@ def understand_entity(
         raise UnderstandError("response is not a JSON object")
     chunks = _digest_chunks(engine, digest)
     sources = chunk_sources(engine, chunks, formal_terms)
+    notice_ages = dict(formal_notices or {})
+    pages = chunk_pages(engine, chunks) if notice_ages else {}
+    day = today or datetime.now(UTC).date()
     maps: dict[int, ContentMaps] = {}
     dropped_quotes = 0
 
@@ -462,6 +497,18 @@ def understand_entity(
         if not quotes or not label:
             dropped_items += 1
             continue
+        if notice_ages and oid in notice_ages:
+            quotes = [
+                replace(q, formal_notice=True)
+                if formal_notice_eligible(
+                    q.source_tier,
+                    pages[q.chunk_id][1] if q.chunk_id in pages else None,
+                    notice_ages[oid],
+                    day,
+                )
+                else q
+                for q in quotes
+            ]
         items.append(Item(oid, label, str(raw["relation"]), _confidence(quotes), tuple(quotes)))
 
     abstain = None
@@ -489,6 +536,10 @@ def understand_entity(
         "pages_omitted": digest.pages_omitted,
         "chars_read": digest.chars,
         "abstain_reason": abstain,
+        # SA-06: grounding losses beside the kept items, so a sparse brief is explainable.
+        "proposed_items": len(raw_items),
+        "dropped_items": dropped_items,
+        "dropped_quotes": dropped_quotes,
     }
     if checklist:
         coverage.update(_checklist_coverage(parsed.get("checklist"), known, items))

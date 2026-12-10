@@ -102,12 +102,29 @@ def test_csv_column_summarises_tiers(engine, tmp_path, sources, expected) -> Non
     assert row["evidence_count"] == str(len(sources))
 
 
-def test_release_stays_the_last_csv_column(engine, tmp_path) -> None:  # noqa: F811
+def test_release_precedes_only_the_origin_csv_columns(engine, tmp_path) -> None:  # noqa: F811
     _add(engine, MARKETING)
     text = _export(tmp_path / "e.csv", "csv", "--gate-report", str(_gate(tmp_path)))
     header, row = csv.reader(text.splitlines())
-    assert header[-3:] == ["abstain_reason", "evidence_tiers", "release"]
-    assert row[-3:] == ["", "marketing_page", "release"]
+    n = (
+        len(cli.EXPORT_ORIGIN_HEADER) + 1
+    )  # SA-08 criterion_stale last; RD-00 origin columns follow release
+    assert header[-11 - n : -n] == [
+        "abstain_reason",
+        "evidence_tiers",
+        "basis",
+        "cell_state",
+        "pages_read",
+        "hint_present",
+        "question_asked",
+        "support",
+        "support_judge",
+        "own_abstain_reason",
+        "release",
+    ]
+    assert row[-11 - n : -n] == [
+        "", "marketing_page", "", "evidenced", "", "", "", "unchecked", "", "", "release"
+    ]  # fmt: skip
 
 
 def test_read_model_adds_no_query(engine) -> None:  # noqa: F811

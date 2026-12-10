@@ -16,7 +16,9 @@ dialects so behaviour is the same. Alembic and data backfill are out of scope.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy import Engine
@@ -38,6 +40,32 @@ class MigrationPlan:
     indexes: list[sa.Index] = field(default_factory=list)
 
 
+def widen_statements(
+    dialect: sa.engine.Dialect, table: sa.Table, reflected: Mapping[str, Any]
+) -> list[str]:
+    """``ALTER COLUMN ... TYPE`` for string columns the ORM declares longer than the database.
+
+    Widening a VARCHAR keeps every stored value, so it is additive. SQLite does not enforce
+    VARCHAR lengths and cannot alter a column type, so it gets no statement.
+    """
+    if dialect.name == "sqlite":
+        return []
+    preparer = dialect.identifier_preparer
+    out: list[str] = []
+    for column in table.columns:
+        info = reflected.get(column.name)
+        if info is None or not isinstance(column.type, sa.String) or column.type.length is None:
+            continue
+        old = getattr(info["type"], "length", None)
+        if old is None or old >= column.type.length:
+            continue
+        out.append(
+            f"ALTER TABLE {preparer.format_table(table)} ALTER COLUMN "
+            f"{preparer.format_column(column)} TYPE {column.type.compile(dialect=dialect)}"
+        )
+    return out
+
+
 def plan_additive(engine: Engine, metadata: sa.MetaData | None = None) -> MigrationPlan:
     """Return the ``ADD COLUMN`` statements needed for existing tables; read-only.
 
@@ -51,7 +79,9 @@ def plan_additive(engine: Engine, metadata: sa.MetaData | None = None) -> Migrat
     for table in metadata.sorted_tables:
         if table.name not in existing:
             continue
-        present = {c["name"] for c in inspector.get_columns(table.name)}
+        reflected = {c["name"]: c for c in inspector.get_columns(table.name)}
+        present = set(reflected)
+        plan.statements.extend(widen_statements(engine.dialect, table, reflected))
         added: set[str] = set()
         for column in table.columns:
             if column.name in present:

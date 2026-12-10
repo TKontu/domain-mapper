@@ -23,6 +23,8 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from core.runs import Base
 
 STATUS_UNSCREENED = "unscreened"
+STATUS_MERGED = "merged"
+"""Set by :mod:`core.entity_merge` on a folded entity; its leftover cells leave the current view."""
 
 DEFAULT_BATCH = 500
 """Entity rows fetched per page by :func:`iter_entities`."""
@@ -51,6 +53,27 @@ class Entity(Base):
     primary_domain: Mapped[str] = mapped_column(sa.String(255))
     status: Mapped[str] = mapped_column(sa.String(32))
     created_run: Mapped[int | None] = mapped_column()
+    merged_into: Mapped[int | None] = mapped_column()
+    """RD-00: the entity this one was folded into (:mod:`core.entity_merge`); None if not merged."""
+
+
+def not_merged_entity() -> sa.ColumnElement[bool]:
+    """RV-07: true for an entity not folded into another (``merged_into`` unset).
+
+    The one predicate for entity-list readers; :func:`core.assessment_store.not_merged`
+    builds on it.
+    """
+    return Entity.merged_into.is_(None)
+
+
+def scope_entity_ids(session: Session, scope_id: str) -> list[int]:
+    """Ids of the unmerged entities of ``scope_id`` in id order (``presence-extract`` all mode)."""
+    stmt = (
+        sa.select(Entity.id)
+        .where(Entity.scope_id == scope_id, not_merged_entity())
+        .order_by(Entity.id)
+    )
+    return list(session.scalars(stmt))
 
 
 def iter_entities(
@@ -60,21 +83,35 @@ def iter_entities(
     batch: int = DEFAULT_BATCH,
     limit: int | None = None,
     status: str | None = None,
+    exclude_status: str | None = None,
+    include_merged: bool = False,
 ) -> Iterator[EntityRef]:
     """Yield the entities of ``scope_id`` in id order, at most ``limit`` when given.
 
     Rows are read by keyset (``id > last``, ``LIMIT batch``) in short-lived sessions, so memory
     holds one page, not the whole scope. ``batch`` and ``limit`` must be positive. ``status``
-    restricts the page to rows with that status (``None`` yields every status).
+    restricts the page to rows with that status (``None`` yields every status);
+    ``exclude_status`` leaves out rows with that status, in the query, so ``limit`` counts only
+    the rows yielded. Entities merged into another (RV-07) are skipped unless
+    ``include_merged``.
 
     Production caller: ``landscape crawl`` (:func:`app.cli.run_crawl`); with no ``--url`` it
-    crawls one homepage per yielded entity. ``landscape screen`` passes ``status="unscreened"``.
+    crawls one homepage per yielded entity and passes ``exclude_status="out_of_scope"`` (SO-11).
+    ``landscape screen`` passes ``status="unscreened"``.
     """
     if batch < 1:
         raise ValueError(f"batch must be >= 1, got {batch}")
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be >= 1, got {limit}")
-    return _iter_entities(engine, scope_id, batch=batch, limit=limit, status=status)
+    return _iter_entities(
+        engine,
+        scope_id,
+        batch=batch,
+        limit=limit,
+        status=status,
+        exclude_status=exclude_status,
+        include_merged=include_merged,
+    )
 
 
 def count_entities_by_status(engine: Engine, scope_id: str) -> dict[str, int]:
@@ -85,7 +122,7 @@ def count_entities_by_status(engine: Engine, scope_id: str) -> dict[str, int]:
     """
     stmt = (
         sa.select(Entity.status, sa.func.count())
-        .where(Entity.scope_id == scope_id)
+        .where(Entity.scope_id == scope_id, not_merged_entity())
         .group_by(Entity.status)
     )
     with Session(engine) as session:
@@ -109,7 +146,14 @@ def undecided_line(
 
 
 def _iter_entities(
-    engine: Engine, scope_id: str, *, batch: int, limit: int | None, status: str | None
+    engine: Engine,
+    scope_id: str,
+    *,
+    batch: int,
+    limit: int | None,
+    status: str | None,
+    exclude_status: str | None = None,
+    include_merged: bool = False,
 ) -> Iterator[EntityRef]:
     last_id = 0
     remaining = limit
@@ -123,6 +167,10 @@ def _iter_entities(
         )
         if status is not None:
             stmt = stmt.where(Entity.status == status)
+        if exclude_status is not None:
+            stmt = stmt.where(Entity.status != exclude_status)
+        if not include_merged:
+            stmt = stmt.where(not_merged_entity())
         with Session(engine) as session:
             rows = list(session.execute(stmt))
         if not rows:

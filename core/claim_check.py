@@ -4,10 +4,24 @@ ARCHITECTURE.md §4 stage 9 and §5 ``claim_check``. :func:`verify_claims` check
 assessments of every criterion with ``verify_with`` against the register the pack names and
 appends one ``claim_check`` row per check. Assessments are not changed.
 
+SO-07 ruling G: every current assessment is checked, including those whose status makes no claim
+(silent cells); their row is a receipt only ("checked, not listed" is ``not_found``). For a claimed
+cell the row's ``details_json`` also holds the derived ``adjusted_status`` (:func:`adjust_status`);
+the assessment row itself keeps its status. No consumer reads ``adjusted_status`` yet.
+
 The rule (:func:`check_claim`) prefers ``not_checkable`` when in doubt. Only a name that is equal
 after :func:`normalise_name` matches; legal-form suffixes are kept, so ``X`` and ``X Ltd`` differ.
 Where an entity is comes from ``market_presence``: ``hq`` and ``site`` rows place it in a country,
-the other presence types only say that it works there.
+the other presence types only say that it works there. A checkable (high or medium) identifier
+places it in the identifier's country too, exactly as an ``hq`` row would (SO-10, round 554);
+low, ``name_matched_unconfirmed`` and ``ambiguous`` identifiers place nothing. Details record
+``located_from`` (``presence``, ``identifier``, both or neither).
+
+SO-10 (operator ruling "LM identifiers"): the ``entity_identifier`` store is read once per entity
+page. An entity also matches by the ``legal_name`` of any identifier that is not ``ambiguous``,
+and ``not_found`` ("checked, not listed") is kept only when the entity has a checkable (high or
+medium) identifier; otherwise it becomes ``not_checkable`` with reason ``identifier_unconfirmed``
+(:func:`gate_not_found`). Rule G sees the gated outcome.
 
 Registers come in through :class:`Register`, a structural subset of the accreditation register
 adapter, because core does not import adapters (D-006); ``app.cli.run_verify_claims`` is the
@@ -19,7 +33,7 @@ from __future__ import annotations
 import unicodedata
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from itertools import batched
 from pathlib import Path, PurePosixPath
@@ -30,6 +44,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from core.assessment_store import UtcDateTime, iter_current_assessments
+from core.entity_identifier_store import checkable, identifiers_many
 from core.entity_store import iter_entities
 from core.presence_store import presences_many
 from core.runs import Base
@@ -41,10 +56,16 @@ CONTRADICTED: Final = "contradicted"
 NOT_CHECKABLE: Final = "not_checkable"
 OUTCOMES: Final = (CONFIRMED, NOT_FOUND, CONTRADICTED, NOT_CHECKABLE)
 
+RED_FLAG_ENTRY_STATUSES: Final = frozenset({"withdrawn", "suspended"})
+"""Register entry statuses (adapter ``status`` values) that alone may lead to a red flag."""
+OWN_PAGE_TIERS: Final = frozenset({"marketing_page", "formal_document"})
+"""Evidence ``source_tier`` values from the entity's own site (CV-08); unknown does not count."""
+
 BATCH: Final = 500
 """Entities per page; a page holds at most as many assessments of one criterion."""
 
 _LOCATED = frozenset({"hq", "site"})
+_CONFIDENCE_RANK: Final = ("high", "medium", "low", "name_matched_unconfirmed", "ambiguous")
 _FIRST_LIMIT = 500
 
 
@@ -87,6 +108,8 @@ class Entry(Protocol):
     def valid_until(self) -> date | None: ...
     @property
     def source_url(self) -> str: ...
+    @property
+    def scope_text(self) -> str: ...
 
 
 class Register(Protocol):
@@ -100,11 +123,14 @@ class RegisterCheck:
     """One ``verify_with`` source, opened, or the reason it was ``refused``.
 
     ``complete_for``: countries whose entries the pack declares complete; ``*`` is every country.
+    ``scope_filter``: criterion id -> text an entry's scope must contain (case-folded) to count for
+    that criterion; a criterion without a term takes any entry.
     """
 
     register: Register | None = None
     sha256: str | None = None
     complete_for: frozenset[str] = frozenset()
+    scope_filter: Mapping[str, str] = field(default_factory=dict)
     refused: str | None = None
 
 
@@ -148,15 +174,29 @@ def exact_entries(register: Register, name: str) -> list[Entry]:
 
 
 def check_claim(
-    check: RegisterCheck, name: str, presences: Iterable[tuple[str, str]], check_date: date
+    check: RegisterCheck,
+    name: str,
+    presences: Iterable[tuple[str, str]],
+    check_date: date,
+    *,
+    criterion_id: str | None = None,
+    other_names: Iterable[str] = (),
+    identifier_countries: Iterable[str] = (),
 ) -> tuple[str, dict[str, Any]]:
     """Return ``(outcome, details)`` for one entity; ``presences`` are ``(country, type)`` pairs.
 
+    ``other_names`` (identifier legal names) are matched as well as ``name``; an entry found under
+    several names counts once. ``identifier_countries`` (of checkable identifiers) count as ``hq``
+    presences.
+
     An entry in another country than every known presence is not a match, but only when the
-    entity's own location is known.
+    entity's own location is known. An entry whose scope lacks the criterion's ``scope_filter``
+    text is not a match either (``other_scope_ids``).
     """
     matches: list[Entry] = []
     elsewhere: list[Entry] = []
+    other_scope: list[Entry] = []
+    term = check.scope_filter.get(criterion_id or "", "").casefold()
 
     def result(outcome: str, reason: str) -> tuple[str, dict[str, Any]]:
         return outcome, {
@@ -165,16 +205,36 @@ def check_claim(
             "register_sha256": check.sha256,
             "matches": [_entry_details(entry) for entry in matches],
             "other_country_ids": [entry.register_id for entry in elsewhere],
-        }
+            "located_from": located_from,
+        } | ({"other_scope_ids": [entry.register_id for entry in other_scope]} if term else {})
 
+    located_from: list[str] = []
     if check.register is None:
         return result(NOT_CHECKABLE, check.refused or "no_source")
-    if not normalise_name(name):
+    names: dict[str, str] = {}
+    for candidate in (name, *other_names):
+        names.setdefault(normalise_name(candidate), candidate)
+    names.pop("", None)
+    if not names:
         return result(NOT_CHECKABLE, "name_unusable")
     known = list(presences)
+    by_presence = any(kind in _LOCATED for _, kind in known)
+    from_ids = [c.upper() for c in identifier_countries if c]
+    known += [(c, "hq") for c in from_ids]
+    located_from = (["presence"] if by_presence else []) + (["identifier"] if from_ids else [])
     anywhere = {country for country, _ in known}
     located = {country for country, kind in known if kind in _LOCATED}
-    for entry in exact_entries(check.register, name):
+    seen: set[tuple[str, str]] = set()
+    entries: list[Entry] = []
+    for candidate in names.values():
+        for entry in exact_entries(check.register, candidate):
+            if (key := (entry.register, entry.register_id)) not in seen:
+                seen.add(key)
+                entries.append(entry)
+    for entry in entries:
+        if term and term not in entry.scope_text.casefold():
+            other_scope.append(entry)
+            continue
         foreign = located and entry.country and entry.country.upper() not in anywhere
         (elsewhere if foreign else matches).append(entry)
 
@@ -198,6 +258,51 @@ def check_claim(
     return result(NOT_FOUND, "not_in_complete_register")
 
 
+def check_entity(
+    check: RegisterCheck,
+    name: str,
+    presences: Iterable[tuple[str, str]],
+    identifiers: Iterable[Any],
+    check_date: date,
+    *,
+    criterion_id: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Check one entity with its identifier rows: names, located countries, then the gate."""
+    held = list(identifiers)
+    return gate_not_found(
+        *check_claim(
+            check,
+            name,
+            presences,
+            check_date,
+            criterion_id=criterion_id,
+            other_names=[
+                i.legal_name for i in held if i.legal_name and i.confidence != "ambiguous"
+            ],
+            identifier_countries=[i.country for i in held if checkable(i.confidence)],
+        ),
+        [i.confidence for i in held],
+    )
+
+
+def gate_not_found(
+    outcome: str, details: dict[str, Any], confidences: Iterable[str]
+) -> tuple[str, dict[str, Any]]:
+    """Keep ``not_found`` only with a checkable (high/medium) identifier confidence.
+
+    Otherwise ``not_found`` becomes ``not_checkable`` with reason ``identifier_unconfirmed`` and
+    ``identifier_confidence`` (the best one held, or ``none``). Other outcomes pass unchanged.
+    """
+    held = set(confidences)
+    if outcome != NOT_FOUND or any(checkable(c) for c in held):
+        return outcome, details
+    best = next((c for c in _CONFIDENCE_RANK if c in held), "none")
+    return NOT_CHECKABLE, details | {
+        "reason": "identifier_unconfirmed",
+        "identifier_confidence": best,
+    }
+
+
 def _entry_details(entry: Entry) -> dict[str, str | None]:
     return {
         "register": entry.register,
@@ -207,7 +312,53 @@ def _entry_details(entry: Entry) -> dict[str, str | None]:
         "valid_from": entry.valid_from.isoformat() if entry.valid_from else None,
         "valid_until": entry.valid_until.isoformat() if entry.valid_until else None,
         "source_url": entry.source_url,
+        "scope": entry.scope_text or None,
     }
+
+
+# --- rule G: register-adjusted status ------------------------------------------
+
+
+def adjust_status(
+    pack: ScopePack, status: str, outcome: str, details: Mapping[str, Any], *, own_page: bool
+) -> tuple[str, str]:
+    """Return ``(adjusted_status, reason)`` for one claimed status under SO-07 rule G.
+
+    The register may only cap or lower. The top status of the scale (``strong``) needs
+    ``confirmed`` and a claim from the entity's own pages (``own_page``); otherwise a top status is
+    capped one step. The lowest status (``red_flag``) is reached only through ``contradicted`` with
+    a matching entry whose status is in :data:`RED_FLAG_ENTRY_STATUSES`. ``contradicted`` without
+    such an entry and ``not_found`` lower by ``rubric.register_step`` but stop above the lowest
+    status. An original status at or below a target is kept, and an original lowest status is never
+    lifted.
+    """
+    scale = sorted(
+        (s for s in pack.rubric.status_scale if s.value is not None),
+        key=lambda s: s.value or 0.0,
+        reverse=True,
+    )
+    ids = [s.id for s in scale]
+    if status not in ids or len(ids) < 2:
+        return status, "not_on_scale"
+    at = ids.index(status)
+    bottom = len(ids) - 1
+    if outcome == CONFIRMED:
+        if own_page and at < bottom:
+            return ids[0], "confirmed_own_page"
+        return (ids[1], "capped_no_own_page") if at == 0 else (status, "confirmed")
+    if outcome == CONTRADICTED and any(
+        str(m.get("status", "")).lower() in RED_FLAG_ENTRY_STATUSES for m in details["matches"]
+    ):
+        return ids[bottom], "entry_withdrawn_or_suspended"
+    if outcome in (CONTRADICTED, NOT_FOUND):
+        if at >= bottom - 1:
+            return status, outcome
+        return ids[min(at + pack.rubric.register_step, bottom - 1)], outcome
+    return (ids[1], "capped_not_confirmed") if at == 0 else (status, outcome)
+
+
+def _own_page(evidence: Iterable[Any]) -> bool:
+    return any(e.grounded and e.source_tier in OWN_PAGE_TIERS for e in evidence)
 
 
 # --- the pack's source entry ----------------------------------------------------
@@ -252,6 +403,23 @@ def register_params(pack_dir: Path, source: Source) -> tuple[Path, frozenset[str
     return path, frozenset(c.upper() for c in source.countries) if complete else frozenset()
 
 
+def scope_filter(source: Source) -> dict[str, str]:
+    """Return ``source.params.scope_filter`` (criterion id -> required scope text), default empty.
+
+    Raises :class:`~core.scope_pack.ScopePackError` unless it maps ids to nonblank strings.
+    """
+    wanted = source.params.get("scope_filter", {})
+    ok = isinstance(wanted, dict) and all(
+        isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in wanted.items()
+    )
+    if not ok:
+        raise ScopePackError(
+            "sources.yaml",
+            f"sources.{source.id}.params.scope_filter must map criterion ids to nonblank text",
+        )
+    return dict(wanted)
+
+
 # --- store and loop -------------------------------------------------------------
 
 
@@ -289,15 +457,37 @@ def record_checks(
     return len(new)
 
 
+def latest_checks(conn: sa.Connection, assessment_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """Newest ``claim_check`` per assessment id as one export ``register`` object; read-only.
+
+    The object is the stored ``details_json`` plus ``registry`` and ``outcome``. Ids without a
+    check are absent. Production caller: ``app.cli.run_export`` (one query per batch).
+    """
+    ids = list(assessment_ids)
+    if not ids:
+        return {}
+    row = ClaimCheckRow
+    out: dict[int, dict[str, Any]] = {}
+    for aid, registry, outcome, details in conn.execute(
+        sa.select(row.assessment_id, row.source_id, row.outcome, row.details_json)
+        .where(row.assessment_id.in_(ids))
+        .order_by(row.id)
+    ):
+        out[aid] = {"registry": registry, "outcome": outcome, **details}
+    return out
+
+
 def verify_claims(
     engine: Engine, pack: ScopePack, registers: Mapping[str, RegisterCheck], check_date: date
 ) -> Counter[str]:
-    """Check the scope's current assessments; return counts per outcome, ``skipped``, ``stored``.
+    """Check the scope's current assessments; return counts per outcome, ``receipts``, ``stored``.
 
     ``registers`` has one entry per ``verify_with`` id of the pack. Entities are read in pages of
     :data:`BATCH`; per page and criterion the assessments of the pack's rubric version are read,
     checked and stored in one transaction. A status without a value on the pack's scale makes no
-    claim and is skipped.
+    claim: it is checked and stored as a receipt (``claim: false``, counted in ``receipts``, not
+    per outcome) and keeps its status. A claimed status also gets ``original_status``,
+    ``adjusted_status`` and ``adjust_reason`` (rule G, :func:`adjust_status`).
     """
     no_claim: Collection[str] = {s.id for s in pack.rubric.status_scale if s.value is None}
     criteria = [
@@ -309,6 +499,7 @@ def verify_claims(
     for page in batched(iter_entities(engine, pack.scope.id, batch=BATCH), BATCH):
         names = {entity.id: entity.name for entity in page}
         presences = presences_many(engine, list(names))
+        identifiers = identifiers_many(engine, list(names))
         for criterion_id, registry in criteria:
             found: dict[int, tuple[str, dict[str, Any]]] = {}
             for row in iter_current_assessments(
@@ -317,16 +508,29 @@ def verify_claims(
                 criterion_id=criterion_id,
                 rubric_version=pack.scope.version,
             ):
-                if row.status in no_claim:
-                    counts["skipped"] += 1
-                    continue
-                found[row.id] = check_claim(
+                outcome, details = check_entity(
                     registers[registry],
                     names[row.entity_id],
                     presences.get(row.entity_id, ()),
+                    identifiers.get(row.entity_id, ()),
                     check_date,
+                    criterion_id=criterion_id,
                 )
-            counts.update(outcome for outcome, _ in found.values())
+                if row.status in no_claim:
+                    details |= {"claim": False, "original_status": row.status}
+                    counts["receipts"] += 1
+                else:
+                    adjusted, reason = adjust_status(
+                        pack, row.status, outcome, details, own_page=_own_page(row.evidence)
+                    )
+                    details |= {
+                        "claim": True,
+                        "original_status": row.status,
+                        "adjusted_status": adjusted,
+                        "adjust_reason": reason,
+                    }
+                    counts[outcome] += 1
+                found[row.id] = (outcome, details)
             with Session(engine) as session, session.begin():
                 counts["stored"] += record_checks(session, registry, found)
     return counts

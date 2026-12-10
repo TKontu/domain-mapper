@@ -455,6 +455,8 @@ def test_cli_map_reduce_preflight_counts_verifier(engine, monkeypatch) -> None:
     kw = {"rate_in": 3.0, "rate_out": 15.0, "max_tokens": DEFAULT_CLOUD_MAX_TOKENS}
     plan = mr.plan_cost(engine, d, OFFERINGS, OHASH, "fake-cloud", **kw)
     verifier = worst_case_cost(iv.preflight_prompt(d.text, OFFERINGS), **kw)
+    monkeypatch.setenv("DM_LOCAL_COST_PER_MTOK_IN", "3")  # r515: the local verifier's rates
+    monkeypatch.setenv("DM_LOCAL_COST_PER_MTOK_OUT", "15")
     monkeypatch.setenv("DM_LLM_BUDGET_USD", f"{plan + verifier / 2:.8f}")
     fake = MRFake(response([item([(ids["/"][0], HOME, [])])]))
     v = MRVerifier()

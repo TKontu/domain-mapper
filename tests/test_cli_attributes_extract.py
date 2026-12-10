@@ -1062,3 +1062,38 @@ def test_entity_mode_prints_no_undecided_line(engine, tmp_path) -> None:  # SC-0
     )
     assert result.exit_code == 0, result.output
     assert result.stderr == ""
+
+
+# --- SO-09: register_field attributes are filled by attributes-from-register ---
+
+REGISTER_ATTRS = (
+    "attributes:\n"
+    "  - id: attr_a\n    label: Headcount\n    type: int\n"
+    "  - id: owner_name\n    label: Owner\n    type: str\n    register_field: owner\n"
+)
+
+
+def test_all_skips_register_field_attribute(engine, tmp_path) -> None:  # SO-09
+    scope = batch_scope(tmp_path, REGISTER_ATTRS)
+    seed_status(engine, "acme", [BATCH_TEXT], "in_scope")
+    fake = GroundingFake(value=42)
+    result, _ = invoke_batch(fake, scope, "--all")
+    assert result.exit_code == 0, result.output
+    assert len(fake.prompts) == 1
+    pair_lines = [ln for ln in result.stdout.splitlines() if ln.startswith("entity ")]
+    assert len(pair_lines) == 1 and " attribute attr_a " in pair_lines[0]
+    assert {r.attribute_id for r in values(engine)} == {"attr_a"}
+    assert result.stdout.splitlines()[-1] == "pairs 1 stored 1 null 0 failed 0 errors 0 skipped 0"
+
+
+@pytest.mark.parametrize("mode", [("--all",), ("--entity", "1")])
+def test_explicit_register_field_attribute_exits_2(engine, tmp_path, mode) -> None:  # SO-09
+    scope = batch_scope(tmp_path, REGISTER_ATTRS)
+    seed_status(engine, "acme", [BATCH_TEXT], "in_scope")
+    fake = GroundingFake()
+    result, make = invoke_batch(fake, scope, *mode, "--attribute", "owner_name")
+    assert result.exit_code == 2
+    assert "attributes-from-register" in result.output
+    assert fake.prompts == []
+    assert runs(engine) == []
+    make.assert_not_called()

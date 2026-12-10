@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final
 
 from adapters.llm import LLM
@@ -65,6 +65,9 @@ class Extraction:
     rationale: str
     checks_passed: bool
     failures: tuple[str, ...]
+    omitted: int = 0
+    """Retrieved chunks left out of the evidence pack by its ``max_chars`` cap (AS-20); an
+    output, never part of a unit's input hash."""
 
 
 def _scale_ids(rubric: Rubric) -> list[str]:
@@ -258,16 +261,26 @@ def pack_chunks(
     return out, len(chunks) - len(out)
 
 
+def _pack_counted(
+    chunks: Sequence[tuple[int, str]],
+    max_chars: int,
+    where: str,
+    headings: Headings | None = None,
+) -> tuple[list[tuple[int, str]], int]:
+    """:func:`pack_chunks` plus one log line; returns ``(packed, omitted)`` (AS-20)."""
+    used, omitted = pack_chunks(chunks, max_chars, headings)
+    level = logging.INFO if omitted else logging.DEBUG
+    _log.log(level, "%s: packed=%d omitted=%d max_chars=%d", where, len(used), omitted, max_chars)
+    return used, omitted
+
+
 def _pack_logged(
     chunks: Sequence[tuple[int, str]],
     max_chars: int,
     where: str,
     headings: Headings | None = None,
 ) -> list[tuple[int, str]]:
-    used, omitted = pack_chunks(chunks, max_chars, headings)
-    level = logging.INFO if omitted else logging.DEBUG
-    _log.log(level, "%s: packed=%d omitted=%d max_chars=%d", where, len(used), omitted, max_chars)
-    return used
+    return _pack_counted(chunks, max_chars, where, headings)[0]
 
 
 def extract_criterion(
@@ -290,7 +303,7 @@ def extract_criterion(
         raise ValueError("max_chars must be >= 1")
     if not chunks:
         return Extraction(SILENT, (), "No evidence chunks.", True, ())
-    used = _pack_logged(chunks, max_chars, PURPOSE, headings)
+    used, omitted = _pack_counted(chunks, max_chars, PURPOSE, headings)
     ids = [cid for cid, _ in used]
     kept: dict[int, ChunkNeighbours] | None = None
     if neighbours is not None:
@@ -303,7 +316,8 @@ def extract_criterion(
         run_id=run_id,
         json_schema=extraction_schema(rubric, ids),
     )
-    return _validate(result.parsed, rubric, criterion, dict(used))
+    extraction = _validate(result.parsed, rubric, criterion, dict(used))
+    return replace(extraction, omitted=omitted)
 
 
 def _validate(

@@ -1,5 +1,5 @@
 {
-  "$comment": "Stack-neutral defaults. Raw gh pr merge is denied; planners merge only through scripts/merge_guard.py (D-002, docs/decisions.md). Project-local additions go in settings.local.json.",
+  "$comment": "Stack-neutral defaults. Raw gh pr merge is allowed for private scope-repo PRs (Op r557); main-repo PRs still merge only through scripts/merge_guard.py (D-002, docs/decisions.md). Project-local additions go in settings.local.json.",
   "hooks": {
     "PostToolUse": [
       {
@@ -74,8 +74,7 @@
       "Bash(git push --force*)",
       "Bash(git push -f*)",
       "Bash(git reset --hard*)",
-      "Bash(git clean -fd*)",
-      "Bash(gh pr merge:*)"
+      "Bash(git clean -fd*)"
     ]
   }
 }

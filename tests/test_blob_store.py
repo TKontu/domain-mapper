@@ -20,6 +20,7 @@ from adapters.blob_store import (
     BlobStoreError,
     FilesystemBlobStore,
     InMemoryBlobStore,
+    RawStoreLocationError,
     raw_store_root,
 )
 
@@ -170,16 +171,59 @@ def test_filesystem_get_missing_blob_is_not_corruption(tmp_path: Path) -> None:
         store.get(missing)
 
 
-def test_raw_store_root_defaults_to_data_raw() -> None:
-    assert raw_store_root({}) == Path("data/raw")
+def _main_checkout(base: Path) -> Path:
+    main = base / "main"
+    (main / ".git").mkdir(parents=True)
+    return main
+
+
+def _linked_worktree(base: Path) -> Path:
+    tree = base / "main-lane"
+    tree.mkdir(parents=True)
+    (tree / ".git").write_text("gitdir: /elsewhere/.git/worktrees/main-lane\n")
+    return tree
+
+
+def test_raw_store_root_defaults_to_absolute_data_raw(tmp_path: Path) -> None:
+    main = _main_checkout(tmp_path)
+    assert raw_store_root({}, cwd=main) == (main / "data" / "raw").resolve()
 
 
 def test_raw_store_root_uses_the_environment_override(tmp_path: Path) -> None:
     configured = tmp_path / "elsewhere" / "raw"
 
-    assert raw_store_root({"RAW_STORE_DIR": str(configured)}) == configured
+    assert raw_store_root({"RAW_STORE_DIR": str(configured)}) == configured.resolve()
 
 
 @pytest.mark.parametrize("value", ["", "   "])
-def test_raw_store_root_treats_a_blank_override_as_default(value: str) -> None:
-    assert raw_store_root({"RAW_STORE_DIR": value}) == Path("data/raw")
+def test_raw_store_root_treats_a_blank_override_as_default(tmp_path: Path, value: str) -> None:
+    main = _main_checkout(tmp_path)
+    got = raw_store_root({"RAW_STORE_DIR": value}, cwd=main)
+    assert got == (main / "data" / "raw").resolve()
+
+
+@pytest.mark.parametrize("value", [None, "data/raw", "./x/raw"])
+def test_raw_store_root_refuses_a_relative_path_inside_a_linked_worktree(
+    tmp_path: Path, value: str | None
+) -> None:
+    tree = _linked_worktree(tmp_path)
+    env = {} if value is None else {"RAW_STORE_DIR": value}
+    with pytest.raises(RawStoreLocationError, match="RAW_STORE_DIR"):
+        raw_store_root(env, cwd=tree / "sub")
+
+
+def test_raw_store_root_refuses_an_absolute_path_inside_a_linked_worktree(
+    tmp_path: Path,
+) -> None:
+    tree = _linked_worktree(tmp_path)
+    with pytest.raises(RawStoreLocationError, match="RAW_STORE_DIR"):
+        raw_store_root({"RAW_STORE_DIR": str(tree / "data" / "raw")}, cwd=tmp_path)
+
+
+def test_raw_store_root_allows_an_absolute_path_outside_from_a_worktree(
+    tmp_path: Path,
+) -> None:
+    tree = _linked_worktree(tmp_path)
+    main = _main_checkout(tmp_path)
+    shared = main / ".agent-runs" / "raw-store"
+    assert raw_store_root({"RAW_STORE_DIR": str(shared)}, cwd=tree) == shared.resolve()

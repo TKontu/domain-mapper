@@ -18,6 +18,7 @@ import sqlalchemy as sa
 from sqlalchemy import Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
+from core.assessment_store import check_basis
 from core.runs import Base
 from core.scope_pack import Layer
 
@@ -36,6 +37,8 @@ class MarketPresenceRow(Base):
     country: Mapped[str] = mapped_column(sa.String(2))
     presence_type: Mapped[str] = mapped_column(sa.String(32))
     evidence_id: Mapped[int | None] = mapped_column()
+    # SO-04: stated / asserted (inferred later); NULL = not recorded.
+    basis: Mapped[str | None] = mapped_column(sa.String(16))
 
 
 def check_presence(country: str, presence_type: str) -> None:
@@ -54,24 +57,32 @@ def record_presence(
     country: str,
     presence_type: str,
     evidence_id: int | None = None,
+    basis: str | None = None,
 ) -> int:
     """Store one presence row (idempotent on its triple) and return its id.
 
     ``evidence_id`` (MP-02) is a chunk id. On an existing row a NULL evidence_id is filled by a
     non-NULL value; an existing non-NULL value is kept. The chunk is not checked here.
+    ``basis`` (SO-04, :func:`core.assessment_store.check_basis`) follows the same fill rule.
 
     Validation runs first, so an invalid value writes nothing. Given a ``Session`` the caller owns
     the transaction (this flushes, does not commit); given an ``Engine`` it commits its own.
     """
     check_presence(country, presence_type)
+    check_basis(basis)
     if isinstance(engine_or_session, Session):
-        return _record(engine_or_session, entity_id, country, presence_type, evidence_id)
+        return _record(engine_or_session, entity_id, country, presence_type, evidence_id, basis)
     with Session(engine_or_session) as session, session.begin():
-        return _record(session, entity_id, country, presence_type, evidence_id)
+        return _record(session, entity_id, country, presence_type, evidence_id, basis)
 
 
 def _record(
-    session: Session, entity_id: int, country: str, presence_type: str, evidence_id: int | None
+    session: Session,
+    entity_id: int,
+    country: str,
+    presence_type: str,
+    evidence_id: int | None,
+    basis: str | None,
 ) -> int:
     existing = session.scalar(
         sa.select(MarketPresenceRow).where(
@@ -83,10 +94,16 @@ def _record(
     if existing is not None:
         if existing.evidence_id is None and evidence_id is not None:
             existing.evidence_id = evidence_id
-            session.flush()
+        if existing.basis is None and basis is not None:
+            existing.basis = basis
+        session.flush()
         return existing.id
     row = MarketPresenceRow(
-        entity_id=entity_id, country=country, presence_type=presence_type, evidence_id=evidence_id
+        entity_id=entity_id,
+        country=country,
+        presence_type=presence_type,
+        evidence_id=evidence_id,
+        basis=basis,
     )
     session.add(row)
     session.flush()

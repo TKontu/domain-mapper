@@ -20,8 +20,10 @@ from core.chunk_store import ChunkRow
 from core.runs import Run, create_all
 from core.snapshot_store import SnapshotRow
 from core.verify import Route
+from tests._fact_free_scope import fact_free_example
 
-EXAMPLE_SCOPE = str(Path(__file__).resolve().parent.parent / "scopes" / "_example")
+# CE-03: pinned keys/headers use the example pack without attributes (no fact columns).
+EXAMPLE_SCOPE = fact_free_example()
 HEADER = [
     "id",
     "entity_id",
@@ -42,6 +44,16 @@ HEADER = [
     "first_fetched_at",
     "abstain_reason",
     "evidence_tiers",
+    "basis",
+    "cell_state",
+    "pages_read",
+    "hint_present",
+    "question_asked",
+    "support",
+    "support_judge",
+    "own_abstain_reason",
+    *cli.EXPORT_ORIGIN_HEADER,
+    "criterion_stale",  # SA-08
 ]
 
 
@@ -140,16 +152,39 @@ def test_csv_rows_with_counts_first_source_and_escaping(engine, tmp_path) -> Non
     assert first[:12] == [str(a), "5", "c1", "strong", "", "'=SUM(1)", "1", "e", "v", "auto",
                           "accept", str(rid)]  # fmt: skip
     datetime.fromisoformat(first[12])
-    assert first[13:] == [
+    assert first[13:-11] == [
         "2",
         "1",
         "https://example.org/final",
         "2026-01-02T03:04:05+00:00",
         "",
         "unknown",
+        "",
+        "evidenced",
+        "",
+        "",
+        "",
+        "unchecked",
+        "",
+        "",
     ]
     assert second[0] == str(b)
-    assert second[13:] == ["0", "0", "", "", "", ""]
+    assert second[13:-11] == [
+        "0",
+        "0",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "evidenced",
+        "",
+        "",
+        "",
+        "unchecked",
+        "",
+        "",
+    ]
 
 
 def test_csv_first_source_empty_when_snapshot_missing(engine, tmp_path) -> None:
@@ -158,7 +193,22 @@ def test_csv_first_source_empty_when_snapshot_missing(engine, tmp_path) -> None:
     out = tmp_path / "current.csv"
     assert invoke(out, "csv").exit_code == 0
     [_, row] = read_rows(out)
-    assert row[13:] == ["1", "1", "", "", "", "unknown"]
+    assert row[13:-11] == [
+        "1",
+        "1",
+        "",
+        "",
+        "",
+        "unknown",
+        "",
+        "evidenced",
+        "",
+        "",
+        "",
+        "unchecked",
+        "",
+        "",
+    ]
     data = out.read_bytes()
     assert b"\r\n" not in data and data.endswith(b"\n") and data.count(b"\n") == 2
 
@@ -237,3 +287,50 @@ def test_json_output_unchanged_by_csv_support(engine, tmp_path) -> None:
     [row] = [cli.json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
     assert out.read_text(encoding="utf-8") == (cli.json.dumps(row, ensure_ascii=False) + "\n")
     assert "evidence_count" not in row
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+def test_export_holds_one_connection_with_silent_rows(engine, tmp_path, monkeypatch, fmt) -> None:
+    from sqlalchemy import event
+
+    from core.verify import SILENT
+
+    run_id = add_run(engine)
+    add(engine, run_id, 1)
+    record_assessment(
+        engine,
+        entity_id=2,
+        criterion_id="c1",
+        extraction=Extraction(
+            status=SILENT, quotes=(), rationale="none", checks_passed=True, failures=()
+        ),
+        route=Route("accept", None, "r"),
+        rubric_version="1",
+        extractor_model="e",
+        verifier_model="v",
+        run_id=run_id,
+    )
+    peak = {"open": 0, "max": 0}
+    real_open = cli._open_engine
+
+    def counting_open(settings):
+        eng = real_open(settings)
+
+        @event.listens_for(eng, "checkout")
+        def _out(*_):
+            peak["open"] += 1
+            peak["max"] = max(peak["max"], peak["open"])
+
+        @event.listens_for(eng, "checkin")
+        def _in(*_):
+            peak["open"] -= 1
+
+        return eng
+
+    monkeypatch.setattr(cli, "_open_engine", counting_open)
+    monkeypatch.setattr(cli, "RECEIPT_BATCH", 1)
+    out = tmp_path / f"out.{fmt}"
+    result = invoke(out, fmt)
+    assert result.exit_code == 0, result.output
+    assert "silent" in out.read_text()
+    assert peak["max"] == 1

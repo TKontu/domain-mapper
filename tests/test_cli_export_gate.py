@@ -56,9 +56,14 @@ def test_csv_gains_trailing_release_column(engine, tmp_path):
     result = invoke(out, "csv", "--gate-report", str(report))
     assert result.exit_code == 0, result.output
     rows = list(csv.reader(out.read_text(encoding="utf-8").splitlines()))
-    assert rows[0] == [*cli.EXPORT_CSV_HEADER, "release"]
+    assert rows[0] == [
+        *cli.EXPORT_CSV_HEADER,
+        "release",
+        *cli.EXPORT_ORIGIN_HEADER,
+        "criterion_stale",
+    ]
     crit = rows[0].index("criterion_id")
-    assert {r[crit]: r[-1] for r in rows[1:]} == {
+    assert {r[crit]: r[len(cli.EXPORT_CSV_HEADER)] for r in rows[1:]} == {
         "c1": "release",
         "c2": "experimental",
         "c3": "ungated",
@@ -72,7 +77,11 @@ def test_without_flag_no_release_field(engine, tmp_path):
     assert all("release" not in json.loads(line) for line in out.read_text().splitlines())
     out_csv = tmp_path / "x.csv"
     assert invoke(out_csv, "csv").exit_code == 0
-    assert out_csv.read_text().splitlines()[0].split(",") == list(cli.EXPORT_CSV_HEADER)
+    assert out_csv.read_text().splitlines()[0].split(",") == [
+        *cli.EXPORT_CSV_HEADER,
+        *cli.EXPORT_ORIGIN_HEADER,
+        "criterion_stale",
+    ]
 
 
 def test_malformed_report_exits_2_no_output(engine, tmp_path):

@@ -1,0 +1,280 @@
+"""RD-00 named model settings and independent cloud judge (Op r500); offline, fake clients."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import pytest
+import sqlalchemy as sa
+from typer.testing import CliRunner
+
+from adapters.llm import BudgetedLLM, HttpResponse, LlmError, build_named_llm
+from app import cli
+from core import model_routing as mr
+from core import support_check as sc
+from core.config import load_settings
+from tests.test_support_check import (
+    EXAMPLE_SCOPE,
+    YES,
+    SeqLLM,
+    _answers,
+    _cli_env,
+    _fixture,
+)
+from tests.test_understand import engine  # noqa: F401
+
+
+def _env(monkeypatch, **extra: str) -> None:
+    base = {
+        "DM_DEEPSEEK_BASE_URL": "https://ds.example/v1",
+        "DM_DEEPSEEK_API_KEY": "k-ds",
+        "DM_KIMI_BASE_URL": "https://kimi.example/v1",
+        "DM_KIMI_API_KEY": "k-kimi",
+        "DM_LLM_GATEWAY_URL": "http://gw.example/v1",
+        "DM_EXTRACTOR_MODEL": "claude-x-1",
+        "DM_JUDGE_MODEL": "deepseek/deepseek-v4-flash",
+        "DM_MODEL_RATES": "deepseek-v4-flash=0.3/1.2,kimi-k2=0.6/2.5",
+    }
+    base.update(extra)
+    for k, v in base.items():
+        monkeypatch.setenv(k, v)
+
+
+def test_named_settings_resolve_to_provider_endpoints(monkeypatch, tmp_path: Path) -> None:
+    _env(monkeypatch, DM_JUDGE2_MODEL="kimi/kimi-k2", DM_VERIFIER_MODEL="gateway/deepseek-v4-flash")
+    s = load_settings(tmp_path / "none.env")
+    j = mr.resolve(s, mr.JUDGE)
+    assert (j.provider, j.model, j.family, j.base_url) == (
+        "deepseek", "deepseek-v4-flash", "deepseek", "https://ds.example/v1"
+    )  # fmt: skip
+    assert (j.rate_in, j.rate_out, j.schema_mode) == (0.3, 1.2, "json_object")
+    assert "k-ds" not in repr(j) and "k-ds" not in repr(s)
+    j2 = mr.resolve(s, mr.JUDGE2)
+    assert (j2.provider, j2.base_url, j2.family) == ("kimi", "https://kimi.example/v1", "kimi")
+    v = mr.resolve(s, mr.VERIFIER)
+    assert (v.provider, v.base_url, v.model) == (
+        "gateway",
+        "http://gw.example/v1",
+        "deepseek-v4-flash",
+    )
+    assert mr.resolve(s, mr.EXTRACTOR).family == "claude"
+
+
+def test_bare_name_is_gateway_and_family_override(monkeypatch, tmp_path: Path) -> None:
+    _env(monkeypatch, DM_JUDGE_MODEL="dsv4", DM_MODEL_FAMILIES="dsv4=deepseek")
+    j = mr.resolve(load_settings(tmp_path / "none.env"), mr.JUDGE)
+    assert (j.provider, j.model, j.family) == ("gateway", "dsv4", "deepseek")
+
+
+def test_unset_judge_refuses(monkeypatch, tmp_path: Path) -> None:
+    _env(monkeypatch)
+    monkeypatch.delenv("DM_JUDGE_MODEL")
+    with pytest.raises(mr.ModelRoutingError, match="DM_JUDGE_MODEL"):
+        mr.resolve(load_settings(tmp_path / "none.env"), mr.JUDGE)
+
+
+def test_same_family_refusals(monkeypatch, tmp_path: Path) -> None:
+    _env(monkeypatch, DM_EXTRACTOR_MODEL="deepseek/deepseek-chat")
+    with pytest.raises(mr.ModelRoutingError, match="extractor"):
+        mr.check_independence(load_settings(tmp_path / "none.env"), mr.JUDGE)
+    _env(monkeypatch, DM_EXTRACTOR_MODEL="claude-x-1", DM_JUDGE2_MODEL="gateway/deepseek-r9")
+    with pytest.raises(mr.ModelRoutingError, match="two judges"):
+        mr.check_independence(load_settings(tmp_path / "none.env"), mr.JUDGE)
+    _env(monkeypatch, DM_JUDGE2_MODEL="kimi/kimi-k2")
+    got = mr.check_independence(load_settings(tmp_path / "none.env"), mr.JUDGE2)
+    assert [j.family for j in got] == ["kimi", "deepseek"]
+
+
+def test_build_named_llm_logs_model_and_cost(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _env(monkeypatch, DM_CLOUD_SPEND_LEDGER=str(tmp_path / "ledger.jsonl"))
+    s = load_settings(tmp_path / "none.env")
+    seen: dict[str, Any] = {}
+
+    def transport(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        seen["url"], seen["body"] = url, json.loads(body)
+        seen["auth"] = headers.get("Authorization")
+        reply = {
+            "choices": [{"message": {"content": '{"a": 1}'}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 1_000_000},
+        }
+        return HttpResponse(status=200, body=json.dumps(reply).encode())
+
+    with sa.orm.Session(engine) as session, session.begin():
+        from core.runs import Run
+
+        run = Run(stage="t", status="running")
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    llm = build_named_llm(s, mr.resolve(s, mr.JUDGE), db=engine, budget_usd=5, transport=transport)
+    assert isinstance(llm, BudgetedLLM)
+    res = llm.complete(
+        "judge this", purpose="support_check", run_id=run_id, json_schema={"type": "object"}
+    )
+    assert seen["url"] == "https://ds.example/v1/chat/completions"
+    assert seen["body"]["model"] == "deepseek-v4-flash"
+    assert seen["body"]["response_format"] == {"type": "json_object"}
+    assert "JSON schema" in seen["body"]["messages"][0]["content"]
+    assert seen["auth"] == "Bearer k-ds"
+    assert res.cost == pytest.approx(1.5) and llm.spent == pytest.approx(1.5)
+    with engine.connect() as conn:
+        row = conn.execute(sa.text("SELECT model, cost FROM llm_call")).one()
+    assert row[0] == "deepseek-v4-flash" and row[1] == pytest.approx(1.5)
+
+
+def _named_env(monkeypatch, tmp_path: Path, engine, **extra: str) -> None:  # noqa: F811
+    _cli_env(monkeypatch, tmp_path, engine)
+    _env(monkeypatch, DM_LLM_BUDGET_USD="5", **extra)
+
+
+def _invoke(*extra: str) -> Any:
+    return CliRunner().invoke(
+        cli.app,
+        ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "model", "--max-usd", "1.5",
+         *extra],
+    )  # fmt: skip
+
+
+def test_cli_named_judge_decided_by_and_cost(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=2)
+    _named_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    judge = SeqLLM([YES, YES])
+    judge.model = "deepseek-v4-flash"
+    pre = SeqLLM([{}])
+    pre.model = "deepseek-v4-flash"
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[pre, judge]) as make:
+        res = _invoke("--out", str(out))
+    assert res.exit_code == 0, res.output
+    assert "preflight ok: DM_JUDGE_MODEL deepseek-v4-flash" in res.output
+    assert pre.prompts == [cli.PREFLIGHT_PROMPT]
+    assert make.call_args_list[1].kwargs["budget_usd"] == 1.5
+    assert "estimate: 2 calls" in res.output
+    assert {r[6] for r in _answers(engine)} == {"deepseek-v4-flash"}
+    record = json.loads(out.read_text())
+    assert record["decided_by"] == "deepseek-v4-flash" and record["judge_family"] == "deepseek"
+    assert record["estimate_usd"] > 0 and record["cap_usd"] == 1.5
+    # Named answers are not interim: export's support reads them as the cell's judge.
+    with engine.connect() as conn:
+        ids = [r[0] for r in conn.execute(sa.text("SELECT DISTINCT value_id FROM support_check"))]
+        got = sc.cell_supports(conn, ids)
+    assert {v[1] for v in got.values()} == {"deepseek-v4-flash"}
+
+
+def test_cli_named_judge_preflight_failure_refuses(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    _named_env(monkeypatch, tmp_path, engine)
+    pre = SeqLLM([LlmError("HTTP 401")])
+    pre.model = "deepseek-v4-flash"
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[pre]) as make:
+        res = _invoke()
+    assert res.exit_code == 2
+    assert "preflight failed for DM_JUDGE_MODEL" in res.output
+    assert make.call_count == 1 and _answers(engine) == []
+
+
+def test_cli_named_judge_refuses_same_family(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _named_env(monkeypatch, tmp_path, engine, DM_EXTRACTOR_MODEL="deepseek-chat")
+    with mock.patch.object(cli, "_make_support_check_named_llm") as make:
+        res = _invoke()
+    assert res.exit_code == 2 and "family" in res.output
+    make.assert_not_called()
+
+
+def test_cli_named_judge_refuses_judges_same_family(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _named_env(monkeypatch, tmp_path, engine, DM_JUDGE2_MODEL="gateway/deepseek-r9")
+    with mock.patch.object(cli, "_make_support_check_named_llm") as make:
+        res = _invoke()
+    assert res.exit_code == 2 and "two judges" in res.output
+    make.assert_not_called()
+
+
+def test_cli_named_judge_needs_live_rates(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _named_env(monkeypatch, tmp_path, engine, DM_MODEL_RATES="other=1/1")
+    with mock.patch.object(cli, "_make_support_check_named_llm") as make:
+        res = _invoke()
+    assert res.exit_code == 2 and "DM_MODEL_RATES" in res.output
+    make.assert_not_called()
+
+
+def _set_extractors(engine, ids: list[int], models: list[str]) -> None:  # noqa: F811
+    with engine.begin() as conn:
+        for aid, m in zip(ids, models, strict=True):
+            conn.execute(
+                sa.text("UPDATE assessment SET extractor_model = :m WHERE id = :i"),
+                {"m": m, "i": aid},
+            )
+
+
+def _judge_pair(replies: list[object]) -> tuple[SeqLLM, SeqLLM]:
+    pre = SeqLLM([{}])
+    pre.model = "deepseek-v4-flash"
+    judge = SeqLLM(replies)
+    judge.model = "deepseek-v4-flash"
+    return pre, judge
+
+
+def test_cli_named_judge_skips_same_family_cells(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    ids = _fixture(engine, cells=2)
+    _set_extractors(engine, ids, ["deepseek/deepseek-chat", "claude-x-1"])
+    _named_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    pre, judge = _judge_pair([YES])
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[pre, judge]):
+        res = _invoke("--out", str(out))
+    assert res.exit_code == 0, res.output
+    assert "estimate: 1 calls" in res.output
+    assert "skipped same_family 1" in res.output
+    assert len(judge.prompts) == 1
+    assert {r[1] for r in _answers(engine)} == {ids[1]}
+    record = json.loads(out.read_text())
+    assert record["skipped_same_family"] == 1 and record["extractor_unknown"] == 0
+    assert record["quotes"] == 1
+
+
+def test_cli_named_judge_cell_family_honours_override(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    # DM_MODEL_FAMILIES puts a differently-prefixed extractor in the judge's family: skipped.
+    ids = _fixture(engine, cells=2)
+    _set_extractors(engine, ids, ["other-x-1", "claude-y-1"])
+    _named_env(monkeypatch, tmp_path, engine, DM_MODEL_FAMILIES="other-x-1=deepseek")
+    out = tmp_path / "o.json"
+    pre, judge = _judge_pair([YES])
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[pre, judge]):
+        res = _invoke("--out", str(out))
+    assert res.exit_code == 0, res.output
+    assert "estimate: 1 calls" in res.output and "skipped same_family 1" in res.output
+    assert {r[1] for r in _answers(engine)} == {ids[1]}
+    assert json.loads(out.read_text())["skipped_same_family"] == 1
+
+
+def test_cli_named_judge_unknown_extractor_judged(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    ids = _fixture(engine, cells=2)
+    _set_extractors(engine, ids, ["", "claude-x-1"])
+    _named_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    pre, judge = _judge_pair([YES, YES])
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[pre, judge]):
+        res = _invoke("--out", str(out))
+    assert res.exit_code == 0, res.output
+    assert "estimate: 2 calls" in res.output and "extractor_unknown 1" in res.output
+    record = json.loads(out.read_text())
+    assert record["skipped_same_family"] == 0 and record["extractor_unknown"] == 1
+
+
+def test_cli_named_judge_all_same_family_no_call(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    ids = _fixture(engine, cells=2)
+    _set_extractors(engine, ids, ["deepseek-chat", "deepseek/deepseek-v3"])
+    _named_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    with mock.patch.object(cli, "_make_support_check_named_llm") as make:
+        res = _invoke("--out", str(out))
+    assert res.exit_code == 0, res.output
+    make.assert_not_called()
+    assert "estimate: 0 calls" in res.output and "skipped same_family 2" in res.output
+    assert _answers(engine) == []
+    record = json.loads(out.read_text())
+    assert record["quotes"] == 0 and record["skipped_same_family"] == 2
+    assert record["judge_model"] == "deepseek-v4-flash"

@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 
 from adapters.llm import LLM
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, Quote, _neutralise, _pack_logged
+from core.assessment_store import BASIS_STATED
 from core.attribute_store import _checked_value, record_attribute_value
 from core.grounding import VERBATIM_TIER_METHODS, ground_and_locate
 from core.scope_pack import Attribute
@@ -72,6 +73,8 @@ def _value_schema(attribute: Attribute) -> dict[str, object]:
         return {"type": ["boolean", "null"]}
     if kind == "date":
         return {"type": ["string", "null"], "format": "date"}
+    if kind == "str":
+        return {"type": ["string", "null"]}
     raise ValueError(  # pragma: no cover - the Attribute Literal excludes other types
         f"attribute {attribute.id!r} has unsupported type {kind!r}"
     )
@@ -235,4 +238,5 @@ def store_attribute_extraction(
         run_id=run_id,
         evidence=evidence,
         evidence_sources=evidence_sources,
+        basis=BASIS_STATED,
     )

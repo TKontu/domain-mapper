@@ -18,15 +18,16 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
-from core.assessment_store import CurrentEvidence, EvidenceRow
-from core.runs import Base
+from core.assessment_store import CurrentEvidence, EvidenceRow, check_basis
+from core.runs import Base, Run
 from core.scope_pack import Attribute
+from core.source_tier import SOURCE_TIERS
 
 
 class AttributeValueRow(Base):
@@ -42,6 +43,14 @@ class AttributeValueRow(Base):
     unit: Mapped[str | None] = mapped_column(sa.String(64))
     confidence: Mapped[float | None] = mapped_column()
     run_id: Mapped[int | None] = mapped_column(sa.ForeignKey("run.id"), index=True)
+    # SO-04: stated / asserted (inferred later); NULL = not recorded.
+    basis: Mapped[str | None] = mapped_column(sa.String(16))
+    # SO-09: tier of a value read from a source without a chunk (``registry``); NULL otherwise.
+    source_tier: Mapped[str | None] = mapped_column(sa.String(32))
+    # REGTIER-02: register receipt of a register-tier value (source id/URL, read UTC, file sha256).
+    register_source: Mapped[str | None] = mapped_column(sa.String(512))
+    register_fetched_utc: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    register_sha256: Mapped[str | None] = mapped_column(sa.String(64))
 
 
 def _checked_value(attribute: Attribute, value: object) -> Any:
@@ -84,6 +93,10 @@ def _checked_value(attribute: Attribute, value: object) -> Any:
                 f"attribute {attribute.id!r} expects a bool value, got {type(value).__name__}"
             )
         return value
+    if kind == "str":
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"attribute {attribute.id!r} expects a non-empty string")
+        return value
     if kind == "date":
         if isinstance(value, datetime):
             raise ValueError(f"attribute {attribute.id!r} expects an ISO 8601 date, got datetime")
@@ -115,6 +128,9 @@ def record_attribute_value(
     run_id: int | None = None,
     evidence: Sequence[tuple[int, str, bool]] = (),
     evidence_sources: Mapping[int, tuple[str | None, str | None]] | None = None,
+    basis: str | None = None,
+    source_tier: str | None = None,
+    register_receipt: tuple[str, datetime, str] | None = None,
 ) -> int:
     """Validate ``value`` and append one ``attribute_value`` row; return its id.
 
@@ -125,7 +141,14 @@ def record_attribute_value(
     ``attribute_value_id`` (``assessment_id`` NULL) in the same session. ``evidence_sources``
     (SO-04) maps a chunk id to ``(source_tier, page_kind)``, as in
     :func:`core.assessment_store.record_assessment`; chunks absent from it are stored NULL.
+    ``basis`` (SO-04) is checked by :func:`core.assessment_store.check_basis` first.
+    ``source_tier`` (SO-09) is the tier of the value itself when it has no chunk, e.g. a register
+    value; it must be one of :data:`core.source_tier.SOURCE_TIERS`. ``register_receipt``
+    (REGTIER-02) is ``(source id or URL, fetch UTC, response sha256)`` of a register value.
     """
+    check_basis(basis)
+    if source_tier is not None and source_tier not in SOURCE_TIERS:
+        raise ValueError(f"unknown source tier {source_tier!r}")
     stored = _checked_value(attribute, value)
     row = AttributeValueRow(
         entity_id=entity_id,
@@ -134,7 +157,11 @@ def record_attribute_value(
         unit=attribute.unit,
         confidence=confidence,
         run_id=run_id,
+        basis=basis,
+        source_tier=source_tier,
     )
+    if register_receipt is not None:
+        row.register_source, row.register_fetched_utc, row.register_sha256 = register_receipt
     session.add(row)
     session.flush()
     sources = evidence_sources or {}
@@ -213,13 +240,14 @@ def current_attribute_values(session: Session, entity_id: int) -> dict[str, Any]
 
 def current_attribute_value_rows_many(
     session: Session, entity_ids: Sequence[int]
-) -> dict[int, dict[str, tuple[int, Any, str | None]]]:
-    """Return ``(attribute_value id, decoded value, unit)`` of the latest row per attribute per
-    entity.
+) -> dict[int, dict[str, tuple[int, Any, str | None, str | None]]]:
+    """Return ``(attribute_value id, decoded value, unit, basis)`` of the latest row per attribute
+    per entity.
 
     Read-only (AT-10, AT-11). One query for all ids (callers bound the ``IN`` list); latest is the
-    highest ``id``; ``unit`` is the stored row's unit (``None`` when it has none); entities without
-    values are absent; empty input returns ``{}`` without querying.
+    highest ``id``; ``unit`` is the stored row's unit (``None`` when it has none); ``basis`` is the
+    stored SO-04 mark (``None`` when not recorded); entities without values are absent; empty
+    input returns ``{}`` without querying.
     Production caller: ``app.cli.run_attributes_export`` (to look up current-value evidence
     and unit).
     """
@@ -238,13 +266,66 @@ def current_attribute_value_rows_many(
             AttributeValueRow.id,
             AttributeValueRow.value_json,
             AttributeValueRow.unit,
+            AttributeValueRow.basis,
         )
         .join(latest_ids, AttributeValueRow.id == latest_ids.c.id)
         .order_by(AttributeValueRow.entity_id, AttributeValueRow.attribute_id)
     )
-    result: dict[int, dict[str, tuple[int, Any, str | None]]] = {}
-    for entity_id, attribute_id, row_id, value, unit in session.execute(stmt):
-        result.setdefault(entity_id, {})[attribute_id] = (row_id, value, unit)
+    result: dict[int, dict[str, tuple[int, Any, str | None, str | None]]] = {}
+    for entity_id, attribute_id, row_id, value, unit, basis in session.execute(stmt):
+        result.setdefault(entity_id, {})[attribute_id] = (row_id, value, unit, basis)
+    return result
+
+
+def attribute_value_receipts_many(
+    session: Session, row_ids: Sequence[int]
+) -> dict[int, dict[str, Any]]:
+    """REGTIER-569: per ``attribute_value`` id with a value-level ``source_tier`` (SO-09), the
+    tier and a receipt ``{run_id, stage, recorded_utc}`` from the writing run; a value with a
+    register receipt (REGTIER-02) adds ``register_source``, ``register_fetched_utc``,
+    ``register_sha256``.
+
+    Read-only, one query; rows without ``source_tier`` are absent, and ``receipt`` is ``None``
+    for a tiered row without a run. ``recorded_utc`` is the run's start (ISO 8601, UTC).
+    Production caller: ``app.cli._entity_facts`` (export ``facts``).
+    """
+    if not row_ids:
+        return {}
+    stmt = (
+        sa.select(
+            AttributeValueRow.id,
+            AttributeValueRow.source_tier,
+            Run.id,
+            Run.stage,
+            Run.started_at,
+            AttributeValueRow.register_source,
+            AttributeValueRow.register_fetched_utc,
+            AttributeValueRow.register_sha256,
+        )
+        .outerjoin(Run, AttributeValueRow.run_id == Run.id)
+        .where(AttributeValueRow.id.in_(list(row_ids)), AttributeValueRow.source_tier.is_not(None))
+    )
+    result: dict[int, dict[str, Any]] = {}
+    for row_id, tier, run_id, stage, started, reg_source, reg_utc, reg_sha in session.execute(stmt):
+        receipt: dict[str, Any] | None = None
+        if run_id is not None:
+            when = started if started.tzinfo else started.replace(tzinfo=UTC)
+            receipt = {
+                "run_id": run_id,
+                "stage": stage,
+                "recorded_utc": when.astimezone(UTC).isoformat(),
+            }
+        if reg_source is not None:
+            fetched = None
+            if reg_utc is not None:
+                aware = reg_utc if reg_utc.tzinfo else reg_utc.replace(tzinfo=UTC)
+                fetched = aware.astimezone(UTC).isoformat()
+            receipt = (receipt or {}) | {
+                "register_source": reg_source,
+                "register_fetched_utc": fetched,
+                "register_sha256": reg_sha,
+            }
+        result[row_id] = {"source_tier": tier, "receipt": receipt}
     return result
 
 
@@ -258,6 +339,6 @@ def current_attribute_values_many(
     without querying. Delegates to :func:`current_attribute_value_rows_many`.
     """
     return {
-        entity_id: {attribute_id: value for attribute_id, (_, value, _unit) in values.items()}
+        entity_id: {attribute_id: value for attribute_id, (_, value, _u, _b) in values.items()}
         for entity_id, values in current_attribute_value_rows_many(session, entity_ids).items()
     }

@@ -85,34 +85,40 @@ import dataclasses
 import functools
 import hashlib
 import heapq
+import io
 import json
 import math
 import os
+import sqlite3
+import subprocess
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from itertools import chain, islice
 from pathlib import Path
-from typing import Annotated, Any, NoReturn
+from typing import Annotated, Any, NoReturn, cast
 from urllib.parse import urlsplit
 
 import typer
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
 from adapters.accreditation_csv import CsvAccreditationRegister
 from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
+from adapters.business_csv import CsvBusinessRegister
+from adapters.ch_api import OGL_NOTICE, ChApiRegister
 from adapters.crawl_policy import HostRateLimiter, RobotsPolicy
 from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
 from adapters.fetcher import DEFAULT_MAX_BYTES, Fetcher, FetchError, TransientFetchError
 from adapters.firecrawl import FirecrawlFetcher
+from adapters.firecrawl import Transport as PostTransport
 from adapters.html_parser import HtmlParser
-from adapters.http_transport import get_robots, make_post_transport
+from adapters.http_transport import get_capped, get_robots, make_post_transport
 from adapters.llm import (
     LLM,
     DbTarget,
@@ -121,13 +127,20 @@ from adapters.llm import (
     RunSpend,
     Transport,
     build_llm,
+    build_named_llm,
     read_ledger_total,
 )
 from adapters.mineru import MineruError, MineruParser
 from adapters.parser import ParsedDocument, ParseError
-from adapters.registers import RegisterError
+from adapters.pdf_text import TextLayerParser, TextLayerUnusable
+from adapters.registers import BusinessRecord, RegisterError, TenderAward
+from adapters.scb_api import ScbApiRegister
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
+from adapters.ted_api import MAX_BYTES as TED_MAX_BYTES
+from adapters.ted_api import TedSearch
+from adapters.ytj_api import YtjApiRegister
+from app import dossier_sources
 from app.compare import CompareError, render_compare
 from app.market import render_market
 from app.matrix import render_matrix
@@ -136,25 +149,38 @@ from app.mosaic import (
     entity_slug,
     filter_by_layers,
     filter_by_segments,
+    is_own_page,
     render_entity_page,
     render_mosaic,
+    strip_marker,
+)
+from app.mosaic import (
+    knowable_only as apply_knowable_only,
 )
 from core import assess as assess_mod
-from core import assess_staged, cost_estimate, inventory_verify
+from core import assess_staged, cost_estimate, inventory_verify, model_routing, review_site
 from core import attribute_extract as attribute_extract_mod
+from core import capability_map as capability_map_mod
+from core import cell_flag as cell_flag_mod
+from core import dossier_extract as dossier_extract_mod
+from core import entity_merge as entity_merge_mod
 from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
+from core import support_check as support_check_mod
 from core import understand as understand_mod
 from core import understand_mapreduce as mapreduce_mod
 from core import verify as verify_mod
 from core.aggregate import TopicScore, score_topics
 from core.assess import SILENT, AssessError, extract_criterion
 from core.assessment_store import (
+    BASIS_ASSERTED,
+    BASIS_STATED,
     PIPELINE_STAGED,
     CurrentAssessment,
     current_assessments,
     iter_current_assessments,
     record_assessment,
+    write_assessment,
 )
 from core.attribute_extract import (
     AttributeExtractError,
@@ -164,7 +190,11 @@ from core.attribute_extract import (
     store_attribute_extraction,
 )
 from core.attribute_store import (
+    _checked_value as _checked_attribute_value,
+)
+from core.attribute_store import (
     attribute_evidence_many,
+    attribute_value_receipts_many,
     current_attribute_value_rows_many,
     current_attribute_values,
     current_attribute_values_many,
@@ -172,15 +202,19 @@ from core.attribute_store import (
 )
 from core.boilerplate import strip_entity_boilerplate
 from core.brief_store import CurrentBrief, EntityBriefRow, current_briefs
+from core.candidate_list import CandidateListError, load_candidate_list
 from core.candidate_store import Candidate, NewCandidate, record_candidates
+from core.cell_state import cell_state, row_cell_state
 from core.chunk_store import ChunkRow
 from core.chunking import Chunk
 from core.claim_check import (
     OUTCOMES,
     RegisterCheck,
     find_source,
+    latest_checks,
     normalise_name,
     register_params,
+    scope_filter,
     verify_claims,
 )
 from core.config import Settings, load_settings
@@ -192,13 +226,27 @@ from core.discovery_recall import (
     iter_candidate_urls,
     load_reference,
 )
+from core.dossier import DossierPrice, estimate_tokens
 from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
+from core.entity_identifier_store import (
+    CONFIDENCES,
+    EntityIdentifierRow,
+    Identifier,
+    check_identifier,
+    checkable,
+    identifiers_many,
+    normalise_confidence,
+    record_identifier,
+)
 from core.entity_store import (
+    STATUS_MERGED,
     STATUS_UNSCREENED,
     Entity,
     EntityRef,
     count_entities_by_status,
     iter_entities,
+    not_merged_entity,
+    scope_entity_ids,
     undecided_line,
 )
 from core.eval_metrics import OVERALL, CriterionMetrics, compute_metrics
@@ -229,12 +277,14 @@ from core.gold_pick import (
     write_cells,
 )
 from core.gold_set import GoldSetError, load_gold_set
+from core.implied_practice import STAGE as INFER_PRACTICES_STAGE
+from core.implied_practice import infer_practices
+from core.inference_store import Premise, inference_many, record_inferred
 from core.ingest import IngestResult, NonSuccessStatusError, ingest_page
 from core.keyword_search import search_chunks
 from core.links import (
     entity_crawl_key,
     extract_anchors,
-    extract_links,
     fold_link_term,
     is_deferred_link,
     is_homepage_version,
@@ -259,7 +309,7 @@ from core.recall import MAX_LIMIT as RECALL_MAX_LIMIT
 from core.recall import RecallError, recall_candidates, validate_request
 from core.recapture import iter_candidate_observations, recapture_estimates
 from core.rechunk import rechunk_entity
-from core.resolve import ApplySummary, apply_resolution, group_candidates
+from core.resolve import ApplySummary, apply_resolution, group_candidates, normalize_domain
 from core.retrieve import _with_texts, chunk_labels, chunk_neighbours, retrieve_evidence
 from core.runs import (
     DONE,
@@ -274,18 +324,21 @@ from core.runs import (
     create_db_engine,
 )
 from core.scope_pack import (
+    PRESENCE_NOT_STATED,
     Attribute,
     CrawlPolicy,
     Criterion,
     Rubric,
     ScopePack,
     ScopePackError,
+    formal_notice_ages,
     load_scope_pack,
     scope_pack_json_schemas,
 )
 from core.screen import ScreenError, ScreenResult, screen_entity
 from core.screen_store import (
     DEFAULT_MAX_CHARS,
+    SCREENED_STATUSES,
     STATUS_IN_SCOPE,
     STATUS_OUT_OF_SCOPE,
     is_screen_owed,
@@ -295,6 +348,7 @@ from core.screen_store import (
     record_screen_result,
     reopen_owed_unit,
 )
+from core.search_receipt import Receipt, search_receipts
 from core.silent_breakdown import CAUSES, Breakdown, silent_breakdown
 from core.snapshot_diff import SnapshotDiffError, diff_entity_runs, stale_assessments
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
@@ -305,6 +359,17 @@ from core.source_tier import (
     chunk_sources,
     formal_documents,
     labels_changed,
+)
+from core.tender_match import (
+    AwardMatch,
+    MatchEntity,
+    in_window,
+    known_notices,
+    match_award,
+    normalise_supplier,
+    record_award_match,
+    track_records_many,
+    window_start,
 )
 from core.understand import UnderstandError, store_understanding, understand_entity
 from core.verify import route, verify_extraction
@@ -410,7 +475,7 @@ CRAWL_RETRY_BACKOFF_S = 5.0
 """Seconds slept before the single retry of a transient fetcher transport error."""
 _HTTP_TIMEOUT_S = 60.0
 _ROBOTS_TIMEOUT_S = 15.0
-_MINERU_TIMEOUT_S = 600.0  # the server answers only when the whole document is parsed
+_MINERU_TIMEOUT_DEFAULT_S = 600.0  # the server answers only when the whole document is parsed
 _SOURCE_KIND = "web"
 
 
@@ -498,10 +563,29 @@ def _make_fetcher() -> FirecrawlFetcher:
         raise typer.Exit(2) from None
 
 
+def _mineru_timeout_s() -> float:
+    """``MINERU_TIMEOUT_S`` (positive finite seconds), default 600 (LR-04).
+
+    ``ValueError`` names the variable only; the message never echoes any environment value.
+    """
+    raw = os.environ.get("MINERU_TIMEOUT_S")
+    if raw is None:
+        return _MINERU_TIMEOUT_DEFAULT_S
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("MINERU_TIMEOUT_S must be a positive number of seconds")
+    return value
+
+
 def _make_document_parser() -> MineruParser:
-    """Build the PDF parser client from the environment; ``ValueError`` without ``MINERU_URL``."""
+    """Build the PDF parser client from the environment; ``ValueError`` without ``MINERU_URL``
+    or with an invalid ``MINERU_TIMEOUT_S``."""
+    timeout_s = _mineru_timeout_s()
     return MineruParser.from_env(
-        make_post_transport(max_bytes=DEFAULT_MAX_BYTES, timeout_s=_MINERU_TIMEOUT_S)
+        make_post_transport(max_bytes=DEFAULT_MAX_BYTES, timeout_s=timeout_s)
     )
 
 
@@ -554,8 +638,12 @@ def _crawl_entities(
     engine = _open_engine(settings)
     run_id: int | None = None
     skipped = 0
+    pages_by_status: dict[str, int] = {}
     try:
-        entities = iter_entities(engine, pack.scope.id, limit=limit)
+        # SO-11: skip screen-excluded entities; unscreened and borderline ones are crawled.
+        entities = iter_entities(
+            engine, pack.scope.id, limit=limit, exclude_status=STATUS_OUT_OF_SCOPE
+        )
         try:
             first = next(entities)
         except StopIteration:
@@ -570,14 +658,21 @@ def _crawl_entities(
         if policy.max_documents:
             try:
                 document_parser = _make_document_parser()
-            except ValueError as exc:  # message names MINERU_URL, never its value
+            except ValueError as exc:  # names MINERU_URL or MINERU_TIMEOUT_S, never a value
                 typer.echo(f"error: {exc}", err=True)
                 raise typer.Exit(2) from None
         run_id = _open_run(engine, "crawl")
         crawler = _Crawler(engine, fetcher, run_id=run_id, document_parser=document_parser)
         try:
             skipped = _run_crawl_entity_units(
-                engine, crawler, chain((first,), entities), pack.scope.id, policy, scheme, run_id
+                engine,
+                crawler,
+                chain((first,), entities),
+                pack.scope.id,
+                policy,
+                scheme,
+                run_id,
+                pages_by_status,
             )
         except SQLAlchemyError:
             raise  # closed best-effort below (CR-18)
@@ -594,6 +689,9 @@ def _crawl_entities(
         engine.dispose()
     if skipped:
         typer.echo(f"skipped {skipped}")
+    counts = ", ".join(f"{k} {v}" for k, v in sorted(pages_by_status.items()) if v)
+    if counts:  # CR-350: pages written this run per entity screen status at crawl time
+        typer.echo(f"pages by status: {counts}")
     if failed:
         raise typer.Exit(1)
 
@@ -610,6 +708,7 @@ def _run_crawl_entity_units(
     policy: CrawlPolicy,
     scheme: str,
     run_id: int,
+    pages_by_status: dict[str, int] | None = None,
 ) -> int:
     """RT-01: one :class:`core.runs.StageRunner` unit per entity under the crawl run ``run_id``.
 
@@ -620,6 +719,7 @@ def _run_crawl_entity_units(
     already ``done`` for the same hash is skipped (nothing fetched). An entity with any failed
     URL marks its unit failed (retried next time) and sets ``crawler.failed``; the rest
     continue. Entities stream one at a time. Returns the skipped count.
+    Pages written per entity are added to ``pages_by_status`` under the entity's status (CR-350).
     """
     off = {name for name in ("max_documents", "priority_links") if not getattr(policy, name)}
     policy_json = json.dumps(policy.model_dump(mode="json", exclude=off), sort_keys=True)
@@ -640,7 +740,15 @@ def _run_crawl_entity_units(
     def handle(key: str) -> None:
         nonlocal any_failed
         crawler.failed = False
-        _crawl_entity(crawler, current[key], policy, scheme)
+        entity = current[key]
+        before = crawler.pages
+        try:
+            _crawl_entity(crawler, entity, policy, scheme)
+        finally:
+            if pages_by_status is not None:
+                pages_by_status[entity.status] = (
+                    pages_by_status.get(entity.status, 0) + crawler.pages - before
+                )
         if crawler.failed:
             any_failed = True
             raise _EntityCrawlFailed(f"entity {key} had a failed URL")
@@ -691,11 +799,14 @@ def _crawl_entity(
     other page widens them (EQ-02). The two names of the primary domain share one seen key, so a
     page is attempted under the first name met only, even if that attempt fails. The URL fetched
     is the one discovered.
-    With ``max_documents`` above 0 (SO-01) the first that many PDF links on the accepted hosts, in
-    the order the pages were fetched and their links appear, are fetched after the pages. They
-    have their own budget, counted the same way, and do not need ``discover_links``.
+    With ``max_documents`` above 0 (SO-01) that many PDF links on the accepted hosts are fetched
+    after the pages, in the order the pages were fetched and their links appear; with
+    ``priority_links`` (SO-11) PDF links whose path or anchor text holds a term take the slots
+    first, then the others, each group in that order (ties keep page order). They have their own
+    budget, counted the same way, and do not need ``discover_links``.
     State held: at most ``max_pages`` URLs in the seen set/frontier, as many ranked links and as
-    many in each postponed tier, twice as many unranked links, ``max_documents`` PDF links, plus
+    many in each postponed tier, twice as many unranked links, ``max_documents`` ranked and as many
+    unranked PDF links, plus
     one page's links (at most ``MAX_HREFS_PER_PAGE``, each with ``MAX_ANCHOR_TEXT`` characters).
     """
     seen: set[str] = set()  # keys of URLs attempted or in the frontier: the budget used
@@ -705,7 +816,9 @@ def _crawl_entity(
     unranked: dict[str, str] = {}
     versions: dict[str, str] = {}
     deferred: dict[str, str] = {}
-    documents: dict[str, str] = {}  # key -> PDF link in discovery order
+    # key -> PDF link in discovery order; ranked by the link terms (SO-11), unranked otherwise
+    documents: dict[str, str] = {}
+    plain_documents: dict[str, str] = {}
     for url, _ in _entity_targets(entity, policy, scheme):
         key = entity_crawl_key(url, entity.primary_domain) or url
         if key not in seen:
@@ -742,10 +855,18 @@ def _crawl_entity(
             continue
         html = result.body_bytes.decode("utf-8", errors="replace")
         if want_documents:
-            for link in extract_links(html, base_url=result.final_url, host=hosts, pdf=True):
+            for link, text in extract_anchors(
+                html, base_url=result.final_url, host=hosts, pdf=True
+            ):
                 if len(documents) >= policy.max_documents:
                     break
-                documents.setdefault(entity_crawl_key(link, entity.primary_domain) or link, link)
+                key = entity_crawl_key(link, entity.primary_domain) or link
+                if key in documents:
+                    continue
+                if matches_link_terms(link, text, terms):
+                    documents[key] = plain_documents.pop(key, link)  # the URL first met
+                elif len(plain_documents) < policy.max_documents:
+                    plain_documents.setdefault(key, link)
         if not want_links:
             continue
         for link, text in extract_anchors(html, base_url=result.final_url, host=hosts):
@@ -768,6 +889,10 @@ def _crawl_entity(
                 cap *= 2  # enough for the unranked share after up to 1.5 * cap become ranked
             if len(tier) < cap:
                 tier.setdefault(key, link)
+    for key, link in plain_documents.items():
+        if len(documents) >= policy.max_documents:
+            break
+        documents.setdefault(key, link)
     if documents:
         document_fetcher = DocumentFetcher(
             user_agent=USER_AGENT,
@@ -799,14 +924,25 @@ def _crawl_targets(
 
 
 class _ParserByType:
-    """A :class:`~adapters.parser.Parser`: PDFs to ``documents`` when given, the rest to HTML."""
+    """A :class:`~adapters.parser.Parser`: PDFs to the text layer, then ``documents``; rest HTML.
+
+    A PDF is first read in process by :class:`~adapters.pdf_text.TextLayerParser` (SO-01); only
+    when its text layer is not usable (below ``MIN_CHARS_PER_PAGE`` or unreadable) does it go to
+    ``documents`` (MinerU) when given, else to HtmlParser as before.
+    """
 
     def __init__(self, documents: MineruParser | None) -> None:
         self._documents = documents
+        self._text_layer = TextLayerParser()
         self._html = HtmlParser()
 
     def parse(self, body: bytes, *, content_type: str, url: str) -> ParsedDocument:
         is_pdf = content_type.split(";")[0].strip().lower() == "application/pdf"
+        if is_pdf:
+            try:
+                return self._text_layer.parse(body, content_type=content_type, url=url)
+            except TextLayerUnusable:
+                pass
         parser = self._documents if is_pdf and self._documents else self._html
         return parser.parse(body, content_type=content_type, url=url)
 
@@ -857,6 +993,7 @@ class _Crawler:
         self.blob_store = FilesystemBlobStore(raw_store_root(os.environ))
         self.parser = _ParserByType(document_parser)
         self.failed = False
+        self.pages = 0  # CR-350: snapshots written by this crawler (successful ingests)
 
     def admit(self, url: str) -> bool:
         """Whether robots.txt allows ``url``; if so, wait for its host's turn first."""
@@ -899,6 +1036,7 @@ class _Crawler:
             detail = str(exc) if isinstance(exc, (FetchError, MineruError)) else ""
             typer.echo(f"error {url} {type(exc).__name__}{': ' + detail if detail else ''}")
             return None
+        self.pages += 1
         typer.echo(
             f"ok {url} snapshot={result.snapshot_id} chunks={result.chunks_written} "
             f"raw={result.raw_digest}"
@@ -969,26 +1107,96 @@ def run_discovery_recall(reference: Path, channels: list[str], format: str) -> N
         typer.echo(f"  +{len(result.missed_domains) - len(shown)} more")
 
 
-def run_recall_estimate(format: str) -> None:
-    """Print capture-recapture estimates per segment x country; exit 2 on bad input."""
+def run_candidates_load(list_file: Path, channel: str, apply: bool) -> None:
+    """Load a candidate list as ``candidate`` rows (SC-10); exit 2 on bad input or DB error."""
+    if not channel.strip():
+        typer.echo("error: --channel must not be blank", err=True)
+        raise typer.Exit(2)
+    try:
+        entries = load_candidate_list(list_file)
+    except OSError as exc:
+        typer.echo(f"error: cannot read list file ({type(exc).__name__})", err=True)
+        raise typer.Exit(2) from None
+    except (CandidateListError, UnicodeDecodeError) as exc:
+        typer.echo(f"error: list file: {exc}", err=True)
+        raise typer.Exit(2) from None
+    engine = _open_engine(load_settings())
+    try:
+        stored = {
+            d for url, _ in iter_candidate_urls(engine) if (d := normalize_domain(url)) is not None
+        }
+        seen: set[str] = set()
+        new: list[NewCandidate] = []
+        existing = duplicate = 0
+        now = datetime.now(UTC)
+        for e in entries:
+            if e.domain in stored:
+                existing += 1
+            elif e.domain in seen:
+                duplicate += 1
+            else:
+                seen.add(e.domain)
+                new.append(
+                    NewCandidate(
+                        name=e.name,
+                        url=e.url,
+                        channel=channel,
+                        query=None,
+                        found_at=now,
+                        country_hint=e.country_hint,
+                        segment_hint=e.segment_hint,
+                    )
+                )
+        written = record_candidates(engine, new) if apply else 0
+    except SQLAlchemyError as exc:  # URL never echoed
+        typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
+        raise typer.Exit(2) from None
+    finally:
+        engine.dispose()
+    typer.echo(
+        f"lines {len(entries)}, new {len(new)}, already a candidate {existing}, "
+        f"duplicate in list {duplicate}, invalid 0"
+    )
+    if apply:
+        typer.echo(f"written {written}")
+    else:
+        typer.echo("dry run: nothing written (use --apply)")
+
+
+def run_recall_estimate(format: str, key: str = "domain") -> None:
+    """Print capture-recapture estimates per segment x country; exit 2 on bad input.
+
+    ``key="entity"`` counts overlap on resolved entity and reports skipped unresolved rows;
+    the default ``domain`` output is unchanged.
+    """
     if format not in ("text", "json"):
         typer.echo("error: --format must be text or json", err=True)
         raise typer.Exit(2)
+    if key not in ("domain", "entity"):
+        typer.echo("error: --key must be domain or entity", err=True)
+        raise typer.Exit(2)
     engine = _open_engine(load_settings())
+    stats: dict[str, int] = {}
     try:
-        strata = recapture_estimates(iter_candidate_observations(engine))
+        if key == "entity":
+            strata = recapture_estimates(
+                iter_candidate_observations(engine, key="entity", stats=stats)
+            )
+        else:
+            strata = recapture_estimates(iter_candidate_observations(engine))
     except SQLAlchemyError as exc:  # URL never echoed
         typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
         raise typer.Exit(2) from None
     finally:
         engine.dispose()
     if format == "json":
-        obj = {
+        obj: dict[str, object] = {
             "strata": [
                 {
                     "segment": s.stratum[0],
                     "country": s.stratum[1],
                     "observed": s.observed,
+                    "pooled": s.pooled,
                     "by_channel": dict(s.by_channel),
                     "pairs": [
                         {
@@ -1000,6 +1208,7 @@ def run_recall_estimate(format: str) -> None:
                             "estimate": p.estimate,
                             "variance": p.variance,
                             "recall": p.recall,
+                            "pair_recall": p.pair_recall,
                             "reason": p.reason,
                         }
                         for p in s.pairs
@@ -1008,8 +1217,13 @@ def run_recall_estimate(format: str) -> None:
                 for s in strata
             ]
         }
+        if key == "entity":
+            obj["key"] = "entity"
+            obj["skipped"] = stats.get("skipped", 0)
         typer.echo(json.dumps(obj, sort_keys=True))
         return
+    if key == "entity":
+        typer.echo(f"key entity: skipped {stats.get('skipped', 0)} unresolved candidate(s)")
     if not strata:
         typer.echo("no candidates")
     for s in strata:
@@ -1023,7 +1237,7 @@ def run_recall_estimate(format: str) -> None:
             else:
                 typer.echo(
                     f"{head} N={p.estimate:.1f} sd={p.variance**0.5:.1f} "
-                    f"recall {_fmt_metric(p.recall)}"
+                    f"recall {_fmt_metric(p.recall)} pair_recall {_fmt_metric(p.pair_recall)}"
                 )
 
 
@@ -1639,6 +1853,11 @@ def run_eval(
                 f" miss_rate {_fmt_metric(m.miss_rate)}"
                 f" correct_abstention {_fmt_metric(m.correct_abstention_share)}"
             )
+            typer.echo(
+                f"{name} over_claim_count {m.over_claim_count}"
+                f" over_claim_upper {_fmt_metric(m.over_claim_upper)}"
+                f" miss_count {m.miss_count} miss_upper {_fmt_metric(m.miss_upper)}"
+            )
     if compare_rubric_version is not None:
         _print_paired(human, auto, other)
     if limits is not None:
@@ -1945,7 +2164,12 @@ def _open_claim_register(pack: ScopePack, source_id: str) -> RegisterCheck:
         return RegisterCheck(refused=source)
     path, complete_for = register_params(pack.path, source)
     register = CsvAccreditationRegister(path, name=source_id, fold=normalise_name)
-    return RegisterCheck(register=register, sha256=register.sha256, complete_for=complete_for)
+    return RegisterCheck(
+        register=register,
+        sha256=register.sha256,
+        complete_for=complete_for,
+        scope_filter=scope_filter(source),
+    )
 
 
 def run_verify_claims(scope: Path, check_date: date) -> None:
@@ -1953,10 +2177,12 @@ def run_verify_claims(scope: Path, check_date: date) -> None:
 
     Reads the current assessments of criteria with ``verify_with`` for the pack's version and
     appends ``claim_check`` rows via :func:`core.claim_check.verify_claims` under one
-    ``verify-claims`` run row; assessments are not changed. Every register is read before the
-    database is opened and all stay in memory: a bad path or a malformed file exits 2 with one
-    line and writes nothing. A source that is missing or lacks ``access`` or ``licence`` is not
-    opened; its claims are ``not_checkable``. Outcomes do not change the exit code (0).
+    ``verify-claims`` run row; assessments are not changed. Silent cells get receipt rows
+    (``receipts``); claimed cells also carry a rule-G ``adjusted_status`` in ``details_json``.
+    Every register is read before the database is opened and all stay in memory: a bad path or a
+    malformed file exits 2 with one line and writes nothing. A source that is missing or lacks
+    ``access`` or ``licence`` is not opened; its claims are ``not_checkable``. Outcomes do not
+    change the exit code (0).
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -1979,9 +2205,46 @@ def run_verify_claims(scope: Path, check_date: date) -> None:
         raise
     finally:
         engine.dispose()
-    total = counts["skipped"] + sum(counts[outcome] for outcome in OUTCOMES)
-    parts = [f"{key} {counts[key]}" for key in (*OUTCOMES, "skipped", "stored")]
+    total = counts["receipts"] + sum(counts[outcome] for outcome in OUTCOMES)
+    parts = [f"{key} {counts[key]}" for key in (*OUTCOMES, "receipts", "stored")]
     typer.echo(f"assessments {total} {' '.join(parts)}")
+
+
+def run_infer_practices(scope: Path) -> None:
+    """Store practices implied by confirmed register checks (SO-02, Op r546 step 3); one line.
+
+    Runs :func:`core.implied_practice.infer_practices` under one ``infer-practices`` run row:
+    the pack's ``implied_practices`` rules become ``inferred`` attribute values whose inference
+    premises name the confirming ``claim_check`` and the register receipt. Other outcomes imply
+    nothing; a rerun stores nothing new. A rule value its attribute rejects exits 2 before the
+    database is opened.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    attributes = {a.id: a for a in pack.attributes.attributes}
+    for rule in pack.attributes.implied_practices:
+        for attribute_id, value in rule.attributes.items():
+            try:
+                _checked_attribute_value(attributes[attribute_id], value)
+            except ValueError as exc:
+                typer.echo(f"error: implied_practices.{rule.id}: {exc}", err=True)
+                raise typer.Exit(2) from None
+    engine = _open_engine(settings)
+    run_id: int | None = None
+    try:
+        run_id = _open_run(engine, INFER_PRACTICES_STAGE)
+        counts = infer_practices(engine, pack, run_id)
+        _close_run(engine, run_id, FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    except BaseException as exc:
+        _close_run_aborting(engine, run_id, exc)
+        raise
+    finally:
+        engine.dispose()
+    typer.echo(
+        " ".join(f"{k} {counts[k]}" for k in ("confirmed", "other", "stored", "unchanged", "kept"))
+    )
 
 
 def run_attribute_set(scope: Path, entity_id: int, attribute_id: str, text: str) -> None:
@@ -2005,7 +2268,9 @@ def run_attribute_set(scope: Path, entity_id: int, attribute_id: str, text: str)
     engine = _open_engine(settings)
     try:
         with Session(engine) as session, session.begin():
-            row_id = record_attribute_value(session, entity_id, attribute, value)
+            row_id = record_attribute_value(
+                session, entity_id, attribute, value, basis=BASIS_ASSERTED
+            )
     except ValueError as exc:  # validation runs before the session is touched; nothing written
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
@@ -2014,6 +2279,504 @@ def run_attribute_set(scope: Path, entity_id: int, attribute_id: str, text: str)
     finally:
         engine.dispose()
     typer.echo(f"attribute_value {row_id} entity {entity_id} attribute {attribute_id}")
+
+
+REGISTER_ATTRIBUTE_BATCH = 500
+_REGISTER_FIELDS = frozenset(f.name for f in dataclasses.fields(BusinessRecord))
+
+
+def _register_attributes(pack: ScopePack) -> list[Attribute]:
+    """Attributes with ``register_field``; an unknown field raises :class:`ScopePackError`."""
+    found = [a for a in pack.attributes.attributes if a.register_field is not None]
+    for attribute in found:
+        if attribute.register_field not in _REGISTER_FIELDS:
+            raise ScopePackError(
+                "attributes.yaml",
+                f"attribute {attribute.id!r}: register_field {attribute.register_field!r} is not "
+                f"one of {', '.join(sorted(_REGISTER_FIELDS))}",
+            )
+    return found
+
+
+def _open_business_register(
+    pack: ScopePack, source_id: str, *, live: bool = True
+) -> CsvBusinessRegister | YtjApiRegister | ChApiRegister | ScbApiRegister:
+    """Open the ``business_csv`` file or a ``ytj_api``/``ch_api``/``scb_api`` register.
+
+    ``live=False`` opens a ``ytj_api``, ``ch_api`` or ``scb_api`` register offline (no HTTP;
+    dry run).
+    Raise ``ScopePackError`` when refused.
+    """
+    source = next((s for s in pack.sources.sources if s.id == source_id), None)
+    if source is None:
+        raise ScopePackError("sources.yaml", f"no source {source_id!r}")
+    if source.adapter not in ("business_csv", "ytj_api", "ch_api", "scb_api"):
+        raise ScopePackError(
+            "sources.yaml",
+            f"source {source_id!r}: adapter must be business_csv, ytj_api, ch_api or scb_api",
+        )
+    if not (source.access or "").strip() or not (source.licence or "").strip():
+        raise ScopePackError("sources.yaml", f"source {source_id!r}: access and licence required")
+    if source.adapter == "ytj_api":
+        return YtjApiRegister(name=source_id, offline=not live)
+    if source.adapter == "ch_api":
+        return ChApiRegister(name=source_id, offline=not live)
+    if source.adapter == "scb_api":
+        return ScbApiRegister(name=source_id, offline=not live)
+    path, _complete = register_params(pack.path, source)
+    return CsvBusinessRegister(path, name=source_id, fold=normalise_name)
+
+
+def _ted_transport() -> PostTransport:
+    """POST transport for the TED Search API (tests replace this factory)."""
+    return make_post_transport(max_bytes=TED_MAX_BYTES, timeout_s=30.0)
+
+
+def run_tender_awards(
+    cpv: list[str],
+    keyword: list[str],
+    country: str | None,
+    since: date | None,
+    limit: int,
+    out: Path | None,
+) -> None:
+    """Query TED award notices and emit one JSON object per award (TENDER-TED)."""
+    source = TedSearch(transport=_ted_transport(), max_bytes=TED_MAX_BYTES)
+    try:
+        awards = source.award_notices(
+            classification_codes=cpv, keywords=keyword, country=country, since=since, limit=limit
+        )
+    except RegisterError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    lines = [
+        json.dumps(dataclasses.asdict(award), default=str, ensure_ascii=False) for award in awards
+    ]
+    if out is None:
+        for line in lines:
+            typer.echo(line)
+    else:
+        out.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+        typer.echo(f"wrote {len(lines)} awards to {out}", err=True)
+
+
+def _tender_today() -> date:
+    """Today's UTC date for the tender track-record window (tests replace this)."""
+    return datetime.now(UTC).date()
+
+
+def _require_ignored_path(path: Path, option: str) -> None:
+    """Exit 1 unless ``path`` is git-ignored (so private rows never land in tracked files).
+
+    ``git check-ignore`` reports a tracked file as not ignored, and fails outside a work tree.
+    """
+    target = path.expanduser().resolve()
+    parent = target.parent
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(parent), "check-ignore", "-q", str(target)],
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        typer.echo(f"error: {option} cannot check git ignore: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    if not parent.is_dir() or done.returncode != 0:
+        typer.echo(
+            f"error: {option} {path} is not in a git-ignored location (or is tracked)", err=True
+        )
+        raise typer.Exit(1)
+
+
+TED_SPLIT_MAX_DEPTH = 6
+
+
+def _ted_split_fetch(
+    ted: TedSearch,
+    cpv: Sequence[str],
+    country: str | None,
+    start: date,
+    today: date,
+    limit: int,
+) -> tuple[list[TenderAward], int, int]:
+    """Fetch one country's awards, bisecting the date window while capped (TEDSPLIT-591).
+
+    The first query is exactly the unsplit one (no upper date bound). When a query returns
+    ``limit`` awards, its inclusive ``[lo, hi]`` publication-date window is split in two halves and
+    each half is queried, recursively, until a slice returns fewer than ``limit``, spans one day,
+    or reaches depth :data:`TED_SPLIT_MAX_DEPTH`. Returns the leaf awards (a notice id repeated
+    across slices kept once), the number of leaf slices, and how many leaf slices still hit
+    the limit.
+    """
+    leaves = capped = 0
+
+    def visit(lo: date, hi: date, until: date | None, depth: int) -> list[TenderAward]:
+        nonlocal leaves, capped
+        got = ted.award_notices(
+            classification_codes=cpv, country=country, since=lo, until=until, limit=limit
+        )
+        full = len(got) >= limit
+        if not full or lo >= hi or depth >= TED_SPLIT_MAX_DEPTH:
+            leaves += 1
+            capped += full
+            return got
+        mid = lo + (hi - lo) // 2
+        left = visit(lo, mid, mid, depth + 1)
+        right = visit(mid + timedelta(days=1), hi, hi, depth + 1)
+        seen = {a.notice_id for a in left}
+        return left + [a for a in right if a.notice_id not in seen]
+
+    awards = visit(start, max(start, today), None, 0)
+    return awards, leaves, capped
+
+
+def run_tender_match(
+    scope: Path,
+    apply: bool,
+    limit: int,
+    show_unmatched: bool = False,
+    unmatched_log: Path | None = None,
+) -> None:
+    """Match TED award winners to scope entities and store a track record (TENDER-MATCH, r581).
+
+    Every ``ted_api`` source of the pack runs its ``tender_query`` through :class:`TedSearch`
+    (once per country, or once without a country filter), published since the window start
+    (``years`` back from today) and at most ``limit`` awards per query. An award outside the
+    window is counted ``outside_window``. Each other award is matched by
+    :func:`core.tender_match.match_award` against the scope's entities: a checkable (high/medium)
+    identifier first (the award's TED ``winner-identifier`` values, TMID-587), then the
+    normalized name; an ambiguous name is reported and not stored. With ``--apply`` each matched
+    award is stored once per ``(entity, notice)`` as a ``third_party`` row with the notice URL and
+    fetch UTC under one run row, so a rerun stores nothing new. A dry run writes nothing; the
+    transport is the injected :func:`_ted_transport`. Unless the source list is empty, one count
+    line is printed. Each query also prints ``country XX awards N`` (``-`` when unfiltered) to
+    stderr; ``fetched_utc`` is taken per query fetch. A repeat ``(entity, notice)`` match is
+    counted ``duplicate``, not again as ``matched_by_*``. ``show_unmatched`` prints each unmatched
+    winner name and its normalized form to stderr, sorted and unique (TMDIAG-586).
+    ``unmatched_log`` writes each unmatched award with a winner as CSV (country, notice_id,
+    supplier, normalised, winner_ids joined by ``;``); the path must be git-ignored and untracked,
+    checked before any fetch (TMID-587). Rows are bounded by ``limit`` times the queries.
+    A country query that returns exactly ``limit`` awards is re-run over bisected publication-date
+    windows by :func:`_ted_split_fetch` (TEDSPLIT-591); its line then adds ``slices N`` and, when
+    a slice still hit the limit, ``capped N``. An uncapped query is requested exactly as before.
+    """
+    if unmatched_log is not None:
+        _require_ignored_path(unmatched_log, "--unmatched-log")
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    sources = [s for s in pack.sources.sources if s.tender_query is not None]
+    if not sources:
+        typer.echo("no source declares tender_query")
+        return
+    today = _tender_today()
+    ted = TedSearch(transport=_ted_transport(), max_bytes=TED_MAX_BYTES)
+    fetched: list[tuple[str, int, datetime, TenderAward]] = []
+    try:
+        for source in sources:
+            query = source.tender_query
+            assert query is not None  # filtered above
+            countries: list[str | None] = list(query.countries) or [None]
+            for country in countries:
+                awards, slices, capped = _ted_split_fetch(
+                    ted, query.cpv, country, window_start(today, query.years), today, limit
+                )
+                fetched_utc = datetime.now(UTC)
+                line = f"country {country or '-'} awards {len(awards)}"
+                if slices > 1:
+                    line += f" slices {slices}" + (f" capped {capped}" if capped else "")
+                elif capped:
+                    line += " capped 1"
+                typer.echo(line, err=True)
+                fetched += [(source.id, query.years, fetched_utc, a) for a in awards]
+    except RegisterError as exc:
+        typer.echo(f"error: {exc} (after {ted.requests} TED requests)", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(f"ted requests {ted.requests}", err=True)
+    counts = dict.fromkeys(
+        (
+            "awards", "outside_window", "matched_by_id", "matched_by_name", "ambiguous",
+            "unmatched", "duplicate",
+        ),
+        0,
+    )  # fmt: skip
+    unmatched_names: set[str] = set()
+    unmatched_rows: list[tuple[str, str, str, str, str]] = []
+    stored = 0
+    engine = _open_engine(settings)
+    run_id: int | None = None
+    try:
+        refs = list(iter_entities(engine, pack.scope.id))
+        idents = identifiers_many(engine, [r.id for r in refs])
+        entities = [
+            MatchEntity(
+                r.id,
+                r.name,
+                tuple(i.value for i in idents.get(r.id, ()) if checkable(i.confidence) and i.value),
+            )
+            for r in refs
+        ]
+        matches: list[AwardMatch] = []
+        seen: set[tuple[int, str]] = set()
+        for source_id, years, fetched_utc, award in fetched:
+            counts["awards"] += 1
+            if not in_window(award.award_date, today, years):
+                counts["outside_window"] += 1
+                continue
+            match = match_award(award.supplier, award.winner_ids, entities)
+            if match.outcome == "ambiguous":
+                counts["ambiguous"] += 1
+                typer.echo(
+                    f"ambiguous {award.notice_id}: entities "
+                    + ",".join(str(e) for e in match.entity_ids),
+                    err=True,
+                )
+                continue
+            if match.outcome == "unmatched":
+                counts["unmatched"] += 1
+                name = (award.supplier or "").strip()
+                if name:
+                    unmatched_names.add(name)
+                if name or award.winner_ids:
+                    unmatched_rows.append(
+                        (
+                            award.country, award.notice_id, name, normalise_supplier(name),
+                            ";".join(award.winner_ids),
+                        )
+                    )  # fmt: skip
+                continue
+            key = (match.entity_ids[0], award.notice_id)
+            if key in seen:
+                counts["duplicate"] += 1
+                continue
+            seen.add(key)
+            counts[f"matched_by_{match.outcome}"] += 1
+            matches.append(
+                AwardMatch(
+                    entity_id=key[0], notice_id=award.notice_id, notice_url=award.source_url,
+                    supplier=award.supplier, buyer=award.buyer, award_date=award.award_date,
+                    matched_by=match.outcome, source=source_id, fetched_utc=fetched_utc,
+                )
+            )  # fmt: skip
+        if apply:
+            run_id = _open_run(engine, "tender-match")
+        with Session(engine) as session, session.begin():
+            known = known_notices(session, [m.entity_id for m in matches])
+            for m in matches:
+                if (m.entity_id, m.notice_id) in known:
+                    continue
+                stored += 1
+                if run_id is not None:
+                    record_award_match(session, m, run_id)
+            if run_id is None:
+                session.rollback()
+        if run_id is not None:
+            _close_run(engine, run_id, FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    except BaseException as exc:
+        if run_id is not None:
+            _close_run_aborting(engine, run_id, exc)
+        raise
+    finally:
+        engine.dispose()
+    if show_unmatched:
+        for name in sorted(unmatched_names):
+            typer.echo(f"unmatched {name} -> {normalise_supplier(name)}", err=True)
+    if unmatched_log is not None:
+        with unmatched_log.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle, lineterminator="\n")
+            writer.writerow(("country", "notice_id", "supplier", "normalised", "winner_ids"))
+            writer.writerows(unmatched_rows)
+    line = " ".join(f"{k} {v}" for k, v in counts.items())
+    line += f" {'stored' if apply else 'would_store'} {stored}"
+    typer.echo(line if apply else f"dry run: {line}")
+
+
+def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> None:
+    """Fill register-declared attributes (SO-09) from a business register file; one count line.
+
+    An entity with a checkable (high/medium) ``entity_identifier`` whose value is a register id
+    in the same country is matched to that entry (counted ``by_identifier``). Otherwise each
+    entity of the pack's scope is matched to register entries by folded name
+    (:func:`core.claim_check.normalise_name`, as ``verify-claims``) in a country where it has an
+    ``hq`` or ``site`` presence. Exactly one entry is a match; none (or no known country) is
+    unmatched, several are ambiguous; neither is guessed. For each match and attribute with
+    ``register_field``, a non-empty register value equal to the entity's current value is
+    unchanged, otherwise it is stored via :func:`core.attribute_store.record_attribute_value`
+    with ``source_tier`` ``registry`` and basis ``stated``, so a rerun stores nothing. Without
+    ``--apply`` nothing is written (no run row). Entities are read in batches of
+    :data:`REGISTER_ATTRIBUTE_BATCH`, one transaction per batch, under one run row. A bad source,
+    file or ``register_field`` exits 2 before the database is opened. A live ``ytj_api``,
+    ``ch_api`` or ``scb_api`` register is not read in a dry run: identifier lookups are counted
+    ``would_fetch`` instead; ``scb_api`` identifiers failing the offline organisationsnummer
+    check make no request and are counted ``invalid_ids``. A fetch error for one entity prints
+    ``skipped entity N: <reason>``, is counted ``fetch_errors``, writes nothing for that
+    entity and the batch continues.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    try:
+        attributes = _register_attributes(pack)
+        if not attributes:
+            typer.echo("no attribute declares register_field")
+            return
+        register = _open_business_register(pack, source_id, live=apply)
+        fetched_utc = datetime.now(UTC)  # REGTIER-02: the register bytes were read just now
+    except (RegisterError, ScopePackError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    counts = dict.fromkeys(("entities", "matched", "unmatched", "ambiguous"), 0)
+    counts |= dict.fromkeys(("store", "unchanged", "empty", "by_identifier", "fetch_errors"), 0)
+    # REGTIER-02: a live register (ytj_api, ch_api, scb_api) gives each record its own receipt.
+    receipt = (source_id, fetched_utc, getattr(register, "sha256", ""))
+    engine = _open_engine(settings)
+    run_id: int | None = None
+    try:
+        if apply:
+            run_id = _open_run(engine, "attributes-from-register")
+        batch: list[EntityRef] = []
+        for ref in iter_entities(engine, pack.scope.id, batch=REGISTER_ATTRIBUTE_BATCH):
+            batch.append(ref)
+            if len(batch) == REGISTER_ATTRIBUTE_BATCH:
+                _register_batch(engine, batch, register, attributes, run_id, counts, receipt)
+                batch = []
+        if batch:
+            _register_batch(engine, batch, register, attributes, run_id, counts, receipt)
+        if run_id is not None:
+            _close_run(engine, run_id, FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    except BaseException as exc:
+        if run_id is not None:
+            _close_run_aborting(engine, run_id, exc)
+        raise
+    finally:
+        engine.dispose()
+    entity_part = " ".join(
+        f"{k} {counts[k]}" for k in ("entities", "matched", "unmatched", "ambiguous")
+    )
+    stored = f"{'stored' if apply else 'would_store'} {counts['store']}"
+    line = (
+        f"{entity_part} values {stored} unchanged {counts['unchanged']} empty {counts['empty']}"
+        f" by_identifier {counts['by_identifier']}"
+    )
+    if counts["fetch_errors"]:
+        line += f" fetch_errors {counts['fetch_errors']}"
+    if isinstance(register, ScbApiRegister) and register.skipped:
+        line += f" invalid_ids {len(register.skipped)}"
+    if isinstance(register, YtjApiRegister | ChApiRegister | ScbApiRegister) and not apply:
+        line += f" would_fetch {len(register.would_fetch)}"
+    typer.echo(line if apply else f"dry run: {line}")
+    if isinstance(register, ChApiRegister):  # operator ruling r643: OGL v3.0 attribution
+        typer.echo(OGL_NOTICE)
+
+
+def _same_register_value(stored: object, value: object) -> bool:
+    """Equal values; a date also equals its stored ISO text."""
+    if isinstance(value, date) and isinstance(stored, str):
+        return stored == value.isoformat()
+    return stored == value
+
+
+def _live_register_country(
+    register: CsvBusinessRegister | YtjApiRegister | ChApiRegister | ScbApiRegister,
+) -> str | None:
+    """The one country a live register serves; None for a (multi-country) CSV register."""
+    if isinstance(register, ChApiRegister):
+        return "GB"
+    if isinstance(register, ScbApiRegister):
+        return "SE"
+    if isinstance(register, YtjApiRegister):
+        return "FI"
+    return None
+
+
+def _register_by_identifier(
+    register: CsvBusinessRegister | YtjApiRegister | ChApiRegister | ScbApiRegister,
+    idents: Sequence[EntityIdentifierRow],
+) -> BusinessRecord | None:
+    """The one entry a checkable identifier names in its own country; None when not exactly one.
+
+    A single-country live register (``ytj_api`` FI, ``ch_api`` GB, ``scb_api`` SE) is only asked
+    about identifiers of its own country (UK01-LIVE-645): another country's id is never sent.
+    """
+    own = _live_register_country(register)
+    found = {
+        record.register_id: record
+        for ident in idents
+        if checkable(ident.confidence) and ident.value.strip()
+        if own is None or ident.country == own
+        for record in [register.lookup(ident.value.strip())]
+        if record is not None and record.country == ident.country
+    }
+    return next(iter(found.values())) if len(found) == 1 else None
+
+
+def _register_batch(
+    engine: Engine,
+    refs: list[EntityRef],
+    register: CsvBusinessRegister | YtjApiRegister | ChApiRegister | ScbApiRegister,
+    attributes: list[Attribute],
+    run_id: int | None,
+    counts: dict[str, int],
+    receipt: tuple[str, datetime, str],
+) -> None:
+    """Match and (when ``run_id`` is set) store one batch of entities in one transaction."""
+    ids = [ref.id for ref in refs]
+    idents = identifiers_many(engine, ids)
+    with Session(engine) as session, session.begin():
+        places = presences_many(session, ids)
+        current = current_attribute_values_many(session, ids)
+        for ref in refs:
+            counts["entities"] += 1
+            try:
+                by_id = _register_by_identifier(register, idents.get(ref.id, ()))
+            except RegisterError as exc:  # REGTIER-02: one entity's fetch error skips it only
+                counts["fetch_errors"] += 1
+                typer.echo(f"skipped entity {ref.id}: {exc}", err=True)
+                continue
+            if by_id is not None:
+                counts["by_identifier"] += 1
+                hits = [by_id]
+            else:
+                countries = sorted(
+                    {c for c, kind in places.get(ref.id, ()) if kind in ("hq", "site")}
+                )
+                hits = [r for c in countries for r in register.named(ref.name, c)]
+            if not hits:
+                counts["unmatched"] += 1
+                continue
+            if len(hits) > 1:
+                counts["ambiguous"] += 1
+                continue
+            counts["matched"] += 1
+            record_receipt = receipt
+            if isinstance(register, YtjApiRegister | ChApiRegister):
+                live = register.receipt_for(hits[0].register_id)
+                if live is None:  # pragma: no cover - a live hit always has a receipt
+                    raise RegisterError(f"register {register.name}: no receipt")
+                record_receipt = (live.url, live.fetched_utc, live.sha256)
+            for attribute in attributes:
+                value = getattr(hits[0], attribute.register_field or "")
+                value_receipt = record_receipt
+                if isinstance(register, ScbApiRegister) and value is not None and value != "":
+                    # SE01-PREP: sites come from the workplace response, the rest from the entity
+                    scb = register.receipt_for(hits[0].register_id, attribute.register_field)
+                    if scb is None:  # pragma: no cover - a live value always has a receipt
+                        raise RegisterError(f"register {register.name}: no receipt")
+                    value_receipt = (scb.url, scb.fetched_utc, scb.sha256)
+                if value is None or value == "":
+                    counts["empty"] += 1
+                elif _same_register_value(current.get(ref.id, {}).get(attribute.id), value):
+                    counts["unchanged"] += 1
+                else:
+                    counts["store"] += 1
+                    if run_id is not None:
+                        record_attribute_value(
+                            session, ref.id, attribute, value, run_id=run_id,
+                            basis=BASIS_STATED, source_tier="registry",
+                            register_receipt=value_receipt,
+                        )  # fmt: skip
 
 
 def _entity_in_scope(session: Session, entity_id: int, scope_id: str) -> bool:
@@ -2055,12 +2818,115 @@ def run_presence_set(
                         err=True,
                     )
                     raise typer.Exit(2)
-            row_id = record_presence(session, entity_id, country, presence_type, evidence_id)
+            row_id = record_presence(
+                session, entity_id, country, presence_type, evidence_id, basis=BASIS_ASSERTED
+            )
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
     finally:
         engine.dispose()
     typer.echo(f"market_presence {row_id} entity {entity_id} {country} {presence_type}")
+
+
+IDENTIFIER_COLUMNS = (
+    "entity_id",
+    "domain",
+    "business_id",
+    "country",
+    "legal_name",
+    "confidence",
+    "method",
+    "source",
+    "checked_utc",
+)
+
+
+def _parse_identifier_csv(path: Path) -> list[Identifier]:
+    """Read and validate every row of an identifiers CSV; raise ``ValueError`` on the first bad one.
+
+    Messages name the line number and field only, never a name or value from the file.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"cannot read {path}: {exc.strerror}") from None
+    reader = csv.DictReader(io.StringIO(text))
+    if tuple(reader.fieldnames or ()) != IDENTIFIER_COLUMNS:
+        raise ValueError(f"header must be {','.join(IDENTIFIER_COLUMNS)}")
+    out: list[Identifier] = []
+    lines_by_key: dict[tuple[int, str, str], list[int]] = {}
+    for line, rec in enumerate(reader, start=2):
+        try:
+            checked = datetime.fromisoformat(rec["checked_utc"].replace("Z", "+00:00"))
+            if checked.tzinfo is not None:
+                checked = checked.astimezone(UTC).replace(tzinfo=None)
+            ident = Identifier(
+                entity_id=int(rec["entity_id"]),
+                country=rec["country"].strip(),
+                scheme="business_id",
+                value=rec["business_id"].strip(),
+                confidence=normalise_confidence(rec["confidence"]),
+                method=rec["method"].strip(),
+                source=rec["source"].strip(),
+                checked_utc=checked,
+                legal_name=rec["legal_name"].strip() or None,
+            )
+            check_identifier(ident)
+        except (ValueError, TypeError, AttributeError) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) and "must" in str(exc) else "bad value"
+            raise ValueError(f"line {line}: {reason}") from None
+        out.append(ident)
+        key = (ident.entity_id, ident.scheme, ident.country)
+        lines_by_key.setdefault(key, []).append(line)
+    dups = [lines for lines in lines_by_key.values() if len(lines) > 1]
+    if dups:
+        # record_identifier upserts on (entity, scheme, country): a repeat would silently win.
+        groups = "; ".join(",".join(map(str, lines)) for lines in dups)
+        raise ValueError(f"duplicate identifier key on lines {groups}")
+    return out
+
+
+def run_identifiers_load(scope: Path, csv_path: Path) -> None:
+    """Load register identifiers (SO-10) from a CSV in one transaction; print neutral counts.
+
+    The whole file is validated first: a bad header, row, confidence or an entity id not in the
+    scope exits 2 and writes nothing. Output is counts only (D-003), never names or values.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    try:
+        idents = _parse_identifier_csv(csv_path)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    loaded = updated = 0
+    by_confidence = dict.fromkeys(CONFIDENCES, 0)
+    engine = _open_engine(settings)
+    try:
+        with Session(engine) as session, session.begin():
+            known = set(
+                session.scalars(
+                    select(Entity.id).where(
+                        Entity.scope_id == pack.scope.id,
+                        Entity.id.in_({i.entity_id for i in idents}),
+                    )
+                )
+            )
+            unknown = sorted({i.entity_id for i in idents} - known)
+            if unknown:
+                typer.echo(f"error: unknown entity ids {unknown}", err=True)
+                raise typer.Exit(2)
+            for ident in idents:
+                _, created = record_identifier(session, ident)
+                loaded += created
+                updated += not created
+                by_confidence[ident.confidence] += 1
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
+    counts = " ".join(f"{k} {v}" for k, v in by_confidence.items())
+    typer.echo(f"entity_identifier loaded {loaded} updated {updated}; {counts}")
 
 
 def run_presences(scope: Path, entity_id: int) -> None:
@@ -2104,7 +2970,7 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
         parser = _ParserByType(
             _make_document_parser() if os.environ.get("MINERU_URL", "").strip() else None
         )
-    except ValueError as exc:  # message names MINERU_URL, never its value
+    except ValueError as exc:  # names MINERU_URL or MINERU_TIMEOUT_S, never a value
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
     engine = _open_engine(settings)
@@ -2225,13 +3091,7 @@ def run_presence_extract(
                         typer.echo(f"error: unknown entity {entity_id}", err=True)
                         raise typer.Exit(2)
             else:
-                ids = list(
-                    session.scalars(
-                        select(Entity.id)
-                        .where(Entity.scope_id == pack.scope.id)
-                        .order_by(Entity.id)
-                    )
-                )
+                ids = scope_entity_ids(session, pack.scope.id)
             matches = extract_presence(session, compiled, ids)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
@@ -2285,7 +3145,9 @@ def _run_presence_extract_units(
         with Session(engine) as session, session.begin():
             matches = extract_presence(session, compiled, [entity_id])
             for m in matches:
-                record_presence(session, m.entity_id, m.country, presence_type, m.chunk_id)
+                record_presence(
+                    session, m.entity_id, m.country, presence_type, m.chunk_id, basis=BASIS_STATED
+                )
         for m in matches:
             typer.echo(f"entity {m.entity_id} country {m.country} chunk {m.chunk_id}")
         extracted += len(matches)
@@ -2377,7 +3239,7 @@ def run_attributes_export(scope: Path, out: Path, format: str = "jsonl") -> None
                         many = current_attribute_value_rows_many(session, batch)
                         evidence = attribute_evidence_many(
                             session,
-                            [row_id for rows in many.values() for row_id, _, _ in rows.values()],
+                            [row[0] for rows in many.values() for row in rows.values()],
                         )
                     for entity_id in batch:
                         values = many.get(entity_id)
@@ -2402,6 +3264,7 @@ def run_attributes_export(scope: Path, out: Path, format: str = "jsonl") -> None
                                 for key in keys
                             },
                             "units": {key: values[key][2] for key in keys},
+                            "basis": {key: values[key][3] for key in keys},
                         }
                         if writer is None:
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
@@ -2448,6 +3311,70 @@ def _attributes_csv_row(obj: Mapping[str, Any], attr_ids: Sequence[str]) -> list
             ]
         )
     return row
+
+
+def _entity_facts(session: Session, entity_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """CE-03: per entity, attribute id -> ``{value, unit, basis, evidence}`` of current values.
+
+    Reads with the attributes-export readers (:func:`current_attribute_value_rows_many`,
+    :func:`attribute_evidence_many`); entities without values are absent. Read-only.
+    """
+    many = current_attribute_value_rows_many(session, list(dict.fromkeys(entity_ids)))
+    row_ids = [row[0] for rows in many.values() for row in rows.values()]
+    evidence = attribute_evidence_many(session, row_ids)
+    tiers = attribute_value_receipts_many(session, row_ids)  # REGTIER-569
+    inferred = inference_many(session, "attribute_value", row_ids)  # SO-02 Op r546 (3)
+    return {
+        entity_id: {
+            key: {
+                "value": value,
+                "unit": unit,
+                "basis": basis,
+                "evidence": [
+                    {
+                        "chunk_id": e.chunk_id,
+                        "quote": e.quote,
+                        "grounded": e.grounded,
+                        "source_tier": e.source_tier,
+                        "page_kind": e.page_kind,
+                    }
+                    for e in evidence.get(row_id, [])
+                ],
+                **tiers.get(row_id, {}),
+                **_inference_origin(inferred.get(row_id)),
+            }
+            for key, (row_id, value, unit, basis) in sorted(values.items())
+        }
+        for entity_id, values in many.items()
+    }
+
+
+def _inference_origin(records: Sequence[Any] | None) -> dict[str, Any]:
+    """``{"inference": {rule, version, ceiling, premises}}`` of a value's newest inference record;
+    empty when it has none (SO-02 Op r546 step 3: an inferred fact shows its origin)."""
+    if not records:
+        return {}
+    r = records[-1]
+    return {
+        "inference": {
+            "rule": r.rule_or_model,
+            "version": r.version,
+            "ceiling": r.ceiling,
+            "premises": [{"kind": p.kind, "source_ref": p.source_ref} for p in r.premises],
+        }
+    }
+
+
+def _facts_csv_cells(facts: Mapping[str, Any] | None, attr_ids: Sequence[str]) -> list[str]:
+    """CE-03 CSV cells: the XP-03 attribute cells (:func:`_attributes_csv_row`) of ``facts``."""
+    facts = facts or {}
+    obj = {
+        "entity_id": "",
+        "attributes": {k: f["value"] for k, f in facts.items()},
+        "units": {k: f["unit"] for k, f in facts.items()},
+        "evidence": {k: f["evidence"] for k, f in facts.items()},
+    }
+    return _attributes_csv_row(obj, attr_ids)[1:]
 
 
 def _fmt_ratio(value: float | None) -> str:
@@ -2515,7 +3442,12 @@ def run_scores(
             raise typer.Exit(2)
         assessments = iter_current_assessments(engine, entity_id=entity_id, rubric_version=version)
         try:
-            scores = score_topics(pack.rubric, assessments, entity_segments)
+            scores = score_topics(
+                pack.rubric,
+                assessments,
+                entity_segments,
+                score_inferred=pack.rubric.score_inferred,
+            )
         except ValueError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(1) from None
@@ -2570,7 +3502,28 @@ def _scores_csv_row(obj: Mapping[str, Any], topic_ids: Sequence[str]) -> list[st
     for topic_id in topic_ids:
         topic = by_topic.get(topic_id, {})
         row.extend(_csv_cell(topic.get(field)) for field in _CSV_TOPIC_FIELDS)
+    if "stale_criteria" in obj:  # SA-08: additive last column (scores-export only)
+        row.append(_csv_cell(obj["stale_criteria"]))
     return row
+
+
+def _stale_criteria(
+    assessments: Iterable[CurrentAssessment], hashes: Mapping[str, str]
+) -> list[str]:
+    """SA-08: sorted criterion ids whose stored ``criterion_sha256`` differs from the pack's.
+
+    Rows without a stored hash (written before SA-08) and criteria no longer in the pack are not
+    listed: staleness is only claimed where it can be shown.
+    """
+    return sorted(
+        {
+            a.criterion_id
+            for a in assessments
+            if a.criterion_sha256 is not None
+            and a.criterion_id in hashes
+            and a.criterion_sha256 != hashes[a.criterion_id]
+        }
+    )
 
 
 def run_evidence_audit(
@@ -2618,6 +3571,9 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
     RFC 4180 row per entity under a header (always written) of ``entity_id, segments, layers,
     rubric_version`` then ``<topic_id>.<field>`` per rubric topic in rubric order, lists joined
     with ``;`` and ``None`` as an empty cell. Any other value exits 2 before setup.
+    SA-08: each object carries ``stale_criteria`` (and CSV a last ``stale_criteria`` column): the
+    criterion ids whose stored ``criterion_sha256`` differs from the pack criterion's
+    :meth:`~core.scope_pack.Criterion.canonical_sha256`; rows without a stored hash are not listed.
 
     Entities stream in ascending id via :func:`iter_entities` and are batched
     (``SCORES_EXPORT_BATCH`` ids) into one
@@ -2653,11 +3609,15 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
             raise typer.Exit(2) from None
         with handle:
             topic_ids = [topic.id for topic in pack.rubric.topics]
+            criterion_hashes = {
+                c.id: c.canonical_sha256() for t in pack.rubric.topics for c in t.criteria
+            }
             writer = csv.writer(handle, lineterminator="\n") if format == "csv" else None
             if writer is not None:
                 writer.writerow(
                     ["entity_id", "segments", "layers", "rubric_version"]
                     + [f"{tid}.{field}" for tid in topic_ids for field in _CSV_TOPIC_FIELDS]
+                    + ["stale_criteria"]
                 )
             engine = _open_engine(settings)
             try:
@@ -2679,7 +3639,12 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
                             skipped += 1
                             continue
                         try:
-                            scores = score_topics(pack.rubric, grouped.get(entity_id, ()), segments)
+                            scores = score_topics(
+                                pack.rubric,
+                                grouped.get(entity_id, ()),
+                                segments,
+                                score_inferred=pack.rubric.score_inferred,
+                            )
                         except ValueError as exc:
                             typer.echo(f"error: entity {entity_id}: {exc}", err=True)
                             raise typer.Exit(1) from None
@@ -2688,6 +3653,9 @@ def run_scores_export(scope: Path, out: Path, format: str = "jsonl") -> None:
                         obj["layers"] = layer_ids_for(pack.scope.layers, countries)
                         obj["countries"] = countries
                         obj["entity_status"] = statuses[entity_id]
+                        obj["stale_criteria"] = _stale_criteria(
+                            grouped.get(entity_id, ()), criterion_hashes
+                        )
                         if writer is None:
                             handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
                         else:
@@ -2880,6 +3848,63 @@ def _load_page_inputs(
     return release, hidden
 
 
+_MOSAIC_PAGE = "mosaic"
+
+
+def _git_ignored(path: Path) -> bool:
+    """True if ``git check-ignore`` reports ``path`` ignored by the current repository, or else by
+    the repository enclosing ``path`` (a nested private scope checkout counts via the outer one)."""
+    probe = path.resolve()
+    near = probe
+    while not near.is_dir():
+        near = near.parent
+    for cwd in dict.fromkeys([Path.cwd(), near]):
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(cwd), "check-ignore", "-q", "--no-index", str(probe)],
+                capture_output=True,
+                check=False,
+            )
+        except OSError:
+            continue
+        if done.returncode == 0:
+            return True
+    return False
+
+
+def _private_entity_names(db: Path, outputs: list[Path]) -> dict[str, tuple[str, str]]:
+    """Entity id -> (name, domain) from sqlite ``db``; exit 2 unless every output is ignored."""
+    for path in outputs:
+        if not _git_ignored(path):
+            typer.echo(
+                f"error: entity names need a gitignored output; {path} is not (or --neutral-ids)",
+                err=True,
+            )
+            raise typer.Exit(2)
+    raw = str(db).removeprefix("sqlite:///")
+    if not Path(raw).is_file():
+        typer.echo(f"error: entity names db not found: {raw}", err=True)
+        raise typer.Exit(2)
+    try:
+        con = sqlite3.connect(f"file:{raw}?mode=ro", uri=True)
+        try:
+            rows = con.execute("SELECT id, name, primary_domain FROM entity").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        typer.echo(f"error: cannot read entity names: {exc}", err=True)
+        raise typer.Exit(2) from None
+    return {str(i): (str(n or i), str(d or "")) for i, n, d in rows}
+
+
+def _is_own_page_file(path: Path) -> bool:
+    """True when the page at ``path`` was written by mosaic (CAPMAP-582 generator marker)."""
+    try:
+        return is_own_page(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def run_mosaic(
     scope: Path,
     scores: Path,
@@ -2890,6 +3915,14 @@ def run_mosaic(
     layers: list[str] | None = None,
     gate_report: Path | None = None,
     hide_experimental: bool = False,
+    flag_action: str | None = None,
+    *,
+    statuses: list[str] | None = None,
+    review_root: Path | None = None,
+    entity_names_db: Path | None = None,
+    neutral_ids: bool = False,
+    knowable_only: bool = False,
+    refresh_own: bool = False,
 ) -> None:
     """Write the FE-01 mosaic page for ``scores`` and ``export`` JSON Lines to ``out``.
 
@@ -2905,7 +3938,34 @@ def run_mosaic(
     ``hide_experimental`` experimental criteria are omitted from mosaic and entity pages (topic
     scores stay as exported). ``hide_experimental`` without a report, or a bad report, exits 2.
     Every page says why a cell has no status and counts each class it shows (XP-307).
+    Fed a gated export, withheld cells show as unverified with reason and origin; ``flag_action``
+    adds a per-cell report-an-issue form posting there (RD-00 / D-017 (3)).
+    ``statuses`` keeps only scores lines whose ``entity_status`` is listed (an unknown status
+    exits 2). ``review_root`` (RD-00 MVP) replaces ``out``/``entity_dir``: pages go to
+    ``review_root/pages/{mosaic,<slug>}.html`` with links in :mod:`app.review_server` form
+    (``/p/<id>`` relative) and every page is registered in ``review_root/pages.json`` (other
+    entries kept).
+    ``entity_names_db`` (private review) is a sqlite entity store read for display names and
+    domains; it is refused (exit 2) unless every output path is gitignored (``git check-ignore``).
+    ``neutral_ids`` keeps ids anyway. Page ids, ``data-entity`` and flag values stay numeric.
+    ``knowable_only`` ('Op r545') drops columns no in-scope entity has evidence for
+    (:func:`app.mosaic.knowable_only`); excluded ids go to stderr and ``<out>.knowable.json``.
+    With ``review_root`` an existing entity page is kept byte-identical (CAPMAP-582) unless
+    ``refresh_own`` and it carries mosaic's generator marker; then it is rewritten. The summary
+    line reports kept / refreshed / wrote counts.
     """
+    known_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED, STATUS_MERGED}
+    for st in statuses or []:
+        if st not in known_statuses:
+            typer.echo(f"error: unknown entity status: {st}", err=True)
+            raise typer.Exit(2)
+    if review_root is not None:
+        out = review_root / "pages" / f"{_MOSAIC_PAGE}.html"
+        entity_dir = review_root / "pages"
+    names: dict[str, tuple[str, str]] | None = None
+    if entity_names_db is not None and not neutral_ids:
+        outputs = [review_root] if review_root is not None else [out, entity_dir]
+        names = _private_entity_names(entity_names_db, [p for p in outputs if p is not None])
     pack = _load_page_pack(scope, gate_report, hide_experimental)
     heading: str | None = None
     parts: list[str] = []
@@ -2933,10 +3993,13 @@ def run_mosaic(
             lines = filter_by_segments(lines, segments)
         if layers:
             lines = filter_by_layers(lines, layers)
+        if statuses:
+            keep = set(statuses)
+            lines = (line for line in lines if line.get("entity_status") in keep)
         return lines
 
     try:
-        if entity_dir is None:
+        if entity_dir is None and not knowable_only:
             page = render_mosaic(
                 pack,
                 score_lines(),
@@ -2944,6 +4007,8 @@ def run_mosaic(
                 heading=heading,
                 release=release,
                 hidden=hidden,
+                flag_action=flag_action,
+                names=names,
             )
         else:
             score_rows = list(score_lines())
@@ -2951,32 +4016,106 @@ def run_mosaic(
     except ValueError as exc:  # includes json.JSONDecodeError
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from None
+    report: dict[str, Any] | None = None
+    if knowable_only:
+        pack, hidden, split = apply_knowable_only(pack, score_rows, export_rows, hidden)
+        report = split.report()
+        typer.echo("knowable-only excluded criteria: " + json.dumps(report), err=True)
+        if entity_dir is None:
+            page = render_mosaic(
+                pack,
+                score_rows,
+                export_rows,
+                heading=heading,
+                release=release,
+                hidden=hidden,
+                flag_action=flag_action,
+                names=names,
+            )
     if entity_dir is not None:
         rel_dir = Path(os.path.relpath(entity_dir.resolve(), out.resolve().parent)).as_posix()
         back = Path(os.path.relpath(out.resolve(), entity_dir.resolve())).as_posix()
+        if review_root is not None:  # served as /p/<id>: sibling ids, no suffix
+            back = _MOSAIC_PAGE
         try:
             entity_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             typer.echo(f"error: cannot create {entity_dir}: {exc.strerror or exc}", err=True)
             raise typer.Exit(2) from None
+        registered: dict[str, str] = {}
+        fallback: set[str] = set()  # CAPMAP-616: unnamed ids keep a served title
+        with_map = (
+            review_root is not None
+            and (entity_dir / f"{capability_map_mod.MAP_PAGE_ID}.html").is_file()
+        )
         by_entity: dict[str, dict[str, dict[str, object]]] = {}
         for row in export_rows:
             by_entity.setdefault(str(row.get("entity_id")), {})[str(row.get("criterion_id"))] = row
+        kept_pages: set[str] = set()  # CAPMAP-582: never overwrite an existing entity page
+        refreshed = 0  # ...unless --refresh-own and mosaic wrote it (generator marker)
         for line in score_rows:
             entity = str(line.get("entity_id"))
-            text = render_entity_page(pack, line, by_entity.get(entity, {}), back, hidden)
-            _write_atomic(entity_dir / f"{entity_slug(entity)}.html", text)
+            target = entity_dir / f"{entity_slug(entity)}.html"
+            label = names[entity][0] if names and entity in names else f"entity {entity}"
+            registered[entity_slug(entity)] = label
+            if not (names and entity in names):
+                fallback.add(entity_slug(entity))
+            if review_root is not None and target.exists():
+                if refresh_own and _is_own_page_file(target):
+                    refreshed += 1
+                else:
+                    kept_pages.add(entity_slug(entity))
+                    continue
+            text = render_entity_page(
+                pack, line, by_entity.get(entity, {}), back, hidden, flag_action, names
+            )
+            if with_map:  # CAPMAP-PAGE-594: keep the map link across re-renders
+                text = capability_map_mod.insert_map_link(text)
+            _write_atomic(target, text)
         page = render_mosaic(
             pack,
             score_rows,
             export_rows,
-            lambda e: f"{rel_dir}/{entity_slug(e)}.html",
+            lambda e: f"{entity_slug(e)}" if review_root else f"{rel_dir}/{entity_slug(e)}.html",
             heading=heading,
             release=release,
             hidden=hidden,
+            flag_action=flag_action,
+            names=names,
         )
+        if with_map:
+            page = capability_map_mod.insert_map_link(page)
+        if review_root is not None:
+            typer.echo(
+                f"kept {len(kept_pages)} existing entity pages, refreshed {refreshed}, "
+                f"wrote {len(registered) - len(kept_pages) - refreshed}"
+            )
     _write_atomic(out, page)
     typer.echo(f"wrote mosaic to {out}")
+    if report is not None:
+        sidecar = json.dumps(report, indent=2) + "\n"
+        _write_atomic(out.with_name(out.name + ".knowable.json"), sidecar)
+    if review_root is not None:
+        index = review_root / "pages.json"
+        try:
+            existing = json.loads(index.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = {}
+        if not isinstance(existing, dict):
+            existing = {}
+        kept = {  # CAPMAP-582: a kept page keeps its served title too
+            k
+            for k in kept_pages | fallback
+            if isinstance(existing.get(k), str) and str(existing.get(k)).strip()
+        }
+        existing.update(
+            {_MOSAIC_PAGE: "mosaic", **{k: v for k, v in registered.items() if k not in kept}}
+        )
+        ordered = dict(sorted(existing.items()))
+        if capability_map_mod.MAP_PAGE_ID in ordered:  # CAPMAP-PAGE-594: map stays first
+            ordered = capability_map_mod.register_map(ordered)
+        _write_atomic(index, json.dumps(ordered, indent=2) + "\n")
+        typer.echo(f"registered {1 + len(registered)} pages in {index}")
 
 
 def run_compare(
@@ -3115,8 +4254,18 @@ def run_method(
     typer.echo(f"wrote method page to {out}")
 
 
-def _export_object(row: CurrentAssessment) -> dict[str, object]:
-    """One JSON Lines object for a current assessment, with its evidence nested per row."""
+def _export_object(
+    row: CurrentAssessment,
+    receipt: Receipt | None = None,
+    support: tuple[str, str, tuple[str, ...]] | None = None,
+) -> dict[str, object]:
+    """One JSON Lines object for a current assessment, with its evidence nested per row.
+
+    ``receipt`` (CE-01, :mod:`core.search_receipt`) is set for silent rows, else ``None``.
+    ``support`` is the RD-00 ``(verdict, judge, confirming)``
+    (:func:`core.support_check.cell_supports`);
+    ``None`` writes ``support`` ``unchecked`` and ``support_judge`` null.
+    """
     return {
         "id": row.id,
         "entity_id": row.entity_id,
@@ -3145,10 +4294,19 @@ def _export_object(row: CurrentAssessment) -> dict[str, object]:
             for ev in row.evidence
         ],
         "abstain_reason": row.abstain_reason,
+        "precap_status": row.precap_status,
+        "cap_reason": row.cap_reason,
+        "basis": row.basis,
+        "cell_state": cell_state(row.status, row.basis),
+        "receipt": None if receipt is None else receipt.to_dict(),
+        "support": support[0] if support else support_check_mod.UNCHECKED,
+        "support_judge": support[1] if support else None,
+        "own_abstain_reason": row.own_abstain_reason,  # SA-11: SA-07 extractor reason
     }
 
 
 EXPORT_FORMATS = ("json", "csv")
+RECEIPT_BATCH = 500  # current rows buffered per search-receipt query batch (CE-01)
 _EXPORT_CSV_FIELDS = (
     "id",
     "entity_id",
@@ -3172,7 +4330,92 @@ EXPORT_CSV_HEADER = (
     "first_fetched_at",
     "abstain_reason",
     "evidence_tiers",
+    "basis",
+    "cell_state",
+    "pages_read",
+    "hint_present",
+    "question_asked",
+    "support",
+    "support_judge",
+    "own_abstain_reason",
 )
+
+
+# RD-00 / D-017 auditable: origin columns, always last (after ``release`` and the gate columns).
+EXPORT_ORIGIN_HEADER = (
+    "origin_url",
+    "origin_snapshot_id",
+    "origin_snapshot_date",
+    "origin_source_tier",
+    "origin_quote",
+    "origin_quotes",
+    "origin_model",
+    "origin_run",
+    "origin_cap_reason",
+    "origin_precap_status",
+)
+
+
+def _export_origin(row: CurrentAssessment) -> dict[str, object] | None:
+    """The origin behind a non-silent cell's status (D-017 auditable); ``None`` when there is none.
+
+    Built from the row's already-loaded evidence (no extra query): each quote with its url,
+    snapshot id and date (``fetched_at``), source tier and chunk id, plus the extractor model and
+    run id. Grounded quotes are used when any exist. Silent/na cells (the receipt covers them)
+    and cells with no quote traceable to a fetched page (url and snapshot) have no origin.
+    A prompt version is not stored on assessments, so ``prompt_version`` is always null.
+    D-018 (round 513): ``cap`` is the separate displayed limit, ``{"reason", "precap_status"}``
+    when a gate ceiling or conjunct cap lowered the status (the published status stays the
+    capped one), else null.
+    """
+    if row.status in (SILENT, "na", PRESENCE_NOT_STATED):  # PA-01: no claim
+        return None
+    evidence = [ev for ev in row.evidence if ev.grounded] or list(row.evidence)
+    traced = [ev for ev in evidence if ev.url and ev.snapshot_id is not None]
+    if not traced:
+        return None
+    return {
+        "evidence": [
+            {
+                "quote": ev.quote,
+                "url": ev.url,
+                "snapshot_id": ev.snapshot_id,
+                "snapshot_date": ev.fetched_at.isoformat() if ev.fetched_at else None,
+                "source_tier": ev.source_tier,
+                "chunk_id": ev.chunk_id,
+            }
+            for ev in traced
+        ],
+        "model": row.extractor_model,
+        "prompt_version": None,
+        "run_id": row.run_id,
+        "cap": (
+            {"reason": row.cap_reason, "precap_status": row.precap_status}
+            if row.cap_reason
+            else None
+        ),
+    }
+
+
+def _origin_csv_cells(origin: dict[str, object] | None) -> list[str]:
+    """``EXPORT_ORIGIN_HEADER`` cells: the first origin quote, the quote count, model and run."""
+    if origin is None:
+        return [_csv_cell(None)] * len(EXPORT_ORIGIN_HEADER)
+    evidence = cast(list[dict[str, object]], origin["evidence"])
+    first = evidence[0]
+    values = [
+        first["url"],
+        first["snapshot_id"],
+        first["snapshot_date"],
+        first["source_tier"],
+        first["quote"],
+        len(evidence),
+        origin["model"],
+        origin["run_id"],
+    ]
+    cap = cast(dict[str, object] | None, origin["cap"])
+    values += [cap["reason"], cap["precap_status"]] if cap else [None, None]
+    return [_csv_cell(v) for v in values]
 
 
 def _evidence_tiers(row: CurrentAssessment) -> str:
@@ -3185,7 +4428,11 @@ def _evidence_tiers(row: CurrentAssessment) -> str:
     return ";".join([*tiers, "unknown"] if None in stored else tiers)
 
 
-def _export_csv_row(row: CurrentAssessment) -> list[str]:
+def _export_csv_row(
+    row: CurrentAssessment,
+    receipt: Receipt | None = None,
+    support: tuple[str, str, tuple[str, ...]] | None = None,
+) -> list[str]:
     """Flatten one current assessment into the XP-04 CSV row (``EXPORT_CSV_HEADER`` order)."""
     first = row.evidence[0] if row.evidence else None
     values: list[object] = [getattr(row, field) for field in _EXPORT_CSV_FIELDS]
@@ -3197,6 +4444,16 @@ def _export_csv_row(row: CurrentAssessment) -> list[str]:
         first.fetched_at.isoformat() if first and first.fetched_at else None,
         row.abstain_reason,
         _evidence_tiers(row),
+        row.basis,
+        cell_state(row.status, row.basis),
+        *(
+            (None, None, None)
+            if receipt is None
+            else (receipt.pages_read, receipt.hint_present, receipt.question_asked)
+        ),
+        support[0] if support else support_check_mod.UNCHECKED,
+        support[1] if support else None,
+        row.own_abstain_reason,
     ]
     return [_csv_cell(value) for value in values]
 
@@ -3209,6 +4466,7 @@ def run_export(
     criterion_id: str | None,
     rubric_version: str | None,
     gate_report_path: Path | None = None,
+    publish_gate: bool = False,
 ) -> None:
     """Write the current view (AS-11) to ``out``; read-only, exit 2 on bad setup.
 
@@ -3223,9 +4481,43 @@ def run_export(
     writes an empty file (CSV: header only) and prints ``exported 0 assessments to PATH``.
 
     EV-04 ``gate_report_path``: loaded (:func:`core.eval_thresholds.load_gate_report`) before
-    any output; each JSON object gains ``release`` and CSV a trailing ``release`` column (the
-    criterion's verdict, ``ungated`` when absent). A bad report exits 2 naming the file only.
-    Without it the output is unchanged.
+    any output; each JSON object gains ``release`` and CSV a final ``release`` column, after
+    ``support``/``support_judge`` (the criterion's verdict, ``ungated`` when absent).
+    A bad report exits 2 naming the file only. Without it the output is unchanged.
+
+    RD-00: both formats carry ``support`` (confirmed/refuted/unsure/unchecked) and
+    ``support_judge`` per cell, read per receipt batch on the same connection
+    (:func:`core.support_check.cell_supports`); cloud interim answers are labelled
+    ``cloud_interim:<model>`` and lose to local answers; a cell without answers is ``unchecked``
+    with an empty judge.
+
+    RD-00 ``publish_gate`` (Op r493 precision first; flag removed, then default, once the operator
+    records Op r493): each row gains ``publish`` and ``withheld_reason``
+    (:func:`core.support_check.publish_decision`, CSV: two final columns); a withheld row's
+    ``status`` is emptied. Counts and the model-judged precision go to stderr and, for JSON, a
+    final ``{"publish_summary": ...}`` line. Without it the output is unchanged. A row the gate
+    would publish but that has no origin is withheld as ``no_origin`` (D-017 auditable).
+
+    RD-00 origin (D-017 auditable): every JSON object ends with ``origin`` and every CSV row with
+    the ``EXPORT_ORIGIN_HEADER`` columns (:func:`_export_origin`), derived from the evidence
+    already read with the row; null/empty for silent/na cells and cells without traceable quotes.
+
+    CE-02: when any rubric criterion names a ``section``, each JSON object ends with ``section``
+    and CSV with a final ``section`` column (null/empty for unsectioned criteria). Rows keep the
+    store's order; readers group by the column.
+
+    CE-03: when the pack declares attributes, each JSON object ends with ``facts`` (attribute id
+    -> current value, unit, basis and evidence, :func:`_entity_facts`; absent attributes omitted)
+    and CSV with ``fact.<attr>.value/unit/evidence_count/grounded_count`` per pack attribute in
+    pack order (XP-03 cells). Facts are never scored. A pack without attributes: unchanged.
+
+    TENDER-MATCH (r581): a JSON object whose entity has matched TED awards dated within the last
+    five years carries ``track_record`` (count, newest award with notice URL, ``third_party``
+    tier; :func:`core.tender_match.track_records_many`); other objects and CSV are unchanged.
+
+    SA-08: every JSON object ends with ``criterion_stale`` and every CSV row with a final
+    ``criterion_stale`` column: true when the stored ``criterion_sha256`` differs from the pack
+    criterion's canonical hash (:func:`_stale_criteria`); rows without a stored hash are false.
     """
     if format not in EXPORT_FORMATS:
         known = ", ".join(EXPORT_FORMATS)
@@ -3239,6 +4531,19 @@ def run_export(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
     settings = _load(scope)
+    try:
+        pack = load_scope_pack(scope)
+    except ScopePackError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    rubric = pack.rubric
+    # CE-03: fact columns only when the pack declares attributes (else unchanged).
+    attr_ids = [a.id for a in pack.attributes.attributes]
+    hints = {c.id: list(c.retrieval_hints) for t in rubric.topics for c in t.criteria}
+    # CE-02: a ``section`` field/column only when the rubric names a section (else unchanged).
+    sections = {c.id: c.section for t in rubric.topics for c in t.criteria}
+    sectioned = any(v is not None for v in sections.values())
+    criterion_hashes = {c.id: c.canonical_sha256() for t in rubric.topics for c in t.criteria}
     tmp = Path(f"{out}.tmp")
     count = 0
     try:
@@ -3253,30 +4558,115 @@ def run_export(
                 header = list(EXPORT_CSV_HEADER)
                 if releases is not None:
                     header.append("release")
+                if publish_gate:
+                    header += ["publish", "withheld_reason"]
+                header += EXPORT_ORIGIN_HEADER
+                if sectioned:
+                    header.append("section")
+                header += [f"fact.{a}.{f}" for a in attr_ids for f in _CSV_ATTRIBUTE_FIELDS]
+                header.append("criterion_stale")
                 writer.writerow(header)
+            status_col = EXPORT_CSV_HEADER.index("status")
+            summary = support_check_mod.PublishSummary() if publish_gate else None
             engine = _open_engine(settings)
+            conn: Connection | None = None
+            rows: Iterator[CurrentAssessment] | None = None
             try:
-                for row in iter_current_assessments(
-                    engine,
+                # One connection serves the row stream and the receipt reads (no second checkout).
+                conn = engine.connect()
+                rows = iter_current_assessments(
+                    conn,
                     entity_id=entity_id,
                     criterion_id=criterion_id,
                     rubric_version=rubric_version,
-                ):
-                    label = None if releases is None else releases.get(row.criterion_id, UNGATED)
-                    if writer is not None:
-                        cells = _export_csv_row(row)
-                        if label is not None:
-                            cells.append(_csv_cell(label))
-                        writer.writerow(cells)
-                    else:
-                        obj = _export_object(row)
-                        if label is not None:
-                            obj["release"] = label
-                        handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
-                    count += 1
+                )
+                for batch in iter(lambda: list(islice(rows, RECEIPT_BATCH)), []):
+                    silent = [r.id for r in batch if r.status == SILENT]
+                    receipts: dict[int, Receipt] = {}
+                    if silent:
+                        receipts = search_receipts(conn, silent, hints)
+                    supports = support_check_mod.cell_supports(conn, [r.id for r in batch])
+                    checks = latest_checks(conn, [r.id for r in batch])
+                    facts: dict[int, dict[str, Any]] = {}
+                    with Session(bind=conn) as track_session:  # TENDER-MATCH (r581)
+                        tracks = track_records_many(
+                            track_session, [r.entity_id for r in batch], _tender_today()
+                        )
+                    if attr_ids:
+                        with Session(bind=conn) as fact_session:
+                            facts = _entity_facts(fact_session, [r.entity_id for r in batch])
+                    for row in batch:
+                        receipt = receipts.get(row.id)
+                        support = supports.get(row.id)
+                        origin = _export_origin(row)
+                        stale = bool(_stale_criteria([row], criterion_hashes))
+                        gate: tuple[str, str | None] | None = None
+                        if summary is not None:
+                            verdict, _, judges = support or (support_check_mod.UNCHECKED, "", ())
+                            grounded = (
+                                any(ev.grounded for ev in row.evidence) if row.evidence else None
+                            )
+                            gate = support_check_mod.publish_decision(
+                                row.status,
+                                row.basis,
+                                grounded,
+                                verdict,
+                                judges,
+                                row.extractor_model,
+                            )
+                            if gate[0] == support_check_mod.PUBLISHED and origin is None:
+                                gate = (support_check_mod.UNVERIFIED, support_check_mod.NO_ORIGIN)
+                            summary.add(*gate, verdict, judges)
+                        label = (
+                            None if releases is None else releases.get(row.criterion_id, UNGATED)
+                        )
+                        if writer is not None:
+                            cells = _export_csv_row(row, receipt, support)
+                            if label is not None:
+                                cells.append(_csv_cell(label))
+                            if gate is not None:
+                                if gate[0] == support_check_mod.UNVERIFIED:
+                                    cells[status_col] = ""
+                                cells += [_csv_cell(gate[0]), _csv_cell(gate[1])]
+                            cells += _origin_csv_cells(origin)
+                            if sectioned:
+                                cells.append(_csv_cell(sections.get(row.criterion_id)))
+                            if attr_ids:
+                                cells += _facts_csv_cells(facts.get(row.entity_id), attr_ids)
+                            cells.append(_csv_cell(stale))
+                            writer.writerow(cells)
+                        else:
+                            obj = _export_object(row, receipt, support)
+                            if label is not None:
+                                obj["release"] = label
+                            if gate is not None:
+                                if gate[0] == support_check_mod.UNVERIFIED:
+                                    obj["status"] = None
+                                obj["publish"], obj["withheld_reason"] = gate
+                            obj["origin"] = origin
+                            if row.id in checks:  # SO-10: the cell's newest register check
+                                obj["register"] = checks[row.id]
+                                obj["cell_state"] = row_cell_state(obj)
+                            if sectioned:
+                                obj["section"] = sections.get(row.criterion_id)
+                            if attr_ids:
+                                obj["facts"] = facts.get(row.entity_id, {})
+                            if row.entity_id in tracks:
+                                obj["track_record"] = tracks[row.entity_id]
+                            obj["criterion_stale"] = stale
+                            handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
+                        count += 1
+                if summary is not None and writer is None:
+                    line = {"publish_summary": summary.as_dict()}
+                    handle.write(json.dumps(line, ensure_ascii=False) + "\n")
             except SQLAlchemyError as exc:
                 _exit_database_unavailable(engine, None, exc)
             finally:
+                if conn is not None:
+                    close_rows = getattr(rows, "close", None)
+                    if close_rows is not None:
+                        close_rows()  # end the stream's session before its connection
+                    conn.close()
                 engine.dispose()
         os.replace(tmp, out)
     except OSError as exc:
@@ -3286,6 +4676,8 @@ def run_export(
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    if summary is not None:
+        typer.echo(summary.line(), err=True)
     typer.echo(f"exported {count} assessments to {out}")
 
 
@@ -3337,6 +4729,13 @@ def _make_cloud_llm(settings: Settings, db: DbTarget, *, temperature: float | No
         timeout=settings.llm_timeout_s,
         temperature=temperature,
     )
+
+
+def _verifier_rates(settings: Settings, *, cloud: bool) -> tuple[float, float]:
+    """The (in, out) USD/Mtok the verifier from :func:`_make_verify_llm` is charged at."""
+    if cloud:
+        return settings.cloud_cost_per_mtok_in, settings.cloud_cost_per_mtok_out
+    return settings.local_cost_per_mtok_in, settings.local_cost_per_mtok_out
 
 
 def _make_verify_llm(
@@ -3472,10 +4871,25 @@ def _assess_unit_hash(
     quote_vote: int = 1,
     temperature: float | None = None,
     partial_support: bool = False,
+    entity_identity: bool = False,
+    before_sd04: datetime | None = None,
+    extractor_model: str | None = None,
+    verifier_model: str | None = None,
+    default_models: tuple[str, str] | None = None,
 ) -> tuple[str, Any]:
-    """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``)."""
+    """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``).
+
+    SA-10: ``extractor_model``/``verifier_model`` (the resolved model names) join only when
+    different from ``default_models`` (the settings' ``local_model``/``verifier_model``, i.e.
+    the models used with no override), so default-model units keep today's hash.
+
+    With ``before_sd04`` (SD-07), the hash the code of before SD-04 gave on the chunks of that
+    time: chunk ids and texts, no formal documents."""
     gated: Any = None
-    chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
+    if before_sd04 is None:
+        chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
+    else:
+        chunks = _chunk_fingerprint_before_sd04(engine, entity_id, before_sd04)
     parts: list[Any] = [pack.scope.id, criterion.canonical_json(), n, k]
     parts += [embedding_model, rerank_model]
     parts.append(chunks)
@@ -3506,6 +4920,8 @@ def _assess_unit_hash(
                 [item.id for item in gated.items],
             ]
         )
+    if staged and criterion.answer == "presence":  # LM r530 (1): graded hash unchanged
+        parts.append(["presence", assess_staged.PRESENCE_PROMPT_VERSION])
     if batch:  # hash unchanged when the flag is off
         parts.append(["batch", assess_staged.BATCH_PROMPT_VERSION])
     if staged and gate_confidence != assess_staged.GATE_CONFIDENCE_DEFAULT:  # CV-14
@@ -3516,6 +4932,8 @@ def _assess_unit_hash(
         parts.append(["calibrate_weak_skip", sorted(calibrate_weak_skip)])
     if staged and partial_support:  # BO-13: hash unchanged when the flag is off
         parts.append(["partial_support", assess_staged.PARTIAL_SUPPORT_VERSION])
+    if staged and entity_identity:  # ES-01: hash unchanged when the flag is off
+        parts.append(["entity_identity", assess_staged.ENTITY_IDENTITY_VERSION])
     if staged and gate_own_service:  # CV-10: hash unchanged when the flag is off
         parts.append(["gate_own_service", "cv10-gos-v1"])
     if staged and gate_ceiling:  # CV-10 Proposal 1: hash unchanged when the flag is off
@@ -3537,7 +4955,14 @@ def _assess_unit_hash(
         parts.append(["verify_prompt_version", verify_mod.PROMPT_VERSION])
     if pack.rubric.version is not None:  # PV-03: hash unchanged when unset
         parts.append(["rubric_version", pack.rubric.version])
-    formal = _entity_formal_documents(engine, entity_id, pack.scope.formal_documents)
+    if default_models is not None:  # SA-10: hash unchanged at the settings' default models
+        if extractor_model is not None and extractor_model != default_models[0]:
+            parts.append(["extractor", extractor_model])
+        if verifier_model is not None and verifier_model != default_models[1]:
+            parts.append(["verifier", verifier_model])
+    formal = []
+    if before_sd04 is None:
+        formal = _entity_formal_documents(engine, entity_id, pack.scope.formal_documents)
     if formal:  # SO-06: hash unchanged for an entity without a formal document
         parts.append(["formal_documents", *formal])
     payload = json.dumps(parts)
@@ -3662,6 +5087,8 @@ def _run_assess_unit(
     quote_vote: int = 1,
     temperature: float | None = None,
     partial_support: bool = False,
+    entity_identity: bool = False,
+    default_models: tuple[str, str] | None = None,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -3691,13 +5118,29 @@ def _run_assess_unit(
             gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match,
             conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
-            partial_support=partial_support,
+            partial_support=partial_support, entity_identity=entity_identity,
+            extractor_model=llm.model, verifier_model=verify_llm.model,
+            default_models=default_models,
         )  # fmt: skip
-        _reopen_reverted_unit(
-            engine, "assess", key, digest, entity_id,
-            relabelled=functools.partial(
-                _assessment_labels_changed, engine, pack, entity_id, criterion.id
-            ),
+        relabelled = functools.partial(
+            _assessment_labels_changed, engine, pack, entity_id, criterion.id
+        )
+        _reopen_reverted_unit(engine, "assess", key, digest, entity_id, relabelled=relabelled)
+        digest = _done_before_sd04(
+            engine, key, digest, entity_id,
+            lambda at: _assess_unit_hash(
+                engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
+                neighbours=neighbours, staged=staged, brief=brief, batch=batch,
+                gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
+                gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
+                gate_ceiling=gate_ceiling, subject_match=subject_match,
+                conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
+                partial_support=partial_support, entity_identity=entity_identity,
+                before_sd04=at,
+                extractor_model=llm.model, verifier_model=verify_llm.model,
+                default_models=default_models,
+            )[0],
+            relabelled=relabelled, formal_terms=pack.scope.formal_documents,
         )  # fmt: skip
         yield key, digest
 
@@ -3736,14 +5179,18 @@ def _run_assess_unit(
                 partial_support=partial_support,
                 conjunct_cap=conjunct_cap,
                 quote_vote=quote_vote,
+                identity=_entity_identity(engine, entity_id) if entity_identity else None,
             )
         if gated.ceiling is not None:  # CV-10 --gate-ceiling: cap and keep the gate reason
             result = assess_staged.apply_ceiling(pack.rubric, result, gated.ceiling)
-        assessment_id = record_assessment(
+        # AS-20/AS-21: the pack's omission count rides on the extraction to output and store
+        shown = dataclasses.replace(result.extraction, omitted=result.omitted)
+        assessment_id = _record_staged(
             engine,
+            result.attribution,
             entity_id=entity_id,
             criterion_id=criterion.id,
-            extraction=result.extraction,
+            extraction=shown,
             route=result.route,
             rubric_version=pack.scope.version,
             extractor_model=llm.model,
@@ -3758,8 +5205,14 @@ def _run_assess_unit(
             pipeline=PIPELINE_STAGED,
             abstain_reason=result.abstain_reason,
             entity_brief_id=None if brief is None else brief.id,
+            basis=BASIS_STATED,
+            precap_status=result.precap_status,
+            cap_reason=result.cap_reason,
+            own_abstain_reason=result.own_abstain_reason,
+            vote_statuses=result.votes,
+            criterion_sha256=criterion.canonical_sha256(),
         )
-        return (chunks, result.extraction, result.route, assessment_id, result.subject)
+        return (chunks, shown, result.route, assessment_id, result.subject)
 
     def handle(_key: str) -> None:
         nonlocal outcome
@@ -3809,6 +5262,8 @@ def _run_assess_unit(
                 evidence_sources=chunk_sources(
                     engine, [q.chunk_id for q in extraction.quotes], pack.scope.formal_documents
                 ),
+                basis=BASIS_STATED,
+                criterion_sha256=criterion.canonical_sha256(),
             )
         except (AssessError, LlmError, EmbeddingError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
@@ -3817,6 +5272,48 @@ def _run_assess_unit(
 
     summary = StageRunner(engine).run("assess", units(), handle, run_id=run_id, catch=())
     return None if summary.skipped else outcome
+
+
+def _entity_identity(engine: Engine, entity_id: int) -> assess_staged.EntityIdentity:
+    """ES-01: the entity's name and primary domain for ``--entity-identity``."""
+    with Session(engine) as session:
+        entity = session.get(Entity, entity_id)
+        if entity is None:
+            raise AssessError(f"entity {entity_id} not found")
+        return assess_staged.EntityIdentity(entity.name, entity.primary_domain)
+
+
+def _record_staged(engine: Engine, attribution: str | None, **kw: Any) -> int:
+    """Store a staged outcome; a group-attributed one (ES-01, round 527 ruling) is written via
+    :func:`core.inference_store.record_inferred` with basis ``inferred``: the unit inherits a
+    group statement, one premise per quote, ceiling one step below the lowest premise (so at most
+    ``medium``, D-016)."""
+    if attribution != assess_staged.ATTRIBUTION_GROUP:
+        return record_assessment(engine, **kw)
+    sources = kw.get("evidence_sources") or {}
+    premises = []
+    for quote in kw["extraction"].quotes:
+        tier, kind = sources.get(quote.chunk_id, (None, None))
+        premises.append(
+            Premise(
+                "group_statement",
+                tier or "marketing_page",
+                source_ref=f"chunk:{quote.chunk_id}",
+                page_kind=kind,
+            )
+        )
+    kw["basis"] = None
+    with Session(engine) as session, session.begin():
+        value_id, _ = record_inferred(
+            session,
+            "assessment",
+            lambda basis: write_assessment(session, **{**kw, "basis": basis}),
+            rule_or_model=assess_staged.GROUP_INHERIT_RULE,
+            version=assess_staged.ENTITY_IDENTITY_VERSION,
+            premises=premises,
+            run_id=kw.get("run_id"),
+        )
+    return value_id
 
 
 def _with_texts_present(engine: Engine, ids: list[int]) -> list[tuple[int, str]]:
@@ -3854,6 +5351,8 @@ def _run_assess_batch(
     quote_vote: int = 1,
     temperature: float | None = None,
     partial_support: bool = False,
+    entity_identity: bool = False,
+    default_models: tuple[str, str] | None = None,
 ) -> tuple[int, int]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -3874,14 +5373,32 @@ def _run_assess_batch(
             calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
             calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
             subject_match=subject_match, conjunct_cap=conjunct_cap, temperature=temperature,
-            partial_support=partial_support,
+            partial_support=partial_support, entity_identity=entity_identity,
+            extractor_model=llm.model, verifier_model=verify_llm.model,
+            default_models=default_models,
         )  # fmt: skip
         key = f"{entity_id}:{criterion.id}"
-        _reopen_reverted_unit(
-            engine, "assess", key, digest, entity_id,
-            relabelled=functools.partial(
-                _assessment_labels_changed, engine, pack, entity_id, criterion.id
+        relabelled = functools.partial(
+            _assessment_labels_changed, engine, pack, entity_id, criterion.id
+        )
+        _reopen_reverted_unit(engine, "assess", key, digest, entity_id, relabelled=relabelled)
+        digest = _done_before_sd04(
+            engine, key, digest, entity_id,
+            functools.partial(
+                lambda c, at: _assess_unit_hash(
+                    engine, pack, c, entity_id, n, k, embedding_model, rerank_model,
+                    staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
+                    calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
+                    calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
+                    subject_match=subject_match, conjunct_cap=conjunct_cap,
+                    temperature=temperature, partial_support=partial_support,
+                    entity_identity=entity_identity, before_sd04=at,
+                    extractor_model=llm.model, verifier_model=verify_llm.model,
+                    default_models=default_models,
+                )[0],
+                criterion,
             ),
+            relabelled=relabelled, formal_terms=pack.scope.formal_documents,
         )  # fmt: skip
         if gated.reason is None and not _unit_done(engine, "assess", key, digest):
             todo.append((criterion, gated))
@@ -3904,6 +5421,7 @@ def _run_assess_batch(
                 calibrate_weak_skip=calibrate_weak_skip, subject_match=subject_match,
                 partial_support=partial_support,
                 conjunct_cap=conjunct_cap,
+                identity=_entity_identity(engine, entity_id) if entity_identity else None,
             )  # fmt: skip
     except _AssessUnitFailed as exc:
         error = exc
@@ -3922,7 +5440,8 @@ def _run_assess_batch(
                 gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
                 temperature=temperature,
-                partial_support=partial_support,
+                partial_support=partial_support, entity_identity=entity_identity,
+                default_models=default_models,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -3937,7 +5456,7 @@ def _run_assess_batch(
             adjudicated += 1
         typer.echo(
             f"criterion {criterion.id} status {extraction.status} route {routed.kind} "
-            f"assessment {assessment_id}"
+            f"assessment {assessment_id} omitted {extraction.omitted}"
         )
     typer.echo(f"skipped {skipped}")
     return failed, adjudicated
@@ -4018,7 +5537,7 @@ def _run_assess_all(
 def _count_entities_without_brief(engine: Engine) -> int:
     """Entities with no ``entity_brief`` row (one COUNT query; CV-07-ALL residual)."""
     has_brief = select(EntityBriefRow.entity_id).where(EntityBriefRow.entity_id == Entity.id)
-    stmt = select(func.count()).select_from(Entity).where(~has_brief.exists())
+    stmt = select(func.count()).select_from(Entity).where(~has_brief.exists(), not_merged_entity())
     with engine.connect() as conn:
         return int(conn.execute(stmt).scalar_one())
 
@@ -4048,6 +5567,7 @@ def run_assess(
     limit: int | None = None,
     temperature: float | None = None,
     partial_support: bool = False,
+    entity_identity: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -4130,6 +5650,9 @@ def run_assess(
         raise typer.Exit(2)
     if partial_support and not staged:  # BO-13
         typer.echo("error: --partial-support needs --staged", err=True)
+        raise typer.Exit(2)
+    if entity_identity and not staged:  # ES-01
+        typer.echo("error: --entity-identity needs --staged", err=True)
         raise typer.Exit(2)
     if calibrate_weak_skip and not calibrate_weak:
         typer.echo("error: --calibrate-weak-skip needs --calibrate-weak", err=True)
@@ -4220,6 +5743,7 @@ def run_assess(
             verify_llm = _make_verify_llm(
                 settings, engine, cloud=cloud, temperature=temperature, spend=spend
             )
+            default_models = (settings.local_model, settings.verifier_model)  # SA-10
             embedder = (
                 _make_embedder(settings, embedding_model) if embedding_model is not None else None
             )
@@ -4238,7 +5762,8 @@ def run_assess(
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
                     temperature=temperature,
-                    partial_support=partial_support,
+                    partial_support=partial_support, entity_identity=entity_identity,
+                    default_models=default_models,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -4260,7 +5785,8 @@ def run_assess(
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
                     temperature=temperature,
-                    partial_support=partial_support,
+                    partial_support=partial_support, entity_identity=entity_identity,
+                    default_models=default_models,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -4300,6 +5826,8 @@ def run_assess(
                 quote_vote=quote_vote,
                 temperature=temperature,
                 partial_support=partial_support,
+                entity_identity=entity_identity,
+                default_models=default_models,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -4320,7 +5848,10 @@ def run_assess(
         return
     chunks, extraction, routed, assessment_id, subject = outcome
     checks = "pass" if extraction.checks_passed else "fail"
-    typer.echo(f"status {extraction.status} checks {checks} chunks {len(chunks)}")
+    typer.echo(
+        f"status {extraction.status} checks {checks} chunks {len(chunks)} "
+        f"omitted {extraction.omitted}"
+    )
     for quote in extraction.quotes:
         grounded = "grounded" if quote.grounded else "ungrounded"
         typer.echo(f'quote chunk {quote.chunk_id} {grounded} {quote.method or "-"} "{quote.text}"')
@@ -4541,6 +6072,68 @@ def _reopen_reverted_unit(
         )
 
 
+def _done_before_sd04(
+    engine: Engine,
+    key: str,
+    input_hash: str,
+    entity_id: int,
+    hash_at: Callable[[datetime], str],
+    *,
+    relabelled: Callable[[], bool] = lambda: False,
+    formal_terms: Sequence[str] = (),
+) -> str:
+    """SD-07: the hash of the assess unit last done for ``key`` when it stands for ``input_hash``.
+
+    A unit done before SD-04 has chunk ids in its hash, so today's hash never matches it, with or
+    without a re-crawl. ``hash_at(at)`` is the hash the code of before SD-04 gives with today's
+    options on the chunks of ``at``. When the done unit has that hash, today's text is the text of
+    then and no label changed (SO-06), the done hash is returned; else ``input_hash``. An entity
+    with a formal document today never reuses it: no such document shaped retrieval then (SO-06).
+    """
+    ours = (WorkUnit.stage == "assess", WorkUnit.unit_key == key, WorkUnit.status == DONE)
+    with Session(engine) as session:
+        done = session.execute(
+            select(WorkUnit.input_hash, WorkUnit.updated_at)
+            .where(*ours)
+            .order_by(WorkUnit.updated_at.desc(), WorkUnit.id.desc())
+            .limit(1)
+        ).first()
+    if done is None or done.input_hash == input_hash:
+        return input_hash
+    at = done.updated_at
+    at = at if at.tzinfo is not None else at.replace(tzinfo=UTC)  # SQLite drops the zone
+    if hash_at(at) != done.input_hash:
+        return input_hash
+    if _entity_formal_documents(engine, entity_id, formal_terms):
+        return input_hash
+    same_chunks = _chunk_fingerprints(engine, [entity_id], as_of=at) == _chunk_fingerprints(
+        engine, [entity_id]
+    )
+    return done.input_hash if same_chunks and not relabelled() else input_hash
+
+
+def _chunk_fingerprint_before_sd04(engine: Engine, entity_id: int, as_of: datetime) -> str:
+    """The entity's chunk fingerprint as the code of before SD-04 gave it at ``as_of`` (SD-07).
+
+    Every chunk of a snapshot fetched by then, by chunk id and text; "" without chunks."""
+    stmt = (
+        select(ChunkRow.id, ChunkRow.text)
+        .join(SnapshotRow, ChunkRow.snapshot_id == SnapshotRow.id)
+        .where(SnapshotRow.entity_id == entity_id, SnapshotRow.fetched_at <= as_of)
+        .order_by(ChunkRow.id)
+        .execution_options(yield_per=500)
+    )
+    h = hashlib.sha256()
+    found = False
+    with engine.connect() as conn:
+        for chunk_id, text in conn.execute(stmt):
+            found = True
+            body = (text or "").encode()
+            h.update(f"{chunk_id}\0{len(body)}\0".encode())
+            h.update(body)
+    return h.hexdigest() if found else ""
+
+
 def _chunk_fingerprints(
     engine: Engine, entity_ids: list[int], *, as_of: datetime | None = None
 ) -> dict[int, str]:
@@ -4707,8 +6300,10 @@ def run_attributes_extract(
 
     Single mode (AT-07, ``--entity E --attribute A``): unchanged output and behaviour.
     ``--all`` (AT-08, no ``--entity``): every ``in_scope`` entity of the scope, every pack
-    attribute or only ``--attribute A``, ``--limit`` caps entities; one ``attributes_extract``
-    run covers the whole batch. Per entity × attribute: BM25 retrieves up to ``n`` chunks for
+    attribute without ``register_field`` (SO-09: those are filled by
+    ``attributes-from-register``) or only ``--attribute A``, ``--limit`` caps entities; one
+    ``attributes_extract`` run covers the whole batch. Per entity × attribute: BM25 retrieves up
+    to ``n`` chunks for
     :func:`attribute_query`; the extractor (``_make_assess_llm``) runs via :func:`extract_attribute`
     and :func:`store_attribute_extraction` stores in its own committed transaction; per-pair
     ``AttributeExtractError``/``LlmError`` is recorded and the batch continues. Batch prints one
@@ -4721,7 +6316,8 @@ def run_attributes_extract(
     ``attribute_value ID|-``. Exit 0 when checks pass (single) / no pair failed checks or errored
     (batch), 1 otherwise (run ``finished``); single mode also exits 1 on
     ``AttributeExtractError``/``LlmError`` (run ``failed``); 2 on bad input or setup (unknown
-    attribute, ``--n < 1``, ``--limit < 1``, ``--all`` with ``--entity``, neither ``--all`` nor
+    attribute, ``--attribute`` naming a ``register_field`` attribute, ``--n < 1``,
+    ``--limit < 1``, ``--all`` with ``--entity``, neither ``--all`` nor
     ``--entity``, ``--skip-existing`` without ``--all``; no run row is opened).
 
     AT-09 ``--skip-existing`` (``--all`` only; with ``--entity`` exits 2, no run row): per keyset
@@ -4764,6 +6360,13 @@ def run_attributes_extract(
         if attribute is None:
             typer.echo(f"error: unknown attribute {attribute_id!r}", err=True)
             raise typer.Exit(2)
+        if attribute.register_field is not None:
+            typer.echo(
+                f"error: attribute {attribute_id!r} declares register_field; "
+                "fill it with attributes-from-register",
+                err=True,
+            )
+            raise typer.Exit(2)
     elif not all_entities:
         typer.echo("error: --entity and --attribute are required", err=True)
         raise typer.Exit(2)
@@ -4779,7 +6382,11 @@ def run_attributes_extract(
         run_id = _open_run(engine, "attributes_extract")
 
         if all_entities:
-            attributes = [attribute] if attribute is not None else list(pack.attributes.attributes)
+            attributes = (
+                [attribute]
+                if attribute is not None
+                else [a for a in pack.attributes.attributes if a.register_field is None]
+            )
             try:
                 _echo_undecided(engine, pack.scope.id, "screen them again or use --entity")
                 pairs, stored, null, failed, errors, skipped = _run_attributes_extract_batch(
@@ -4885,15 +6492,701 @@ def discovery_recall_cmd(
     run_discovery_recall(reference, channel or [], format)
 
 
+@app.command(name="candidates-load", help="Record candidates from a list file (dry run default).")
+def candidates_load_cmd(
+    list_file: Annotated[
+        Path,
+        typer.Option("--list", help="UTF-8 file: URL or name<TAB>URL[<TAB>country[<TAB>segment]]."),
+    ],
+    channel: Annotated[str, typer.Option("--channel", help="Channel for written rows.")] = "list",
+    apply: Annotated[bool, typer.Option("--apply", help="Write the new rows.")] = False,
+) -> None:
+    """Print lines/new/already/duplicate/invalid counts; with --apply write the new rows."""
+    run_candidates_load(list_file, channel, apply)
+
+
 @app.command(
     name="recall-estimate",
     help="Capture-recapture (Chapman) population and recall estimate per segment x country.",
 )
 def recall_estimate_cmd(
     format: Annotated[str, typer.Option("--format", help="text or json.")] = "text",
+    key: Annotated[
+        str, typer.Option("--key", help="Overlap key: domain (default) or entity.")
+    ] = "domain",
 ) -> None:
-    """Print per stratum: observed distinct domains and per channel-pair estimates."""
-    run_recall_estimate(format)
+    """Print per stratum: observed distinct keys and per channel-pair estimates."""
+    run_recall_estimate(format, key)
+
+
+@app.command(
+    name="dossier-sources",
+    help="Per-entity source bundle, token report and dossier cost estimate (no model call).",
+)
+def dossier_sources_cmd(
+    scope: ScopeOpt,
+    out: Annotated[Path, typer.Option("--out", help="Output directory (private data).")],
+    status: Annotated[str, typer.Option("--status", help="Entity status to bundle.")] = "in_scope",
+    page_cap: Annotated[int, typer.Option("--page-cap", min=1, help="Pages per entity.")] = 40,
+    live: Annotated[
+        bool, typer.Option("--live/--stored-only", help="Fetch own-site sitemap pages live.")
+    ] = True,
+    model: Annotated[str, typer.Option("--model", help="Dossier model priced.")] = (
+        "deepseek-v4-flash"
+    ),
+    price_in: Annotated[float, typer.Option("--price-in", help="USD per Mtok input.")] = 0.5,
+    price_out: Annotated[float, typer.Option("--price-out", help="USD per Mtok output.")] = 2.0,
+    price_source: Annotated[str, typer.Option("--price-source", help="Price basis.")] = (
+        "DM_MODEL_RATES as recorded in docs/runs/M1-05.md (2026-12-07)"
+    ),
+    input_cap: Annotated[int, typer.Option("--input-cap", help="Max input tokens.")] = 100_000,
+    output_tokens: Annotated[int, typer.Option("--output-tokens")] = 8_000,
+    prompt_overhead: Annotated[int, typer.Option("--prompt-overhead")] = 2_000,
+) -> None:
+    """Write bundles under ``--out`` and print the totals; exit 2 on bad setup."""
+    run_dossier_sources(
+        scope,
+        out,
+        status=status,
+        page_cap=page_cap,
+        live=live,
+        price=DossierPrice(model, price_in, price_out, price_source),
+        input_cap=input_cap,
+        output_tokens=output_tokens,
+        prompt_overhead=prompt_overhead,
+    )
+
+
+def run_dossier_sources(
+    scope: Path,
+    out: Path,
+    *,
+    status: str,
+    page_cap: int,
+    live: bool,
+    price: DossierPrice,
+    input_cap: int,
+    output_tokens: int,
+    prompt_overhead: int,
+    web: dossier_sources.Web | None = None,
+) -> None:
+    """DOSSIER-1: stream each entity's bundle to ``out``; write ``report.json``; spend 0.
+
+    ``web`` replaces the live web (tests). Entities stream one at a time.
+    """
+    try:
+        pack = load_scope_pack(scope)
+    except ScopePackError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from None
+    settings = _load(scope)
+    terms = tuple(filter(None, map(fold_link_term, pack.scope.crawl.priority_links)))
+    if live and web is None:
+        web = _live_dossier_web()
+    sitemaps = getattr(web, "sitemaps", None)
+    engine = _open_engine(settings)
+    out.mkdir(parents=True, exist_ok=True)
+    reports: list[dossier_sources.EntityReport] = []
+    try:
+        with (out / "entities.jsonl").open("w", encoding="utf-8") as lines:
+            for entity in iter_entities(engine, pack.scope.id, status=status):
+                report = dossier_sources.build_entity(
+                    engine,
+                    entity,
+                    out,
+                    page_cap=page_cap,
+                    link_terms=terms,
+                    web=web if live else None,
+                    robots_sitemaps=sitemaps,
+                )
+                reports.append(report)
+                lines.write(json.dumps(dataclasses.asdict(report)) + "\n")
+                typer.echo(
+                    f"entity={entity.id} pages={report.pages} pdfs={report.pdfs} "
+                    f"tokens={report.tokens_before}->{report.tokens_after}"
+                    f"{' capped' if report.capped else ''}"
+                )
+    finally:
+        engine.dispose()
+    summary = dossier_sources.summarise(
+        reports,
+        price,
+        page_cap=page_cap,
+        input_cap=input_cap,
+        output_tokens=output_tokens,
+        prompt_overhead=prompt_overhead,
+    )
+    (out / "report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command(
+    name="dossier-extract",
+    help="DOSSIER-2: business model & services per entity bundle; grounded, judged (paid).",
+)
+def dossier_extract_cmd(
+    scope: ScopeOpt,
+    bundles: Annotated[Path, typer.Option("--bundles", help="Stage-1 bundle directory.")],
+    out: Annotated[Path, typer.Option("--out", help="Output directory (private data).")],
+    max_usd: Annotated[float, typer.Option("--max-usd", help="Run spend cap (USD).")] = 6.0,
+    input_cap: Annotated[int, typer.Option("--input-cap", help="Input tokens per entity.")] = (
+        100_000
+    ),
+    entity: Annotated[
+        list[int] | None, typer.Option("--entity", help="Only these entity ids.")
+    ] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Print the estimate only.")] = False,
+    judge_max_tokens: Annotated[
+        int, typer.Option("--judge-max-tokens", min=256, help="Judge output token limit.")
+    ] = 4_000,
+) -> None:
+    """Print the estimate, stop above ``--max-usd``; else extract, ground and judge."""
+    run_dossier_extract(
+        scope, bundles, out, max_usd=max_usd, input_cap=input_cap, entities=entity,
+        dry_run=dry_run, judge_max_tokens=judge_max_tokens,
+    )  # fmt: skip
+
+
+DOSSIER_EXTRACT_MAX_TOKENS = 16_000
+DOSSIER_JUDGE_CALLS = 2  # estimate basis: up to 16 grounded items in batches of 8
+
+
+def _make_dossier_llm(
+    settings: Settings,
+    db: DbTarget,
+    named: model_routing.NamedModel,
+    *,
+    budget_usd: float,
+    spend: RunSpend,
+    max_tokens: int,
+) -> LLM:
+    """Named model at its provider endpoint, capped per run; the test seam."""
+    return build_named_llm(
+        settings, named, db=db, budget_usd=budget_usd, timeout=settings.llm_timeout_s,
+        spend=spend, max_tokens=max_tokens,
+    )  # fmt: skip
+
+
+def run_dossier_extract(
+    scope: Path,
+    bundles: Path,
+    out: Path,
+    *,
+    max_usd: float,
+    input_cap: int,
+    entities: list[int] | None = None,
+    dry_run: bool = False,
+    judge_max_tokens: int = 4_000,
+) -> None:
+    """Write ``items.jsonl`` and ``report.json`` under ``out``; exit 2 on bad setup or estimate."""
+    try:
+        pack = load_scope_pack(scope)
+    except ScopePackError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from None
+    settings = _load(scope)
+    try:
+        judges = model_routing.check_independence(settings, model_routing.JUDGE)
+        extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+    except model_routing.ModelRoutingError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    judge = judges[0]
+    for m in (extractor, judge):
+        if m.rate_in <= 0 or m.rate_out <= 0:
+            typer.echo(f"error: {m.setting} ({m.model}) needs DM_MODEL_RATES > 0", err=True)
+            raise typer.Exit(2)
+    ids = sorted(int(p.name) for p in bundles.iterdir() if p.is_dir() and p.name.isdigit())
+    if entities:
+        ids = [i for i in ids if i in set(entities)]
+    loaded = {i: dossier_extract_mod.load_bundle(bundles / str(i)) for i in ids}
+    tokens = [sum(estimate_tokens(p.text) for p in pages) for pages in loaded.values()]
+    estimate = dossier_extract_mod.estimate_usd(
+        tokens, input_cap=input_cap, extract_rates=(extractor.rate_in, extractor.rate_out),
+        judge_rates=(judge.rate_in, judge.rate_out), judge_out=judge_max_tokens,
+        extract_out=DOSSIER_EXTRACT_MAX_TOKENS, judge_calls=DOSSIER_JUDGE_CALLS,
+    )  # fmt: skip
+    typer.echo(
+        f"estimate: {len(ids)} entities, up to {estimate:.4f} USD; extractor {extractor.model}"
+        f" (family {extractor.family}), judge {judge.model} (family {judge.family});"
+        f" input cap {input_cap}; cap {max_usd:.4f} USD"
+    )
+    if estimate > max_usd:
+        typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
+        raise typer.Exit(2)
+    if dry_run:
+        return
+    terms = tuple(filter(None, map(fold_link_term, pack.scope.crawl.priority_links)))
+    engine = _open_engine(settings)
+    spend = RunSpend()
+    out.mkdir(parents=True, exist_ok=True)
+    outcomes: list[dossier_extract_mod.EntityOutcome] = []
+    try:
+        try:
+            ext_llm = _make_dossier_llm(
+                settings, engine, extractor, budget_usd=max_usd, spend=spend,
+                max_tokens=DOSSIER_EXTRACT_MAX_TOKENS,
+            )  # fmt: skip
+            judge_llm = _make_dossier_llm(
+                settings, engine, judge, budget_usd=max_usd, spend=spend,
+                max_tokens=judge_max_tokens,
+            )  # fmt: skip
+        except (ValueError, LlmError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        run_id = _open_run(engine, dossier_extract_mod.EXTRACT_PURPOSE)
+        with (out / "items.jsonl").open("w", encoding="utf-8") as lines:
+            for entity_id, pages in loaded.items():
+                try:
+                    outcome = dossier_extract_mod.run_entity(
+                        entity_id, pages, extractor=ext_llm, judge=judge_llm, run_id=run_id,
+                        link_terms=terms, input_cap=input_cap, catch=(LlmError,),
+                    )  # fmt: skip
+                except LlmError as exc:
+                    outcome = dossier_extract_mod.EntityOutcome(entity_id, error=str(exc)[:200])
+                outcomes.append(outcome)
+                for item in outcome.items:
+                    lines.write(json.dumps(dossier_extract_mod.item_row(item)) + "\n")
+                typer.echo(
+                    f"entity={entity_id} proposed={outcome.proposed} grounded={outcome.grounded}"
+                    f" accepted={outcome.accepted} pages={outcome.pages_used}"
+                    f" dropped_pages={outcome.pages_dropped}"
+                    + (f" error={outcome.error}" if outcome.error else "")
+                )
+        _close_run(engine, run_id, FINISHED)
+    finally:
+        engine.dispose()
+    report = {
+        "entities": len(outcomes),
+        "extractor": extractor.model,
+        "judge": judge.model,
+        "input_cap": input_cap,
+        "estimate_usd": round(estimate, 4),
+        "proposed": sum(o.proposed for o in outcomes),
+        "invalid": sum(o.invalid for o in outcomes),
+        "grounded": sum(o.grounded for o in outcomes),
+        "ungrounded_dropped": sum(len(o.items) - o.grounded for o in outcomes),
+        "accepted": sum(o.accepted for o in outcomes),
+        "entities_with_accepted": sum(o.accepted > 0 for o in outcomes),
+        "errors": sum(o.error is not None for o in outcomes),
+        "pages_dropped_by_cap": sum(o.pages_dropped for o in outcomes),
+        "tokens_in": sum(o.tokens_in for o in outcomes),
+        "tokens_out": sum(o.tokens_out for o in outcomes),
+        "spend_usd": round(spend.total, 4),
+        "per_entity": [
+            {"entity_id": o.entity_id, "proposed": o.proposed, "grounded": o.grounded,
+             "accepted": o.accepted, "tokens_in": o.tokens_in, "tokens_out": o.tokens_out,
+             "usd": round(o.cost_usd, 4), "error": o.error}
+            for o in outcomes
+        ],
+    }  # fmt: skip
+    (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    typer.echo(json.dumps({k: v for k, v in report.items() if k != "per_entity"}, indent=2))
+
+
+@app.command(
+    name="dossier-render",
+    help="DOSSIER-2: add the Business model & services section to private entity pages.",
+)
+def dossier_render_cmd(
+    items: Annotated[Path, typer.Option("--items", help="items.jsonl of dossier-extract.")],
+    pages: Annotated[Path, typer.Option("--pages", help="Entity page directory (<id>-*.html).")],
+    entity: Annotated[
+        list[int] | None,
+        typer.Option(
+            "--entity",
+            help="Only rewrite these entities' pages (repeatable); pages of listed entities"
+            " without items in --items are left untouched.",
+        ),
+    ] = None,
+) -> None:
+    """Insert (or replace) the section in each ``<id>-*.html`` page; only accepted items."""
+    only = set(entity or [])
+    by_entity: dict[int, list[dict[str, object]]] = {}
+    for line in items.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            row = json.loads(line)
+            by_entity.setdefault(int(row["entity_id"]), []).append(row)
+    written = 0
+    for page in sorted(pages.glob("*-*.html")):
+        head = page.name.split("-", 1)[0]
+        if not head.isdigit():
+            continue
+        if only and (int(head) not in only or int(head) not in by_entity):
+            continue
+        section = dossier_extract_mod.render_section(by_entity.get(int(head), []))
+        text = page.read_text(encoding="utf-8")
+        page.write_text(dossier_extract_mod.insert_section(text, section), encoding="utf-8")
+        written += 1
+    typer.echo(f"pages updated: {written}")
+
+
+@app.command(
+    name="capability-taxonomy",
+    help="CAPMAP-582: cluster verified dossier items into services and sectors (one paid call);"
+    " --families adds service families to an existing taxonomy (CAPMAP-583, one paid call).",
+)
+def capability_taxonomy_cmd(
+    scope: ScopeOpt,
+    out: Annotated[Path, typer.Option("--out", help="taxonomy.json (private, untracked).")],
+    items: Annotated[
+        Path | None, typer.Option("--items", help="items.jsonl of dossier-extract.")
+    ] = None,
+    families: Annotated[
+        bool, typer.Option("--families", help="Add a families mapping to the --out taxonomy.")
+    ] = False,
+    max_usd: Annotated[float, typer.Option("--max-usd", help="Run spend cap (USD).")] = 1.0,
+    max_tokens: Annotated[int, typer.Option("--max-tokens", min=256)] = 16_000,
+) -> None:
+    """One extractor-model call proposes labels; assignments are validated mechanically."""
+    if families:
+        _capability_families(scope, out, max_usd=min(max_usd, 0.5), max_tokens=max_tokens)
+        return
+    if items is None:
+        typer.echo("error: --items is required without --families", err=True)
+        raise typer.Exit(2)
+    settings = _load(scope)
+    try:
+        extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+    except model_routing.ModelRoutingError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    if extractor.family == "anthropic":
+        typer.echo("error: capability-taxonomy needs a non-Anthropic extractor model", err=True)
+        raise typer.Exit(2)
+    verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
+    if not verified:
+        typer.echo("error: no verified items", err=True)
+        raise typer.Exit(2)
+    prompt = capability_map_mod.taxonomy_prompt(verified)
+    estimate = (
+        estimate_tokens(prompt) * extractor.rate_in + max_tokens * extractor.rate_out
+    ) / 1_000_000
+    typer.echo(
+        f"estimate: {len(verified)} items, up to {estimate:.4f} USD; model {extractor.model};"
+        f" cap {max_usd:.4f} USD"
+    )
+    if estimate > max_usd:
+        typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
+        raise typer.Exit(2)
+    engine = _open_engine(settings)
+    spend = RunSpend()
+    try:
+        try:
+            llm = _make_dossier_llm(
+                settings, engine, extractor, budget_usd=max_usd, spend=spend,
+                max_tokens=max_tokens,
+            )  # fmt: skip
+        except (ValueError, LlmError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        run_id = _open_run(engine, capability_map_mod.TAXONOMY_PURPOSE)
+        try:
+            res = llm.complete(
+                prompt,
+                purpose=capability_map_mod.TAXONOMY_PURPOSE,
+                run_id=run_id,
+                json_schema=capability_map_mod.TAXONOMY_SCHEMA,
+            )
+        except LlmError as exc:
+            _close_run(engine, run_id, FAILED)
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        try:
+            taxonomy = capability_map_mod.validate_taxonomy(
+                capability_map_mod.resolve_refs(res.parsed, verified), verified
+            )
+        except capability_map_mod.TaxonomyError as exc:
+            _close_run(engine, run_id, FAILED)
+            typer.echo(f"error: taxonomy rejected: {exc} (usd {res.cost:.4f})", err=True)
+            raise typer.Exit(2) from None
+        _close_run(engine, run_id, FINISHED)
+    finally:
+        engine.dispose()
+    assigned = {i for ids in taxonomy["services"].values() for i in ids}
+    doc = {
+        "prompt_version": capability_map_mod.PROMPT_VERSION,
+        "model": extractor.model,
+        "usd": round(res.cost, 4),
+        "items": len(verified),
+        "service_items_assigned": len(assigned),
+        **taxonomy,
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    typer.echo(
+        f"services={len(taxonomy['services'])} sectors={len(taxonomy['sectors'])}"
+        f" assigned={len(assigned)} usd={res.cost:.4f}"
+    )
+
+
+def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: int) -> None:
+    """Add ``families`` to taxonomy ``out``: one extractor call, validated mechanically."""
+    settings = _load(scope)
+    try:
+        extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+    except model_routing.ModelRoutingError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    if extractor.family == "anthropic":
+        typer.echo("error: capability-taxonomy needs a non-Anthropic extractor model", err=True)
+        raise typer.Exit(2)
+    if not out.exists():
+        typer.echo(f"error: --families needs an existing taxonomy at {out}", err=True)
+        raise typer.Exit(2)
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    tax = {g: dict(doc.get(g) or {}) for g in ("services", "sectors")}
+    prompt = capability_map_mod.families_prompt(tax)
+    estimate = (
+        estimate_tokens(prompt) * extractor.rate_in + max_tokens * extractor.rate_out
+    ) / 1_000_000
+    typer.echo(f"estimate: up to {estimate:.4f} USD; model {extractor.model}; cap {max_usd:.4f}")
+    if estimate > max_usd:
+        typer.echo(f"error: estimate {estimate:.4f} USD exceeds cap {max_usd:.4f}", err=True)
+        raise typer.Exit(2)
+    engine = _open_engine(settings)
+    spend = RunSpend()
+    try:
+        try:
+            llm = _make_dossier_llm(
+                settings, engine, extractor, budget_usd=max_usd, spend=spend,
+                max_tokens=max_tokens,
+            )  # fmt: skip
+        except (ValueError, LlmError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        run_id = _open_run(engine, capability_map_mod.FAMILIES_PURPOSE)
+        try:
+            res = llm.complete(
+                prompt,
+                purpose=capability_map_mod.FAMILIES_PURPOSE,
+                run_id=run_id,
+                json_schema=capability_map_mod.FAMILIES_SCHEMA,
+            )
+        except LlmError as exc:
+            _close_run(engine, run_id, FAILED)
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        try:
+            fams = capability_map_mod.validate_families(res.parsed, tax)
+        except capability_map_mod.TaxonomyError as exc:
+            _close_run(engine, run_id, FAILED)
+            typer.echo(f"error: families rejected: {exc} (usd {res.cost:.4f})", err=True)
+            raise typer.Exit(2) from None
+        _close_run(engine, run_id, FINISHED)
+    finally:
+        engine.dispose()
+    doc["families"] = fams
+    doc["families_prompt_version"] = capability_map_mod.FAMILIES_PROMPT_VERSION
+    doc["families_usd"] = round(res.cost, 4)
+    out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    typer.echo(f"families={len(fams)} usd={res.cost:.4f}")
+
+
+def _identifiers(db: Path | None) -> dict[int, dict[str, str]]:
+    """Entity id -> best identifier (country, confidence, source) from sqlite ``db``."""
+    if db is None:
+        return {}
+    rank = {"high": 0, "medium": 1}
+    raw = str(db).removeprefix("sqlite:///")
+    try:
+        con = sqlite3.connect(f"file:{raw}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT entity_id, country, confidence, source FROM entity_identifier"
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+    out: dict[int, dict[str, str]] = {}
+    for eid, country, conf, source in rows:
+        cur = out.get(int(eid))
+        if cur is None or rank.get(str(conf), 9) < rank.get(cur["confidence"], 9):
+            out[int(eid)] = {
+                "country": str(country), "confidence": str(conf), "source": str(source or ""),
+            }  # fmt: skip
+    return out
+
+
+@app.command(
+    name="capability-map",
+    help="CAPMAP-582: write the buyer capability map grid and entity-page profiles.",
+)
+def capability_map_cmd(
+    items: Annotated[Path, typer.Option("--items", help="items.jsonl of dossier-extract.")],
+    taxonomy: Annotated[Path, typer.Option("--taxonomy", help="capability-taxonomy output.")],
+    export: Annotated[Path, typer.Option("--export", help="export JSON Lines (facts, register).")],
+    out: Annotated[Path, typer.Option("--out", help="Output directory (gitignored).")],
+    entity_pages: Annotated[
+        Path | None, typer.Option("--entity-pages", help="Existing <id>-*.html pages to extend.")
+    ] = None,
+    entity_names_db: Annotated[
+        Path | None,
+        typer.Option("--entity-names-db", help="sqlite store: names and identifiers (private)."),
+    ] = None,
+    before_mosaic: Annotated[
+        Path | None, typer.Option("--before-mosaic", help="Old mosaic page for fill before.")
+    ] = None,
+) -> None:
+    """Grid ``capability-map.html``, profiled entity pages and ``fill.json`` under ``--out``."""
+    verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
+    tax = json.loads(taxonomy.read_text(encoding="utf-8"))
+    try:  # re-validate: the file may be stale against the items
+        groups = capability_map_mod.validate_taxonomy(
+            {g: [{"label": k, "item_ids": v} for k, v in dict(tax.get(g) or {}).items()]
+             for g in ("services", "sectors")},
+            verified,
+        )  # fmt: skip
+    except capability_map_mod.TaxonomyError as exc:
+        typer.echo(f"error: taxonomy does not match items: {exc}", err=True)
+        raise typer.Exit(2) from None
+    rows = [json.loads(x) for x in export.read_text(encoding="utf-8").splitlines() if x.strip()]
+    ids = sorted({int(r["entity_id"]) for r in rows} | {i.entity_id for i in verified})
+    names = _private_entity_names(entity_names_db, [out]) if entity_names_db is not None else {}
+    out.mkdir(parents=True, exist_ok=True)
+    pages_out = out / "pages"
+    page_of: dict[int, str] = {}
+    sources: dict[int, Path] = {}
+    if entity_pages is not None:
+        pages_out.mkdir(exist_ok=True)
+        for page in sorted(entity_pages.glob("*-*.html")):
+            head = page.name.split("-", 1)[0]
+            if head.isdigit() and int(head) in ids:
+                sources[int(head)] = page
+                page_of[int(head)] = f"pages/{page.name}"
+    minimal: dict[int, str] = {}  # CAPMAP-PAGE-603: verified items, no rubric page
+    if entity_pages is not None:
+        for e in sorted({i.entity_id for i in verified} - set(sources)):
+            minimal[e] = f"{e}-profile.html"
+            page_of[e] = f"pages/{minimal[e]}"
+    providers = [
+        capability_map_mod.Provider(
+            e, names.get(str(e), (f"entity {e}", ""))[0], page_of.get(e, "")
+        )
+        for e in ids
+    ]
+    identifiers = _identifiers(entity_names_db)
+    columns = (
+        capability_map_mod.service_columns(groups, verified, "services")
+        + capability_map_mod.service_columns(groups, verified, "sectors")
+        + capability_map_mod.fact_columns(rows, identifiers)
+        + capability_map_mod.accreditation_columns(rows, identifiers)
+    )
+    capability_map_mod.assign_families(columns, dict(tax.get("families") or {}))
+    kept = capability_map_mod.select_columns(columns, providers)
+    for eid, page in sources.items():  # STYLE-597: profile, map evidence and the site shell
+        profile = capability_map_mod.render_profile(verified, eid)
+        text = capability_map_mod.insert_profile(
+            strip_marker(page.read_text(encoding="utf-8")), profile
+        )  # CAPMAP-582: a capability-map page is never a mosaic-owned page
+        text = review_site.entity_page(capability_map_mod.insert_map_link(text), kept, eid)
+        (pages_out / page.name).write_text(text, encoding="utf-8")
+    for p in providers:
+        if p.entity_id in minimal:
+            text = capability_map_mod.minimal_entity_page(p.name, verified, p.entity_id)
+            text = review_site.entity_page(
+                capability_map_mod.insert_map_link(text), kept, p.entity_id
+            )
+            (pages_out / minimal[p.entity_id]).write_text(text, encoding="utf-8")
+    mosaics = [p for p in (entity_pages, pages_out) if p is not None]
+    for mosaic in dict.fromkeys(d / f"{_MOSAIC_PAGE}.html" for d in mosaics):
+        if mosaic.is_file():
+            pages_out.mkdir(exist_ok=True)
+            text = capability_map_mod.insert_map_link(mosaic.read_text(encoding="utf-8"))
+            text = review_site.wrap(text, _MOSAIC_PAGE)
+            (pages_out / mosaic.name).write_text(text, encoding="utf-8")
+            break
+    (out / "capability-map.html").write_text(
+        capability_map_mod.render_map(kept, providers), encoding="utf-8"
+    )
+    # CAPMAP-PAGE-594 / STYLE-597: the served site (/p/<id>, sibling ids): small-multiples map,
+    # matrix, compare and method pages
+    served = [dataclasses.replace(p, page=Path(p.page).stem if p.page else "") for p in providers]
+    pages_out.mkdir(exist_ok=True)
+    rule = (
+        f"services/sectors >= {capability_map_mod.MIN_PROVIDERS} providers;"
+        f" facts/accreditation min_share {capability_map_mod.MIN_SHARE}"
+    )
+    site_pages = {
+        capability_map_mod.MAP_PAGE_ID: review_site.render_cards(kept, served),
+        review_site.MATRIX_ID: review_site.matrix_page(
+            capability_map_mod.render_map(kept, served, title="Matrix"), kept, served
+        ),
+        review_site.COMPARE_ID: review_site.render_compare(kept, served),
+        review_site.METHOD_ID: review_site.render_method(kept, served, {**tax, "rule": rule}),
+    }
+    for page_id, text in site_pages.items():
+        (pages_out / f"{page_id}.html").write_text(text, encoding="utf-8")
+    index_path = out / "pages.json"
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        index = {}
+    if not isinstance(index, dict):
+        index = {}
+    index.update(
+        {Path(p).stem: Path(p).stem for p in page_of.values() if Path(p).stem not in index}
+    )
+    index.update(
+        {review_site.MATRIX_ID: "Matrix", review_site.COMPARE_ID: "Compare",
+         review_site.METHOD_ID: "Method"}
+    )  # fmt: skip
+    _write_atomic(index_path, json.dumps(capability_map_mod.register_map(index), indent=2) + "\n")
+    report: dict[str, object] = {
+        "rule": rule,
+        "columns_considered": len(columns),
+        "columns_excluded": {
+            g: sum(1 for c in columns if c.group == g and c not in kept)
+            for g in capability_map_mod.GROUPS
+        },
+        "after": capability_map_mod.fill(kept, providers),
+        "entity_pages": len(page_of),
+    }
+    if before_mosaic is not None:
+        report["before"] = capability_map_mod.fill_from_mosaic(
+            before_mosaic.read_text(encoding="utf-8")
+        )
+    (out / "fill.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    typer.echo(json.dumps(report, indent=2))
+
+
+def _live_dossier_web() -> dossier_sources.LiveWeb:
+    """The live :class:`app.dossier_sources.LiveWeb`: Firecrawl for HTML, direct GET for PDFs."""
+    fetcher = _make_fetcher()
+    parser = _ParserByType(None)
+    limiter = HostRateLimiter(CRAWL_MIN_INTERVAL_S, time.monotonic, time.sleep)
+
+    def get_bytes(url: str, limit: int) -> tuple[int, bytes]:
+        return get_capped(url, user_agent=USER_AGENT, timeout_s=_ROBOTS_TIMEOUT_S, limit=limit)
+
+    def parsed(url: str, f: Fetcher, kind: str) -> dossier_sources.Page:
+        result = f.fetch(url)
+        if not 200 <= result.status < 300:
+            raise NonSuccessStatusError(result.status)
+        doc = parser.parse(result.body_bytes, content_type=result.content_type, url=url)
+        return dossier_sources.page_from_body(
+            result.final_url, result.body_bytes, doc.markdown, kind
+        )
+
+    def pdf(url: str) -> dossier_sources.Page:
+        host = (urlsplit(url).hostname or "").lower()
+        documents = DocumentFetcher(
+            user_agent=USER_AGENT,
+            accept_redirect=lambda target: is_on_host(target, (host, www_counterpart(host))),
+        )
+        return parsed(url, documents, "pdf")
+
+    return dossier_sources.LiveWeb(
+        user_agent=USER_AGENT,
+        wait=limiter.wait,
+        set_interval=limiter.set_interval,
+        get_bytes=get_bytes,
+        fetch_html=lambda url: parsed(url, fetcher, "html"),
+        fetch_pdf=pdf,
+        echo=typer.echo,
+        get_robots=lambda url: get_robots(url, user_agent=USER_AGENT, timeout_s=_ROBOTS_TIMEOUT_S),
+    )
 
 
 @app.command(name="resolve", help="Group unresolved candidates by normalised domain.")
@@ -5056,6 +7349,16 @@ def assess(
             "(BO-13).",
         ),
     ] = False,
+    entity_identity: Annotated[
+        bool,
+        typer.Option(
+            "--entity-identity",
+            help="With --staged: the extractor gets the entity's name and primary domain and "
+            "marks each quote's actor (unit/group/other); group statements are stored "
+            "'inferred' (medium at most), other organisations' statements are not evidence "
+            "(ES-01).",
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion.
 
@@ -5103,6 +7406,7 @@ def assess(
         limit,
         temperature,
         partial_support=partial_support,
+        entity_identity=entity_identity,
     )
 
 
@@ -5238,6 +7542,15 @@ def verify_claims_cmd(
     run_verify_claims(scope, (check_date or datetime.now(UTC)).date())
 
 
+@app.command(name="identifiers-load", help="Load entity register identifiers from a CSV.")
+def identifiers_load(
+    scope: ScopeOpt,
+    csv_path: Annotated[Path, typer.Option("--csv", help="Identifiers CSV path.")],
+) -> None:
+    """Validate the whole CSV, then store every row in one transaction; print counts."""
+    run_identifiers_load(scope, csv_path)
+
+
 @app.command(name="presence-set", help="Record one manual market presence for an entity.")
 def presence_set(
     scope: ScopeOpt,
@@ -5288,6 +7601,83 @@ def presences(
 ) -> None:
     """Print presence rows and the layers they place the entity in."""
     run_presences(scope, entity_id)
+
+
+@app.command(name="tender-awards", help="Query TED award notices and print them as JSON Lines.")
+def tender_awards(
+    cpv: Annotated[list[str] | None, typer.Option("--cpv", help="CPV code (repeatable).")] = None,
+    keyword: Annotated[
+        list[str] | None, typer.Option("--keyword", help="Full-text keyword (repeatable, OR).")
+    ] = None,
+    country: Annotated[
+        str | None, typer.Option("--country", help="Winner country, ISO alpha-2/alpha-3.")
+    ] = None,
+    since: Annotated[
+        datetime | None,
+        typer.Option("--since", formats=["%Y-%m-%d"], help="Published on/after YYYY-MM-DD."),
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, help="Maximum awards.")] = 25,
+    out: Annotated[Path | None, typer.Option("--out", help="Write JSON Lines here.")] = None,
+) -> None:
+    """Print matching award notices; entity matching is not done here."""
+    run_tender_awards(
+        cpv or [], keyword or [], country, since.date() if since else None, limit, out
+    )
+
+
+@app.command(
+    name="tender-match",
+    help="Match TED award winners to scope entities as a third-party track record (dry run by"
+    " default).",
+)
+def tender_match(
+    scope: ScopeOpt,
+    apply: Annotated[bool, typer.Option("--apply", help="Store the matched awards.")] = False,
+    limit: Annotated[int, typer.Option("--limit", min=1, help="Maximum awards per query.")] = 250,
+    show_unmatched: Annotated[
+        bool,
+        typer.Option(
+            "--show-unmatched", help="Print unmatched winner names and normalized forms to stderr."
+        ),
+    ] = False,
+    unmatched_log: Annotated[
+        Path | None,
+        typer.Option(
+            "--unmatched-log",
+            help="Write unmatched winners as CSV to this git-ignored, untracked path.",
+        ),
+    ] = None,
+) -> None:
+    """Run the pack's tender queries, match winners to entities and print counts."""
+    run_tender_match(scope, apply, limit, show_unmatched, unmatched_log)
+
+
+@app.command(
+    name="attributes-from-register",
+    help="Fill register-declared attributes from a business register file or live API (dry run"
+    " by default; a dry run makes no live register request and reports would_fetch).",
+)
+def attributes_from_register(
+    scope: ScopeOpt,
+    source: Annotated[
+        str,
+        typer.Option(
+            "--source", help="Source id of a business_csv, ytj_api, ch_api or scb_api source."
+        ),
+    ],
+    apply: Annotated[bool, typer.Option("--apply", help="Store the values.")] = False,
+) -> None:
+    """Print matched/unmatched/ambiguous counts; with --apply, store new values (tier registry)."""
+    run_attributes_from_register(scope, source, apply)
+
+
+@app.command(
+    name="infer-practices",
+    help="Store practices implied by confirmed register checks as inferred values.",
+)
+def infer_practices_cmd(scope: ScopeOpt) -> None:
+    """Print confirmed/other cells and stored/unchanged values."""
+    run_infer_practices(scope)
 
 
 @app.command(name="attributes", help="List the current attribute values of one entity.")
@@ -5427,10 +7817,23 @@ def mosaic(
     scope: ScopeOpt,
     scores: Annotated[Path, typer.Option("--scores", help="scores-export JSON Lines file.")],
     export: Annotated[Path, typer.Option("--export", help="export JSON Lines file.")],
-    out: Annotated[Path, typer.Option("--out", help="Output HTML file path.")],
+    out: Annotated[
+        Path | None, typer.Option("--out", help="Output HTML file path (or --review-root).")
+    ] = None,
     entity_dir: Annotated[
         Path | None,
         typer.Option("--entity-dir", help="Also write one HTML page per entity into DIR."),
+    ] = None,
+    review_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--review-root",
+            help="Write mosaic + entity pages and pages.json into this review-server root.",
+        ),
+    ] = None,
+    status: Annotated[
+        list[str] | None,
+        typer.Option("--status", help="Keep only entities with this entity_status (repeatable)."),
     ] = None,
     segment: Annotated[
         list[str] | None,
@@ -5448,10 +7851,62 @@ def mosaic(
         bool,
         typer.Option("--hide-experimental", help="Omit experimental criteria (needs report)."),
     ] = False,
+    flag_action: Annotated[
+        str | None,
+        typer.Option(
+            "--flag-action",
+            help="Add a per-cell report-an-issue form posting here (review server /api/flag).",
+        ),
+    ] = None,
+    entity_names_db: Annotated[
+        Path | None,
+        typer.Option(
+            "--entity-names-db",
+            help="Private review: sqlite entity store for display names (gitignored output only).",
+        ),
+    ] = None,
+    neutral_ids: Annotated[
+        bool, typer.Option("--neutral-ids", help="Keep neutral ids even with --entity-names-db.")
+    ] = False,
+    knowable_only: Annotated[
+        bool,
+        typer.Option("--knowable-only", help="Drop columns no in-scope entity has evidence for."),
+    ] = False,
+    refresh_own: Annotated[
+        bool,
+        typer.Option(
+            "--refresh-own",
+            help="With --review-root: rewrite existing entity pages mosaic wrote (others kept).",
+        ),
+    ] = False,
 ) -> None:
     """Write one self-contained mosaic HTML page (FE-01) to ``--out``; entity pages (FE-02)."""
+    if refresh_own and review_root is None:
+        typer.echo("error: --refresh-own needs --review-root", err=True)
+        raise typer.Exit(2)
+    if (out is None) == (review_root is None):
+        typer.echo("error: give exactly one of --out or --review-root", err=True)
+        raise typer.Exit(2)
+    if review_root is not None and entity_dir is not None:
+        typer.echo("error: --entity-dir is implied by --review-root", err=True)
+        raise typer.Exit(2)
     run_mosaic(
-        scope, scores, export, out, entity_dir, segment, layer, gate_report, hide_experimental
+        scope,
+        scores,
+        export,
+        out if out is not None else Path(),
+        entity_dir,
+        segment,
+        layer,
+        gate_report,
+        hide_experimental,
+        flag_action,
+        statuses=status,
+        review_root=review_root,
+        entity_names_db=entity_names_db,
+        neutral_ids=neutral_ids,
+        knowable_only=knowable_only,
+        refresh_own=refresh_own,
     )
 
 
@@ -5558,9 +8013,18 @@ def export(
         Path | None,
         typer.Option("--gate-report", help="Gate report JSON; label rows release/experimental."),
     ] = None,
+    publish_gate: Annotated[
+        bool,
+        typer.Option(
+            "--publish-gate",
+            help="RD-00: publish only grounded cells confirmed by another-family judge.",
+        ),
+    ] = False,
 ) -> None:
     """Write one JSON Lines object or CSV row per current assessment to ``--out``."""
-    run_export(scope, format, out, entity_id, criterion, rubric_version, gate_report_file)
+    run_export(
+        scope, format, out, entity_id, criterion, rubric_version, gate_report_file, publish_gate
+    )
 
 
 def run_publish(
@@ -5685,7 +8149,9 @@ def web_search(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
     try:
-        results = search.search(SearchQuery(text=query, limit=limit, language=language, site=site))
+        results, returned = search.search_counted(
+            SearchQuery(text=query, limit=limit, language=language, site=site)
+        )
     except SearchError as exc:  # message omits base URL and query
         typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
         raise typer.Exit(1) from None
@@ -5693,9 +8159,18 @@ def web_search(
         typer.echo(f"{r.rank}\t{r.url}\t{r.title}")
     if not save:
         return
+    meta = {"returned": returned, "kept": len(results)}
+    typer.echo(f"search returned {returned} kept {len(results)}")
     found_at = datetime.now(UTC)
     rows = [
-        NewCandidate(name=r.title, url=r.url, channel="search", query=query, found_at=found_at)
+        NewCandidate(
+            name=r.title,
+            url=r.url,
+            channel="search",
+            query=query,
+            found_at=found_at,
+            search_meta=meta,
+        )
         for r in sorted(results, key=lambda r: r.rank)
     ]
     try:
@@ -6260,8 +8735,24 @@ def digest(
         engine.dispose()
 
 
-def _make_understand_llm(settings: Settings, db: DbTarget, *, spend: RunSpend | None = None) -> LLM:
-    """Build the cloud model for ``landscape understand`` (CV-05 long path); the test seam."""
+def _make_understand_llm(
+    settings: Settings,
+    db: DbTarget,
+    *,
+    spend: RunSpend | None = None,
+    named: model_routing.NamedModel | None = None,
+) -> LLM:
+    """Build the extractor for ``landscape understand`` (CV-05 long path); the test seam.
+
+    Default: the cloud model. ``named`` (``--extractor-model``, RD-00 round 509): the resolved
+    ``DM_EXTRACTOR_MODEL`` at its provider endpoint via :func:`build_named_llm`, with the same
+    budget, timeout and spend counter, its ``DM_MODEL_RATES`` and the CS-01 ledger.
+    """
+    if named is not None:
+        return build_named_llm(
+            settings, named, db=db, budget_usd=settings.llm_budget_usd,
+            timeout=settings.llm_timeout_s, spend=spend,
+        )  # fmt: skip
     return build_llm(
         settings,
         "cloud",
@@ -6306,6 +8797,7 @@ def run_understand(
     verify: bool = True,
     cloud_verifier: bool = False,
     checklist: bool = False,
+    extractor_model: bool = False,
 ) -> None:
     """Steps 7a+7b, long path: one cloud call per entity over its digest (CV-05).
 
@@ -6335,7 +8827,9 @@ def run_understand(
     verifier: one call per entity with a nonempty inventory on the local verifier model
     (``_make_verify_llm``, ``DM_VERIFIER_MODEL``). Its model joins the cache key and its planned
     cost (:func:`core.inventory_verify.preflight_prompt`, its own measured profile, priced at the
-    cloud rates) joins the pre-flight. Both paths: on ``path="map-reduce"`` it runs on the reduced
+    rates its calls are charged at: ``DM_LOCAL_COST_PER_MTOK_IN/OUT``, or the cloud rates with
+    ``--cloud-verifier``; those rates must be above zero, else exit 2 before any call or run row)
+    joins the pre-flight. Both paths: on ``path="map-reduce"`` it runs on the reduced
     inventory exactly as on the long path and joins the map-reduce cache key and pre-flight the
     same way.
     ``cloud_verifier`` (``--cloud-verifier``, CV-10) builds that verifier on the cloud model
@@ -6343,6 +8837,14 @@ def run_understand(
     ``checklist`` (``--checklist``, CV-10, off by default) adds the per-offering present/absent
     step (:func:`core.understand.build_prompt`); it joins the cache key and the stored prompt
     version. Long path only: with ``path="map-reduce"`` it exits 2.
+    ``extractor_model`` (``--extractor-model``, RD-00 follow-up, off by default) runs the
+    extractor on the named ``DM_EXTRACTOR_MODEL`` (:func:`core.model_routing.resolve`, else
+    ``DM_CLOUD_LLM_MODEL``) at its provider endpoint instead of the Anthropic cloud backend; its
+    ``DM_MODEL_RATES`` price the extractor's pre-flight and must be above zero. A resolve error
+    or missing rates exit 2 before any call or run row; the verifier's own rates (above) are then
+    still required whenever a verifier is built; ``--no-verify`` runs without. After the budget
+    pre-flight one tiny call checks the endpoint (``preflight`` run, as ``support-check``);
+    failure exits 2.
     """
     if (entity_id is None) == (not all_entities):
         typer.echo("error: give --entity ID or --all", err=True)
@@ -6355,15 +8857,41 @@ def run_understand(
     if settings.llm_budget_usd <= 0:
         typer.echo("error: understand needs DM_LLM_BUDGET_USD > 0 (the cap must be live)", err=True)
         raise typer.Exit(2)
-    if settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0:
+    named: model_routing.NamedModel | None = None
+    if extractor_model:
+        try:
+            named = model_routing.resolve(settings, model_routing.EXTRACTOR)
+        except model_routing.ModelRoutingError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        if named.rate_in <= 0 or named.rate_out <= 0:
+            typer.echo(
+                f"error: {named.setting} ({named.model}) needs DM_MODEL_RATES"
+                f" {named.model}=IN/OUT > 0 (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+    # The default extractor is the cloud backend; the verifier is charged at its own backend's
+    # rates (local unless --cloud-verifier), so each is checked at the rates it is billed at.
+    if named is None or (verify and cloud_verifier):
+        if settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0:
+            typer.echo(
+                "error: understand needs DM_CLOUD_COST_PER_MTOK_IN/OUT > 0 (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+    v_in, v_out = _verifier_rates(settings, cloud=cloud_verifier)
+    if verify and not cloud_verifier and (v_in <= 0 or v_out <= 0):
         typer.echo(
-            "error: understand needs DM_CLOUD_COST_PER_MTOK_IN/OUT > 0 (the cap must be live)",
+            "error: understand's local verifier needs DM_LOCAL_COST_PER_MTOK_IN/OUT > 0"
+            " (the cap must be live; --no-verify runs without)",
             err=True,
         )
         raise typer.Exit(2)
     offerings = pack.rubric.offerings
     offer_hash = understand_mod.offering_hash(offerings)
     formal_terms = pack.scope.formal_documents
+    formal_notices = formal_notice_ages(pack)  # SO-09: {} unless a criterion is flagged
     engine = _open_engine(settings)
     run_id: int | None = None
 
@@ -6376,7 +8904,7 @@ def run_understand(
     try:
         spend = RunSpend()  # LB-03: one budget for the extractor and the verifier
         try:
-            llm = _make_understand_llm(settings, engine, spend=spend)
+            llm = _make_understand_llm(settings, engine, spend=spend, named=named)
         except (ValueError, LlmError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -6449,12 +8977,18 @@ def run_understand(
             basis += f"; verifier {vprofile.basis}"
             measured = measured or vprofile.measured
 
-        def planned(prompt: str, prof: cost_estimate.CostProfile) -> float:
+        # The named extractor is priced at its DM_MODEL_RATES; the verifier at its own rates.
+        x_in = named.rate_in if named is not None else settings.cloud_cost_per_mtok_in
+        x_out = named.rate_out if named is not None else settings.cloud_cost_per_mtok_out
+
+        def planned(
+            prompt: str, prof: cost_estimate.CostProfile, *, extractor: bool = False
+        ) -> float:
             return cost_estimate.estimate_cost(
                 len(prompt.encode("utf-8")),
                 prof,
-                rate_in=settings.cloud_cost_per_mtok_in,
-                rate_out=settings.cloud_cost_per_mtok_out,
+                rate_in=x_in if extractor else v_in,
+                rate_out=x_out if extractor else v_out,
                 max_tokens=settings.cloud_max_tokens,
             )
 
@@ -6469,20 +9003,26 @@ def run_understand(
                     offerings,
                     offer_hash,
                     model,
-                    rate_in=settings.cloud_cost_per_mtok_in,
-                    rate_out=settings.cloud_cost_per_mtok_out,
+                    rate_in=x_in,
+                    rate_out=x_out,
                     max_tokens=settings.cloud_max_tokens,
                     profile=profile,
                 )
             else:
                 projected += planned(
-                    understand_mod.build_prompt(d.text, offerings, checklist=checklist), profile
+                    understand_mod.build_prompt(d.text, offerings, checklist=checklist),
+                    profile,
+                    extractor=True,
                 )
             if verifier is not None:
                 projected += planned(inventory_verify.preflight_prompt(d.text, offerings), vprofile)
         if projected > settings.llm_budget_usd:  # per-run: this run has spent 0 (BG-02)
             _refuse_run_budget(
                 projected, settings.llm_budget_usd, model, basis=basis, measured=measured
+            )
+        if named is not None:  # endpoint check, as support-check (one tiny logged call)
+            _preflight_named(
+                settings, engine, [named], budget_usd=settings.llm_budget_usd, spend=spend
             )
 
         run_id = _open_run(engine, understand_mod.STAGE)
@@ -6526,6 +9066,7 @@ def run_understand(
                     model,
                     verifier=verifier,
                     formal_terms=formal_terms,
+                    formal_notices=formal_notices,
                 ).understanding
                 brief_id = mapreduce_mod.store_understanding(
                     engine,
@@ -6546,6 +9087,7 @@ def run_understand(
                     verifier=verifier,
                     checklist=checklist,
                     formal_terms=formal_terms,
+                    formal_notices=formal_notices,
                 )
                 version = (
                     understand_mod.CHECKLIST_PROMPT_VERSION
@@ -6566,6 +9108,8 @@ def run_understand(
                 f"entity {d.entity_id} brief {brief_id} items {len(u.items)}"
                 f" roles {','.join(u.roles)} site_kind {u.site_kind}"
                 f" abstain {u.abstain_reason or '-'} dropped_quotes {u.dropped_quotes}"
+                f" dropped_items {u.dropped_items}"
+                f" proposed_items {u.coverage.get('proposed_items', '-')}"
             )
 
         try:
@@ -6610,6 +9154,7 @@ class UnderstandPath(StrEnum):
         " skipped with no call. --verify (default) adds one blind inventory verifier call"
         " per entity on DM_VERIFIER_MODEL that may lower relations (both paths);"
         " --no-verify skips it. --cloud-verifier runs that verifier on the cloud model."
+        " --extractor-model runs the extractor on DM_EXTRACTOR_MODEL at its provider endpoint."
     ),
 )
 def understand(
@@ -6658,11 +9203,23 @@ def understand(
             ),
         ),
     ] = False,
+    extractor_model: Annotated[
+        bool,
+        typer.Option(
+            "--extractor-model",
+            help=(
+                "RD-00 opt-in: extractor on the named DM_EXTRACTOR_MODEL (else"
+                " DM_CLOUD_LLM_MODEL) at its provider endpoint, priced by DM_MODEL_RATES and"
+                " preflighted; default is the cloud backend."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """``--entity ID`` or ``--all``; writes entity_brief + offering rows."""
     run_understand(
-        scope, entity_id, all_entities, cap, path.value, verify, cloud_verifier, checklist
-    )
+        scope, entity_id, all_entities, cap, path.value, verify, cloud_verifier, checklist,
+        extractor_model,
+    )  # fmt: skip
 
 
 def _make_silent_audit_llm(settings: Settings, db: DbTarget) -> LLM:
@@ -6777,6 +9334,565 @@ def silent_audit(
 ) -> None:
     """``--run ID --sample N --seed S [--out PATH]``; counts only."""
     run_silent_audit(scope, run, sample, seed, out)
+
+
+def _make_support_check_llm(settings: Settings, db: DbTarget) -> LLM:
+    """Build the local judge for ``landscape support-check`` (RD-00 stage 2); the test seam."""
+    return _make_verify_llm(settings, db)
+
+
+def _make_support_check_cloud_llm(settings: Settings, db: DbTarget, *, budget_usd: float) -> LLM:
+    """RD-02 interim cloud judge (same family as the extractor); the test seam.
+
+    ``budget_usd`` is the hard per-run cap (``BudgetedLLM``) and the CS-01 cumulative-guard
+    estimate. Removed with ``--judge cloud`` once the local verifier has rerun.
+    """
+    return build_llm(
+        settings, "cloud", db=db, budget_usd=budget_usd, timeout=settings.llm_timeout_s
+    )
+
+
+def _make_support_check_named_llm(
+    settings: Settings,
+    db: DbTarget,
+    named: model_routing.NamedModel,
+    *,
+    budget_usd: float,
+    spend: RunSpend | None = None,
+    max_tokens: int | None = None,
+) -> LLM:
+    """RD-00 named judge (Op r500) at its provider endpoint, capped per run; the test seam."""
+    return build_named_llm(
+        settings, named, db=db, budget_usd=budget_usd, timeout=settings.llm_timeout_s,
+        spend=spend, max_tokens=max_tokens,
+    )  # fmt: skip
+
+
+PREFLIGHT_PROMPT = "Reply with the single word OK."
+PREFLIGHT_STAGE = "preflight"
+PREFLIGHT_MAX_TOKENS = 16
+
+
+def _preflight_named(
+    settings: Settings,
+    engine: Engine,
+    judges: list[model_routing.NamedModel],
+    *,
+    budget_usd: float,
+    spend: RunSpend,
+) -> None:
+    """One tiny call per configured judge endpoint under one ``preflight`` run; exit 2 on failure.
+
+    Calls are logged to ``llm_call`` with their model and cost and count against ``spend``.
+    Error text names the setting, provider and error type only (never a key or URL).
+    """
+    run_id = _open_run(engine, PREFLIGHT_STAGE)
+    failed: list[str] = []
+    for named in judges:
+        try:
+            llm = _make_support_check_named_llm(
+                settings, engine, named, budget_usd=budget_usd, spend=spend,
+                max_tokens=PREFLIGHT_MAX_TOKENS,
+            )  # fmt: skip
+            llm.complete(PREFLIGHT_PROMPT, purpose=PREFLIGHT_STAGE, run_id=run_id)
+        except (ValueError, LlmError) as exc:
+            failed.append(
+                f"{named.setting} ({named.model} on provider {named.provider}):"
+                f" {type(exc).__name__}"
+            )
+            continue
+        typer.echo(f"preflight ok: {named.setting} {named.model} on provider {named.provider}")
+    _close_run(engine, run_id, FAILED if failed else FINISHED)
+    if failed:
+        for line in failed:
+            typer.echo(f"error: preflight failed for {line}", err=True)
+        raise typer.Exit(2)
+
+
+class _NoCallLLM:
+    """Judge stand-in when every pending quote was withheld (same family): never called."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+    def complete(self, prompt: str, **_: Any) -> Any:
+        raise AssertionError("support-check: no quote should reach the judge")
+
+
+def run_support_check(
+    scope: Path,
+    limit: int | None = None,
+    rubric_version: str | None = None,
+    out: Path | None = None,
+    judge: str = "local",
+    max_usd: float | None = None,
+    cells: Sequence[int] | None = None,
+) -> None:
+    """RD-00 stage 2: judge every grounded quote of the current evidenced cells; append answers.
+
+    ``judge='local'`` (default): the local verifier model (``DM_VERIFIER_MODEL``, another family
+    than the extractor ``DM_LOCAL_MODEL``); refuses (exit 2) when both name the same model; no
+    cloud call. ``judge='cloud'`` (RD-02 interim): the cloud model, same family as the extractor,
+    so not independent; needs ``max_usd`` and live cloud rates. Before any call it prints the
+    estimate (:mod:`core.cost_estimate`, measured on earlier calls else worst case) and refuses
+    (exit 2) when it exceeds ``max_usd`` or ``DM_LLM_BUDGET_USD``; the CS-01 cumulative cap is
+    checked when the client is built, and ``min(max_usd, DM_LLM_BUDGET_USD)`` is the hard
+    per-run cap. Cloud answers are stored with ``decided_by='cloud_interim'``.
+    ``judge='model'``/``'model2'`` (RD-00, Op r500): the named judge ``DM_JUDGE_MODEL`` /
+    ``DM_JUDGE2_MODEL`` at its provider endpoint (:mod:`core.model_routing`); refuses (exit 2)
+    when a judge shares a family with the extractor (``DM_EXTRACTOR_MODEL``, else
+    ``DM_CLOUD_LLM_MODEL``) or, both set, the two judges share a family; needs live
+    ``DM_MODEL_RATES``; same estimate and caps as cloud; one tiny preflight call per configured
+    judge endpoint before the run refuses (exit 2) on failure. Answers carry
+    ``decided_by=<judge model>``. Per cell (r510): a quote whose cell's stored
+    ``extractor_model`` shares the judge's family (:func:`core.support_check.model_family`) is not
+    sent to the judge nor estimated; it is counted ``skipped same_family N`` (printed and
+    ``skipped_same_family`` in ``out``). Cells with no recorded extractor are judged and counted
+    ``extractor_unknown``. When no quote is left to send, no preflight or judge call is made and
+    the run closes FINISHED with zero answers.
+    ``cells`` (r512, ``--cell ID`` repeatable): only quotes of these assessment ids are estimated
+    and judged (e.g. a second judge on cells withheld ``needs_second_judge``/``unchecked``); an id
+    that is not a current cell with a grounded quote refuses (exit 2) before any call or run row.
+    One run row of stage ``support_check``; answers go to ``support_check`` (append-only); a
+    quote already answered by this judge and prompt version is skipped. Prints the answer counts,
+    the cell verdict counts and one ``refuted assessment A criterion C`` line per refuted cell for
+    review; no assessment changes. With ``out`` writes the counts and the refuted list as JSON
+    atomically after the run closes FINISHED.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    if judge not in ("local", "cloud", "model", "model2"):
+        typer.echo("error: --judge must be local, cloud, model or model2", err=True)
+        raise typer.Exit(2)
+    named_mode = judge in ("model", "model2")
+    cloud = judge == "cloud"
+    cap = 0.0
+    named: model_routing.NamedModel | None = None
+    judges: list[model_routing.NamedModel] = []
+    if named_mode:
+        if max_usd is None or max_usd <= 0:
+            typer.echo(f"error: --judge {judge} needs --max-usd > 0", err=True)
+            raise typer.Exit(2)
+        if settings.llm_budget_usd <= 0:
+            typer.echo(f"error: --judge {judge} needs DM_LLM_BUDGET_USD > 0", err=True)
+            raise typer.Exit(2)
+        role = model_routing.JUDGE if judge == "model" else model_routing.JUDGE2
+        try:
+            judges = model_routing.check_independence(settings, role)
+        except model_routing.ModelRoutingError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        named = judges[0]
+        for j in judges:
+            if j.rate_in <= 0 or j.rate_out <= 0:
+                typer.echo(
+                    f"error: {j.setting} ({j.model}) needs DM_MODEL_RATES {j.model}=IN/OUT > 0"
+                    " (cap must be live)",
+                    err=True,
+                )
+                raise typer.Exit(2)
+        cap = min(max_usd, settings.llm_budget_usd)
+    elif cloud:
+        if max_usd is None or max_usd <= 0:
+            typer.echo("error: --judge cloud needs --max-usd > 0", err=True)
+            raise typer.Exit(2)
+        if settings.llm_budget_usd <= 0:
+            typer.echo("error: --judge cloud needs DM_LLM_BUDGET_USD > 0", err=True)
+            raise typer.Exit(2)
+        if settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0:
+            typer.echo(
+                "error: --judge cloud needs DM_CLOUD_COST_PER_MTOK_IN/OUT > 0 (cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+        cap = min(max_usd, settings.llm_budget_usd)
+    elif settings.verifier_model == settings.local_model:
+        typer.echo(
+            "error: support-check needs DM_VERIFIER_MODEL to differ from DM_LOCAL_MODEL", err=True
+        )
+        raise typer.Exit(2)
+    engine = _open_engine(settings)
+    run_id: int | None = None
+    estimate: float | None = None
+    cost: float | None = None
+    spend = RunSpend()
+    exclude_family = named.family if named is not None else None
+    # Same resolver as named.family (DM_MODEL_FAMILIES first) for the per-cell extractor side.
+    family_fn = (lambda m: model_routing.family_of(settings, m)) if named is not None else None
+    pre_counts = support_check_mod.Counts()
+    judge_label = (
+        support_check_mod.JUDGE_LABEL
+        if cloud
+        else f"named judge {named.model} (family {named.family})"
+        if named is not None
+        else "local verifier"
+    )
+    try:
+        if cells:
+            known = {
+                i.assessment_id
+                for i in support_check_mod.iter_items(engine, rubric_version=rubric_version)
+            }
+            unknown = sorted(set(cells) - known)
+            if unknown:
+                typer.echo(
+                    "error: --cell not a current cell with a grounded quote: "
+                    + " ".join(str(u) for u in unknown),
+                    err=True,
+                )
+                raise typer.Exit(2)
+        if cloud or named is not None:
+            model = named.model if named is not None else settings.cloud_llm_model
+            rate_in = named.rate_in if named is not None else settings.cloud_cost_per_mtok_in
+            rate_out = named.rate_out if named is not None else settings.cloud_cost_per_mtok_out
+            profile = cost_estimate.load_profile(engine, model, support_check_mod.PURPOSE)
+            calls = 0
+            estimate = 0.0
+            for prompt in support_check_mod.pending_prompts(
+                engine, pack.rubric, model, rubric_version=rubric_version, limit=limit,
+                exclude_family=exclude_family, counts=pre_counts, family=family_fn,
+                cells=cells or None,
+            ):  # fmt: skip
+                calls += 1
+                estimate += cost_estimate.estimate_cost(
+                    len(prompt.encode("utf-8")),
+                    profile,
+                    rate_in=rate_in,
+                    rate_out=rate_out,
+                    max_tokens=settings.cloud_max_tokens,
+                )
+            typer.echo(
+                f"estimate: {calls} calls up to {estimate:.4f} USD on model {model}"
+                f" ({profile.basis}); cap {cap:.4f} USD; judge: {judge_label}"
+                + (
+                    f"; skipped same_family {pre_counts.same_family}"
+                    if exclude_family is not None
+                    else ""
+                )
+            )
+            if estimate > max_usd:  # type: ignore[operator]
+                typer.echo(
+                    f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True
+                )
+                raise typer.Exit(2)
+            if estimate > settings.llm_budget_usd:
+                _refuse_run_budget(
+                    estimate, settings.llm_budget_usd, model, basis=profile.basis,
+                    measured=profile.measured,
+                )  # fmt: skip
+        no_call = named is not None and calls == 0
+        if named is not None and not no_call:
+            _preflight_named(settings, engine, judges, budget_usd=cap, spend=spend)
+        try:
+            if no_call:
+                assert named is not None
+                llm: LLM = cast(LLM, _NoCallLLM(named.model))
+            elif named is not None:
+                llm = _make_support_check_named_llm(
+                    settings, engine, named, budget_usd=cap, spend=spend
+                )
+            elif cloud:
+                llm = _make_support_check_cloud_llm(settings, engine, budget_usd=cap)
+            else:
+                llm = _make_support_check_llm(settings, engine)
+        except (ValueError, LlmError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        run_id = _open_run(engine, support_check_mod.STAGE)
+        try:
+            counts = support_check_mod.check(
+                engine,
+                llm,
+                pack.rubric,
+                run_id=run_id,
+                rubric_version=rubric_version,
+                limit=limit,
+                catch=(LlmError,),
+                exclude_family=exclude_family,
+                family=family_fn,
+                cells=cells or None,
+                decided_by=(
+                    support_check_mod.CLOUD_INTERIM
+                    if cloud
+                    else llm.model
+                    if named is not None
+                    else support_check_mod.DECIDED_BY_JUDGE
+                ),
+            )
+        except SQLAlchemyError:
+            raise
+        except BaseException as exc:
+            _close_run_aborting(engine, run_id, exc)
+            raise
+        _close_run(engine, run_id, FINISHED)
+        summary = support_check_mod.summarise(engine, llm.model, rubric_version=rubric_version)
+        prompt_versions = support_check_mod.run_prompt_versions(engine, run_id)
+        if cloud or named is not None:
+            cost = cost_estimate.run_cost(engine, run_id)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    finally:
+        engine.dispose()
+    typer.echo(counts.line())
+    typer.echo(summary.line())
+    if cloud or named is not None:
+        typer.echo(f"judge: {judge_label}; run cost {cost or 0.0:.4f} USD")
+    for aid, crit in summary.refuted:
+        typer.echo(f"refuted assessment {aid} criterion {crit}")
+    if out is not None:
+        record = {
+            "support_check_run_id": run_id,
+            "judge": judge,
+            "judge_label": judge_label,
+            "judge_model": llm.model,
+            "judge_family": named.family if named is not None else None,
+            "decided_by": (
+                support_check_mod.CLOUD_INTERIM
+                if cloud
+                else llm.model
+                if named is not None
+                else support_check_mod.DECIDED_BY_JUDGE
+            ),
+            "cap_usd": cap if (cloud or named is not None) else None,
+            "prompt_version": support_check_mod.PROMPT_VERSION,
+            "prompt_versions": prompt_versions,
+            "estimate_usd": estimate,
+            "cost_usd": cost,
+            "quotes": counts.quotes,
+            "skipped": counts.skipped,
+            "skipped_same_family": counts.same_family if exclude_family is not None else None,
+            "extractor_unknown": counts.extractor_unknown if exclude_family is not None else None,
+            "errors": counts.errors,
+            "answers": counts.answers,
+            "cells": summary.cells,
+            "verdicts": summary.verdicts,
+            "refuted": [{"assessment_id": a, "criterion_id": c} for a, c in summary.refuted],
+        }
+        _write_atomic(out, json.dumps(record, indent=2) + "\n")
+
+
+@app.command(
+    name="support-check",
+    help=(
+        "RD-00 stage 2: for every grounded quote of the current evidenced cells, the local"
+        " verifier model answers yes/no/unsure to 'does the quote support the stored value?'"
+        " and 'is the quote about the entity itself?'. Appends answers; lists refuted cells"
+        " for review; changes no assessment. Local verifier by default; --judge cloud is the"
+        " RD-02 interim judge (same family as the extractor), estimated first and capped by"
+        " --max-usd."
+    ),
+)
+def support_check(
+    scope: ScopeOpt,
+    limit: Annotated[
+        int | None, typer.Option("--limit", min=0, help="Cap on model calls this run.")
+    ] = None,
+    rubric_version: Annotated[
+        str | None, typer.Option("--rubric-version", help="Only this rubric version.")
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Also write counts and refuted cells as JSON (after FINISHED)."),
+    ] = None,
+    judge: Annotated[
+        str,
+        typer.Option(
+            "--judge",
+            help=(
+                "local (verifier, default), cloud (RD-02 interim, same family as extractor),"
+                " model (DM_JUDGE_MODEL) or model2 (DM_JUDGE2_MODEL): named judges of another"
+                " family, preflighted, estimated and capped by --max-usd; quotes of cells whose"
+                " stored extractor shares the judge's family are skipped (same_family)."
+            ),
+        ),
+    ] = "local",
+    max_usd: Annotated[
+        float | None,
+        typer.Option("--max-usd", help="Cloud judge: refuse when the estimate exceeds this."),
+    ] = None,
+    cell: Annotated[
+        list[int] | None,
+        typer.Option(
+            "--cell",
+            help=(
+                "Only judge quotes of this assessment id (repeatable); estimate and run filter"
+                " alike; an unknown id refuses (exit 2)."
+            ),
+        ),
+    ] = None,
+) -> None:
+    """``[--limit N] [--rubric-version V] [--out PATH] [--judge local|cloud|model|model2
+    --max-usd X] [--cell ID ...]``; ``--cell`` restricts judging to the named cells."""
+    run_support_check(scope, limit, rubric_version, out, judge, max_usd, cell)
+
+
+def run_support_review(
+    scope: Path,
+    out: Path,
+    verdict: str = support_check_mod.REFUTED,
+    rubric_version: str | None = None,
+) -> None:
+    """RD-00 stage 2 review sheet: read-only; writes a local Markdown sheet of the current cells
+    whose support verdict is ``verdict`` (:func:`core.support_check.iter_review`) with an
+    independence header (judge vs extractor family). Opens no write transaction; runs no model."""
+    settings = _load(scope)
+    allowed = (support_check_mod.REFUTED, support_check_mod.UNSURE, support_check_mod.CONFIRMED)
+    if verdict not in allowed:
+        typer.echo("error: --verdict must be one of " + ", ".join(allowed), err=True)
+        raise typer.Exit(2)
+    engine = _open_engine(settings)
+    try:
+        cells = list(support_check_mod.iter_review(engine, verdict, rubric_version=rubric_version))
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
+    _write_atomic(out, support_check_mod.review_markdown(cells, verdict))
+    judges = sorted({j for c in cells for j in c.judge_models})
+    flag = (
+        support_check_mod.independence(judges, [c.extractor_model for c in cells])
+        if cells
+        else support_check_mod.UNKNOWN
+    )
+    typer.echo(f"cells {len(cells)} verdict {verdict} independence {flag}")
+
+
+@app.command(
+    name="support-review",
+    help=(
+        "RD-00 stage 2: read-only Markdown review sheet of the cells with one support verdict"
+        " (default refuted): quotes in chunk context, both judge answers, an empty reviewer"
+        " ruling line, and a verifier-independence header. Runs no model, changes nothing."
+    ),
+)
+def support_review(
+    scope: ScopeOpt,
+    out: Annotated[Path, typer.Option("--out", help="Markdown file to write (local, private).")],
+    verdict: Annotated[
+        str, typer.Option("--verdict", help="refuted (default), unsure or confirmed.")
+    ] = support_check_mod.REFUTED,
+    rubric_version: Annotated[
+        str | None, typer.Option("--rubric-version", help="Only this rubric version.")
+    ] = None,
+) -> None:
+    """``--out FILE [--verdict refuted|unsure|confirmed] [--rubric-version V]``."""
+    run_support_review(scope, out, verdict, rubric_version)
+
+
+flag_app = typer.Typer(
+    help=(
+        "RD-00 / D-017: per-cell flag queue for in-production correction. Flags and resolutions"
+        " are append-only; no command changes a stored cell value."
+    ),
+    no_args_is_help=True,
+)
+app.add_typer(flag_app, name="flag")
+
+
+def _flag_engine(scope: Path) -> tuple[Engine, str]:
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    return _open_engine(settings), pack.scope.id
+
+
+@flag_app.command(name="add", help="Append one flag on one cell (entity x criterion).")
+def flag_add(
+    scope: ScopeOpt,
+    entity: Annotated[str, typer.Option("--entity", help="Entity id or exact name.")],
+    criterion: Annotated[str, typer.Option("--criterion", help="Rubric criterion id.")],
+    reason: Annotated[str, typer.Option("--reason", help="Why the cell may be wrong.")],
+    source: Annotated[
+        str, typer.Option("--source", help="Who or what raised the flag.")
+    ] = cell_flag_mod.DEFAULT_SOURCE,
+) -> None:
+    """``--entity E --criterion C --reason TEXT [--source S]``; prints the flag id."""
+    pack = _load_pack_or_exit(scope)
+    criteria = {c.id for t in pack.rubric.topics for c in t.criteria}
+    engine, scope_id = _flag_engine(scope)
+    try:
+        flag_id = cell_flag_mod.add_flag(
+            engine, scope_id, entity, criterion, criteria, reason, source
+        )
+    except cell_flag_mod.FlagError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    finally:
+        engine.dispose()
+    typer.echo(f"flag {flag_id} entity {entity} criterion {criterion}")
+
+
+@flag_app.command(name="list", help="Print the triage queue (cell, status, reason, age, count).")
+def flag_list(
+    scope: ScopeOpt,
+    open_only: Annotated[bool, typer.Option("--open", help="Only unresolved flags.")] = False,
+    out: Annotated[Path | None, typer.Option("--out", help="Also write the queue as JSON.")] = None,
+) -> None:
+    """``[--open] [--out FILE]``; read-only."""
+    engine, scope_id = _flag_engine(scope)
+    try:
+        items = cell_flag_mod.queue(engine, scope_id, open_only=open_only)
+    finally:
+        engine.dispose()
+    for item in items:
+        typer.echo(item.line())
+    typer.echo(f"flags {len(items)}")
+    if out is not None:
+        record = {"flags": [i.as_dict() for i in items]}
+        _write_atomic(out, json.dumps(record, indent=2) + "\n")
+
+
+@flag_app.command(name="resolve", help="Close one flag with a recorded resolution note.")
+def flag_resolve(
+    scope: ScopeOpt,
+    flag_id: Annotated[int, typer.Argument(help="Flag id.")],
+    note: Annotated[str, typer.Option("--note", help="The resolution.")],
+    source: Annotated[
+        str, typer.Option("--source", help="Who or what resolved it.")
+    ] = cell_flag_mod.DEFAULT_SOURCE,
+) -> None:
+    """``ID --note TEXT [--source S]``; refuses an unknown or already resolved flag."""
+    engine, scope_id = _flag_engine(scope)
+    try:
+        cell_flag_mod.resolve_flag(engine, flag_id, note, source, scope_id=scope_id)
+    except cell_flag_mod.FlagError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    finally:
+        engine.dispose()
+    typer.echo(f"flag {flag_id} resolved")
+
+
+@app.command(name="entity-merge", help="Fold one entity into another (dry run by default).")
+def entity_merge(
+    scope: ScopeOpt,
+    source: Annotated[int, typer.Option("--source", help="Entity id to fold away.")],
+    into: Annotated[int, typer.Option("--into", help="Entity id that is kept.")],
+    apply: Annotated[bool, typer.Option("--apply", help="Write the merge.")] = False,
+    out: Annotated[Path | None, typer.Option("--out", help="Also write the plan as JSON.")] = None,
+) -> None:
+    """RD-00 ``--source S --into T [--apply] [--out FILE]`` (:mod:`core.entity_merge`).
+
+    Prints the rows moved per table, rows kept on the source and one line per conflicting cell.
+    A refused merge (same, unknown, merged or out-of-scope entity) exits 2 and writes nothing.
+    """
+    engine, scope_id = _flag_engine(scope)
+    try:
+        plan = entity_merge_mod.merge_entities(engine, scope_id, source, into, apply=apply)
+    except entity_merge_mod.MergeError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    finally:
+        engine.dispose()
+    moved = " ".join(f"{k} {v}" for k, v in plan.moved.items())
+    kept = " ".join(f"{k} {v}" for k, v in plan.kept_on_source.items())
+    typer.echo(f"{'applied' if plan.applied else 'dry run'}: entity {source} into {into}")
+    typer.echo(f"moved: {moved}")
+    typer.echo(f"kept on source: {kept}")
+    for conflict in plan.conflicts:
+        typer.echo(conflict.line())
+    typer.echo(f"conflicts {len(plan.conflicts)}")
+    if out is not None:
+        _write_atomic(out, json.dumps(plan.as_dict(), indent=2) + "\n")
 
 
 def main() -> None:

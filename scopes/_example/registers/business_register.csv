@@ -1,0 +1,5 @@
+register,register_id,name,country,founded,employees_band,status,source_url,owner,ultimate_owner
+Example Business Register,XA-100,Alpha Lingua Ltd (fictional),XA,2004-05-01,10-49,active,https://business.example/XA-100,Alpha Holdings (fictional),Omega Group (fictional)
+Example Business Register,XB-200,Beta Words (fictional),XB,2011-09-15,1-9,active,https://business.example/XB-200,Beta Owners (fictional),
+Example Business Register,XC-300,Gamma Translators Collective (fictional),XC,,,active,https://business.example/XC-300,Gamma Members (fictional),
+Example Business Register,XC-301,Gamma Translators Collective (fictional),XC,,,dissolved,https://business.example/XC-301,,

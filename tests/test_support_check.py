@@ -1,0 +1,458 @@
+"""Tests for RD-00 stage 2 ``core.support_check``, ``landscape support-check`` and error bounds."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.orm import Session
+from typer.testing import CliRunner
+
+from adapters.llm import LlmError
+from app import cli
+from core import support_check as sc
+from core.assessment_store import AssessmentRow, EvidenceRow
+from core.eval_metrics import OVERALL, compute_metrics, error_upper_bound
+from core.migrate import migrate_additive
+from core.runs import FINISHED, Run
+from core.scope_pack import load_scope_pack
+from tests.test_understand import EXAMPLE_SCOPE, FakeLLM, engine, seed  # noqa: F401
+
+RUBRIC = load_scope_pack(EXAMPLE_SCOPE).rubric
+CRIT = next(c for t in RUBRIC.topics for c in t.criteria if c.id == "public_terms")
+TEXT = "Our general terms are published on the terms page of this site."
+YES = {sc.SUPPORTS: "yes", sc.ABOUT: "yes"}
+
+
+def _run(engine, stage: str = "assess") -> int:
+    with Session(engine) as session, session.begin():
+        run = Run(stage=stage, status="finished")
+        session.add(run)
+        session.flush()
+        return run.id
+
+
+def _cell(engine, run_id: int, eid: int, chunk_id: int | None, grounded: bool = True) -> int:
+    with Session(engine) as session, session.begin():
+        row = AssessmentRow(
+            entity_id=eid,
+            criterion_id=CRIT.id,
+            status="strong",
+            rationale="r",
+            rubric_version="v",
+            extractor_model="m",
+            verifier_model="m",
+            route_kind="accept",
+            run_id=run_id,
+        )
+        session.add(row)
+        session.flush()
+        if chunk_id is not None:
+            session.add(
+                EvidenceRow(assessment_id=row.id, chunk_id=chunk_id, quote=TEXT, grounded=grounded)
+            )
+        return row.id
+
+
+def _fixture(engine, cells: int = 3) -> list[int]:
+    """``cells`` evidenced cells plus one ungrounded and one bare cell that are never judged."""
+    run_id = _run(engine)
+    ids = []
+    for i in range(cells):
+        eid, chunks = seed(engine, f"e{i}", {"/terms": [TEXT]})
+        ids.append(_cell(engine, run_id, eid, chunks["/terms"][0]))
+    eid, chunks = seed(engine, "u", {"/terms": [TEXT]})
+    _cell(engine, run_id, eid, chunks["/terms"][0], grounded=False)
+    eid, _ = seed(engine, "b", {"/terms": [TEXT]})
+    _cell(engine, run_id, eid, None)
+    return ids
+
+
+def _assessments(engine) -> str:
+    with engine.connect() as conn:
+        rows = conn.execute(sa.text("SELECT * FROM assessment ORDER BY id")).fetchall()
+    return hashlib.sha256(repr(rows).encode()).hexdigest()
+
+
+def _answers(engine) -> list[tuple[Any, ...]]:
+    with engine.connect() as conn:
+        return [
+            tuple(r)
+            for r in conn.execute(
+                sa.text(
+                    "SELECT value_table, value_id, question, answer, judge_model, prompt_version,"
+                    " decided_by FROM support_check ORDER BY id"
+                )
+            )
+        ]
+
+
+class SeqLLM(FakeLLM):
+    """Returns the queued parsed replies in order; an ``Exception`` entry is raised."""
+
+    model = "judge-model"
+
+    def __init__(self, replies: list[object]) -> None:
+        super().__init__()
+        self.replies = list(replies)
+
+    def complete(self, prompt: str, **kw: Any) -> Any:
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            self.prompts.append(prompt)
+            raise reply
+        self.parsed = reply
+        return super().complete(prompt, **kw)
+
+
+def test_table_is_created_additively(engine) -> None:  # noqa: F811
+    with engine.begin() as conn:
+        conn.execute(sa.text("DROP TABLE support_check"))
+    migrate_additive(engine)
+    cols = {c["name"] for c in sa.inspect(engine).get_columns("support_check")}
+    assert cols == {
+        "id",
+        "value_table",
+        "value_id",
+        "evidence_id",
+        "question",
+        "answer",
+        "judge_model",
+        "prompt_version",
+        "run_id",
+        "decided_by",
+        "created_at",
+    }
+
+
+def test_answer_constraint_rejects_unknown(engine) -> None:  # noqa: F811
+    with pytest.raises(sa.exc.IntegrityError), Session(engine) as s, s.begin():
+        s.add(
+            sc.SupportCheckRow(
+                value_table="assessment",
+                value_id=1,
+                question=sc.SUPPORTS,
+                answer="maybe",
+                judge_model="j",
+                prompt_version="p",
+            )
+        )
+
+
+def test_check_judges_only_grounded_quotes_and_appends(engine) -> None:  # noqa: F811
+    ids = _fixture(engine)
+    before = _assessments(engine)
+    llm = SeqLLM(
+        [YES, {sc.SUPPORTS: "no", sc.ABOUT: "yes"}, {sc.SUPPORTS: "unsure", sc.ABOUT: "no"}]
+    )
+    run_id = _run(engine, sc.STAGE)
+    counts = sc.check(engine, llm, RUBRIC, run_id=run_id)
+    assert (counts.quotes, counts.errors, counts.skipped) == (3, 0, 0)
+    assert counts.answers[sc.SUPPORTS] == {"yes": 1, "no": 1, "unsure": 1}
+    rows = _answers(engine)
+    assert len(rows) == 6
+    assert {r[1] for r in rows} == set(ids)
+    assert all(r[0] == "assessment" and r[4] == "judge-model" for r in rows)
+    assert all(r[5] == sc.PROMPT_VERSION and r[6] == "llm" for r in rows)
+    assert _assessments(engine) == before
+    assert "e0" in llm.prompts[0] and TEXT in llm.prompts[0]
+    summary = sc.summarise(engine, "judge-model")
+    assert summary.cells == 3
+    assert summary.verdicts == {"confirmed": 1, "refuted": 2, "unsure": 0, "unchecked": 0}
+    assert summary.refuted == [(ids[1], CRIT.id), (ids[2], CRIT.id)]
+
+
+def test_rerun_skips_answered_and_limit_caps(engine) -> None:  # noqa: F811
+    _fixture(engine)
+    run_id = _run(engine, sc.STAGE)
+    first = sc.check(engine, SeqLLM([YES]), RUBRIC, run_id=run_id, limit=1)
+    assert first.quotes == 1
+    second = sc.check(engine, SeqLLM([YES, YES]), RUBRIC, run_id=run_id)
+    assert (second.quotes, second.skipped) == (2, 1)
+    assert len(_answers(engine)) == 6
+    assert sc.summarise(engine, "other-judge").verdicts["unchecked"] == 3
+
+
+def test_bad_reply_and_llm_error_store_nothing(engine) -> None:  # noqa: F811
+    _fixture(engine, cells=2)
+    llm = SeqLLM([{sc.SUPPORTS: "yes"}, LlmError("down")])
+    counts = sc.check(engine, llm, RUBRIC, run_id=_run(engine, sc.STAGE), catch=(LlmError,))
+    assert (counts.quotes, counts.errors) == (2, 2)
+    assert _answers(engine) == []
+
+
+@pytest.mark.parametrize(
+    ("answers", "verdict"),
+    [
+        ([], "unchecked"),
+        ([(1, sc.SUPPORTS, "yes")], "unchecked"),
+        ([(1, sc.SUPPORTS, "yes"), (1, sc.ABOUT, "yes")], "confirmed"),
+        ([(1, sc.SUPPORTS, "yes"), (1, sc.ABOUT, "unsure")], "unsure"),
+        ([(1, sc.SUPPORTS, "no"), (1, sc.ABOUT, "yes")], "refuted"),
+        (
+            [
+                (1, sc.SUPPORTS, "no"),
+                (1, sc.ABOUT, "yes"),
+                (2, sc.SUPPORTS, "yes"),
+                (2, sc.ABOUT, "yes"),
+            ],
+            "confirmed",
+        ),
+    ],
+)
+def test_cell_verdict(answers, verdict) -> None:
+    assert sc.cell_verdict(answers) == verdict
+
+
+def test_error_upper_bound() -> None:
+    assert error_upper_bound(0, 0) is None
+    assert error_upper_bound(0, 15) == pytest.approx(0.2)
+    assert error_upper_bound(0, 2) == 1.0
+    assert error_upper_bound(5, 5) == 1.0
+    assert error_upper_bound(1, 20) == pytest.approx(0.2161, abs=1e-3)
+    with pytest.raises(ValueError):
+        error_upper_bound(3, 2)
+
+
+def test_compute_metrics_reports_error_counts_and_bounds() -> None:
+    values = {"strong": 2.0, "weak": 1.0, "silent": None}
+    pairs = [("c", "strong", "strong")] * 9 + [("c", "strong", "silent")]
+    overall = next(m for m in compute_metrics(pairs, values=values) if m.criterion_id == OVERALL)
+    assert (overall.over_claim_count, overall.miss_count) == (1, 0)
+    assert overall.miss_upper == pytest.approx(0.3)
+    assert overall.over_claim_upper is not None and overall.over_claim_upper > 0.1
+    plain = compute_metrics(pairs)[-1]
+    assert plain.over_claim_count is None and plain.over_claim_upper is None
+
+
+def _cli_env(monkeypatch, tmp_path: Path, engine, verifier: str = "judge-model") -> None:  # noqa: F811
+    monkeypatch.setattr(cli, "_open_engine", lambda settings: engine)
+    monkeypatch.setattr(engine, "dispose", lambda: None)
+    monkeypatch.setenv("DM_VERIFIER_MODEL", verifier)
+    monkeypatch.setenv("DM_LOCAL_MODEL", "extractor-model")
+
+
+def test_cli_support_check(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    ids = _fixture(engine, cells=2)
+    _cli_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    llm = SeqLLM([YES, {sc.SUPPORTS: "no", sc.ABOUT: "no"}])
+    with mock.patch.object(cli, "_make_support_check_llm", return_value=llm):
+        res = CliRunner().invoke(
+            cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--out", str(out)]
+        )
+    assert res.exit_code == 0, res.output
+    assert "cells 2 confirmed 1 refuted 1 unsure 0 unchecked 0" in res.output
+    assert f"refuted assessment {ids[1]} criterion {CRIT.id}" in res.output
+    record = json.loads(out.read_text())
+    assert record["refuted"] == [{"assessment_id": ids[1], "criterion_id": CRIT.id}]
+    with Session(engine) as s:
+        run = s.get(Run, record["support_check_run_id"])
+        assert run is not None and run.stage == sc.STAGE and run.status == FINISHED
+
+
+def test_cli_refuses_same_model(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _cli_env(monkeypatch, tmp_path, engine, verifier="extractor-model")
+    with mock.patch.object(cli, "_make_support_check_llm") as make:
+        res = CliRunner().invoke(cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE)])
+    assert res.exit_code == 2
+    make.assert_not_called()
+
+
+def _cloud_env(monkeypatch, tmp_path: Path, engine, budget: str = "5") -> None:  # noqa: F811
+    _cli_env(monkeypatch, tmp_path, engine, verifier="extractor-model")  # cloud ignores verifier
+    monkeypatch.setenv("DM_CLOUD_LLM_MODEL", "cloud-model")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_IN", "3")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_OUT", "15")
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", budget)
+
+
+def test_check_labels_answers_with_decided_by(engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    llm = SeqLLM([YES])
+    sc.check(engine, llm, RUBRIC, run_id=_run(engine, sc.STAGE), decided_by=sc.CLOUD_INTERIM)
+    assert {r[6] for r in _answers(engine)} == {sc.CLOUD_INTERIM}
+    assert len(sc.CLOUD_INTERIM) <= 16  # fits decided_by String(16); no schema change
+
+
+def test_pending_prompts_match_check_and_skip_answered(engine) -> None:  # noqa: F811
+    _fixture(engine, cells=2)
+    assert len(list(sc.pending_prompts(engine, RUBRIC, "judge-model"))) == 2
+    sc.check(engine, SeqLLM([YES]), RUBRIC, run_id=_run(engine, sc.STAGE), limit=1)
+    assert len(list(sc.pending_prompts(engine, RUBRIC, "judge-model"))) == 1
+    assert len(list(sc.pending_prompts(engine, RUBRIC, "judge-model", limit=0))) == 0
+
+
+def test_cli_cloud_judge_estimates_labels_and_writes(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=2)
+    _cloud_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    llm = SeqLLM([YES, YES])
+    llm.model = "cloud-model"
+    with (
+        mock.patch.object(cli, "_make_support_check_cloud_llm", return_value=llm) as make,
+        mock.patch.object(cli, "_make_support_check_llm") as local,
+    ):
+        res = CliRunner().invoke(
+            cli.app,
+            ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "cloud",
+             "--max-usd", "1.5", "--out", str(out)],
+        )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    local.assert_not_called()
+    assert make.call_args.kwargs["budget_usd"] == 1.5
+    assert "estimate: 2 calls" in res.output
+    assert sc.JUDGE_LABEL in res.output
+    assert {r[6] for r in _answers(engine)} == {sc.CLOUD_INTERIM}
+    record = json.loads(out.read_text())
+    assert record["judge"] == "cloud" and record["judge_label"] == sc.JUDGE_LABEL
+    assert record["estimate_usd"] > 0 and "cost_usd" in record
+
+
+def test_cli_cloud_judge_refuses_over_max_usd(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=2)
+    _cloud_env(monkeypatch, tmp_path, engine)
+    with mock.patch.object(cli, "_make_support_check_cloud_llm") as make:
+        res = CliRunner().invoke(
+            cli.app,
+            ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "cloud",
+             "--max-usd", "0.000001"],
+        )  # fmt: skip
+    assert res.exit_code == 2
+    assert "estimate" in res.output
+    make.assert_not_called()
+    assert _answers(engine) == []
+
+
+def test_cli_cloud_judge_refuses_over_run_budget(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=2)
+    _cloud_env(monkeypatch, tmp_path, engine, budget="0.000001")
+    with mock.patch.object(cli, "_make_support_check_cloud_llm") as make:
+        res = CliRunner().invoke(
+            cli.app,
+            ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "cloud",
+             "--max-usd", "1.5"],
+        )  # fmt: skip
+    assert res.exit_code == 2
+    make.assert_not_called()
+
+
+def test_cli_cloud_judge_needs_max_usd(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    _cloud_env(monkeypatch, tmp_path, engine)
+    with mock.patch.object(cli, "_make_support_check_cloud_llm") as make:
+        res = CliRunner().invoke(
+            cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "cloud"]
+        )
+    assert res.exit_code == 2
+    make.assert_not_called()
+
+
+def test_cli_rejects_unknown_judge(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _cli_env(monkeypatch, tmp_path, engine)
+    res = CliRunner().invoke(
+        cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "other"]
+    )
+    assert res.exit_code == 2
+
+
+# --- D-018 (round 513): judge the pre-cap fact ------------------------------------------------
+
+
+def _capped(engine, aid: int, precap: str = "strong", status: str = "weak") -> None:
+    with Session(engine) as session, session.begin():
+        row = session.get(AssessmentRow, aid)
+        assert row is not None
+        row.status, row.precap_status, row.cap_reason = status, precap, "conjunct_cap:x"
+
+
+def test_capped_cell_prompt_uses_pre_cap_rung(engine) -> None:  # noqa: F811
+    capped, plain = _fixture(engine, cells=2)
+    _capped(engine, capped)
+    llm = SeqLLM([YES, YES])
+    sc.check(engine, llm, RUBRIC, run_id=_run(engine, "support_check"))
+    by_cell = dict(zip((capped, plain), llm.prompts, strict=True))
+    assert f"Stored value: strong: {CRIT.statuses['strong']}" in by_cell[capped]
+    assert CRIT.statuses["weak"] not in by_cell[capped]
+    assert f"Stored value: strong: {CRIT.statuses['strong']}" in by_cell[plain]  # its own status
+    versions = {(r[1], r[5]) for r in _answers(engine)}
+    assert versions == {(capped, sc.PRECAP_PROMPT_VERSION), (plain, sc.PROMPT_VERSION)}
+
+
+def test_old_version_answer_not_reused_for_capped_cell(engine) -> None:  # noqa: F811
+    (aid,) = _fixture(engine, cells=1)
+    first = SeqLLM([{sc.SUPPORTS: "no", sc.ABOUT: "yes"}])
+    sc.check(engine, first, RUBRIC, run_id=_run(engine, "support_check"))  # capped-rung era
+    with engine.connect() as conn:
+        assert sc.cell_supports(conn, [aid])[aid][0] == sc.REFUTED
+    _capped(engine, aid, precap="strong", status="strong")
+    with engine.connect() as conn:
+        assert sc.cell_supports(conn, [aid]) == {}  # the old answer is not mixed in
+    assert sc.summarise(engine, "judge-model").verdicts[sc.UNCHECKED] == 1
+    again = SeqLLM([YES])
+    counts = sc.check(engine, again, RUBRIC, run_id=_run(engine, "support_check"))
+    assert (counts.quotes, counts.skipped) == (1, 0)  # re-judged at the pre-cap version
+    with engine.connect() as conn:
+        assert sc.cell_supports(conn, [aid])[aid][0] == sc.CONFIRMED
+    assert sc.check(engine, SeqLLM([]), RUBRIC, run_id=_run(engine, "support_check")).skipped == 1
+
+
+def test_cells_filter_limits_estimate_and_check(engine) -> None:  # noqa: F811
+    ids = _fixture(engine, cells=3)
+    only = {ids[1]}
+    prompts = list(sc.pending_prompts(engine, RUBRIC, "judge-model", cells=only))
+    assert len(prompts) == 1 and "e1" in prompts[0]
+    counts = sc.check(engine, SeqLLM([YES]), RUBRIC, run_id=_run(engine, sc.STAGE), cells=only)
+    assert counts.quotes == 1
+    assert {r[1] for r in _answers(engine)} == only
+    assert len(list(sc.pending_prompts(engine, RUBRIC, "judge-model"))) == 2
+
+
+def test_cli_cell_filter_and_unknown_id(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    ids = _fixture(engine, cells=2)
+    _cli_env(monkeypatch, tmp_path, engine)
+    llm = SeqLLM([YES])
+    with mock.patch.object(cli, "_make_support_check_llm", return_value=llm):
+        res = CliRunner().invoke(
+            cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--cell", str(ids[0])]
+        )
+    assert res.exit_code == 0, res.output
+    assert len(llm.prompts) == 1
+    assert {r[1] for r in _answers(engine)} == {ids[0]}
+    with mock.patch.object(cli, "_make_support_check_llm") as make:
+        res = CliRunner().invoke(
+            cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--cell", "999999"]
+        )
+    assert res.exit_code == 2
+    assert "999999" in res.output
+    make.assert_not_called()
+
+
+def test_run_prompt_versions_lists_every_version_of_the_run(engine) -> None:  # noqa: F811
+    capped, _plain = _fixture(engine, cells=2)
+    _capped(engine, capped)
+    run_id = _run(engine, sc.STAGE)
+    assert sc.run_prompt_versions(engine, run_id) == []
+    sc.check(engine, SeqLLM([YES, YES]), RUBRIC, run_id=run_id)
+    assert sc.run_prompt_versions(engine, run_id) == sorted(
+        [sc.PRECAP_PROMPT_VERSION, sc.PROMPT_VERSION]
+    )
+
+
+def test_cli_record_lists_prompt_versions(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    _cli_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    with mock.patch.object(cli, "_make_support_check_llm", return_value=SeqLLM([YES])):
+        res = CliRunner().invoke(
+            cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--out", str(out)]
+        )
+    assert res.exit_code == 0, res.output
+    record = json.loads(out.read_text())
+    assert record["prompt_version"] == sc.PROMPT_VERSION
+    assert record["prompt_versions"] == [sc.PROMPT_VERSION]

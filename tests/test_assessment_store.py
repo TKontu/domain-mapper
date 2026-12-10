@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import UTC, datetime
 
 import pytest
@@ -474,5 +475,34 @@ def test_old_schema_gains_route_confidence_via_migrate_additive(tmp_path) -> Non
         record(engine, eid, rid, extraction(), Route(kind="accept", confidence="high", reason="ok"))
         (row,), _ = assert_rows(engine)
         assert row.route_confidence == "high"
+    finally:
+        engine.dispose()
+
+
+def test_omitted_chunks_stored_and_old_schema_gains_it(tmp_path) -> None:  # AS-21
+    """The extraction's omitted count is stored; a DB without the column opens and gets it."""
+    engine = sa.create_engine(f"sqlite:///{tmp_path}/old.sqlite")
+    try:
+        create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(sa.text("ALTER TABLE assessment DROP COLUMN omitted_chunks"))
+        eid, rid = add_entity(engine), add_run(engine)
+        with engine.begin() as conn:  # a row written before the column existed
+            conn.execute(
+                sa.text(
+                    "INSERT INTO assessment (entity_id, criterion_id, status, rationale,"
+                    " rubric_version, extractor_model, verifier_model, decided_by, route_kind,"
+                    " run_id, created_at) VALUES (:e, 'c', 'silent', 'r', 'v', 'm', 'm', 'auto',"
+                    " 'silent', :r, '2026-01-01 00:00:00')"
+                ),
+                {"e": eid, "r": rid},
+            )
+        plan = migrate_additive(engine)
+        assert any("omitted_chunks" in s for s in plan.statements)
+        ext = dataclasses.replace(extraction(), omitted=3)
+        record(engine, eid, rid, ext, Route(kind="accept", confidence="high", reason="ok"))
+        with Session(engine) as session:
+            rows = list(session.scalars(sa.select(AssessmentRow).order_by(AssessmentRow.id)))
+        assert [r.omitted_chunks for r in rows] == [None, 3]
     finally:
         engine.dispose()

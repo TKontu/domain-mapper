@@ -19,6 +19,7 @@ from app import cli
 from core import claim_check
 from core.assessment_store import AssessmentRow
 from core.claim_check import ClaimCheckRow
+from core.entity_identifier_store import Identifier, record_identifier
 from core.entity_store import Entity
 from core.presence_store import record_presence
 from core.runs import Run, create_all
@@ -31,13 +32,22 @@ ENTITIES = [
     ("ALPHA LINGUA, Ltd. (Fictional)", "XA", "standard"),  # 1: active entry
     ("Beta Words (fictional)", "XB", "weak"),  # 2: withdrawn entry
     ("Delta Phrase", "XA", "weak"),  # 3: not in the register
-    ("Alpha Lingua", None, "weak"),  # 4: shorter name, no country
+    ("Alpha Lingua", None, "weak"),  # 4: shorter name, placed by its high identifier only
     ("Epsilon", "XA", "silent"),  # 5: no claim
     ("Zeta", "XA", "na"),  # 6: no claim
 ]
 SUMMARY = (
-    "assessments 6 confirmed 1 not_found 1 contradicted 1 not_checkable 1 skipped 2 stored {}\n"
+    "assessments 6 confirmed 1 not_found 2 contradicted 1 not_checkable 0 receipts 2 stored {}\n"
 )
+
+
+def add_identifier(engine_or_session, entity_id: int, confidence: str = "high", **change) -> None:
+    values = {
+        "entity_id": entity_id, "country": "XA", "scheme": "business_id", "value": "0000000-0",
+        "confidence": confidence, "method": "register_lookup",
+        "source": "https://register.example/x", "checked_utc": datetime(2026, 6, 1),
+    }  # fmt: skip
+    record_identifier(engine_or_session, Identifier(**(values | change)))
 
 
 def add_assessment(session: Session, entity_id: int, status: str, **change) -> None:
@@ -68,6 +78,7 @@ def engine(tmp_path, monkeypatch) -> Engine:
             if country:
                 record_presence(session, eid, country, "site")
             add_assessment(session, eid, status)
+            add_identifier(session, eid)  # high: "checked, not listed" may stand
         # Not read: another rubric version, a criterion without ``verify_with``, another scope.
         add_assessment(session, 1, "weak", rubric_version="0.0.0")
         add_assessment(session, 1, "weak", criterion_id="public_terms")
@@ -113,17 +124,39 @@ def test_example_pack_end_to_end(engine):
         before = conn.execute(sa.select(AssessmentRow.__table__)).all()
     result = verify()
     assert result.exit_code == 0, result.output
-    assert result.output == SUMMARY.format(4)
+    assert result.output == SUMMARY.format(6)
     stored = rows(engine)
-    assert [(r.assessment_id, r.source_id, r.outcome, r.details_json["reason"]) for r in stored] == [
+    assert [
+        (r.assessment_id, r.source_id, r.outcome, r.details_json["reason"]) for r in stored
+    ] == [
         (1, "certification_register", "confirmed", "active_entry"),
         (2, "certification_register", "contradicted", "no_active_entry"),
         (3, "certification_register", "not_found", "not_in_complete_register"),
-        (4, "certification_register", "not_checkable", "country_unknown"),
+        (4, "certification_register", "not_found", "not_in_complete_register"),
+        (5, "certification_register", "not_found", "not_in_complete_register"),
+        (6, "certification_register", "not_found", "not_in_complete_register"),
     ]
+    # SO-07 rule G: derived status per claimed cell; silent cells are receipts only.
+    assert [
+        (r.details_json["claim"], r.details_json["original_status"],
+         r.details_json.get("adjusted_status"), r.details_json.get("adjust_reason"))
+        for r in stored
+    ] == [
+        (True, "standard", "standard", "confirmed"),  # no own-page evidence: not lifted
+        (True, "weak", "red_flag", "entry_withdrawn_or_suspended"),
+        (True, "weak", "weak", "not_found"),  # already one above red_flag: kept
+        (True, "weak", "weak", "not_found"),
+        (False, "silent", None, None),  # "checked, not listed"
+        (False, "na", None, None),
+    ]  # fmt: skip
     assert len(stored[0].details_json["register_sha256"]) == 64
     assert stored[0].details_json["check_date"] == "2026-06-15"
     assert stored[0].checked_at.tzinfo is not None
+    # SO-10 round 554: where the country came from.
+    assert [r.details_json["located_from"] for r in stored][2:4] == [
+        ["presence", "identifier"],
+        ["identifier"],
+    ]
     assert runs(engine) == ["finished"]
     with engine.connect() as conn:  # statuses do not change in this part
         assert conn.execute(sa.select(AssessmentRow.__table__)).all() == before
@@ -132,18 +165,18 @@ def test_example_pack_end_to_end(engine):
 def test_rerun_adds_no_row_and_a_new_date_does(engine):
     verify()
     assert verify().output == SUMMARY.format(0)
-    assert verify(on="2026-06-16").output == SUMMARY.format(4)
+    assert verify(on="2026-06-16").output == SUMMARY.format(6)
     assert verify().output == SUMMARY.format(0)
-    assert len(rows(engine)) == 8
+    assert len(rows(engine)) == 12
 
 
 def test_changed_register_adds_rows(engine, pack):
-    assert verify(pack).output == SUMMARY.format(4)
+    assert verify(pack).output == SUMMARY.format(6)
     path = pack / "registers" / "certification_register.csv"
     with path.open("a") as fh:
         fh.write("Reg,N-1,Delta Phrase,XA,active,,,,https://certs.example/n-1\n")
     result = verify(pack)
-    assert "confirmed 2 not_found 0" in result.output and result.output.endswith("stored 4\n")
+    assert "confirmed 2 not_found 1" in result.output and result.output.endswith("stored 6\n")
     assert [r.outcome for r in rows(engine) if r.assessment_id == 3] == ["not_found", "confirmed"]
 
 
@@ -176,7 +209,7 @@ def test_a_refused_source_is_never_opened(engine, pack, monkeypatch, change, rea
     monkeypatch.setattr(cli, "CsvAccreditationRegister", lambda *a, **k: pytest.fail("opened"))
     result = verify(pack)
     assert result.exit_code == 0, result.output
-    assert "not_checkable 4 skipped 2 stored 4" in result.output
+    assert "not_checkable 4 receipts 2 stored 6" in result.output
     assert {(r.outcome, r.details_json["reason"]) for r in rows(engine)} == {
         ("not_checkable", reason)
     }
@@ -210,7 +243,9 @@ def test_null_statuses_come_from_the_scale(engine, pack):
     data = yaml.safe_load(path.read_text())
     next(s for s in data["status_scale"] if s["id"] == "weak")["value"] = None
     path.write_text(yaml.safe_dump(data))
-    assert "confirmed 1 not_found 0 contradicted 0 not_checkable 0 skipped 5" in verify(pack).output
+    assert (
+        "confirmed 1 not_found 0 contradicted 0 not_checkable 0 receipts 5" in verify(pack).output
+    )
 
 
 def test_pack_without_verify_with_checks_nothing(engine, pack):
@@ -271,3 +306,73 @@ def test_queries_do_not_grow_with_the_assessments(engine):
             add_assessment(session, eid, "weak")
     count()
     assert count() == small
+
+
+def test_scope_filter_reach_the_check(engine, pack):
+    terms = {"iso17100": "no such scope"}
+    change_source(pack, params={"path": "registers/certification_register.csv",
+                                "complete": True, "scope_filter": terms})  # fmt: skip
+    assert verify(pack).exit_code == 0
+    first = rows(engine)[0]
+    assert (first.outcome, first.details_json["other_scope_ids"]) == ("not_found", ["EX-0001"])
+
+
+def test_bad_scope_filter_exit_2_before_any_run(engine, pack):
+    change_source(pack, params={"path": "registers/certification_register.csv",
+                                "scope_filter": {"iso17100": ""}})  # fmt: skip
+    result = verify(pack)
+    assert result.exit_code == 2 and "scope_filter" in result.output
+    assert rows(engine) == [] and runs(engine) == []
+
+
+# --- SO-10: the entity_identifier store -----------------------------------------
+
+
+def outcome_of(engine: Engine, assessment_id: int) -> ClaimCheckRow:
+    return [r for r in rows(engine) if r.assessment_id == assessment_id][-1]
+
+
+def test_identifier_legal_name_matches_the_register(engine):
+    # Entity 3's own name is not listed; its identifier's legal name is.
+    add_identifier(engine, 3, "medium", legal_name="Alpha Lingua Ltd (fictional)")
+    assert verify().exit_code == 0
+    assert outcome_of(engine, 3).outcome == "confirmed"
+
+
+def test_ambiguous_identifier_legal_name_is_not_matched(engine):
+    add_identifier(engine, 3, "ambiguous", legal_name="Alpha Lingua Ltd (fictional)")
+    assert verify().exit_code == 0
+    row = outcome_of(engine, 3)
+    assert (row.outcome, row.details_json["reason"]) == ("not_checkable", "identifier_unconfirmed")
+    assert row.details_json["identifier_confidence"] == "ambiguous"
+
+
+def test_not_found_with_a_high_identifier_stays_not_found(engine):
+    assert verify().exit_code == 0
+    assert outcome_of(engine, 3).outcome == "not_found"
+
+
+@pytest.mark.parametrize("confidence", ["low", "name_matched_unconfirmed", "ambiguous", None])
+def test_not_found_without_a_checkable_identifier_is_not_checkable(engine, confidence):
+    with Session(engine) as session, session.begin():
+        session.execute(sa.text("DELETE FROM entity_identifier WHERE entity_id = 3"))
+    if confidence:
+        add_identifier(engine, 3, confidence, value="" if confidence != "low" else "1-1")
+    assert verify().exit_code == 0
+    row = outcome_of(engine, 3)
+    assert (row.outcome, row.details_json["reason"]) == ("not_checkable", "identifier_unconfirmed")
+    assert row.details_json["identifier_confidence"] == (confidence or "none")
+    assert row.details_json["adjust_reason"] == "not_checkable"  # rule G sees the gated outcome
+
+
+def test_identifiers_are_read_once_per_page(engine, monkeypatch):
+    monkeypatch.setattr(claim_check, "BATCH", 2)
+    real, calls = claim_check.identifiers_many, []
+
+    def spy(engine, entity_ids):
+        calls.append(sorted(entity_ids))
+        return real(engine, entity_ids)
+
+    monkeypatch.setattr(claim_check, "identifiers_many", spy)
+    assert verify().exit_code == 0
+    assert calls == [[1, 2], [3, 4], [5, 6]]

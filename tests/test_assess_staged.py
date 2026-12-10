@@ -35,6 +35,7 @@ from core.scope_pack import Criterion, load_scope_pack
 from core.verify import CriterionVerdict
 from tests.injection_cases import CASE_IDS, CASES
 from tests.overclaim_cases import CASES as OVERCLAIM
+from tests.presence_pack import presence_pack
 from tests.test_cli_assess import EXAMPLE_SCOPE, assessments, engine, seed  # noqa: F401
 
 # CV-15: staged is the CLI default; these tests pin the pre-CV-15 bare staged chain.
@@ -501,7 +502,9 @@ def test_cli_extractor_silent_is_not_addressed(engine) -> None:  # noqa: F811
     assert (row.abstain_reason, row.pipeline) == ("not_addressed", "staged")
 
 
-def test_cli_flat_path_prompt_and_hash_unchanged(engine) -> None:  # noqa: F811
+def test_cli_flat_path_prompt_and_hash_unchanged(engine, monkeypatch) -> None:  # noqa: F811
+    monkeypatch.setenv("DM_LOCAL_MODEL", "fake")  # SA-10: fakes run the settings default
+    monkeypatch.setenv("DM_VERIFIER_MODEL", "fake")
     eid, ids = seed(engine, "acme", ["Our general terms and conditions are published here."])
     llm = FakeLLM(
         {
@@ -739,3 +742,180 @@ def test_subject_gate_opt_out_reaches_verifier(criterion, reason, verifier_calls
     out = _run(FakeLLM(SG_EXT), ver, criterion, subject_match=True)
     assert out.abstain_reason == reason
     assert len(ver.prompts) == verifier_calls
+
+
+def test_staged_outcome_reports_omitted_count() -> None:  # AS-20
+    silent = {"status": SILENT, "quotes": [], "rationale": "r"}
+    args = (RUBRIC, TERMS)
+    chunks = [(1, "a" * 30), (2, "b" * 30), (3, "c" * 10)]
+    over = assess_staged.assess_staged(
+        FakeLLM(silent), FakeLLM(silent), *args, chunks, brief(), [], run_id=1, max_chars=45
+    )  # type: ignore[arg-type]
+    assert over.omitted == 2
+    within = assess_staged.assess_staged(
+        FakeLLM(silent), FakeLLM(silent), *args, chunks, brief(), [], run_id=1
+    )  # type: ignore[arg-type]
+    assert within.omitted == 0
+
+
+def test_cli_staged_row_keeps_the_omitted_chunk_count(engine) -> None:  # noqa: F811  AS-21
+    long = "Our general terms and conditions are published here. " * 100
+    eid, _ = seed(engine, "acme", [f"{i} {long}" for i in range(4)])
+    store_brief(engine, eid, [])
+    silent = {"status": SILENT, "quotes": [], "rationale": "r"}
+    result = invoke(
+        FakeLLM(silent), FakeLLM(silent), "--entity", str(eid), "--criterion", "public_terms",
+        *BARE_STAGED,
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    [row] = assessments(engine)
+    assert row.pipeline == "staged" and row.omitted_chunks == 2
+
+
+# --- RD-02d: a downgrade to silent keeps no quotes (D-017 judge split cause a) ---------------
+
+
+def test_downgrade_to_silent_drops_quotes_of_the_discarded_status() -> None:
+    """Quotes picked for a status the route discards would be judged against ``silent``."""
+    it = item(chunk_id=1)
+    out, _, reason = assess_staged.staged_route(RUBRIC, ISO, ext("strong"), verdict(SILENT), [it])
+    assert out.status == SILENT
+    assert reason == "verifier_downgrade"
+    assert out.quotes == ()
+
+
+def test_subject_gate_silent_drops_quotes() -> None:
+    stored, _, reason = assess_staged._silent(
+        ext("strong"), assess_staged.SUBJECT_NOT_DIRECT, "adjacent"
+    )
+    assert stored.status == SILENT and reason == assess_staged.SUBJECT_NOT_DIRECT
+    assert stored.quotes == ()
+
+
+def test_conjunct_cap_keeps_pre_cap_status_and_reason() -> None:
+    """D-018 (round 513): the capped outcome carries the pre-cap status and the cap."""
+    out = _run(
+        FakeLLM(_ext_json("standard")), FakeLLM(_ver_json("standard", "partial")), CONJ,
+        conjunct_cap=True,
+    )  # fmt: skip
+    assert (out.extraction.status, out.precap_status) == ("weak", "standard")
+    assert out.cap_reason == "conjunct_cap:partial_coverage"
+    full = _run(
+        FakeLLM(_ext_json("standard")), FakeLLM(_ver_json("standard", "full")), CONJ,
+        conjunct_cap=True,
+    )  # fmt: skip
+    assert (full.precap_status, full.cap_reason) == (None, None)
+
+
+# --- presence-answer criteria (LM r530 ruling 1) -------------------------------------------------
+
+PRESENCE_PACK = presence_pack()
+PRESENCE = next(
+    c for t in PRESENCE_PACK.rubric.topics for c in t.criteria if c.answer == "presence"
+)
+P_RUBRIC = PRESENCE_PACK.rubric
+PAGE = "We offer certified translation of official documents."
+
+
+def test_presence_criterion_skips_inventory_gate() -> None:
+    assert PRESENCE.requires  # the example declares requires; presence ignores it
+    assert assess_staged.gate(PRESENCE, brief()).reason is None
+    assert assess_staged.gate(PRESENCE, brief(item(relation="resold"))).reason is None
+    assert assess_staged.gate(PRESENCE, brief(item(confidence="low"))).items == ()
+    gated = assess_staged.gate(PRESENCE, brief())
+    assert assess_staged.gate_ceiling(P_RUBRIC, PRESENCE, brief(), gated) is None
+
+
+def test_presence_criterion_keeps_not_a_provider() -> None:
+    b = brief(coverage={"abstain_reason": "not_a_provider"})
+    assert assess_staged.gate(PRESENCE, b).reason == "not_a_provider"
+
+
+def test_presence_grounded_quote_is_stated() -> None:
+    llm = FakeLLM(
+        {"status": "stated", "quotes": [{"chunk_id": 1, "quote": PAGE}], "rationale": "r"}
+    )
+    verifier = FakeLLM({})
+    out = assess_staged.assess_staged(
+        llm, verifier, P_RUBRIC, PRESENCE, [(1, PAGE)], brief(), (), run_id=1
+    )
+    assert len(llm.prompts) == 1 and not verifier.prompts
+    assert out.extraction.status == "stated"
+    assert out.extraction.quotes and all(q.grounded for q in out.extraction.quotes)
+    assert out.route.kind == "accept" and out.abstain_reason is None
+    assert "states" in llm.prompts[0] and "offers" in llm.prompts[0]
+
+
+@pytest.mark.parametrize(
+    "parsed",
+    [
+        {"status": SILENT, "quotes": [], "rationale": "not on the page"},
+        {
+            "status": "stated",
+            "quotes": [{"chunk_id": 1, "quote": "invented text"}],
+            "rationale": "r",
+        },
+        {"status": "stated", "quotes": [], "rationale": "r"},
+    ],
+)
+def test_presence_not_stated_without_grounded_quote(parsed: object) -> None:
+    out = assess_staged.assess_staged(
+        FakeLLM(parsed), FakeLLM({}), P_RUBRIC, PRESENCE, [(1, PAGE)], brief(), (), run_id=1
+    )
+    assert out.extraction.status == "not_stated"
+    assert out.extraction.quotes == ()
+    assert out.route.kind == "silent"
+
+
+def test_presence_no_chunks_is_not_stated_without_call() -> None:
+    llm = FakeLLM({})
+    out = assess_staged.assess_staged(
+        llm, FakeLLM({}), P_RUBRIC, PRESENCE, [], brief(), (), run_id=1
+    )
+    assert out.extraction.status == "not_stated" and not llm.prompts
+
+
+def test_presence_answer_left_out_of_canonical_json_for_graded() -> None:
+    assert "answer" not in ISO.canonical_json()
+    assert json.loads(PRESENCE.canonical_json())["answer"] == "presence"
+
+
+def test_presence_prompt_does_not_require_every_qualifier() -> None:
+    """PA-02: the extractor read the question's examples and qualifiers as all required and
+    answered not_stated for plain offers of the service; the prompt now says they illustrate."""
+    prompt = assess_staged.build_presence_prompt(PRESENCE, [(1, PAGE)])
+    assert "examples" in prompt and "not all required" in prompt
+    assert "partner" in prompt  # someone else's offer still does not count
+    assert assess_staged.PRESENCE_PROMPT_VERSION != "lm530-pr-v1"
+
+
+def test_quote_vote_keeps_each_sample_status_sa09(tmp_path) -> None:
+    """SA-09: a voted cell stores every sample's status, in call order."""
+    from core.assessment_store import AssessmentVoteRow, record_assessment
+    from core.runs import Run, create_all
+
+    ext = FakeLLM(_ext_json("standard", "q"), _ext_json("weak", "q q"), _ext_json("weak", "q q"))
+    out = _run(ext, FakeLLM(_ver_json("weak")), ISO, quote_vote=3)
+    assert out.votes == ("standard", "weak", "weak")
+    single = _run(FakeLLM(_ext_json("standard")), FakeLLM(_ver_json("standard")), ISO)
+    assert single.votes == ()
+
+    engine = sa.create_engine(f"sqlite:///{tmp_path}/v.sqlite")
+    create_all(engine)
+    with Session(engine) as session, session.begin():
+        run = Run(stage="assess", status="finished", started_at=datetime.now(UTC))
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    aid = record_assessment(
+        engine, entity_id=1, criterion_id=ISO.id, extraction=out.extraction, route=out.route,
+        rubric_version="v", extractor_model="e", verifier_model="v", run_id=run_id,
+        vote_statuses=out.votes,
+    )  # fmt: skip
+    with Session(engine) as session:
+        rows = session.scalars(
+            sa.select(AssessmentVoteRow)
+            .where(AssessmentVoteRow.assessment_id == aid)
+            .order_by(AssessmentVoteRow.sample)
+        ).all()
+    assert [(r.sample, r.status) for r in rows] == [(0, "standard"), (1, "weak"), (2, "weak")]

@@ -1,0 +1,520 @@
+"""CAPMAP-582: capability map helpers (synthetic fixtures only)."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from core import capability_map as cm
+
+
+def _row(eid: int, kind: str, text: str, **kw: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "entity_id": eid,
+        "kind": kind,
+        "text": text,
+        "quote": f"quote {text}",
+        "url": f"https://example.test/{eid}",
+        "retrieved_utc": "2026-01-01T00:00:00+00:00",
+        "grounded": True,
+        "accepted": True,
+    }
+    row.update(kw)
+    return row
+
+
+def _items(*rows: dict[str, object]) -> list[cm.Item]:
+    return cm.load_items(json.dumps(r) for r in rows)
+
+
+ITEMS = _items(
+    _row(1, "service", "Failure analysis"),
+    _row(1, "business_model", "Independent laboratory"),
+    _row(2, "service", "Calibration"),
+    _row(2, "service", "Rejected thing", accepted=False),
+    _row(3, "service", "Ungrounded", grounded=False),
+)
+
+
+def test_load_items_keeps_only_verified() -> None:
+    assert sorted(i.text for i in ITEMS) == [
+        "Calibration",
+        "Failure analysis",
+        "Independent laboratory",
+    ]
+
+
+def test_taxonomy_rejects_unknown_item_ids() -> None:
+    sid = next(i.id for i in ITEMS if i.text == "Calibration")
+    parsed = {"services": [{"label": "Cal", "item_ids": [sid, "e9-deadbeef"]}], "sectors": []}
+    with pytest.raises(cm.TaxonomyError, match="unknown"):
+        cm.validate_taxonomy(parsed, ITEMS)
+
+
+def test_taxonomy_rejects_double_service_assignment() -> None:
+    sid = next(i.id for i in ITEMS if i.text == "Calibration")
+    parsed = {
+        "services": [{"label": "A", "item_ids": [sid]}, {"label": "B", "item_ids": [sid]}],
+        "sectors": [],
+    }
+    with pytest.raises(cm.TaxonomyError, match="more than one"):
+        cm.validate_taxonomy(parsed, ITEMS)
+
+
+def test_taxonomy_dedupes_labels_and_merges_ids() -> None:
+    a = next(i.id for i in ITEMS if i.text == "Calibration")
+    b = next(i.id for i in ITEMS if i.text == "Failure analysis")
+    bm = next(i.id for i in ITEMS if i.kind == "business_model")
+    parsed = {
+        "services": [
+            {"label": "Lab  testing", "item_ids": [a]},
+            {"label": "lab testing", "item_ids": [b]},
+        ],
+        "sectors": [{"label": "Energy", "item_ids": [bm, bm]}],
+    }
+    tax = cm.validate_taxonomy(parsed, ITEMS)
+    assert tax["services"] == {"Lab testing": [a, b]}
+    assert tax["sectors"] == {"Energy": [bm]}
+
+
+def test_taxonomy_rejects_business_item_as_service() -> None:
+    bm = next(i.id for i in ITEMS if i.kind == "business_model")
+    with pytest.raises(cm.TaxonomyError):
+        cm.validate_taxonomy({"services": [{"label": "X", "item_ids": [bm]}], "sectors": []}, ITEMS)
+
+
+PROVIDERS = [cm.Provider(i, f"P{i}") for i in range(1, 11)]
+
+
+def test_column_kept_only_at_30_percent() -> None:
+    col = cm.Column("facts", "facts:x", "X", {1: cm.Cell("a"), 2: cm.Cell("b")})
+    assert not cm.keep_column(col, PROVIDERS)
+    col.cells[3] = cm.Cell("c")
+    assert cm.keep_column(col, PROVIDERS)
+    kept = cm.select_columns(
+        [col, cm.Column("services", "services:y", "Y", {1: cm.Cell("offers")})], PROVIDERS
+    )
+    assert [c.key for c in kept] == ["facts:x"]
+
+
+REG_OK = {
+    "outcome": "confirmed",
+    "check_date": "2026-01-02",
+    "matches": [{"register": "REG", "scope": "ISO/IEC 17025 lab", "source_url": "https://r.test"}],
+}
+REG_NO = {"outcome": "not_found", "check_date": "2026-01-02", "matches": []}
+
+
+@pytest.mark.parametrize(
+    ("register", "confidence", "expected"),
+    [
+        (REG_OK, None, ("listed: REG", "listed")),
+        (REG_NO, "high", ("checked, not listed", "not_listed")),
+        (REG_NO, "medium", ("checked, not listed", "not_listed")),
+        (REG_NO, "low", None),
+        (REG_NO, None, None),
+        ({"outcome": "not_checkable"}, "high", None),
+        (None, "high", None),
+    ],
+)
+def test_accreditation_cell_states(
+    register: dict[str, object] | None, confidence: str | None, expected: tuple[str, str] | None
+) -> None:
+    cell = cm.accreditation_cell(register, confidence)
+    assert (None if cell is None else (cell.text, cell.state)) == expected
+    if cell is not None and cell.state == "listed":
+        assert "17025" in cell.title and cell.href == "https://r.test"
+
+
+def test_profile_cites_only_verified_items() -> None:
+    raw = [
+        _row(1, "service", "Good service"),
+        _row(1, "service", "Bad service", accepted=False),
+        _row(2, "service", "Other entity"),
+    ]
+    items = _items(*raw)
+    html_ = cm.render_profile(items, 1)
+    assert "Good service." in html_ and "Bad service" not in html_ and "Other" not in html_
+    cited = {i.id for i in items if i.entity_id == 1}
+    import re
+
+    assert set(re.findall(r'data-item="([^"]+)"', html_)) == cited
+    assert html_.count('class="cite"') == html_.count("href=")
+    page = cm.insert_profile("<html><body class='x'><h1>T</h1></body></html>", html_)
+    assert page.index("Profile") < page.index("<h1>")
+    assert cm.insert_profile(page, html_).count(cm.PROFILE_MARKER) == 2
+
+
+def test_map_html_has_filters_and_fill() -> None:
+    providers = PROVIDERS[:4]
+    cols = [
+        cm.Column("services", "services:A", "A", {1: cm.Cell("offers", "q", "https://u")}),
+        cm.Column("facts", "facts:country", "Country", {1: cm.Cell("FI"), 2: cm.Cell("SE")}),
+        cm.Column(
+            "accreditation", "accreditation:c", "c", {2: cm.Cell("listed: R", state="listed")}
+        ),
+    ]
+    page = cm.render_map(cols, providers)
+    for name in cm.FILTERS:
+        assert f'<select name="{name}"' in page
+    assert "capFilter" in page and 'data-country="[&quot;FI&quot;]"' in page
+    assert 'data-accredited="[&quot;yes&quot;]"' in page
+    stats = cm.fill(cols, providers)
+    assert stats["overall"] == {"columns": 3, "cells": 12, "filled": 4, "pct": 33.3}
+    groups = stats["groups"]
+    assert isinstance(groups, dict) and groups["facts"]["pct"] == 50.0
+
+
+def test_fill_from_mosaic_counts_blank_states() -> None:
+    page = (
+        '<td class="cell" data-cell-state="evidenced">'
+        '<td class="cell" data-x="1" data-cell-state="not_stated">'
+        '<td class="cell empty" data-cell-state="na">'
+        '<td class="cell" data-cell-state="register_not_listed">'
+    )
+    assert cm.fill_from_mosaic(page) == {"cells": 4, "filled": 2, "pct": 50.0}
+
+
+def test_fact_columns_country_needs_high_or_medium() -> None:
+    rows = [{"entity_id": 1, "facts": {"founded": {"value": "2001", "basis": "stated"}}}]
+    ids = {1: {"country": "FI", "confidence": "high", "source": "https://reg"},
+           2: {"country": "SE", "confidence": "low", "source": "x"}}  # fmt: skip
+    cols = {c.key: c for c in cm.fact_columns(rows, ids)}
+    assert set(cols["facts:country"].cells) == {1}
+    assert cols["facts:founded"].cells[1].text == "2001"
+
+
+# --- CLI (fake LLM, synthetic files) ----------------------------------------------------------
+
+from pathlib import Path  # noqa: E402
+
+from typer.testing import CliRunner  # noqa: E402
+
+from app import cli  # noqa: E402
+from tests.test_dossier_extract import FakeLLM, _cli_setup  # noqa: E402
+from tests.test_support_check import EXAMPLE_SCOPE  # noqa: E402
+from tests.test_understand import engine  # noqa: E402, F401
+
+
+def _write_items(path: Path) -> list[cm.Item]:
+    rows = [_row(1, "service", "Failure analysis"), _row(2, "service", "Calibration"),
+            _row(2, "business_model", "Serves energy utilities")]  # fmt: skip
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    return _items(*rows)
+
+
+def test_cli_taxonomy_writes_validated_file(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _cli_setup(monkeypatch, engine)
+    items = _write_items(tmp_path / "items.jsonl")
+    s1, s2, bm = (i.id for i in items)
+    reply = {"services": [{"label": "Failure analysis", "item_ids": ["n1"]},
+                          {"label": "failure  analysis", "item_ids": [s2]}],
+             "sectors": [{"label": "Energy", "item_ids": ["n3"]}]}  # fmt: skip
+    fake = FakeLLM("deepseek-v4-flash", [reply])
+    monkeypatch.setattr(cli, "_make_dossier_llm", lambda s, db, named, **kw: fake)
+    out = tmp_path / "tax.json"
+    res = CliRunner().invoke(
+        cli.app, ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE),
+                  "--items", str(tmp_path / "items.jsonl"), "--out", str(out)],
+    )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    doc = json.loads(out.read_text())
+    assert doc["services"] == {"Failure analysis": [s1, s2]} and doc["usd"] == 0.01
+    assert fake.purposes == [cm.TAXONOMY_PURPOSE] and "n1 | service | Failure" in fake.prompts[0]
+
+
+def test_cli_taxonomy_rejects_unknown_ids(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _cli_setup(monkeypatch, engine)
+    _write_items(tmp_path / "items.jsonl")
+    reply = {"services": [{"label": "X", "item_ids": ["n9"]}], "sectors": []}
+    fake = FakeLLM("deepseek-v4-flash", [reply])
+    monkeypatch.setattr(cli, "_make_dossier_llm", lambda s, db, named, **kw: fake)
+    out = tmp_path / "tax.json"
+    res = CliRunner().invoke(
+        cli.app, ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE),
+                  "--items", str(tmp_path / "items.jsonl"), "--out", str(out)],
+    )  # fmt: skip
+    assert res.exit_code == 2 and "unknown" in res.output and not out.exists()
+
+
+def test_cli_map_writes_grid_pages_and_fill(tmp_path: Path) -> None:
+    items = _write_items(tmp_path / "items.jsonl")
+    s1, s2, bm = (i.id for i in items)
+    tax = {"services": {"Failure analysis": [s1, s2]}, "sectors": {"Energy": [bm]},
+           "families": {"Lab work": {"services": ["Failure analysis"], "sectors": []}}}  # fmt: skip
+    (tmp_path / "tax.json").write_text(json.dumps(tax))
+    export = [
+        {"entity_id": 1, "criterion_id": "c17025", "facts": {"founded": {"value": "1990"}},
+         "register": REG_OK},
+        {"entity_id": 2, "criterion_id": "c17025", "facts": {}, "register": REG_NO},
+    ]  # fmt: skip
+    (tmp_path / "export.jsonl").write_text("\n".join(json.dumps(r) for r in export))
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    (pages / "1-aa.html").write_text("<html><body><h1>crit</h1></body></html>")
+    (tmp_path / "old.html").write_text('<td class="cell" data-cell-state="not_stated">')
+    out = tmp_path / "out"
+    res = CliRunner().invoke(
+        cli.app, ["capability-map", "--items", str(tmp_path / "items.jsonl"),
+                  "--taxonomy", str(tmp_path / "tax.json"), "--export",
+                  str(tmp_path / "export.jsonl"), "--out", str(out), "--entity-pages",
+                  str(pages), "--before-mosaic", str(tmp_path / "old.html")],
+    )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    grid = (out / "capability-map.html").read_text()
+    assert "Failure analysis" in grid and "listed: REG" in grid and 'select name="sector"' in grid
+    assert "checked, not listed" not in grid  # no identifier confidence -> blank
+    assert "crit" not in grid  # rubric criteria stay on entity pages
+    assert "</span>Lab work (1)<" in grid  # >= 2 providers; 1-provider sector Energy dropped
+    assert ">Energy<" not in grid
+    assert "Failure analysis." in (out / "pages" / "1-aa.html").read_text()
+    fill = json.loads((out / "fill.json").read_text())
+    assert fill["before"]["pct"] == 0.0 and fill["after"]["overall"]["pct"] > 0
+
+
+def test_cli_map_writes_minimal_page_for_provider_without_page(monkeypatch, tmp_path: Path) -> None:
+    """CAPMAP-PAGE-603: verified items but no rubric page -> minimal linked entity page."""
+    items = _write_items(tmp_path / "items.jsonl")
+    s1, s2, bm = (i.id for i in items)
+    tax = {"services": {"Failure analysis": [s1, s2]}, "sectors": {}}
+    (tmp_path / "tax.json").write_text(json.dumps(tax))
+    (tmp_path / "export.jsonl").write_text(json.dumps({"entity_id": 1, "facts": {}}))
+    (tmp_path / "names.db").write_text("")
+    names = {"1": ("Alpha Lab", ""), "2": ('Beta <&"> Lab', "")}
+    monkeypatch.setattr(cli, "_private_entity_names", lambda db, outs: names)
+    monkeypatch.setattr(cli, "_identifiers", lambda db: {})
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    src = b"<html><body><h1>crit</h1></body></html>"
+    (pages / "1-aa.html").write_bytes(src)
+
+    def run(out: Path) -> None:
+        res = CliRunner().invoke(
+            cli.app, ["capability-map", "--items", str(tmp_path / "items.jsonl"),
+                      "--taxonomy", str(tmp_path / "tax.json"), "--export",
+                      str(tmp_path / "export.jsonl"), "--out", str(out), "--entity-pages",
+                      str(pages), "--entity-names-db", str(tmp_path / "names.db")],
+        )  # fmt: skip
+        assert res.exit_code == 0, res.output
+
+    out = tmp_path / "out"
+    run(out)
+    assert (pages / "1-aa.html").read_bytes() == src
+    page = (out / "pages" / "2-profile.html").read_text()
+    assert "Beta &lt;&amp;&quot;&gt; Lab" in page and 'Beta <&"> Lab' not in page
+    assert "Calibration." in page and "Serves energy utilities." in page
+    assert cm.NO_ASSESSMENT in page
+    grid = (out / "capability-map.html").read_text()
+    assert '<a href="pages/2-profile.html">Beta &lt;&amp;&quot;&gt; Lab</a>' in grid
+    assert '<a href="pages/1-aa.html">Alpha Lab</a>' in grid
+    # a provider without verified items gets no minimal page
+    (tmp_path / "items.jsonl").write_text(json.dumps(_row(1, "service", "Failure analysis")))
+    (tmp_path / "tax.json").write_text(json.dumps({"services": {}, "sectors": {}}))
+    solo = tmp_path / "solo"
+    run(solo)
+    assert not (solo / "pages" / "2-profile.html").exists()
+
+
+# --- CAPMAP-583: services and sectors by provider count, families ----------------------------
+
+
+def _col(group: str, label: str, eids: list[int]) -> cm.Column:
+    return cm.Column(group, f"{group}:{label}", label, {e: cm.Cell("offers") for e in eids})
+
+
+def test_services_and_sectors_kept_at_two_providers() -> None:
+    assert cm.MIN_PROVIDERS == 2
+    one, two = _col("services", "One", [1]), _col("services", "Two", [1, 2])
+    sec = _col("sectors", "S", [3, 4])
+    kept = cm.select_columns([one, two, sec], PROVIDERS)  # 2/10 = 20% < 30%, still kept
+    assert [c.key for c in kept] == ["services:Two", "sectors:S"]
+
+
+def test_count_groups_sorted_by_provider_count_then_label() -> None:
+    cols = [_col("services", "b", [1, 2]), _col("services", "a", [1, 2]),
+            _col("services", "z", [1, 2, 3])]  # fmt: skip
+    assert [c.label for c in cm.select_columns(cols, PROVIDERS)] == ["z", "a", "b"]
+
+
+def test_facts_and_accreditation_keep_30_percent() -> None:
+    assert cm.MIN_SHARE == 0.30
+    cols = [_col("facts", "f", [1, 2]), _col("accreditation", "a", [1, 2]),
+            _col("facts", "g", [1, 2, 3])]  # fmt: skip
+    assert [c.key for c in cm.select_columns(cols, PROVIDERS)] == ["facts:g"]
+
+
+TAX = {"services": {"Calibration": ["x"], "Testing": ["y"], "Audit": ["z"]},
+       "sectors": {"Energy": ["x"]}}  # fmt: skip
+
+
+def test_family_prompt_uses_refs_and_validation_maps_back() -> None:
+    prompt = cm.families_prompt(TAX)
+    assert "s1 | service | Calibration" in prompt and "c1 | sector | Energy" in prompt
+    fam = cm.validate_families(
+        {"families": [{"label": "Measurement", "ids": ["s1", "s2"]},
+                      {"label": " measurement ", "ids": []},
+                      {"label": "Industries", "ids": ["c1"]}]},
+        TAX,
+    )  # fmt: skip
+    assert fam == {
+        "Measurement": {"services": ["Calibration", "Testing"], "sectors": []},
+        "Industries": {"services": [], "sectors": ["Energy"]},
+        "Other": {"services": ["Audit"], "sectors": []},
+    }
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"families": [{"label": "A", "ids": ["s9"]}]},
+        {"families": [{"label": "A", "ids": ["s1"]}, {"label": "B", "ids": ["s1"]}]},
+        {"families": [{"label": "", "ids": ["s1"]}]},
+        {"nope": []},
+    ],
+)
+def test_family_validation_rejects(reply: object) -> None:
+    with pytest.raises(cm.TaxonomyError):
+        cm.validate_families(reply, TAX)
+
+
+def test_assign_families_defaults_to_other() -> None:
+    cols = [_col("services", "Calibration", [1, 2]), _col("services", "New", [1, 2]),
+            _col("facts", "f", [1, 2, 3])]  # fmt: skip
+    cm.assign_families(cols, {"M": {"services": ["Calibration"], "sectors": []}})
+    assert [c.family for c in cols] == ["M", "Other", ""]
+
+
+def test_map_groups_families_collapsibly_and_escapes_separator() -> None:
+    cols = [
+        _col("services", "A|B", [1, 2]),
+        _col("services", "C", [1, 2]),
+        cm.Column("facts", "facts:country", "Country", {1: cm.Cell("FI")}),
+    ]
+    cm.assign_families(cols, {"Fam": {"services": ["A|B"], "sectors": []}})
+    page = cm.render_map(cols, PROVIDERS[:3])
+    assert 'class="family"' in page and "capToggle" in page and 'data-fam="' in page
+    assert "</span>Fam (1)<" in page and "</span>Other (1)<" in page
+    assert 'data-service="[&quot;A|B&quot;,&quot;C&quot;]"' in page
+    assert "JSON.parse" in page and "split('|')" not in page
+    assert 'data-country="[&quot;FI&quot;]"' in page
+
+
+def test_cli_taxonomy_families_adds_validated_mapping(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _cli_setup(monkeypatch, engine)
+    out = tmp_path / "tax.json"
+    out.write_text(json.dumps({"usd": 0.1, **TAX}))
+    reply = {"families": [{"label": "Lab", "ids": ["s1", "s2", "c1"]}]}
+    fake = FakeLLM("deepseek-v4-flash", [reply])
+    monkeypatch.setattr(cli, "_make_dossier_llm", lambda s, db, named, **kw: fake)
+    res = CliRunner().invoke(
+        cli.app,
+        ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(out), "--families"],
+    )
+    assert res.exit_code == 0, res.output
+    doc = json.loads(out.read_text())
+    assert doc["services"] == TAX["services"] and doc["usd"] == 0.1
+    assert doc["families"]["Other"] == {"services": ["Audit"], "sectors": []}
+    assert fake.purposes == [cm.FAMILIES_PURPOSE]
+
+
+def test_cli_taxonomy_families_rejects_unknown(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _cli_setup(monkeypatch, engine)
+    out = tmp_path / "tax.json"
+    out.write_text(json.dumps(TAX))
+    fake = FakeLLM("deepseek-v4-flash", [{"families": [{"label": "X", "ids": ["s99"]}]}])
+    monkeypatch.setattr(cli, "_make_dossier_llm", lambda s, db, named, **kw: fake)
+    res = CliRunner().invoke(
+        cli.app,
+        ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(out), "--families"],
+    )
+    assert res.exit_code == 2 and "families" not in json.loads(out.read_text())
+
+
+def test_group_header_spans_visible_columns_only() -> None:
+    """R585 review: hidden family count columns must not widen the group header."""
+    providers = [cm.Provider(entity_id=i, name=f"P{i}", page="") for i in (1, 2)]
+    cols = [
+        cm.Column(group="services", key=f"s{k}", label=f"S{k}", family="Fam",
+                  cells={1: cm.Cell(text="x"), 2: cm.Cell(text="x")})
+        for k in (1, 2)
+    ]  # fmt: skip
+    page = cm.render_map(cols, providers)
+    assert 'data-group="services" colspan="2"' in page
+    assert "g.colSpan" in page
+
+
+def test_profile_unsafe_url_renders_without_href() -> None:
+    items = _items(_row(1, "service", "Risky", url="javascript:alert(1)"))
+    html_ = cm.render_profile(items, 1)
+    assert "href=" not in html_ and "javascript" not in html_
+    assert '<span class="cite"' in html_ and 'title="quote Risky"' in html_
+
+
+def _data_lines(prompt: str) -> list[str]:
+    return prompt.split("\n\n", 1)[1].split("\n")
+
+
+def test_taxonomy_prompt_escapes_pipes_and_newlines() -> None:
+    items = _items(_row(1, "service", "a | b\nc"), _row(2, "service", "plain"))
+    lines = _data_lines(cm.taxonomy_prompt(items))
+    assert len(lines) == len(items)
+    assert all(line.count(" | ") == 2 for line in lines)
+    assert lines[0].endswith(" | a / b c")
+
+
+def test_families_prompt_escapes_pipes_and_newlines() -> None:
+    tax = {"services": {"x|y\r\nz": [], "Calibration": []}, "sectors": {"Energy  \t Oil": []}}
+    lines = _data_lines(cm.families_prompt(tax))
+    assert len(lines) == 3
+    assert all(line.count(" | ") == 2 for line in lines)
+    assert lines[0] == "s1 | service | x/y z" and lines[2] == "c1 | sector | Energy Oil"
+
+
+_ROW = {"run_id": 7, "extractor_model": "assess-model", "rubric_version": "3"}
+_RECEIPT = {
+    "run_id": 1425,
+    "stage": "attributes-from-register",
+    "register_source": "https://avoindata.prh.fi/x?businessId=1",
+    "register_fetched_utc": "2026-12-10T00:30:49+00:00",
+    "register_sha256": "35aa",
+}
+
+
+def test_fact_with_receipt_shows_receipt_origin_not_assessment_row() -> None:
+    fact = {"value": "2001-04-23", "basis": "stated", "evidence": [], "receipt": _RECEIPT}
+    cell = cm._fact_value(fact, _ROW)
+    assert cell is not None
+    d = cell.detail
+    assert d["run_id"] == 1425
+    assert d["stage"] == "attributes-from-register"
+    assert d["source"] == _RECEIPT["register_source"]
+    assert d["fetched"] == "2026-12-10T00:30:49+00:00"
+    assert d["sha256"] == "35aa"
+    assert "model" not in d and "version" not in d
+    assert cell.href == _RECEIPT["register_source"]
+
+
+def test_fact_receipt_non_http_source_has_no_href() -> None:
+    receipt = {**_RECEIPT, "register_source": "local-file.json"}
+    cell = cm._fact_value({"value": "x", "receipt": receipt}, _ROW)
+    assert cell is not None and cell.href == ""
+    assert cell.detail["source"] == "local-file.json"
+
+
+def test_fact_without_receipt_keeps_row_origin() -> None:
+    cell = cm._fact_value({"value": "x"}, _ROW)
+    assert cell is not None
+    assert cell.detail["run_id"] == 7
+    assert cell.detail["model"] == "assess-model"
+    assert cell.detail["version"] == "rubric 3"
+
+
+def test_fact_with_receipt_title_shows_register_sha256() -> None:
+    cell = cm._fact_value({"value": "x", "receipt": _RECEIPT}, _ROW)
+    assert cell is not None and cell.title == "basis: stated · register sha256: 35aa"
+
+
+def test_fact_without_receipt_title_is_basis_only() -> None:
+    cell = cm._fact_value({"value": "x"}, _ROW)
+    assert cell is not None and cell.title == "basis: stated"

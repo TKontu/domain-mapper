@@ -157,7 +157,7 @@ def test_happy_path_grounded(engine) -> None:
     assert result.exit_code == 0, result.output
     [row] = assessments(engine)
     lines = result.output.splitlines()
-    assert lines[0] == "status strong checks pass chunks 1"
+    assert lines[0] == "status strong checks pass chunks 1 omitted 0"
     assert lines[1] == f'quote chunk {ids[0]} grounded exact "general terms and conditions"'
     assert lines[2] == "rationale Published."
     assert lines[3] == "route accept confidence high reason Quote supports the status."
@@ -193,7 +193,7 @@ def test_ungrounded_fails_checks(engine) -> None:
     )
     result = invoke(llm, "--entity", str(eid), "--criterion", CRIT)
     assert result.exit_code == 1, result.output
-    assert "status strong checks fail chunks 1" in result.output
+    assert "status strong checks fail chunks 1 omitted 0" in result.output
     assert f'quote chunk {ids[0]} ungrounded - "invented liability text"' in result.output
     assert "failure quote 0: not found verbatim" in result.output
     assert "failure evidence_min:" in result.output
@@ -210,7 +210,7 @@ def test_no_chunks_is_silent(engine) -> None:
     llm = FakeLLM()
     result = invoke(llm, "--entity", str(eid), "--criterion", CRIT)
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines()[0] == "status silent checks pass chunks 0"
+    assert result.output.splitlines()[0] == "status silent checks pass chunks 0 omitted 0"
     assert llm.prompts == []
     [row] = assessments(engine)
     assert (row.status, row.route_kind) == ("silent", "silent")
@@ -703,3 +703,24 @@ def test_cloud_flag_selects_the_backend_of_both_seams(
     expected = {"cloud": "--cloud" in flag, "temperature": temperature, "spend": spend}
     assert a.call_args.kwargs == expected
     assert v.call_args.kwargs == expected
+
+
+def test_status_line_reports_chunks_left_out_of_the_pack(engine) -> None:  # AS-20
+    long = "Our general terms and conditions are published here. " * 100
+    eid, ids = seed(engine, "acme", [f"{i} {long}" for i in range(4)])
+    silent = {"status": "silent", "quotes": [], "rationale": "r"}
+    result = invoke(FakeLLM(silent), "--entity", str(eid), "--criterion", CRIT)
+    assert result.exit_code == 0, result.output
+    [first] = [x for x in result.output.splitlines() if x.startswith("status ")]
+    assert first.startswith("status silent checks pass chunks 4 omitted ")
+    assert int(first.rsplit(" ", 1)[1]) == 2  # 12000-char pack holds two of the four
+
+
+def test_stored_row_keeps_the_omitted_chunk_count(engine) -> None:  # AS-21
+    long = "Our general terms and conditions are published here. " * 100
+    eid, _ = seed(engine, "acme", [f"{i} {long}" for i in range(4)])
+    silent = {"status": "silent", "quotes": [], "rationale": "r"}
+    result = invoke(FakeLLM(silent), "--entity", str(eid), "--criterion", CRIT)
+    assert result.exit_code == 0, result.output
+    [row] = assessments(engine)
+    assert row.omitted_chunks == 2  # 12000-char pack holds two of the four

@@ -13,10 +13,11 @@ from typer.testing import CliRunner
 from app import cli
 from app.mosaic import entity_slug, render_entity_page, render_mosaic
 from core.scope_pack import load_scope_pack
+from tests._fact_free_scope import fact_free_example
 
 EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
 # sha256 of render_mosaic(SCORES, EXPORT) without entity links; re-pinned by XP-307 (data-why).
-BASE_MOSAIC_SHA256 = "20298452b86f17b536552ebd9ddd08d15b590ffb8dbdfbc9aacdd405f15fc891"
+BASE_MOSAIC_SHA256 = "08dd54da29e32927d9a8ad99cdf47115783697cb3d4e8fb42f3a2248fd9bc19e"  # SO-10 register_listed legend
 
 SCORES = [
     {
@@ -62,7 +63,8 @@ def _run(tmp_path: Path, scores: list[dict], export: list[dict], *extra: str):  
 
 
 def test_without_flag_mosaic_is_unchanged() -> None:
-    page = render_mosaic(load_scope_pack(EXAMPLE_SCOPE), iter(SCORES), iter(EXPORT))
+    # CE-03: a pack without attributes renders byte-identically to before fact columns.
+    page = render_mosaic(load_scope_pack(fact_free_example()), iter(SCORES), iter(EXPORT))
     assert hashlib.sha256(page.encode()).hexdigest() == BASE_MOSAIC_SHA256
 
 

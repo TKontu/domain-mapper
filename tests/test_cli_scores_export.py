@@ -120,8 +120,20 @@ def test_two_screened_entities_match_scores_json(engine, tmp_path) -> None:
     assert result.exit_code == 0, result.output
     lines = out.read_text(encoding="utf-8").splitlines()
     assert [json.loads(line) for line in lines] == [
-        {**scores_json(a), "layers": [], "countries": [], "entity_status": "in_scope"},
-        {**scores_json(b), "layers": [], "countries": [], "entity_status": "in_scope"},
+        {
+            **scores_json(a),
+            "layers": [],
+            "countries": [],
+            "entity_status": "in_scope",
+            "stale_criteria": [],
+        },
+        {
+            **scores_json(b),
+            "layers": [],
+            "countries": [],
+            "entity_status": "in_scope",
+            "stale_criteria": [],
+        },
     ]
     assert result.stdout == f"exported 2 entities to {out} (skipped 0 without screen result)\n"
     assert not Path(f"{out}.tmp").exists()
@@ -151,7 +163,13 @@ def test_screened_entity_without_assessments_has_null_scores(engine, tmp_path) -
     topics = json.loads(line)["topics"]
     assert topics and all(t["score"] is None for t in topics)
     assert all(t["coverage"] in (None, 0.0) for t in topics)
-    assert json.loads(line) == {**scores_json(a), "layers": [], "countries": [], "entity_status": "in_scope"}
+    assert json.loads(line) == {
+        **scores_json(a),
+        "layers": [],
+        "countries": [],
+        "entity_status": "in_scope",
+        "stale_criteria": [],
+    }
 
 
 def test_countries_are_sorted_distinct_presence_codes(engine, tmp_path) -> None:
@@ -174,9 +192,9 @@ def test_countries_are_sorted_distinct_presence_codes(engine, tmp_path) -> None:
         b"entity_id,segments,layers,rubric_version,"
         b"certification.score,certification.coverage,certification.applicable,"
         b"certification.scored,certification.evidenced,"
-        b"terms.score,terms.coverage,terms.applicable,terms.scored,terms.evidenced\n"
-        b"1,agency,home;region;global,0.0.1,,0.0,1,0,0,,0.0,1,0,0\n"
-        b"2,agency,,0.0.1,,0.0,1,0,0,,0.0,1,0,0\n"
+        b"terms.score,terms.coverage,terms.applicable,terms.scored,terms.evidenced,stale_criteria\n"
+        b"1,agency,home;region;global,0.0.1,,0.0,1,0,0,,0.0,1,0,0,\n"
+        b"2,agency,,0.0.1,,0.0,1,0,0,,0.0,1,0,0,\n"
     )
 
 

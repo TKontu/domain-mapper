@@ -174,6 +174,7 @@ class Tracker:
     blocked_since: float | None = None
     done_since: float | None = None
     limited_since: float | None = None
+    limit_reported: float | None = None  # last usage-limit report in this episode
     recycles: int = 0
     no_advance: int = 0
     main_at_start: str = ""
@@ -195,6 +196,7 @@ class Action:
     kind: str  # wait|nudge_silent|nudge_progress|deny|next|recycle|halt|backoff
     reason: str = ""
     delay_s: int = 0  # backoff only
+    report: bool = False  # usage limit: emit one issue note and notify
 
 
 def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
@@ -214,6 +216,18 @@ def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
     if o.status is None:
         return Action("recycle", "agent is gone without completing the round")
 
+    # A usage limit wins over everything below: the session cannot act until it clears, so
+    # nudges, dialog refusals and recycles only waste the reset. It is reported once per episode,
+    # and again at most once per limit_max_s while it lasts; clearing re-arms the report.
+    if o.limited:
+        t.blocked_since = None
+        t.limited_since = t.limited_since or o.now
+        report = t.limit_reported is None or o.now - t.limit_reported >= cfg.limit_max_s
+        if report:
+            t.limit_reported = o.now
+        return Action("wait", "usage limit", report=report)
+    t.limited_since = t.limit_reported = None
+
     if o.status == "blocked":
         t.blocked_since = t.blocked_since or o.now
         if o.now - t.blocked_since >= cfg.blocked_s:
@@ -221,13 +235,6 @@ def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
             return Action("deny", "approval dialog timed out")
         return Action("wait", "blocked on a dialog")
     t.blocked_since = None
-
-    if o.limited:
-        t.limited_since = t.limited_since or o.now
-        if o.now - t.limited_since < cfg.limit_max_s:
-            return Action("wait", "usage limit")
-    else:
-        t.limited_since = None
 
     if o.now - t.started >= cfg.round_cap_s:
         return Action("recycle", "round exceeded its time cap")
@@ -440,7 +447,8 @@ class Supervisor:
         keep = dataclasses.asdict(self.t)
         keep.update(
             round=round_no, started=now, last_progress=now, last_nudge=0.0, nudges=0,
-            blocked_since=None, done_since=None, limited_since=None, main_at_start=sha,
+            blocked_since=None, done_since=None, limited_since=None, limit_reported=None,
+            main_at_start=sha,
         )  # fmt: skip
         self.t = Tracker(**keep)
         time.sleep(2)  # the new tab's shell must reach its prompt
@@ -527,6 +535,12 @@ class Supervisor:
             log(f"round {self.t.round}: {action.kind} {action.reason}")
             self.print_last = action.reason
         minutes = int((now - self.t.last_progress) // 60)
+        if action.report:
+            since = int((now - (self.t.limited_since or now)) // 60)
+            news("issue", f"Round {self.t.round} paused on a usage limit ({since} min); waiting")
+            self.herdr.notify(
+                f"Round loop {NAMES['slug']}: usage limit", f"round {self.t.round} waiting"
+            )
         if action.kind in ("nudge_silent", "nudge_progress"):
             quiet = int((now - newest_activity(self.session, self.t.started)) // 60)
             text = SILENT_NUDGE if action.kind == "nudge_silent" else PROGRESS_NUDGE

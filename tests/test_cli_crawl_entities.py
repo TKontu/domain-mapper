@@ -221,7 +221,8 @@ class EntityCrawlCliTest(unittest.TestCase):
         self.assertEqual(self.state.scrapes, [a_url, b_url])
         self.assertEqual(self.snapshots(), [(a_id, a_url), (b_id, b_url)])
         lines = result.stdout.splitlines()
-        self.assertEqual(len(lines), 2, result.stdout)
+        self.assertEqual(len(lines), 3, result.stdout)
+        self.assertEqual(lines[2], "pages by status: unscreened 2")  # CR-350
         self.assertTrue(lines[0].startswith(f"ok {a_url} snapshot="), lines[0])
         self.assertTrue(lines[1].startswith(f"ok {b_url} snapshot="), lines[1])
         self.assertNotIn("t.example.com", result.stdout)
@@ -606,9 +607,7 @@ class EntityCrawlCliTest(unittest.TestCase):
 
     def test_priority_path_that_looks_like_a_homepage_version_keeps_its_place(self) -> None:
         pages = {"/": ["/b", "/en/", "/sv"]}
-        self.assertEqual(
-            self.crawl_alpha(pages, 4, priority="[/en, /a]"), ["/", "/en", "/a", "/b"]
-        )
+        self.assertEqual(self.crawl_alpha(pages, 4, priority="[/en, /a]"), ["/", "/en", "/a", "/b"])
 
     def test_homepage_version_accounting_counts_failures_and_never_repeats(self) -> None:
         self.state.broken.add("https://alpha.example.com/en")
@@ -635,7 +634,8 @@ class EntityCrawlCliTest(unittest.TestCase):
         self.assertEqual(self.state.scrapes, [home, missing])
         self.assertEqual(self.snapshots(), [(eid, home)])
         lines = result.stdout.splitlines()
-        self.assertEqual(len(lines), 2, result.stdout)
+        self.assertEqual(len(lines), 3, result.stdout)
+        self.assertEqual(lines[2], "pages by status: unscreened 1")  # CR-350
         self.assertTrue(lines[0].startswith(f"ok {home} snapshot="), lines[0])
         self.assertEqual(lines[1], f"skipped {missing} status=404")
 
@@ -928,9 +928,7 @@ class EntityCrawlCliTest(unittest.TestCase):
             return 200, ROBOTS_DISALLOW_ALL if host == "www.example.com" else b""
 
         with mock.patch.object(cli, "get_robots", robots):
-            fetched = self.crawl_site(
-                "example.com", {home: ["https://www.example.com/w", "/a"]}, 9
-            )
+            fetched = self.crawl_site("example.com", {home: ["https://www.example.com/w", "/a"]}, 9)
         self.assertEqual(fetched, [home, "https://example.com/a"])
         self.assertEqual(asked, ["example.com", "www.example.com"])
         self.assertIn("skipped https://www.example.com/w robots", self.result.output)
@@ -970,7 +968,8 @@ class EntityCrawlCliTest(unittest.TestCase):
             self.crawl_units(), {str(a_id): (DONE, 1, runs[0]), str(b_id): (DONE, 1, runs[0])}
         )
         lines = result.stdout.splitlines()
-        self.assertEqual(len(lines), 2, result.stdout)
+        self.assertEqual(len(lines), 3, result.stdout)
+        self.assertEqual(lines[2], "pages by status: unscreened 2")  # CR-350
         self.assertTrue(lines[0].startswith("ok https://a.example.com/ snapshot="))
         self.assertTrue(lines[1].startswith("ok https://b.example.com/ snapshot="))
 

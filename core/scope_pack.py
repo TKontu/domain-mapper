@@ -6,15 +6,24 @@ by `landscape schema` (SP-03).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Final, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    ValidationError,
+    field_validator,
+)
 
 from core.links import fold_link_term
 
@@ -205,6 +214,23 @@ class Criterion(_Model):
     # CV-10-SG (cv10-subject-optout): False exempts this criterion from the --subject-match gate
     # (no SUBJECT_NOT_DIRECT silencing). Default True leaves the canonical JSON unchanged.
     subject_gate: bool = True
+    # SO-09 (D-014, option 1B): a third-party formal notice (a public award naming the entity) may
+    # establish ``medium`` (never ``high``) for the offerings this criterion ``requires`` when its
+    # source date is at most ``formal_notice_max_age_years`` old. Defaults leave the canonical
+    # JSON unchanged.
+    accepts_formal_notices: StrictBool = False
+    formal_notice_max_age_years: StrictInt = Field(default=5, ge=1)
+    # LM r530 ruling (1): ``presence`` asks only whether the entity's own text states it offers
+    # the thing (statuses ``stated``/``not_stated``); the inventory gate and gate ceiling are
+    # skipped. Default ``graded`` leaves the canonical JSON unchanged.
+    answer: Literal["graded", "presence"] = "graded"
+    # CE-02 (LM r530 ruling (4)): named section grouping this criterion within its topic in
+    # mosaic pages and the export. Unset leaves the canonical JSON and every output unchanged.
+    section: str | None = Field(default=None, min_length=1)
+
+    def canonical_sha256(self) -> str:
+        """SA-08: hex sha256 of :meth:`canonical_json` (``assessment.criterion_sha256``)."""
+        return hashlib.sha256(self.canonical_json().encode("utf-8")).hexdigest()
 
     def canonical_json(self) -> str:
         """Canonical JSON for unit hashes; ``requires``/``delivery`` are left out at defaults so
@@ -218,7 +244,24 @@ class Criterion(_Model):
             data.pop("partial_cap")
         if self.subject_gate:
             data.pop("subject_gate")
+        if not self.accepts_formal_notices:
+            data.pop("accepts_formal_notices")
+        if not self.accepts_formal_notices or self.formal_notice_max_age_years == 5:
+            data.pop("formal_notice_max_age_years")
+        if self.answer == "graded":
+            data.pop("answer")
+        if self.section is None:
+            data.pop("section")
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def section_groups(criteria: list[Criterion]) -> list[tuple[str | None, list[Criterion]]]:
+    """CE-02: ``criteria`` grouped for display: unsectioned first, then each section in order of
+    first appearance; rubric order is kept within each group. Empty groups are left out."""
+    groups: dict[str | None, list[Criterion]] = {None: []}
+    for c in criteria:
+        groups.setdefault(c.section, []).append(c)
+    return [(name, items) for name, items in groups.items() if items]
 
 
 class Topic(_Model):
@@ -233,6 +276,8 @@ class Rubric(_Model):
     status_scale: list[Status] = Field(min_length=1)
     topics: list[Topic] = Field(min_length=1)
     version: str | None = None  # PV-03: joins the assess unit hash only when set
+    score_inferred: bool = False  # SO-04 Q2 C: inferred values count in topic scores only if true
+    register_step: int = Field(default=1, ge=1)  # SO-07 G: steps a contradicted/not_found lowers
 
 
 # --- optional files -----------------------------------------------------------
@@ -248,6 +293,34 @@ class Vocabulary(_Model):
     entries: list[VocabularyEntry] = Field(default_factory=list)
 
 
+class TenderQuery(_Model):
+    """TENDER-MATCH (r581): award notices to read for a ``ted_api`` source.
+
+    ``cpv`` are 8-digit CPV codes (an optional ``-check`` digit is allowed), ``countries`` are
+    uppercase ISO alpha-2 winner countries (empty: any), ``years`` is the track-record window.
+    """
+
+    cpv: list[str] = Field(min_length=1)
+    countries: list[str] = Field(default_factory=list)
+    years: StrictInt = Field(default=5, ge=1, le=20)
+
+    @field_validator("cpv")
+    @classmethod
+    def _valid_cpv(cls, codes: list[str]) -> list[str]:
+        for code in codes:
+            if not isinstance(code, str) or not re.fullmatch(r"\d{8}(?:-\d)?", code):
+                raise ValueError(f"CPV code must be 8 digits: {code!r}")
+        return codes
+
+    @field_validator("countries")
+    @classmethod
+    def _valid_countries(cls, codes: list[str]) -> list[str]:
+        for code in codes:
+            if not re.fullmatch(r"[A-Z]{2}", code):
+                raise ValueError(f"country must be uppercase ISO alpha-2: {code!r}")
+        return codes
+
+
 class Source(_Model):
     id: str
     role: Literal["discovery", "register", "verification"]
@@ -256,6 +329,7 @@ class Source(_Model):
     access: str | None = None
     licence: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
+    tender_query: TenderQuery | None = None  # TENDER-MATCH: only with adapter ted_api
 
 
 class Sources(_Model):
@@ -265,15 +339,30 @@ class Sources(_Model):
 class Attribute(_Model):
     id: str
     label: str
-    type: Literal["int", "float", "enum", "bool", "date"]
+    type: Literal["int", "float", "enum", "bool", "date", "str"]
     unit: str | None = None
     values: list[str] = Field(default_factory=list)  # for enum
     applies_to: list[str] = Field(default_factory=list)
     query_terms: list[str] = Field(default_factory=list)  # extra BM25 words (AT-12)
+    # SO-09: a BusinessRecord field filled by ``landscape attributes-from-register``; None = not.
+    register_field: str | None = None
+
+
+class ImpliedPractice(_Model):
+    """SO-02 / Op r546 (3): a ``confirmed`` register check of ``criterion`` implies these values.
+
+    ``attributes`` maps attribute id -> the implied value, stored as ``inferred`` by
+    ``landscape infer-practices`` with the rule ``id`` and the confirming check as origin.
+    """
+
+    id: str
+    criterion: str
+    attributes: dict[str, Any]
 
 
 class Attributes(_Model):
     attributes: list[Attribute] = Field(default_factory=list)
+    implied_practices: list[ImpliedPractice] = Field(default_factory=list)
 
 
 class Profile(_Model):
@@ -375,6 +464,34 @@ def _known(refs: Iterable[str], known: set[str], file: str, where: str) -> None:
         raise ScopePackError(file, f"{where} references unknown id(s): {', '.join(unknown)}")
 
 
+PRESENCE: Final = "presence"
+PRESENCE_STATED: Final = "stated"
+PRESENCE_NOT_STATED: Final = "not_stated"
+
+
+def _check_presence(c: Criterion, where: str, valued: dict[str, float | None]) -> None:
+    """A presence criterion: statuses exactly ``stated`` (valued > 0) and ``not_stated``
+    (unvalued, silent), no ``partial_cap``."""
+    expected = {PRESENCE_STATED, PRESENCE_NOT_STATED}
+    if set(c.statuses) != expected:
+        raise ScopePackError(
+            "rubric.yaml",
+            f"{where} (answer: presence) statuses must be exactly stated and not_stated, "
+            f"got {', '.join(sorted(c.statuses)) or 'none'}",
+        )
+    stated = valued.get(PRESENCE_STATED)
+    if stated is None or stated <= 0:
+        raise ScopePackError(
+            "rubric.yaml", f"{where} (answer: presence): status stated must have a value > 0"
+        )
+    if valued.get(PRESENCE_NOT_STATED) is not None:
+        raise ScopePackError(
+            "rubric.yaml", f"{where} (answer: presence): status not_stated must have no value"
+        )
+    if c.partial_cap is not None:
+        raise ScopePackError("rubric.yaml", f"{where} (answer: presence) cannot set partial_cap")
+
+
 def _check(pack: ScopePack) -> None:
     scope, rubric = pack.scope, pack.rubric
     _unique((s.id for s in scope.segments), "scope.yaml", "segment")
@@ -401,15 +518,45 @@ def _check(pack: ScopePack) -> None:
                         "rubric.yaml",
                         f"{where}.partial_cap must be a valued non-silent status: {c.partial_cap}",
                     )
+            if c.answer == PRESENCE:
+                _check_presence(c, where, valued)
     _unique((e.id for e in pack.vocabulary.entries), "vocabulary.yaml", "entry")
     for e in pack.vocabulary.entries:
         _known(e.segments, segments, "vocabulary.yaml", f"entries.{e.id}.segments")
     _unique((s.id for s in pack.sources.sources), "sources.yaml", "source")
+    for s in pack.sources.sources:
+        if (s.adapter == "ted_api") != (s.tender_query is not None):
+            raise ScopePackError(
+                "sources.yaml", f"source {s.id}: tender_query is required with adapter ted_api only"
+            )
     _unique((a.id for a in pack.attributes.attributes), "attributes.yaml", "attribute")
     for a in pack.attributes.attributes:
         _known(a.applies_to, segments, "attributes.yaml", f"attributes.{a.id}.applies_to")
+    _unique((r.id for r in pack.attributes.implied_practices), "attributes.yaml", "rule")
+    attribute_ids = {a.id for a in pack.attributes.attributes}
+    criteria = {c.id for t in rubric.topics for c in t.criteria}
+    for r in pack.attributes.implied_practices:
+        where = f"implied_practices.{r.id}"
+        _known(r.attributes, attribute_ids, "attributes.yaml", f"{where}.attributes")
+        _known([r.criterion], criteria, "attributes.yaml", f"{where}.criterion")
     _unique((p.id for p in pack.profiles.profiles), "profiles.yaml", "profile")
     _unique((v.id for v in pack.views.views), "views.yaml", "view")
+
+
+def formal_notice_ages(pack: ScopePack) -> dict[str, int]:
+    """``offering id -> max age in years`` of formal notices (SO-09), from flagged criteria.
+
+    An offering that several flagged criteria ``require`` takes the smallest age limit. Input for
+    ``core.understand.understand_entity(formal_notices=...)``, passed by ``landscape understand``.
+    """
+    out: dict[str, int] = {}
+    for topic in pack.rubric.topics:
+        for c in topic.criteria:
+            if c.accepts_formal_notices:
+                for oid in c.requires:
+                    age = c.formal_notice_max_age_years
+                    out[oid] = min(out.get(oid, age), age)
+    return out
 
 
 def load_scope_pack(path: str | Path) -> ScopePack:

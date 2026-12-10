@@ -97,13 +97,46 @@ class PolicyTests(unittest.TestCase):
         late = obs(10 + CFG.blocked_s, status="blocked")
         self.assertEqual(rs.decide(CFG, t, late).kind, "deny")
 
-    def test_usage_limit_waits_without_nudging_but_only_for_a_bounded_time(self):
+    def test_usage_limit_waits_without_nudging_however_long_it_lasts(self):
         t = tracker()
         limited = obs(CFG.silence_s, activity=T0, limited=True)
         self.assertEqual(rs.decide(CFG, t, limited).reason, "usage limit")
         self.assertEqual(t.nudges, 0)
         late = obs(CFG.silence_s + CFG.limit_max_s, activity=T0, limited=True)
-        self.assertNotEqual(rs.decide(CFG, t, late).reason, "usage limit")
+        self.assertEqual(rs.decide(CFG, t, late).reason, "usage limit")
+
+    def test_a_limit_wins_over_a_blocked_dialog(self):
+        t = tracker()
+        for after in (10, 10 + CFG.blocked_s, 10 + 3 * CFG.blocked_s):
+            a = rs.decide(CFG, t, obs(after, status="blocked", activity=T0, limited=True))
+            self.assertEqual((a.kind, a.reason), ("wait", "usage limit"))
+
+    def test_a_long_limit_never_nudges_or_recycles(self):
+        t = tracker()
+        kinds = {
+            rs.decide(CFG, t, obs(s, activity=T0, limited=True)).kind
+            for s in range(0, 2 * CFG.round_cap_s, CFG.poll_s)
+        }
+        self.assertEqual(kinds, {"wait"})
+        self.assertEqual(t.nudges, 0)
+
+    def test_a_limit_is_reported_once_per_episode_and_rearmed_after_it_clears(self):
+        t = tracker()
+        reports = [
+            rs.decide(CFG, t, obs(s, activity=T0, limited=True)).report
+            for s in range(0, CFG.limit_max_s, CFG.poll_s)
+        ]
+        self.assertEqual(reports.count(True), 1)
+        self.assertTrue(reports[0])
+        again = obs(CFG.limit_max_s, activity=T0, limited=True)
+        self.assertTrue(rs.decide(CFG, t, again).report)  # still limited: at most once per max
+        rs.decide(CFG, t, obs(CFG.limit_max_s + 60))
+        self.assertTrue(rs.decide(CFG, t, obs(CFG.limit_max_s + 120, limited=True)).report)
+
+    def test_without_a_limit_nothing_is_reported(self):
+        t = tracker()
+        for after in (10, CFG.silence_s, 10 + CFG.blocked_s):
+            self.assertFalse(rs.decide(CFG, t, obs(after, activity=T0)).report)
 
     def test_breaker_halts_on_repeated_recycles_and_on_a_frozen_main(self):
         t = tracker(main_at_start="a")
@@ -484,6 +517,53 @@ class BackoffLoopTests(unittest.TestCase):
         self.assertEqual(self.begun, [])
         self.assertLess(sum(self.slept), CFG.backoff_schedule_s[0])
         self.assertTrue((self.tmp / "HALT").exists())
+
+
+class LimitReportTests(unittest.TestCase):
+    """A usage-limited step writes one issue note and one notification per episode."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.object(rs, "STATE", Path(tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.notified = []
+        herdr = FakeHerdr([])
+        herdr.notify = lambda title, body: self.notified.append(title)
+        herdr.prompt = mock.Mock(return_value=(0, ""))
+        self.sup = rs.Supervisor(CFG, (), herdr)
+        self.sup.t = tracker()
+        self.sup.refresh_progress = lambda _now: None
+        self.limited = True
+        self.sup.observe = lambda now: obs(
+            now - T0, status="blocked", activity=T0, limited=self.limited
+        )
+        self.clock = [T0]
+        patcher = mock.patch.object(rs.time, "time", lambda: self.clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_for(self, seconds):
+        end = self.clock[0] + seconds
+        while self.clock[0] < end:
+            self.assertTrue(self.sup.step())
+            self.clock[0] += CFG.poll_s
+
+    def test_one_issue_and_one_notify_per_episode(self):
+        self.run_for(3 * 3600)
+        issues = [n for n in rs.read_news() if n["kind"] == "issue"]
+        self.assertEqual(len(issues), 1)
+        self.assertIn("usage limit", issues[0]["text"])
+        self.assertEqual(len(self.notified), 1)
+        self.sup.herdr.prompt.assert_not_called()
+        self.assertEqual(self.sup.t.nudges, 0)
+        self.limited = False
+        self.run_for(CFG.poll_s)
+        self.limited = True
+        self.run_for(CFG.poll_s)
+        self.assertEqual(len([n for n in rs.read_news() if n["kind"] == "issue"]), 2)
+        self.assertEqual(len(self.notified), 2)
 
 
 class DryRunPipeTest(unittest.TestCase):

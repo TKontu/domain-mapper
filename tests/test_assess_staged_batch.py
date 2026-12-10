@@ -226,7 +226,9 @@ def test_injection_stays_inside_untrusted_block(page: str) -> None:
     assert prompt.index("[context: entity profile") > start
 
 
-def test_without_batch_staged_prompt_and_hash_unchanged(engine) -> None:  # noqa: F811
+def test_without_batch_staged_prompt_and_hash_unchanged(engine, monkeypatch) -> None:  # noqa: F811
+    monkeypatch.setenv("DM_LOCAL_MODEL", "fake")  # SA-10: fakes run the settings default
+    monkeypatch.setenv("DM_VERIFIER_MODEL", "fake")
     eid, ids = seed(engine, "acme", [ISO_TEXT])
     bid = store_brief(engine, eid, [offering(ids[0])])
     llm = FakeLLM(
@@ -385,3 +387,22 @@ def test_temperature_joins_the_unit_hash_only_when_set(engine) -> None:  # noqa:
     zero, _ = cli._assess_unit_hash(engine, PACK, ISO, eid, 6, 24, None, None, temperature=0.0)
     assert base == unset
     assert zero != base
+
+
+def test_batch_outcome_reports_omitted_count() -> None:  # AS-20
+    units = [
+        assess_staged.BatchUnit(TERMS, ((1, "a" * 30), (2, "b" * 30), (3, "c" * 10))),
+        assess_staged.BatchUnit(ISO, ((4, "d" * 10),)),
+    ]
+    llm = FakeLLM(
+        {
+            "answers": [
+                answer("public_terms", SILENT, 1, "x") | {"quotes": []},
+                answer("iso17100", SILENT, 4, "x") | {"quotes": []},
+            ]
+        }
+    )
+    out = assess_staged.assess_staged_batch(
+        llm, FakeLLM(VERDICT), RUBRIC, units, brief(), run_id=1, max_chars=45
+    )
+    assert (out["public_terms"].omitted, out["iso17100"].omitted) == (2, 0)

@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import shlex
 import os
 import shutil
 import subprocess
@@ -53,6 +54,11 @@ class FakeWorld:
             if cmd[2] in self.status:
                 return 0, self.status[cmd[2]]
             return 0, "?? x" if cmd[2] in self.dirty else ""
+        if cmd[:2] == ["git", "-C"] and cmd[3] == "ls-files":
+            # every top-level entry on disk counts as ignored, dirs collapsed like --directory
+            tree = Path(cmd[2])
+            names = sorted(p.name + ("/" if p.is_dir() else "") for p in tree.iterdir())
+            return 0, "\n".join(names) if tree.is_dir() else ""
         if cmd[:2] == ["git", "-C"] and cmd[3] == "rev-list":
             return 0, "abc" if cmd[2] in self.unpushed else ""
         if cmd[:2] == ["git", "-C"] and cmd[3] == "clean":
@@ -157,6 +163,55 @@ class StartTests(LaneTestCase):
         self.assertEqual(saved["tab_id"], record["tab_id"])
         self.assertIn("lanes.py start a1", saved["resume_cmd"])
 
+    def test_a_command_lane_exports_absolute_data_dirs_outside_its_worktree(self):
+        self.start()
+        wrapper = (self.root / ".agent-runs/lanes/a1/live_runner.sh").read_text()
+        run_dir = (self.root / ".agent-runs/lanes/a1").resolve()
+        store = (self.root / ".agent-runs/raw-store").resolve()
+        self.assertIn(f"export LANE_RUN_DIR={run_dir}", wrapper)
+        self.assertIn(f"export RAW_STORE_DIR={store}", wrapper)
+        saved = json.loads((self.root / ".agent-runs/lanes/a1/lane.json").read_text())
+        self.assertEqual(saved["env"], {"LANE_RUN_DIR": str(run_dir), "RAW_STORE_DIR": str(store)})
+
+    def test_a_set_raw_store_dir_is_kept(self):
+        outside = str(self.root.parent / "store")
+        self.env["RAW_STORE_DIR"] = outside
+        self.start()
+        wrapper = (self.root / ".agent-runs/lanes/a1/live_runner.sh").read_text()
+        self.assertIn(f"export RAW_STORE_DIR={outside}", wrapper)
+
+    def test_a_relative_raw_store_dir_is_refused_before_anything_starts(self):
+        for value in ("data/raw", "./store", "~/store"):
+            with self.subTest(value=value):
+                self.env["RAW_STORE_DIR"] = value
+                with self.assertRaisesRegex(lanes.LaneError, "RAW_STORE_DIR must be absolute"):
+                    self.start(skip_preflight="the check is not preflight's")
+                self.assertFalse(any(c[1:3] == ["tab", "create"] for c in self.world.calls))
+                self.assertFalse(self.world.spawned)
+                self.assertFalse((self.root / ".agent-runs/lanes/a1/lane.json").exists())
+
+    def test_a_failed_preflight_spawns_nothing_and_records_nothing(self):
+        self.env["RAW_STORE_DIR"] = str(self.lane_dir / "data" / "raw")
+        with self.assertRaisesRegex(lanes.LaneError, "pre-flight refused.*RAW_STORE_DIR"):
+            self.start()
+        self.assertFalse(any(c[1:3] == ["tab", "create"] for c in self.world.calls))
+        self.assertFalse((self.root / ".agent-runs/lanes/a1/lane.json").exists())
+
+    def test_declared_needs_reach_the_preflight(self):
+        pf = lanes.lane_preflight
+        checks = pf.Checks(import_ok=lambda m, cwd: (False, "nope"), url_ok=lambda u: (True, ""))
+        spec = pf.Spec(needs_modules=["fitz"])
+        with self.assertRaisesRegex(lanes.LaneError, "module fitz does not import"):
+            self.start(preflight=spec, checks=checks)
+        self.assertFalse(self.world.spawned)
+
+    def test_skip_preflight_is_logged_in_the_record(self):
+        self.env["RAW_STORE_DIR"] = str(self.lane_dir / "data" / "raw")
+        record = self.start(skip_preflight="operator: one-off probe")
+        self.assertEqual(record["preflight"], "skipped: operator: one-off probe")
+        self.env.pop("RAW_STORE_DIR")
+        self.assertEqual(self.start(lane="a2")["preflight"], "ok")
+
     def test_inside_herdr_without_a_workspace_id_is_refused(self):
         self.env = {}
         with self.assertRaisesRegex(lanes.LaneError, "HERDR_WORKSPACE_ID"):
@@ -179,6 +234,26 @@ class StartTests(LaneTestCase):
         self.world.agents["live-proj-a1"] = "idle"
         with self.assertRaisesRegex(lanes.LaneError, "agent live-proj-a1 already exists"):
             self.start(cmd=None, agent="claude")
+
+    def test_an_agent_lane_exports_absolute_run_dirs_before_the_agent_starts(self):
+        self.start(cmd=None, agent="claude")
+        herdr = [c[1:] for c in self.world.calls if c[:1] == ["herdr"]]
+        runs = [i for i, c in enumerate(herdr) if c[:2] == ["pane", "run"]]
+        start = next(i for i, c in enumerate(herdr) if c[:2] == ["agent", "start"])
+        self.assertEqual(len(runs), 1)
+        self.assertLess(runs[0], start)
+        line = herdr[runs[0]][3]
+        run_dir = (self.root / ".agent-runs/lanes/a1").resolve()
+        store = (self.root / ".agent-runs/raw-store").resolve()
+        self.assertTrue(run_dir.is_absolute() and store.is_absolute())
+        self.assertEqual(
+            line,
+            f"export LANE_RUN_DIR={shlex.quote(str(run_dir))} "
+            f"RAW_STORE_DIR={shlex.quote(str(store))}",
+        )
+        self.assertEqual(
+            shlex.split(line)[1:], [f"LANE_RUN_DIR={run_dir}", f"RAW_STORE_DIR={store}"]
+        )
 
     def test_outside_herdr_a_command_lane_detaches_and_an_agent_lane_is_refused(self):
         seams = self.world.seams(in_herdr=False)
@@ -306,6 +381,54 @@ class CleanupTests(LaneTestCase):
                 arrange()
                 self.assertIn(f"hold {path} (lane/a1): {reason}", self.cleanup())
                 self.assertIn(path, self.world.trees)
+
+    def test_a_worktree_holding_raw_blobs_is_held_never_removed(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        blob = self.lane_dir / "data" / "raw" / "ab" / "cd" / "abcd"
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(b"%PDF")
+        for go in (False, True):
+            with self.subTest(go=go):
+                self.assertIn(f"hold {path} (lane/a1): raw-store data/", self.cleanup(go=go))
+                self.assertIn(path, self.world.trees)
+        self.assertFalse(any(c[:3] == ["git", "worktree", "remove"] for c in self.world.calls))
+        self.assertTrue(blob.is_file())
+
+    def test_any_non_empty_ignored_path_holds_the_tree(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        (self.lane_dir / ".venv" / "lib").mkdir(parents=True)
+        (self.lane_dir / ".venv" / "lib" / "x.py").write_text("x")
+        (self.lane_dir / "out").mkdir()
+        (self.lane_dir / "out" / "run.sqlite").write_bytes(b"db")
+        self.assertIn(f"hold {path} (lane/a1): raw-store out/", self.cleanup())
+        self.assertIn(path, self.world.trees)
+        self.assertTrue((self.lane_dir / "out" / "run.sqlite").is_file())
+
+    def test_a_tree_with_only_ignored_caches_is_removed(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        for cache in (".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"):
+            (self.lane_dir / cache).mkdir()
+            (self.lane_dir / cache / "blob").write_text("x")
+        (self.lane_dir / "pkg" / "__pycache__").mkdir(parents=True)
+        (self.lane_dir / "pkg" / "__pycache__" / "m.pyc").write_bytes(b"c")
+        self.assertIn(f"removed {path} (lane/a1)", self.cleanup())
+
+    def test_a_held_dir_with_only_empty_files_is_removed(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        (self.lane_dir / "out" / "sub").mkdir(parents=True)
+        (self.lane_dir / "out" / "sub" / "empty.log").write_bytes(b"")
+        (self.lane_dir / "empty.txt").write_bytes(b"")
+        self.assertIn(f"removed {path} (lane/a1)", self.cleanup())
+
+    def test_a_worktree_with_an_empty_data_dir_is_removed(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        (self.lane_dir / "data" / "raw").mkdir(parents=True)
+        self.assertIn(f"removed {path} (lane/a1)", self.cleanup())
 
     def recorded_lane(self, branch="lane/a1"):
         """A finished, written-up command lane whose worktree has no tab left."""

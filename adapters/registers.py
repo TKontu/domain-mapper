@@ -8,7 +8,8 @@ each to sit behind a reusable adapter so a scope pack selects implementations
 per country or per site without changing ``core/``.
 
 This module defines the interfaces only (``adapters.accreditation_csv`` implements
-:class:`AccreditationRegister` over a local export file):
+:class:`AccreditationRegister` and ``adapters.business_csv`` :class:`BusinessRegister` over a
+local export file):
 
 * :class:`BusinessRegister` — lookup by register id, search by name/country.
 * :class:`AccreditationRegister` — entries for an organisation, including the
@@ -69,6 +70,13 @@ class BusinessRecord:
     employees_band: str | None
     status: str
     source_url: str
+    # SO-09: owner and ultimate owner as the register names them; None when not published.
+    owner: str | None = None
+    ultimate_owner: str | None = None
+    # ENRICH-PRH: main business line (code and description as published) and registered sites
+    # (address cities, "; "-joined); None when not published.
+    business_line: str | None = None
+    sites: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,7 @@ class TenderAward:
     value: Decimal | None
     currency: str | None
     source_url: str
+    winner_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -54,6 +54,7 @@ def assessment(
     status_id: str,
     *grounded: bool,
     entity_id: int = 1,
+    basis: str | None = None,
 ) -> CurrentAssessment:
     return CurrentAssessment(
         id=1,
@@ -73,6 +74,7 @@ def assessment(
             CurrentEvidence(chunk_id=i + 1, quote="quote", grounded=flag)
             for i, flag in enumerate(grounded)
         ),
+        basis=basis,
     )
 
 
@@ -224,3 +226,59 @@ def test_criterion_applies_is_the_rule_score_topics_counts() -> None:
         ]
     assert criterion_applies(topics[0], crits[0], ["agency"])
     assert not criterion_applies(topics[1], crits[0], ["agency"])
+
+
+# --- SO-04 Q2 C: inferred values are out of scores unless the pack opts in -----------------
+
+
+def test_inferred_assessment_is_applicable_but_not_scored_or_evidenced_by_default() -> None:
+    r = rubric(topic("quality", criterion("c1"), criterion("c2")))
+    scores = score_topics(
+        r,
+        [assessment("c1", "strong", True), assessment("c2", "weak", True, basis="inferred")],
+        ["agency"],
+    )
+    assert scores == [
+        TopicScore(topic_id="quality", score=3.0, coverage=0.5, applicable=2, scored=1, evidenced=1)
+    ]
+
+
+def test_inferred_assessment_scores_as_today_with_opt_in() -> None:
+    r = rubric(topic("quality", criterion("c1"), criterion("c2")))
+    scores = score_topics(
+        r,
+        [assessment("c1", "strong", True), assessment("c2", "weak", True, basis="inferred")],
+        ["agency"],
+        score_inferred=True,
+    )
+    assert scores == [
+        TopicScore(topic_id="quality", score=2.0, coverage=1.0, applicable=2, scored=2, evidenced=2)
+    ]
+
+
+def test_inferred_na_still_counts_as_applicable_by_default() -> None:
+    r = rubric(topic("quality", criterion("c1")))
+    (score,) = score_topics(r, [assessment("c1", "na", basis="inferred")], ["agency"])
+    assert score == TopicScore(
+        topic_id="quality", score=None, coverage=0.0, applicable=1, scored=0, evidenced=0
+    )
+
+
+@pytest.mark.parametrize("basis", [None, "stated", "asserted"])
+def test_null_stated_and_asserted_basis_score_unchanged(basis: str | None) -> None:
+    r = rubric(topic("quality", criterion("c1")))
+    (score,) = score_topics(r, [assessment("c1", "weak", True, basis=basis)], ["agency"])
+    assert score == TopicScore(
+        topic_id="quality", score=1.0, coverage=1.0, applicable=1, scored=1, evidenced=1
+    )
+
+
+def test_rubric_score_inferred_defaults_false_and_loads_when_set(tmp_path: Path) -> None:
+    assert load_scope_pack(EXAMPLE).rubric.score_inferred is False
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    for name in ("scope.yaml", "rubric.yaml"):
+        (pack / name).write_text((EXAMPLE / name).read_text())
+    with (pack / "rubric.yaml").open("a") as fh:
+        fh.write("\nscore_inferred: true\n")
+    assert load_scope_pack(pack).rubric.score_inferred is True

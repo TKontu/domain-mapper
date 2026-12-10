@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
@@ -13,10 +14,12 @@ from core.claim_check import (
     ClaimCheckRow,
     RegisterCheck,
     check_claim,
+    check_entity,
     exact_entries,
     find_source,
     normalise_name,
     register_params,
+    scope_filter,
 )
 from core.runs import create_all
 from core.scope_pack import ScopePackError, Source, load_scope_pack
@@ -150,9 +153,11 @@ def test_details_hold_the_evidence():
                 "valid_from": None,
                 "valid_until": "2027-01-01",
                 "source_url": "https://r.example/1",
+                "scope": None,  # empty scope text
             }
         ],
         "other_country_ids": ["2"],
+        "located_from": ["presence"],
     }
 
 
@@ -240,3 +245,154 @@ def test_older_database_gains_the_table(tmp_path):
         }  # fmt: skip
     finally:
         engine.dispose()
+
+
+# --- SO-07 rule G ---------------------------------------------------------------
+
+
+def _adjust(status, outcome, statuses=(), *, own_page=False, step=1):
+    from core.claim_check import adjust_status
+
+    pack = load_scope_pack(EXAMPLE)
+    pack = pack.model_copy(
+        update={"rubric": pack.rubric.model_copy(update={"register_step": step})}
+    )
+    details = {"matches": [{"status": s} for s in statuses]}
+    return adjust_status(pack, status, outcome, details, own_page=own_page)
+
+
+@pytest.mark.parametrize("status", ["weak", "standard", "strong"])
+def test_confirmed_own_page_claim_becomes_strong(status):
+    assert _adjust(status, "confirmed", ["active"], own_page=True) == (
+        "strong", "confirmed_own_page"
+    )  # fmt: skip
+
+
+def test_strong_needs_confirmed_and_own_page():
+    assert _adjust("strong", "confirmed", ["active"]) == ("standard", "capped_no_own_page")
+    assert _adjust("standard", "confirmed", ["active"]) == ("standard", "confirmed")
+    assert _adjust("strong", "not_checkable") == ("standard", "capped_not_confirmed")
+    assert _adjust("weak", "not_checkable") == ("weak", "not_checkable")
+    assert _adjust("red_flag", "confirmed", ["active"], own_page=True)[0] == "red_flag"
+
+
+@pytest.mark.parametrize("outcome", ["contradicted", "not_found"])
+@pytest.mark.parametrize("step", [1, 2, 5])
+def test_contradicted_and_not_found_lower_but_never_to_red_flag(outcome, step):
+    statuses = ["expired"] if outcome == "contradicted" else []
+    want = {1: "standard", 2: "weak", 5: "weak"}[step]
+    assert _adjust("strong", outcome, statuses, step=step) == (want, outcome)
+    assert _adjust("weak", outcome, statuses, step=step) == ("weak", outcome)
+
+
+@pytest.mark.parametrize("entry", ["withdrawn", "suspended"])
+def test_withdrawn_or_suspended_entry_is_a_red_flag(entry):
+    assert _adjust("strong", "contradicted", [entry]) == (
+        "red_flag", "entry_withdrawn_or_suspended"
+    )  # fmt: skip
+
+
+def test_silent_status_is_not_adjusted():
+    assert _adjust("silent", "not_found") == ("silent", "not_on_scale")
+
+
+def test_own_page_needs_grounded_own_site_evidence():
+    from core.assessment_store import CurrentEvidence
+    from core.claim_check import _own_page
+
+    def ev(tier, grounded=True):
+        return CurrentEvidence(chunk_id=1, quote="q", grounded=grounded, source_tier=tier)
+
+    assert _own_page([ev("marketing_page")]) and _own_page([ev("formal_document")])
+    assert not _own_page([ev("third_party"), ev(None), ev("marketing_page", grounded=False)])
+
+
+# --- params.scope_filter: an entry counts for a criterion only if its scope names the term ----
+
+
+def scoped(rid, scope):
+    return AccreditationRecord("Reg", rid, "Arven Ltd", "XA", "active", scope, None, None, "u")
+
+
+def run_scoped(criterion_id, *records, complete=("XA",)):
+    check = RegisterCheck(
+        register=InMemoryAccreditationRegister(records),
+        sha256="ab",
+        complete_for=frozenset(complete),
+        scope_filter={"lab": "17025"},
+    )
+    outcome, details = check_claim(check, "Arven Ltd", SITE, TODAY, criterion_id=criterion_id)
+    return outcome, details["reason"], [m["register_id"] for m in details["matches"]], details
+
+
+def test_scope_term_keeps_only_entries_whose_scope_names_it():
+    outcome, reason, ids, details = run_scoped(
+        "lab", scoped("1", "ISO/IEC 17020 inspection"), scoped("2", "iso/iec 17025 testing")
+    )
+    assert (outcome, reason, ids, details["other_scope_ids"]) == (
+        "confirmed", "active_entry", ["2"], ["1"],
+    )  # fmt: skip
+
+
+def test_entry_of_another_scope_is_no_match():
+    assert run_scoped("lab", scoped("1", "ISO/IEC 17020 inspection"))[:3] == (
+        "not_found", "not_in_complete_register", [],
+    )  # fmt: skip
+    assert run_scoped("lab", scoped("1", "17020"), complete=())[:2] == (
+        "not_checkable", "register_not_complete",
+    )  # fmt: skip
+
+
+def test_criterion_without_a_term_matches_any_scope():
+    outcome, _, ids, details = run_scoped("other", scoped("1", "17020"))
+    assert (outcome, ids, "other_scope_ids" in details) == ("confirmed", ["1"], False)
+
+
+def test_scope_filter_params():
+    assert scope_filter(source()) == {}
+    terms = {"lab": "17025", "insp": "17020"}
+    assert scope_filter(source(params={"path": "r.csv", "scope_filter": terms})) == terms
+
+
+@pytest.mark.parametrize("terms", ["17025", {"lab": ""}, {"lab": 3}, ["lab"]])
+def test_bad_scope_filter_are_refused(terms):
+    with pytest.raises(ScopePackError, match=r"sources\.reg\.params\.scope_filter"):
+        scope_filter(source(params={"path": "r.csv", "scope_filter": terms}))
+
+
+# --- SO-10 round 554: a checkable identifier places the entity ---------------------
+
+
+def held(country="FI", confidence="high", legal_name=None):
+    return SimpleNamespace(country=country, confidence=confidence, legal_name=legal_name)
+
+
+def run_entity(*identifiers, presences=(), complete=("FI",)):
+    check = RegisterCheck(
+        register=InMemoryAccreditationRegister([rec(name="Someone Else Oy", country="FI")]),
+        sha256="ab",
+        complete_for=frozenset(complete),
+    )
+    outcome, details = check_entity(check, "Arven Oy", presences, identifiers, TODAY)
+    return outcome, details["reason"], details["located_from"]
+
+
+def test_high_identifier_places_the_entity_in_a_complete_register_country():
+    assert run_entity(held()) == ("not_found", "not_in_complete_register", ["identifier"])
+    assert run_entity(held(confidence="medium"))[:2] == ("not_found", "not_in_complete_register")
+
+
+@pytest.mark.parametrize("confidence", ["low", "name_matched_unconfirmed", "ambiguous"])
+def test_unconfirmed_identifier_places_nothing(confidence):
+    assert run_entity(held(confidence=confidence)) == ("not_checkable", "country_unknown", [])
+
+
+def test_identifier_country_the_register_is_not_complete_for():
+    assert run_entity(held(country="SE"))[:2] == ("not_checkable", "country_not_covered")
+
+
+def test_presence_path_is_unchanged():
+    got = run_entity(held(confidence="low"), presences=[("FI", "hq")])
+    assert got == ("not_checkable", "identifier_unconfirmed", ["presence"])
+    got = run_entity(held(), presences=[("FI", "site")])
+    assert got == ("not_found", "not_in_complete_register", ["presence", "identifier"])

@@ -160,3 +160,85 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
 - **Depends on:** D-011 (per-criterion subject-gate opt-out, PR #629).
 - **Ruling:** owed to the operator.
 - **Carried in:** `docs/items/CV-11.md`, `todo.md` CV-11 row.
+
+## D-014 — Op r470 rulings: M1 done criterion, SO-04, SO-09 (2026-12-05, operator via loop manager; recorded by planner)
+
+- **Ruling (a):** the private scope's discovery-terms proposal (SO-05) is merged in the scope pack.
+- **Ruling (b), M1 done criterion, no fill target:** about 20 entities in scope under the repeatable
+  screen; every non-silent cell opens a grounded quote and every silent cell opens a "searched, not
+  found" record; false-silent ≤ 0.20 on the 15 anchor cells plus a silent-audit sample; over-claim
+  ≤ 0.081.
+- **Ruling (c), SO-04:** option B: a basis mark on values plus an inference record, built in steps
+  (basis column first). Sub-questions (ceiling rule, inferred values in scores, manual mark) are
+  proposed by the planner, each with a recommended default.
+- **Ruling (d), SO-09:** Q1 = 1B: public award notices count for track record (an award, not a call;
+  names the entity; at most 5 years old). Q2 = 2C: ownership is an attribute beside the unchanged
+  independence criterion.
+- **Not ruled:** SO-07 (planner prepares a one-letter question).
+- **Priorities:** scope coverage toward about 20 entities; deeper own-site crawl with the merged
+  terms; then the award-notice channel (1B) and the register attribute.
+- **Carried in:** `HANDOFF.md` operator rulings, `todo.md` SO-04/SO-07/SO-09 rows.
+
+## D-016 — Redesign roadmap and Op r483 rulings (2026-12-06, operator via loop manager; recorded by planner)
+
+- **Roadmap adopted:** loop-manager redesign plan (private advice file, 2026-12-06): honest mosaic
+  (five cell states, search receipts, disclosure rate, RFQ list); binary support checks; register
+  states; pack indicators and a rule layer; fact table with per-source local extraction in shadow
+  mode; per-criterion cutover with cloud for adjudication only. Retrieval and pack-cap tuning is
+  ruled out (GA-01: 0 and 2 of 27 cells lost there).
+- **O-1:** binary "quote supports value" counts with rule-of-three upper bounds replace the D-014
+  numeric thresholds; over-claim is judged on all non-silent cells.
+- **O-2:** ARCHITECTURE.md moves to facts / indicators / rules; D-013 becomes moot.
+- **O-3 defaults:** turnaround and price are disclosure-only; a bare register entry earns
+  'standard'; 'strong' needs a register entry plus a matching own formal document.
+- **Op r483 (1):** the 15 ordinal anchor labels are replaced by a binary review page (~60 support
+  checks on non-silent cells, plus false-silence strata readings), served on the review server.
+- **Op r483 (2), O-4:** agents may fetch public register data and look up business identifiers from
+  public registers within their terms; such identifiers are stored with a source receipt
+  (register, URL, date). No unsourced hand-set identifiers. A real register file and its terms
+  stay owed.
+- **Owed:** O-5 human readings (~8 + ~15 cells), on the binary review page.
+- **Carried in:** `HANDOFF.md`, `todo.md` CE-01 / BR-01 / RD-00 rows.
+
+## D-017 — Op r493 no-review: precision by design (2026-12-06, operator via loop manager; recorded by planner)
+
+- **Supersedes** the human-review parts of D-014, Op r483 (1) and O-5: the operator does no binary
+  review and no labelling. The review page is no longer needed (reused for flagging or stopped).
+- **(1) Precision first:** a cell is published as a finding only when it is grounded verbatim and
+  confirmed by the independent local support check (a judge of another model family than the
+  extractor). Refuted, unsure or unchecked cells are withheld and shown 'unverified' with their
+  reason, never as a status. The causes of the RD-02 refuted cells are fixed. Each run reports a
+  model-judged (LLM-built) precision figure. 'strong' and 'red_flag' need two-judge agreement.
+- **(2) Auditable:** every published value carries its origin (source tier, URL, snapshot id and
+  date, verbatim quote, rule or model and version, run id), exported and clickable.
+- **(3) Production flagging:** a per-cell 'report an issue' control on the mosaic and entity page
+  stores cell, reason, note and time in a triage queue the loop works (recheck, downgrade, fix rule).
+- **M1 acceptance:** about 20 entities, five cell states, traceable origin on every value,
+  model-judged precision reported, flagging live.
+- **Carried in:** `HANDOFF.md`, `todo.md` RD-00 / CE-01 / BR-01 rows.
+
+## D-018 — Support judge checks the stated fact; caps are a separate limit (2026-12-07, loop manager under Op r471 autonomy; recorded by planner)
+
+- **Context:** the Fable M1 acceptance check (round 512) found most refutations in M1 run B came
+  from the gate ceiling / partial cap lowering a cell's status to a rung whose text states a
+  different fact than the quote; the support judge then judged the capped text.
+- **Ruling:** the support judge checks the fact the quote states (the pre-cap claim). Caps stay as a
+  separate, displayed confidence limit on the cell and never change the fact text being judged.
+- **Order:** (1) finish judges (cell filter, second judge on the withheld strong/unchecked cells,
+  a second-judge 'unsure' withholds); (2) apply this ruling and re-judge the capped cells;
+  (3) gate-aware mosaic and entity page (withheld cells 'unverified', full origin incl.
+  prompt_version, per-cell flag control on the review server). Then assess the remaining in-scope
+  entities, fix the extractor errors, and re-run M1 acceptance.
+- **Carried in:** `HANDOFF.md`, `todo.md` RD-00 row.
+
+## Op r545 knowable only (2026-12-08, operator; drafted by executor, operator-owned per D-002)
+
+- **Context:** LM r530 rubric ruling; the M1 review showed whole columns of "not stated" for
+  criteria no provider in scope discloses through any available source.
+- **Ruling:** a criterion, presence column or fact column is shown in the mosaic, entity pages,
+  export and disclosure rows only if at least one in-scope provider has evidence for it from an
+  available source (own site, formal documents, register, other public channel). Columns with no
+  provider evidenced are left out of the published review and out of disclosure n/N.
+- **Storage:** nothing is deleted or flagged; the rule is computed at render time
+  (`landscape mosaic --knowable-only`), so a column returns once any company discloses.
+- **Carried in:** `todo.md` RD-00 row, `docs/runs/M1-545.md`.

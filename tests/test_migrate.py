@@ -231,3 +231,18 @@ def test_screen_result_enough_text_added_to_old_db(tmp_path) -> None:
         assert migrate_additive(engine).statements == []
     finally:
         engine.dispose()
+
+
+def test_shorter_varchar_is_widened_on_postgres_not_sqlite() -> None:
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    from core.migrate import widen_statements
+
+    md = sa.MetaData()
+    table = sa.Table("support_check", md, sa.Column("decided_by", sa.String(128)))
+    reflected = {"decided_by": {"name": "decided_by", "type": sa.String(16)}}
+    stmts = widen_statements(postgresql.dialect(), table, reflected)
+    assert stmts == ["ALTER TABLE support_check ALTER COLUMN decided_by TYPE VARCHAR(128)"]
+    assert widen_statements(sqlite.dialect(), table, reflected) == []
+    same = {"decided_by": {"name": "decided_by", "type": sa.String(128)}}
+    assert widen_statements(postgresql.dialect(), table, same) == []

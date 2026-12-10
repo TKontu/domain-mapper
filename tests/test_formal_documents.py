@@ -318,7 +318,10 @@ def test_hashes_without_a_formal_document_are_those_of_the_base(
     engine,  # noqa: F811
     tmp_path,
     terms,
+    monkeypatch,
 ) -> None:
+    monkeypatch.setenv("DM_LOCAL_MODEL", "fake")  # SA-10: fakes run the settings default
+    monkeypatch.setenv("DM_VERIFIER_MODEL", "fake")
     eid, quoted = no_formal_document(engine)
     run = Run(tmp_path, quoted)
     run.terms = terms
@@ -328,7 +331,10 @@ def test_hashes_without_a_formal_document_are_those_of_the_base(
 def test_a_new_label_reopens_only_the_entity_it_affects(engine, tmp_path) -> None:  # noqa: F811
     plain, quoted = no_formal_document(engine)
     eid, _ = seed(engine, "other", {"/": ["Welcome."]})
-    runs = {plain: Run(tmp_path, quoted), eid: Run(tmp_path, pdf(engine, eid, "/price-list.pdf")[0])}
+    runs = {
+        plain: Run(tmp_path, quoted),
+        eid: Run(tmp_path, pdf(engine, eid, "/price-list.pdf")[0]),
+    }
 
     def skipped() -> dict[int, list[bool]]:
         return {
