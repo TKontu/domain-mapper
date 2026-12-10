@@ -10,8 +10,15 @@ One GET per company number (:meth:`ChApiRegister.lookup`) to :data:`API` ``+ num
 company profile maps to :class:`BusinessRecord` (name, status, incorporation date, SIC codes as
 ``business_line``, registered-office locality as ``sites``) and each record keeps its own
 :class:`RegisterReceipt` (request URL, fetch UTC, sha256 of the raw bytes), as
-:mod:`adapters.ytj_api` does. Lookup is by number only: :meth:`~ChApiRegister.named` and
-:meth:`~ChApiRegister.search` return nothing. Responses are cached per number for the object's life.
+:mod:`adapters.ytj_api` does. Responses are cached per number for the object's life.
+
+Name path (GB only): :meth:`~ChApiRegister.named` makes one GET to :data:`SEARCH_API` ``+ query``
+(the public company search) and returns only items whose normalized title equals the normalized
+query (case, punctuation and the legal suffixes LTD/LIMITED/PLC/LLP stripped), so an ambiguous name
+yields several records and the caller keeps none. Search items carry no SIC codes; each returned
+record keeps the receipt of the search response it came from. Any other country, or a 404/empty
+response, gives ``[]``; offline, the query is added to :attr:`~ChApiRegister.would_fetch` and
+nothing is fetched. :meth:`~ChApiRegister.search` still returns nothing.
 
 Authentication is HTTP basic with the API key as user name and an empty password. The default
 ``key`` getter reads :data:`KEY_ENV` from the environment; the key is never logged or put in an
@@ -33,8 +40,10 @@ import base64
 import hashlib
 import json
 import os
+import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, date, datetime
@@ -44,6 +53,7 @@ from adapters.registers import BusinessRecord, RegisterError, _require_text
 from adapters.ytj_api import RegisterReceipt
 
 API: Final = "https://api.company-information.service.gov.uk/company/"
+SEARCH_API: Final = "https://api.company-information.service.gov.uk/search/companies?q="
 KEY_ENV: Final = "COMPANIES_HOUSE_API_KEY"
 DELAY_S: Final = 0.6
 TIMEOUT_S: Final = 30.0
@@ -52,7 +62,15 @@ OGL_NOTICE: Final = (
     "Contains public sector information licensed under the Open Government Licence v3.0."
 )
 
-__all__ = ["API", "DELAY_S", "KEY_ENV", "OGL_NOTICE", "ChApiRegister", "RegisterReceipt"]
+__all__ = [
+    "API",
+    "DELAY_S",
+    "KEY_ENV",
+    "OGL_NOTICE",
+    "SEARCH_API",
+    "ChApiRegister",
+    "RegisterReceipt",
+]
 
 
 def _env_key() -> str | None:
@@ -76,6 +94,36 @@ def _http_get(url: str, key: str, _last: list[float] = [0.0]) -> bytes:  # noqa:
         raise
     finally:
         _last[0] = time.monotonic()
+
+
+_SUFFIXES: Final = frozenset({"LTD", "LIMITED", "PLC", "LLP"})
+
+
+def normalize_name(name: str) -> str:
+    """Upper-case words without punctuation and without trailing LTD/LIMITED/PLC/LLP suffixes."""
+    words = re.sub(r"[^0-9A-Z]+", " ", name.upper().replace("&", " AND ")).split()
+    while words and words[-1] in _SUFFIXES:
+        words.pop()
+    return " ".join(words)
+
+
+def _search_record(item: dict[str, Any]) -> BusinessRecord:
+    number = _require_text(item["company_number"], "company_number")
+    created = item.get("date_of_creation")
+    address = item.get("address") or {}
+    locality = address.get("locality") if isinstance(address, dict) else None
+    return BusinessRecord(
+        register="Companies House",
+        register_id=number,
+        name=_require_text(item["title"], "title"),
+        country="GB",
+        founded=date.fromisoformat(created) if created else None,
+        employees_band=None,
+        status=_require_text(item.get("company_status"), "company_status"),
+        source_url=API + number,
+        business_line=None,
+        sites=locality if isinstance(locality, str) and locality.strip() else None,
+    )
 
 
 def _record(profile: dict[str, Any]) -> BusinessRecord:
@@ -167,4 +215,46 @@ class ChApiRegister:
         return []
 
     def named(self, name: str, country: str) -> list[BusinessRecord]:
-        return []
+        """Exact normalized-name matches from the company search; several means ambiguous."""
+        query = _require_text(name, "name").strip()
+        if country.strip().upper() not in {"GB", "UK"}:
+            return []
+        wanted = normalize_name(query)
+        if not wanted:
+            return []
+        if self._offline:
+            self.would_fetch.add(query)
+            return []
+        api_key = self._key()
+        if not api_key:
+            raise RegisterError(f"register {self.name}: {KEY_ENV} is not set")
+        url = SEARCH_API + urllib.parse.quote(query)
+        try:
+            body = self._get(url, api_key)
+        except OSError as exc:
+            raise RegisterError(
+                f"register {self.name}: search failed ({type(exc).__name__})"
+            ) from exc
+        fetched = self._clock()
+        if not body:
+            return []
+        try:
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise TypeError("response is not a JSON object")
+            items = payload.get("items") or []
+            if not isinstance(items, list):
+                raise TypeError("items is not a list")
+            records = [
+                _search_record(item)
+                for item in items
+                if isinstance(item, dict)
+                and isinstance(item.get("title"), str)
+                and normalize_name(item["title"]) == wanted
+            ]
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise RegisterError(f"register {self.name}: bad search response ({exc})") from exc
+        receipt = RegisterReceipt(url, fetched, hashlib.sha256(body).hexdigest())
+        for record in records:
+            self._receipts[record.register_id] = receipt
+        return records
