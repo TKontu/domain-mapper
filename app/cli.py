@@ -108,7 +108,7 @@ from sqlalchemy.orm import Session, aliased
 from adapters.accreditation_csv import CsvAccreditationRegister
 from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
 from adapters.business_csv import CsvBusinessRegister
-from adapters.ch_api import ChApiRegister
+from adapters.ch_api import OGL_NOTICE, ChApiRegister
 from adapters.crawl_policy import HostRateLimiter, RobotsPolicy
 from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
@@ -2664,6 +2664,8 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
     if isinstance(register, YtjApiRegister | ChApiRegister | ScbApiRegister) and not apply:
         line += f" would_fetch {len(register.would_fetch)}"
     typer.echo(line if apply else f"dry run: {line}")
+    if isinstance(register, ChApiRegister):  # operator ruling r643: OGL v3.0 attribution
+        typer.echo(OGL_NOTICE)
 
 
 def _same_register_value(stored: object, value: object) -> bool:
