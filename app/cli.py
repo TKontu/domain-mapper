@@ -3986,18 +3986,23 @@ def run_mosaic(
         by_entity: dict[str, dict[str, dict[str, object]]] = {}
         for row in export_rows:
             by_entity.setdefault(str(row.get("entity_id")), {})[str(row.get("criterion_id"))] = row
+        kept_pages: set[str] = set()  # CAPMAP-582: never overwrite an existing entity page
         for line in score_rows:
             entity = str(line.get("entity_id"))
+            target = entity_dir / f"{entity_slug(entity)}.html"
+            label = names[entity][0] if names and entity in names else f"entity {entity}"
+            registered[entity_slug(entity)] = label
+            if not (names and entity in names):
+                fallback.add(entity_slug(entity))
+            if review_root is not None and target.exists():
+                kept_pages.add(entity_slug(entity))
+                continue
             text = render_entity_page(
                 pack, line, by_entity.get(entity, {}), back, hidden, flag_action, names
             )
             if with_map:  # CAPMAP-PAGE-594: keep the map link across re-renders
                 text = capability_map_mod.insert_map_link(text)
-            _write_atomic(entity_dir / f"{entity_slug(entity)}.html", text)
-            label = names[entity][0] if names and entity in names else f"entity {entity}"
-            registered[entity_slug(entity)] = label
-            if not (names and entity in names):
-                fallback.add(entity_slug(entity))
+            _write_atomic(target, text)
         page = render_mosaic(
             pack,
             score_rows,
@@ -4011,6 +4016,11 @@ def run_mosaic(
         )
         if with_map:
             page = capability_map_mod.insert_map_link(page)
+        if review_root is not None:
+            typer.echo(
+                f"kept {len(kept_pages)} existing entity pages, "
+                f"wrote {len(registered) - len(kept_pages)}"
+            )
     _write_atomic(out, page)
     typer.echo(f"wrote mosaic to {out}")
     if report is not None:
@@ -4024,8 +4034,10 @@ def run_mosaic(
             existing = {}
         if not isinstance(existing, dict):
             existing = {}
-        kept = {
-            k for k in fallback if isinstance(existing.get(k), str) and str(existing.get(k)).strip()
+        kept = {  # CAPMAP-582: a kept page keeps its served title too
+            k
+            for k in kept_pages | fallback
+            if isinstance(existing.get(k), str) and str(existing.get(k)).strip()
         }
         existing.update(
             {_MOSAIC_PAGE: "mosaic", **{k: v for k, v in registered.items() if k not in kept}}

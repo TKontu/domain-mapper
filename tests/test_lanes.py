@@ -251,7 +251,9 @@ class StartTests(LaneTestCase):
             f"export LANE_RUN_DIR={shlex.quote(str(run_dir))} "
             f"RAW_STORE_DIR={shlex.quote(str(store))}",
         )
-        self.assertEqual(shlex.split(line)[1:], [f"LANE_RUN_DIR={run_dir}", f"RAW_STORE_DIR={store}"])
+        self.assertEqual(
+            shlex.split(line)[1:], [f"LANE_RUN_DIR={run_dir}", f"RAW_STORE_DIR={store}"]
+        )
 
     def test_outside_herdr_a_command_lane_detaches_and_an_agent_lane_is_refused(self):
         seams = self.world.seams(in_herdr=False)

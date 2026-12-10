@@ -98,3 +98,22 @@ def test_rerender_without_names_keeps_served_titles(tmp_path: Path) -> None:
     assert index[s1] == "Example One"
     assert index[s2] == "entity 2"
     assert index[entity_slug("3")] == "entity 3"
+
+
+def test_review_root_keeps_existing_entity_pages(tmp_path: Path) -> None:
+    """CAPMAP-582: an existing (richer) entity page is never overwritten by the mosaic."""
+    root = tmp_path / "root"
+    (root / "pages").mkdir(parents=True)
+    s1 = entity_slug("1")
+    rich = "<html><body>Capability map evidence for one</body></html>\n"
+    (root / "pages" / f"{s1}.html").write_text(rich, encoding="utf-8")
+    (root / "pages.json").write_text(json.dumps({s1: "Example One"}), encoding="utf-8")
+    result = _run(tmp_path, "--review-root", str(root))
+    assert result.exit_code == 0, result.output
+    assert (root / "pages" / f"{s1}.html").read_text(encoding="utf-8") == rich
+    assert json.loads((root / "pages.json").read_text(encoding="utf-8"))[s1] == "Example One"
+    mosaic = (root / "pages" / "mosaic.html").read_text(encoding="utf-8")
+    assert f'href="{s1}"' in mosaic
+    for e in ("2", "3"):
+        assert 'href="mosaic"' in (root / "pages" / f"{entity_slug(e)}.html").read_text("utf-8")
+    assert "kept 1 existing entity pages, wrote 2" in result.output
