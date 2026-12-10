@@ -5,7 +5,10 @@ Treats each discovery channel as an independent capture occasion over stored ``c
 and per channel pair, the Chapman estimator gives the population size
 ``N = (n1+1)(n2+1)/(m+1) - 1`` with variance
 ``(n1+1)(n2+1)(n1-m)(n2-m) / ((m+1)^2 (m+2))``; recall is distinct observed domains in the
-stratum (all channels) over ``N``. ``m == 0`` gives no estimate (reason ``"no overlap"``).
+stratum (all channels) over ``N``, so with three or more channels it can exceed 1.
+``pair_recall`` is the pair's own union ``|A u B| = n1 + n2 - m`` over ``N``; it is always <= 1
+because ``(n1+1)(n2+1) >= (m+1)(n1+n2-m+1)``. ``m == 0`` gives no estimate (reason
+``"no overlap"``; ``recall`` and ``pair_recall`` are None).
 
 Pooled stratum (SA-04, planner rule R565 from docs/runs/SA-01.md F-02): alongside the per-hint
 strata, one extra stratum :data:`POOLED` ignores hints and counts every candidate, so channels whose
@@ -58,6 +61,7 @@ class PairEstimate:
     variance: float | None
     recall: float | None
     reason: str | None
+    pair_recall: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +89,8 @@ def _stratum_estimate(stratum: Stratum, per: dict[str, set[str]], pooled: bool) 
             pairs.append(PairEstimate(a, b, n1, n2, m, None, None, None, "no overlap"))
             continue
         est, var = chapman(n1, n2, m)
-        pairs.append(PairEstimate(a, b, n1, n2, m, est, var, observed / est, None))
+        union = n1 + n2 - m
+        pairs.append(PairEstimate(a, b, n1, n2, m, est, var, observed / est, None, union / est))
     return StratumEstimate(
         stratum=stratum,
         observed=observed,
