@@ -1331,6 +1331,22 @@ def _make_screen_llm(settings: Settings, db: DbTarget) -> LLM:
     )
 
 
+def _make_screen_cloud_llm(settings: Settings, db: DbTarget) -> LLM:
+    """Cloud model (``DM_CLOUD_LLM_MODEL``) for ``screen --cloud`` (SC-06); test seam.
+
+    Goes through ``build_llm(..., "cloud")``: the CS-01 cumulative guard and ledger line, and
+    ``settings.llm_budget_usd`` as the per-run cap. No temperature is sent: ``build_llm`` refuses
+    sampling parameters for the cloud backend (CV-10-DT), so SC-08's temperature 0 is local-only.
+    """
+    return build_llm(
+        settings,
+        "cloud",
+        db=db,
+        budget_usd=settings.llm_budget_usd,
+        timeout=settings.llm_timeout_s,
+    )
+
+
 def _refuse_run_budget(
     projected: float, budget: float, model: str, *, basis: str | None = None, measured: bool = False
 ) -> NoReturn:
@@ -1419,6 +1435,7 @@ def run_screen(
     dry_run: bool,
     jobs: int = 1,
     rescreen_changed: bool = False,
+    cloud: bool = False,
 ) -> None:
     """Screen each ``unscreened`` entity of ``scope``'s id with the small local model.
 
@@ -1435,6 +1452,10 @@ def run_screen(
     the entities sent to the model, so unchanged ones do not use it up. A failed call keeps the
     old verdict and status. The flag is removed, and this becomes the default, after a live run has
     been read.
+
+    ``cloud`` (``screen --cloud``, SC-06) screens on the cloud model via
+    :func:`_make_screen_cloud_llm`: the CS-01 ledger guard refuses before any call or run row
+    (exit 2), and ``settings.llm_budget_usd`` caps the run's spend.
     """
     settings = _load(scope)
     if dry_run:
@@ -1450,7 +1471,11 @@ def run_screen(
     run_id: int | None = None
     try:
         try:
-            llm = _make_screen_llm(settings, engine)
+            llm = (
+                _make_screen_cloud_llm(settings, engine)
+                if cloud
+                else _make_screen_llm(settings, engine)
+            )
         except (ValueError, LlmError) as exc:  # unbuildable backend: bad setup, exit 2
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -7215,9 +7240,13 @@ def screen(
             " (opt-in until a live run has been read, then the default).",
         ),
     ] = False,
+    cloud: Annotated[
+        bool,
+        typer.Option("--cloud", help="Screen on the cloud model (DM_CLOUD_LLM_MODEL, SC-06)."),
+    ] = False,
 ) -> None:
     """Classify each ``unscreened`` entity of the scope from its stored chunk text."""
-    run_screen(scope, layer, limit, dry_run, jobs, rescreen_changed)
+    run_screen(scope, layer, limit, dry_run, jobs, rescreen_changed, cloud)
 
 
 @app.command(name="assess", help="Assess one entity against one rubric criterion.")

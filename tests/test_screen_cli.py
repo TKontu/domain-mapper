@@ -1008,3 +1008,57 @@ def test_verdict_under_the_old_digest_is_screened_again_once(engine, monkeypatch
     assert third.exit_code == 0, third.output
     assert "unchanged 1" in third.output.splitlines()
     assert len(fake.calls) == 1
+
+
+def test_cloud_flag_screens_on_cloud_seam_only(engine, monkeypatch) -> None:
+    """SC-06: ``--cloud`` builds the screen model from the cloud seam, never the local one."""
+    eid = seed_entity(engine, "Acme", [[(0, "Acme page text")]])
+    fake = FakeLLM({"Acme": answer(segments=["agency"])})
+    monkeypatch.setattr(cli, "_make_screen_cloud_llm", lambda settings, db: fake)
+
+    def no_local(settings, db):  # type: ignore[no-untyped-def]
+        raise AssertionError("local seam used")
+
+    monkeypatch.setattr(cli, "_make_screen_llm", no_local)
+    result = invoke("--cloud")
+    assert result.exit_code == 0, result.output
+    assert len(fake.calls) == 1
+    assert entity_status(engine, eid) == "in_scope"
+
+
+def test_cloud_seam_builds_cloud_backend_with_run_budget(monkeypatch, tmp_path) -> None:
+    """The cloud seam goes through build_llm("cloud") with the run budget and no temperature."""
+    from core.config import load_settings
+
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", "6")
+    settings = load_settings(tmp_path / "none.env")
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_build(settings, backend, **kwargs):  # type: ignore[no-untyped-def]
+        seen.append((backend, kwargs))
+        return "llm"
+
+    monkeypatch.setattr(cli, "build_llm", fake_build)
+    assert cli._make_screen_cloud_llm(settings, "sqlite://") == "llm"
+    backend, kwargs = seen[0]
+    assert backend == "cloud"
+    assert kwargs["budget_usd"] == 6.0
+    assert kwargs.get("temperature") is None
+
+
+def test_cloud_ledger_refusal_exits_2_before_any_run(engine, monkeypatch) -> None:
+    """A CS-01 ledger refusal is bad setup: exit 2, no run row, entity stays unscreened."""
+    from adapters.llm import CloudSpendRefused
+
+    eid = seed_entity(engine, "Acme", [[(0, "Acme page text")]])
+
+    def refuse(settings, backend, **kwargs):  # type: ignore[no-untyped-def]
+        raise CloudSpendRefused("cloud spend cap reached")
+
+    monkeypatch.setattr(cli, "build_llm", refuse)
+    result = invoke("--cloud")
+    assert result.exit_code == 2, result.output
+    assert "cloud spend cap reached" in result.output
+    with Session(engine) as session:
+        assert session.scalars(sa.select(Run)).all() == []
+    assert entity_status(engine, eid) == STATUS_UNSCREENED
