@@ -330,3 +330,27 @@ def test_judge_split_success_keeps_call_count() -> None:
     out = _run_split(judge, n_items=8, batch=3)
     assert len(judge.prompts) == 3 and judge.failed == 0
     assert out.accepted == 8 and out.error is None
+
+
+def test_cli_render_entity_filter(tmp_path: Path) -> None:
+    item = {
+        "entity_id": 7, "accepted": True, "kind": "service", "text": "Fresh service",
+        "quote": "q", "url": "https://e.example/", "retrieved_utc": "2026-01-01",
+        "sha256": "ab" * 32, "model": "m", "judge_model": "j",
+    }  # fmt: skip
+    items = tmp_path / "items.jsonl"
+    items.write_text(json.dumps(item) + "\n")
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    for name in ("7-a.html", "8-b.html", "9-c.html"):
+        (pages / name).write_text("<html><body>OLD</body></html>")
+    res = CliRunner().invoke(
+        cli.app,
+        ["dossier-render", "--items", str(items), "--pages", str(pages),
+         "--entity", "7", "--entity", "9"],
+    )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    assert "Fresh service" in (pages / "7-a.html").read_text()
+    assert (pages / "8-b.html").read_text() == "<html><body>OLD</body></html>"
+    assert (pages / "9-c.html").read_text() == "<html><body>OLD</body></html>"
+    assert "pages updated: 1" in res.output

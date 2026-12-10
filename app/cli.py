@@ -6737,8 +6737,17 @@ def run_dossier_extract(
 def dossier_render_cmd(
     items: Annotated[Path, typer.Option("--items", help="items.jsonl of dossier-extract.")],
     pages: Annotated[Path, typer.Option("--pages", help="Entity page directory (<id>-*.html).")],
+    entity: Annotated[
+        list[int] | None,
+        typer.Option(
+            "--entity",
+            help="Only rewrite these entities' pages (repeatable); pages of listed entities"
+            " without items in --items are left untouched.",
+        ),
+    ] = None,
 ) -> None:
     """Insert (or replace) the section in each ``<id>-*.html`` page; only accepted items."""
+    only = set(entity or [])
     by_entity: dict[int, list[dict[str, object]]] = {}
     for line in items.read_text(encoding="utf-8").splitlines():
         if line.strip():
@@ -6748,6 +6757,8 @@ def dossier_render_cmd(
     for page in sorted(pages.glob("*-*.html")):
         head = page.name.split("-", 1)[0]
         if not head.isdigit():
+            continue
+        if only and (int(head) not in only or int(head) not in by_entity):
             continue
         section = dossier_extract_mod.render_section(by_entity.get(int(head), []))
         text = page.read_text(encoding="utf-8")
