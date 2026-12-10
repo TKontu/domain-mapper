@@ -12,8 +12,9 @@ spawn and no record. Checks, each named in the refusal:
   short timeout; any HTTP status counts as reachable);
 - a planned cloud spend (``--plan-usd``) exceeds the CS-01 ledger headroom: cap
   (``DM_CLOUD_TOTAL_BUDGET_USD``, else legacy ``DM_CLOUD_CUMULATIVE_CAP_USD``, default 25) minus the
-  sum of ``cost_usd`` in ``DM_CLOUD_SPEND_LEDGER``, read from the process environment only (never
-  from ``.env``), or ``--headroom-usd`` when given.
+  sum of ``cost_usd`` in ``DM_CLOUD_SPEND_LEDGER``, read from the process environment, falling
+  back per key to the lane checkout's ``.env`` (only those three keys are read), or
+  ``--headroom-usd`` when given.
 
 Standalone use prints ``ok`` or the refusals and exits 0 or 1::
 
@@ -95,18 +96,61 @@ def _inside(path: Path, tree: Path) -> bool:
     return path == tree or tree in path.parents
 
 
-def ledger_headroom(env: Mapping[str, str]) -> tuple[float | None, str]:
-    """Cap minus ledger total from ``env``; None (with the reason) when it cannot be known."""
+LEDGER_KEYS = ("DM_CLOUD_SPEND_LEDGER", "DM_CLOUD_TOTAL_BUDGET_USD", "DM_CLOUD_CUMULATIVE_CAP_USD")
+
+
+def read_ledger_dotenv(path: Path) -> dict[str, str]:
+    """Only the ``LEDGER_KEYS`` from a ``.env`` file; every other line is ignored unseen."""
+    found: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return found
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or key not in LEDGER_KEYS:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
+        found[key] = value
+    return found
+
+
+def ledger_headroom(env: Mapping[str, str], dotenv: Path | None = None) -> tuple[float | None, str]:
+    """Cap minus ledger total; None (with the reason) when it cannot be known.
+
+    Each ledger key comes from ``env`` when set there, else from ``dotenv`` (the lane's ``.env``).
+    """
+    file_values = read_ledger_dotenv(dotenv) if dotenv is not None else {}
+    merged: dict[str, str] = {}
+    sources: set[str] = set()
+    for key in LEDGER_KEYS:
+        for origin, values in (("environment", env), (".env", file_values)):
+            if (values.get(key) or "").strip():
+                merged[key] = values[key]
+                sources.add(origin)
+                break
+    source = " and ".join(s for s in ("environment", ".env") if s in sources)
+    env = merged
     ledger = (env.get("DM_CLOUD_SPEND_LEDGER") or "").strip()
     if not ledger:
-        return None, "DM_CLOUD_SPEND_LEDGER is not set in the environment; give --headroom-usd"
+        return None, (
+            "DM_CLOUD_SPEND_LEDGER is not set in the environment or .env; give --headroom-usd"
+        )
     raw_cap = (env.get("DM_CLOUD_TOTAL_BUDGET_USD") or "").strip() or (
         env.get("DM_CLOUD_CUMULATIVE_CAP_USD") or ""
     ).strip()
     try:
         cap = float(raw_cap) if raw_cap else DEFAULT_CAP_USD
     except ValueError:
-        return None, "the cloud cap in the environment is not a number"
+        return None, f"the cloud cap in the {source} is not a number"
     total = 0.0
     try:
         with open(ledger, encoding="utf-8") as handle:
@@ -129,7 +173,7 @@ def ledger_headroom(env: Mapping[str, str]) -> tuple[float | None, str]:
         pass
     except OSError as exc:
         return None, f"cloud spend ledger unreadable: {exc.strerror}"
-    return cap - total, f"cap {cap:.2f} - spent {total:.2f}"
+    return cap - total, f"{source}: cap {cap:.2f} - spent {total:.2f}"
 
 
 def preflight(
@@ -170,7 +214,7 @@ def preflight(
         if spec.headroom_usd is not None:
             headroom, basis = spec.headroom_usd, "--headroom-usd"
         else:
-            headroom, basis = ledger_headroom(env)
+            headroom, basis = ledger_headroom(env, tree / ".env")
         if headroom is None:
             reasons.append(f"planned spend {spec.plan_usd:.2f} USD: headroom unknown ({basis})")
         elif spec.plan_usd > headroom:

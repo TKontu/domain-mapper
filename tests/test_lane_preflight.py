@@ -86,8 +86,57 @@ class PreflightTests(unittest.TestCase):
         env = {"DM_CLOUD_SPEND_LEDGER": str(ledger), "DM_CLOUD_TOTAL_BUDGET_USD": "120"}
         reasons = self.run_pf(pf.Spec(plan_usd=4), env)
         self.assertEqual(1, len(reasons))
-        self.assertIn("exceeds headroom 3.50 USD (cap 120.00 - spent 116.50)", reasons[0])
+        self.assertIn(
+            "exceeds headroom 3.50 USD (environment: cap 120.00 - spent 116.50)", reasons[0]
+        )
         self.assertEqual([], self.run_pf(pf.Spec(plan_usd=3), env))
+
+    def _ledger(self, spent):
+        ledger = self.base / "spend.jsonl"
+        ledger.write_text(json.dumps({"cost_usd": spent}) + "\n")
+        return ledger
+
+    def test_ledger_keys_are_read_from_the_lane_dotenv_when_not_exported(self):
+        ledger = self._ledger(10)
+        (self.tree / ".env").write_text(
+            "# synthetic\n"
+            f"export DM_CLOUD_SPEND_LEDGER='{ledger}'\n"
+            'DM_CLOUD_TOTAL_BUDGET_USD="12"\n'
+        )
+        reasons = self.run_pf(pf.Spec(plan_usd=3))
+        self.assertEqual(1, len(reasons))
+        self.assertIn("exceeds headroom 2.00 USD (.env: cap 12.00 - spent 10.00)", reasons[0])
+        self.assertEqual([], self.run_pf(pf.Spec(plan_usd=2)))
+
+    def test_environment_wins_over_dotenv(self):
+        ledger = self._ledger(10)
+        (self.tree / ".env").write_text(
+            f"DM_CLOUD_SPEND_LEDGER={ledger}\nDM_CLOUD_TOTAL_BUDGET_USD=12\n"
+        )
+        env = {"DM_CLOUD_SPEND_LEDGER": str(ledger), "DM_CLOUD_TOTAL_BUDGET_USD": "100"}
+        reasons = self.run_pf(pf.Spec(plan_usd=95), env)
+        self.assertIn("headroom 90.00 USD (environment: cap 100.00 - spent 10.00)", reasons[0])
+        mixed = self.run_pf(pf.Spec(plan_usd=95), {"DM_CLOUD_TOTAL_BUDGET_USD": "100"})
+        self.assertIn("(environment and .env: cap 100.00 - spent 10.00)", mixed[0])
+
+    def test_unrelated_dotenv_keys_never_appear_in_reasons(self):
+        ledger = self._ledger(1)
+        (self.tree / ".env").write_text(
+            "OPENAI_API_KEY=sk-synthetic-SECRET-123\n"
+            f"DM_CLOUD_SPEND_LEDGER={ledger}\n"
+            "DM_CLOUD_TOTAL_BUDGET_USD=2\n"
+            "PASSWORD='hunter2-synthetic'\n"
+        )
+        reasons = self.run_pf(pf.Spec(plan_usd=5))
+        text = " ".join(reasons)
+        for leaked in ("OPENAI_API_KEY", "SECRET", "PASSWORD", "hunter2", str(ledger)):
+            self.assertNotIn(leaked, text)
+        self.assertIn("headroom 1.00 USD (.env:", text)
+
+    def test_missing_ledger_key_names_both_sources(self):
+        (self.tree / ".env").write_text("OTHER=1\n")
+        reasons = self.run_pf(pf.Spec(plan_usd=1))
+        self.assertIn("not set in the environment or .env", reasons[0])
 
     def test_planned_spend_with_unknown_or_short_given_headroom_is_refused(self):
         self.assertIn("headroom unknown", self.run_pf(pf.Spec(plan_usd=1))[0])
