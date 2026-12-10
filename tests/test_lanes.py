@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import shlex
 import os
 import shutil
 import subprocess
@@ -233,6 +234,24 @@ class StartTests(LaneTestCase):
         self.world.agents["live-proj-a1"] = "idle"
         with self.assertRaisesRegex(lanes.LaneError, "agent live-proj-a1 already exists"):
             self.start(cmd=None, agent="claude")
+
+    def test_an_agent_lane_exports_absolute_run_dirs_before_the_agent_starts(self):
+        self.start(cmd=None, agent="claude")
+        herdr = [c[1:] for c in self.world.calls if c[:1] == ["herdr"]]
+        runs = [i for i, c in enumerate(herdr) if c[:2] == ["pane", "run"]]
+        start = next(i for i, c in enumerate(herdr) if c[:2] == ["agent", "start"])
+        self.assertEqual(len(runs), 1)
+        self.assertLess(runs[0], start)
+        line = herdr[runs[0]][3]
+        run_dir = (self.root / ".agent-runs/lanes/a1").resolve()
+        store = (self.root / ".agent-runs/raw-store").resolve()
+        self.assertTrue(run_dir.is_absolute() and store.is_absolute())
+        self.assertEqual(
+            line,
+            f"export LANE_RUN_DIR={shlex.quote(str(run_dir))} "
+            f"RAW_STORE_DIR={shlex.quote(str(store))}",
+        )
+        self.assertEqual(shlex.split(line)[1:], [f"LANE_RUN_DIR={run_dir}", f"RAW_STORE_DIR={store}"])
 
     def test_outside_herdr_a_command_lane_detaches_and_an_agent_lane_is_refused(self):
         seams = self.world.seams(in_herdr=False)
