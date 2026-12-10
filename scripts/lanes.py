@@ -352,6 +352,10 @@ def start(
         raise LaneError(f"herdr tab create returned no tab/pane: {created!r}") from exc
     _save(root, record)  # saved before launching, so a failed launch still leaves a probe-able tab
     if agent is not None:
+        # herdr agent start takes no environment: export into the pane's shell first (LR-08)
+        exported = " ".join(f"{k}={shlex.quote(v)}" for k, v in exports.items())
+        if not _ok(_herdr(seams, "pane", "run", record["pane_id"], f"export {exported}")):
+            raise LaneError(f"herdr pane run (exports) failed in pane {record['pane_id']}")
         started = _herdr(
             seams, "agent", "start", label, "--kind", agent, "--pane", record["pane_id"]
         )
