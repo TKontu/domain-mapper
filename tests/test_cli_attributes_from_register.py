@@ -634,3 +634,18 @@ def test_ch_api_skips_identifiers_of_other_countries(engine, tmp_path, monkeypat
     applied = _invoke_ch(_ch_pack(tmp_path / "b"), "--apply")
     assert applied.exit_code == 0, applied.output
     assert urls == [] and "by_identifier 0" in applied.output
+
+
+def test_ch_api_apply_reports_requests_made(engine, tmp_path, monkeypatch) -> None:
+    """UK01-LIVE-653: a live ch_api run prints how many register requests it made."""
+    body = (Path(__file__).parent / "fixtures" / "ch_api" / "00000006.json").read_bytes()
+    urls = _fake_ch(monkeypatch, {"00000006": body})
+    _identify(engine, 7, "00000006", "GB", "high")
+    pack = _ch_pack(tmp_path)
+    dry = _invoke_ch(pack)
+    assert dry.exit_code == 0, dry.output
+    assert " requests " not in dry.output
+    result = _invoke_ch(pack, "--apply")
+    assert result.exit_code == 0, result.output
+    assert len(urls) == 1
+    assert "by_identifier 1 requests 1" in result.output
