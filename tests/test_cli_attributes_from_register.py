@@ -490,6 +490,28 @@ def test_ch_api_apply_stores_a_receipt_per_record(engine, tmp_path, monkeypatch)
     assert row.register_fetched_utc is not None
 
 
+def test_ch_api_prints_the_ogl_notice_in_dry_run_and_apply(engine, tmp_path, monkeypatch) -> None:
+    """Operator ruling r643: a ch_api run prints the OGL notice as its own line."""
+    from adapters.ch_api import OGL_NOTICE
+
+    body = (Path(__file__).parent / "fixtures" / "ch_api" / "00000006.json").read_bytes()
+    _fake_ch(monkeypatch, {"00000006": body})
+    _identify(engine, 7, "00000006", "GB", "high")
+    pack = _ch_pack(tmp_path)
+    for args in ((), ("--apply",)):
+        result = _invoke_ch(pack, *args)
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines().count(OGL_NOTICE) == 1
+
+
+def test_other_adapters_do_not_print_the_ogl_notice(engine) -> None:
+    from adapters.ch_api import OGL_NOTICE
+
+    result = invoke()
+    assert result.exit_code == 0, result.output
+    assert OGL_NOTICE not in result.output
+
+
 def test_unknown_adapter_error_names_ch_api(engine, tmp_path) -> None:
     pack = tmp_path / "pack"
     shutil.copytree(EXAMPLE, pack)

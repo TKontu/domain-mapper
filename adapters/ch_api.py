@@ -1,5 +1,11 @@
 """Live Companies House API adapter (UK company profile) with a receipt per response.
 
+Profile only: the adapter requests nothing but the company profile (:data:`API` ``+ number``, no
+further path segment); it never calls the officers, persons-with-significant-control or
+filing-history endpoints. Data is used under the Open Government Licence v3.0, and the caller
+prints :data:`OGL_NOTICE` ("Contains public sector information licensed under the Open Government
+Licence v3.0.") whenever this register is opened.
+
 One GET per company number (:meth:`ChApiRegister.lookup`) to :data:`API` ``+ number``; the JSON
 company profile maps to :class:`BusinessRecord` (name, status, incorporation date, SIC codes as
 ``business_line``, registered-office locality as ``sites``) and each record keeps its own
@@ -10,7 +16,8 @@ company profile maps to :class:`BusinessRecord` (name, status, incorporation dat
 Authentication is HTTP basic with the API key as user name and an empty password. The default
 ``key`` getter reads :data:`KEY_ENV` from the environment; the key is never logged or put in an
 error message. ``get`` is injectable (tests pass a fake) and receives ``(url, key)``; the default
-paces requests :data:`DELAY_S` apart (600 requests per 5 minutes) and returns ``b""`` on HTTP 404,
+paces requests :data:`DELAY_S` apart (at most 500 requests per 5 minutes, below the
+600 limit) and returns ``b""`` on HTTP 404,
 which is an unknown number (None, cached, no receipt). A failed fetch, a malformed response or a
 missing key in live mode raises :class:`RegisterError`. With ``offline=True`` nothing is fetched
 and no key is needed: every lookup is None and its number is added to
@@ -38,11 +45,14 @@ from adapters.ytj_api import RegisterReceipt
 
 API: Final = "https://api.company-information.service.gov.uk/company/"
 KEY_ENV: Final = "COMPANIES_HOUSE_API_KEY"
-DELAY_S: Final = 0.5
+DELAY_S: Final = 0.6
 TIMEOUT_S: Final = 30.0
 USER_AGENT: Final = "domain-mapper register reader"
+OGL_NOTICE: Final = (
+    "Contains public sector information licensed under the Open Government Licence v3.0."
+)
 
-__all__ = ["API", "DELAY_S", "KEY_ENV", "ChApiRegister", "RegisterReceipt"]
+__all__ = ["API", "DELAY_S", "KEY_ENV", "OGL_NOTICE", "ChApiRegister", "RegisterReceipt"]
 
 
 def _env_key() -> str | None:

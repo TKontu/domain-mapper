@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from adapters.ch_api import API, DELAY_S, KEY_ENV, ChApiRegister
+import adapters.ch_api as ch_api_module
+from adapters.ch_api import API, DELAY_S, KEY_ENV, OGL_NOTICE, ChApiRegister
 from adapters.registers import RegisterError
 
 BODY = (Path(__file__).parent / "fixtures" / "ch_api" / "00000006.json").read_bytes()
@@ -103,5 +104,31 @@ def test_offline_never_fetches_and_needs_no_key() -> None:
     assert get.calls == [] and register.would_fetch == {NUMBER}
 
 
-def test_pacing_is_600_per_five_minutes() -> None:
-    assert 300 / DELAY_S == 600
+def test_pacing_stays_below_600_per_five_minutes() -> None:
+    """Operator ruling r643: at least 0.6 s between requests (at most 500 per 5 minutes)."""
+    assert DELAY_S >= 0.6
+
+
+def test_ogl_notice_text() -> None:
+    assert OGL_NOTICE == (
+        "Contains public sector information licensed under the Open Government Licence v3.0."
+    )
+
+
+def test_requests_only_the_company_profile() -> None:
+    """Profile only: every URL is API + number, never officers, PSC or filing-history paths."""
+    get = FakeGet(b"")
+    register = _register(get)
+    for number in (NUMBER, "sc000007", " 00000008 "):
+        register.lookup(number)
+    assert get.calls
+    for url, _key in get.calls:
+        assert url.startswith(API)
+        rest = url[len(API) :]
+        assert rest and "/" not in rest and "?" not in rest and rest.isalnum()
+
+
+def test_docstring_states_profile_only_and_notice() -> None:
+    doc = ch_api_module.__doc__ or ""
+    assert "profile only" in doc.lower()
+    assert "OGL_NOTICE" in doc and "Open Government Licence" in doc
