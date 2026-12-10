@@ -1206,6 +1206,7 @@ def run_recall_estimate(format: str, key: str = "domain") -> None:
                             "estimate": p.estimate,
                             "variance": p.variance,
                             "recall": p.recall,
+                            "pair_recall": p.pair_recall,
                             "reason": p.reason,
                         }
                         for p in s.pairs
@@ -1234,7 +1235,7 @@ def run_recall_estimate(format: str, key: str = "domain") -> None:
             else:
                 typer.echo(
                     f"{head} N={p.estimate:.1f} sd={p.variance**0.5:.1f} "
-                    f"recall {_fmt_metric(p.recall)}"
+                    f"recall {_fmt_metric(p.recall)} pair_recall {_fmt_metric(p.pair_recall)}"
                 )
 
 
