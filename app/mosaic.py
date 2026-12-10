@@ -615,6 +615,20 @@ def _rfq_item(criterion: Criterion, row: Mapping[str, Any] | None) -> str:
     return f'<li data-criterion="{_e(criterion.id)}">{_e(criterion.question)}{note}</li>'
 
 
+GENERATOR_MARKER = '<meta name="generator" content="landscape-mosaic">'
+"""CAPMAP-582: stable marker on every mosaic-written entity page (``mosaic --refresh-own``)."""
+
+
+def is_own_page(text: str) -> bool:
+    """True when ``text`` is an entity page mosaic wrote itself (carries the generator marker)."""
+    return GENERATOR_MARKER in text
+
+
+def strip_marker(text: str) -> str:
+    """Drop the generator marker so a derived page (capability map) is never refreshed."""
+    return text.replace(GENERATOR_MARKER, "")
+
+
 def render_entity_page(
     pack: ScopePack,
     scores_line: Mapping[str, Any],
@@ -639,7 +653,7 @@ def render_entity_page(
     label = names[entity][0] if names and entity in names else entity
     out = [
         "<!DOCTYPE html>",
-        '<html><head><meta charset="utf-8">',
+        f'<html><head><meta charset="utf-8">{GENERATOR_MARKER}',
         f"<title>Entity {_e(label)}</title>",
         f"<style>{_STYLE}{_WHY_STYLE}</style></head><body>",
         f'<p><a href="{_e(mosaic_href)}">back to mosaic</a></p>',

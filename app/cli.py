@@ -147,8 +147,10 @@ from app.mosaic import (
     entity_slug,
     filter_by_layers,
     filter_by_segments,
+    is_own_page,
     render_entity_page,
     render_mosaic,
+    strip_marker,
 )
 from app.mosaic import (
     knowable_only as apply_knowable_only,
@@ -3844,6 +3846,14 @@ def _private_entity_names(db: Path, outputs: list[Path]) -> dict[str, tuple[str,
     return {str(i): (str(n or i), str(d or "")) for i, n, d in rows}
 
 
+def _is_own_page_file(path: Path) -> bool:
+    """True when the page at ``path`` was written by mosaic (CAPMAP-582 generator marker)."""
+    try:
+        return is_own_page(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def run_mosaic(
     scope: Path,
     scores: Path,
@@ -3861,6 +3871,7 @@ def run_mosaic(
     entity_names_db: Path | None = None,
     neutral_ids: bool = False,
     knowable_only: bool = False,
+    refresh_own: bool = False,
 ) -> None:
     """Write the FE-01 mosaic page for ``scores`` and ``export`` JSON Lines to ``out``.
 
@@ -3888,6 +3899,9 @@ def run_mosaic(
     ``neutral_ids`` keeps ids anyway. Page ids, ``data-entity`` and flag values stay numeric.
     ``knowable_only`` ('Op r545') drops columns no in-scope entity has evidence for
     (:func:`app.mosaic.knowable_only`); excluded ids go to stderr and ``<out>.knowable.json``.
+    With ``review_root`` an existing entity page is kept byte-identical (CAPMAP-582) unless
+    ``refresh_own`` and it carries mosaic's generator marker; then it is rewritten. The summary
+    line reports kept / refreshed / wrote counts.
     """
     known_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED, STATUS_MERGED}
     for st in statuses or []:
@@ -3987,6 +4001,7 @@ def run_mosaic(
         for row in export_rows:
             by_entity.setdefault(str(row.get("entity_id")), {})[str(row.get("criterion_id"))] = row
         kept_pages: set[str] = set()  # CAPMAP-582: never overwrite an existing entity page
+        refreshed = 0  # ...unless --refresh-own and mosaic wrote it (generator marker)
         for line in score_rows:
             entity = str(line.get("entity_id"))
             target = entity_dir / f"{entity_slug(entity)}.html"
@@ -3995,8 +4010,11 @@ def run_mosaic(
             if not (names and entity in names):
                 fallback.add(entity_slug(entity))
             if review_root is not None and target.exists():
-                kept_pages.add(entity_slug(entity))
-                continue
+                if refresh_own and _is_own_page_file(target):
+                    refreshed += 1
+                else:
+                    kept_pages.add(entity_slug(entity))
+                    continue
             text = render_entity_page(
                 pack, line, by_entity.get(entity, {}), back, hidden, flag_action, names
             )
@@ -4018,8 +4036,8 @@ def run_mosaic(
             page = capability_map_mod.insert_map_link(page)
         if review_root is not None:
             typer.echo(
-                f"kept {len(kept_pages)} existing entity pages, "
-                f"wrote {len(registered) - len(kept_pages)}"
+                f"kept {len(kept_pages)} existing entity pages, refreshed {refreshed}, "
+                f"wrote {len(registered) - len(kept_pages) - refreshed}"
             )
     _write_atomic(out, page)
     typer.echo(f"wrote mosaic to {out}")
@@ -6994,7 +7012,9 @@ def capability_map_cmd(
     kept = capability_map_mod.select_columns(columns, providers)
     for eid, page in sources.items():  # STYLE-597: profile, map evidence and the site shell
         profile = capability_map_mod.render_profile(verified, eid)
-        text = capability_map_mod.insert_profile(page.read_text(encoding="utf-8"), profile)
+        text = capability_map_mod.insert_profile(
+            strip_marker(page.read_text(encoding="utf-8")), profile
+        )  # CAPMAP-582: a capability-map page is never a mosaic-owned page
         text = review_site.entity_page(capability_map_mod.insert_map_link(text), kept, eid)
         (pages_out / page.name).write_text(text, encoding="utf-8")
     for p in providers:
@@ -7787,8 +7807,18 @@ def mosaic(
         bool,
         typer.Option("--knowable-only", help="Drop columns no in-scope entity has evidence for."),
     ] = False,
+    refresh_own: Annotated[
+        bool,
+        typer.Option(
+            "--refresh-own",
+            help="With --review-root: rewrite existing entity pages mosaic wrote (others kept).",
+        ),
+    ] = False,
 ) -> None:
     """Write one self-contained mosaic HTML page (FE-01) to ``--out``; entity pages (FE-02)."""
+    if refresh_own and review_root is None:
+        typer.echo("error: --refresh-own needs --review-root", err=True)
+        raise typer.Exit(2)
     if (out is None) == (review_root is None):
         typer.echo("error: give exactly one of --out or --review-root", err=True)
         raise typer.Exit(2)
@@ -7811,6 +7841,7 @@ def mosaic(
         entity_names_db=entity_names_db,
         neutral_ids=neutral_ids,
         knowable_only=knowable_only,
+        refresh_own=refresh_own,
     )
 
 

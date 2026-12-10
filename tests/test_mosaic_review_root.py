@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 
 from app import cli
 from app import review_server as rs
-from app.mosaic import entity_slug
+from app.mosaic import GENERATOR_MARKER, entity_slug, is_own_page, strip_marker
 
 EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
 SCORES = [
@@ -116,4 +116,54 @@ def test_review_root_keeps_existing_entity_pages(tmp_path: Path) -> None:
     assert f'href="{s1}"' in mosaic
     for e in ("2", "3"):
         assert 'href="mosaic"' in (root / "pages" / f"{entity_slug(e)}.html").read_text("utf-8")
-    assert "kept 1 existing entity pages, wrote 2" in result.output
+    assert "kept 1 existing entity pages, refreshed 0, wrote 2" in result.output
+
+
+def test_written_entity_pages_carry_generator_marker(tmp_path: Path) -> None:
+    """CAPMAP-582: every entity page mosaic writes carries the stable generator marker."""
+    root = tmp_path / "root"
+    assert _run(tmp_path, "--review-root", str(root)).exit_code == 0
+    for e in ("1", "2", "3"):
+        page = (root / "pages" / f"{entity_slug(e)}.html").read_text(encoding="utf-8")
+        assert GENERATOR_MARKER in page
+
+
+def _own_and_foreign(root: Path) -> tuple[Path, Path, str, str]:
+    (root / "pages").mkdir(parents=True)
+    own = root / "pages" / f"{entity_slug('1')}.html"
+    foreign = root / "pages" / f"{entity_slug('2')}.html"
+    own_text = f"<html><head>{GENERATOR_MARKER}</head><body>stale mosaic page</body></html>\n"
+    foreign_text = "<html><body>Capability map evidence for two</body></html>\n"
+    own.write_text(own_text, encoding="utf-8")
+    foreign.write_text(foreign_text, encoding="utf-8")
+    return own, foreign, own_text, foreign_text
+
+
+def test_without_refresh_own_marked_pages_are_kept(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    own, foreign, own_text, foreign_text = _own_and_foreign(root)
+    result = _run(tmp_path, "--review-root", str(root))
+    assert result.exit_code == 0, result.output
+    assert own.read_text(encoding="utf-8") == own_text
+    assert foreign.read_text(encoding="utf-8") == foreign_text
+    assert "kept 2 existing entity pages, refreshed 0, wrote 1" in result.output
+
+
+def test_refresh_own_rewrites_marked_page_and_keeps_foreign_page(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    own, foreign, own_text, foreign_text = _own_and_foreign(root)
+    result = _run(tmp_path, "--review-root", str(root), "--refresh-own")
+    assert result.exit_code == 0, result.output
+    refreshed = own.read_text(encoding="utf-8")
+    assert refreshed != own_text and "stale mosaic page" not in refreshed
+    assert GENERATOR_MARKER in refreshed and 'href="mosaic"' in refreshed
+    assert foreign.read_bytes() == foreign_text.encode("utf-8")
+    assert "kept 1 existing entity pages, refreshed 1, wrote 1" in result.output
+
+
+def test_refresh_own_needs_review_root(tmp_path: Path) -> None:
+    assert _run(tmp_path, "--out", str(tmp_path / "m.html"), "--refresh-own").exit_code == 2
+
+
+def test_strip_marker_makes_page_foreign() -> None:
+    assert not is_own_page(strip_marker(f"<head>{GENERATOR_MARKER}</head>"))
