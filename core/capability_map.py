@@ -354,10 +354,31 @@ def _fact_value(fact: object, row: Mapping[str, object] | None = None) -> Cell |
         ],
         "why": "stated without a stored quote" if not evidence else "",
     }
-    if row is not None:
+    receipt = fact.get("receipt")
+    if isinstance(receipt, Mapping) and receipt:
+        detail.update(_receipt_origin(receipt))
+        source = str(receipt.get("register_source") or "")
+        if not href and source.startswith("http"):
+            href = source
+    elif row is not None:
         detail.update(_row_origin(row))
     state = "inferred" if basis == "inferred" else "value"
     return Cell(text, f"basis: {basis}", href, state, detail)
+
+
+def _receipt_origin(receipt: Mapping[str, object]) -> dict[str, object]:
+    """Run, stage and register source of a fact's own receipt (D-017), not its export row."""
+    return {
+        k: v
+        for k, v in {
+            "run_id": receipt.get("run_id"),
+            "stage": receipt.get("stage"),
+            "source": receipt.get("register_source"),
+            "fetched": receipt.get("register_fetched_utc") or receipt.get("recorded_utc"),
+            "sha256": receipt.get("register_sha256"),
+        }.items()
+        if v
+    }
 
 
 def _row_origin(row: Mapping[str, object]) -> dict[str, object]:
