@@ -6952,6 +6952,11 @@ def capability_map_cmd(
             if head.isdigit() and int(head) in ids:
                 sources[int(head)] = page
                 page_of[int(head)] = f"pages/{page.name}"
+    minimal: dict[int, str] = {}  # CAPMAP-PAGE-603: verified items, no rubric page
+    if entity_pages is not None:
+        for e in sorted({i.entity_id for i in verified} - set(sources)):
+            minimal[e] = f"{e}-profile.html"
+            page_of[e] = f"pages/{minimal[e]}"
     providers = [
         capability_map_mod.Provider(
             e, names.get(str(e), (f"entity {e}", ""))[0], page_of.get(e, "")
@@ -6972,6 +6977,13 @@ def capability_map_cmd(
         text = capability_map_mod.insert_profile(page.read_text(encoding="utf-8"), profile)
         text = review_site.entity_page(capability_map_mod.insert_map_link(text), kept, eid)
         (pages_out / page.name).write_text(text, encoding="utf-8")
+    for p in providers:
+        if p.entity_id in minimal:
+            text = capability_map_mod.minimal_entity_page(p.name, verified, p.entity_id)
+            text = review_site.entity_page(
+                capability_map_mod.insert_map_link(text), kept, p.entity_id
+            )
+            (pages_out / minimal[p.entity_id]).write_text(text, encoding="utf-8")
     mosaics = [p for p in (entity_pages, pages_out) if p is not None]
     for mosaic in dict.fromkeys(d / f"{_MOSAIC_PAGE}.html" for d in mosaics):
         if mosaic.is_file():
