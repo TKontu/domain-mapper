@@ -469,3 +469,42 @@ def test_families_prompt_escapes_pipes_and_newlines() -> None:
     assert len(lines) == 3
     assert all(line.count(" | ") == 2 for line in lines)
     assert lines[0] == "s1 | service | x/y z" and lines[2] == "c1 | sector | Energy Oil"
+
+
+_ROW = {"run_id": 7, "extractor_model": "assess-model", "rubric_version": "3"}
+_RECEIPT = {
+    "run_id": 1425,
+    "stage": "attributes-from-register",
+    "register_source": "https://avoindata.prh.fi/x?businessId=1",
+    "register_fetched_utc": "2026-12-10T00:30:49+00:00",
+    "register_sha256": "35aa",
+}
+
+
+def test_fact_with_receipt_shows_receipt_origin_not_assessment_row() -> None:
+    fact = {"value": "2001-04-23", "basis": "stated", "evidence": [], "receipt": _RECEIPT}
+    cell = cm._fact_value(fact, _ROW)
+    assert cell is not None
+    d = cell.detail
+    assert d["run_id"] == 1425
+    assert d["stage"] == "attributes-from-register"
+    assert d["source"] == _RECEIPT["register_source"]
+    assert d["fetched"] == "2026-12-10T00:30:49+00:00"
+    assert d["sha256"] == "35aa"
+    assert "model" not in d and "version" not in d
+    assert cell.href == _RECEIPT["register_source"]
+
+
+def test_fact_receipt_non_http_source_has_no_href() -> None:
+    receipt = {**_RECEIPT, "register_source": "local-file.json"}
+    cell = cm._fact_value({"value": "x", "receipt": receipt}, _ROW)
+    assert cell is not None and cell.href == ""
+    assert cell.detail["source"] == "local-file.json"
+
+
+def test_fact_without_receipt_keeps_row_origin() -> None:
+    cell = cm._fact_value({"value": "x"}, _ROW)
+    assert cell is not None
+    assert cell.detail["run_id"] == 7
+    assert cell.detail["model"] == "assess-model"
+    assert cell.detail["version"] == "rubric 3"
