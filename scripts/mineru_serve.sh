@@ -11,7 +11,7 @@
 # Optional: MINERU_TIMEOUT_S (seconds per document, default 600) for long documents.
 set -euo pipefail
 
-PORT="${PORT:-8000}"
+PORT="${PORT-8000}"
 # digits only, at most 5 (so the arithmetic cannot overflow), then 1-65535
 if ! [[ "$PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
   echo "error: PORT must be a number from 1 to 65535" >&2

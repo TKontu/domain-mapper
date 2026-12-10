@@ -26,6 +26,12 @@ class PortTests(unittest.TestCase):
                 self.assertIn("PORT must be", done.stderr)
                 self.assertNotIn("export MINERU_URL", done.stdout)
 
+    def test_empty_port_is_refused_not_defaulted(self):
+        done = self.run_with("")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("PORT must be", done.stderr)
+        self.assertNotIn("export MINERU_URL", done.stdout)
+
     def test_in_range_ports_pass_the_check(self):
         for port in ("1", "8000", "65535"):
             with self.subTest(port=port):
