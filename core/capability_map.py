@@ -363,7 +363,10 @@ def _fact_value(fact: object, row: Mapping[str, object] | None = None) -> Cell |
     elif row is not None:
         detail.update(_row_origin(row))
     state = "inferred" if basis == "inferred" else "value"
-    return Cell(text, f"basis: {basis}", href, state, detail)
+    title = f"basis: {basis}"
+    if detail.get("sha256"):
+        title += f" · register sha256: {detail['sha256']}"
+    return Cell(text, title, href, state, detail)
 
 
 def _receipt_origin(receipt: Mapping[str, object]) -> dict[str, object]:

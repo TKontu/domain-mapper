@@ -507,7 +507,11 @@ def capabilities_section(columns: Sequence[Column], entity_id: int) -> str:
                 f'<li><span class="chip"><span class="sq st-{state}"></span>{_e(c.label)}</span>'
                 f" {_e(cell.text)}{src}"
                 + (f'<div class="src">{how}</div>' if how else "")
-                + (f'<div class="src">{_e(cell.title)}</div>' if not quotes and cell.title else "")
+                + (
+                    f'<div class="src">{_e(cell.title)}</div>'
+                    if not quotes and cell.title and not how
+                    else ""
+                )
                 + "</li>"
             )
         out.append("</ul>")
