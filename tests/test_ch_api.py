@@ -132,3 +132,80 @@ def test_docstring_states_profile_only_and_notice() -> None:
     doc = ch_api_module.__doc__ or ""
     assert "profile only" in doc.lower()
     assert "OGL_NOTICE" in doc and "Open Government Licence" in doc
+
+
+# UK01-IDS-646: name path via the company search, exact normalized match only.
+
+
+def _search_body(*titles: str) -> bytes:
+    import json
+
+    items = [
+        {
+            "company_number": f"0000{i:04d}",
+            "title": title,
+            "company_status": "active",
+            "date_of_creation": "2001-02-03",
+            "address": {"locality": "Leeds"},
+        }
+        for i, title in enumerate(titles)
+    ]
+    return json.dumps({"items": items}).encode()
+
+
+def test_named_exact_match_with_receipt() -> None:
+    from adapters.ch_api import SEARCH_API
+
+    body = _search_body("ACME WIDGETS LIMITED", "ACME WIDGETS HOLDINGS LIMITED")
+    get = FakeGet(body)
+    register = _register(get)
+    records = register.named("Acme Widgets Limited", "GB")
+    assert [r.name for r in records] == ["ACME WIDGETS LIMITED"]
+    assert get.calls == [(SEARCH_API + "Acme%20Widgets%20Limited", "k")]
+    receipt = register.receipt_for(records[0].register_id)
+    assert receipt is not None and receipt.sha256 == hashlib.sha256(body).hexdigest()
+    assert records[0].sites == "Leeds" and records[0].founded == date(2001, 2, 3)
+
+
+def test_named_suffix_and_punctuation_normalized() -> None:
+    register = _register(FakeGet(_search_body("ACME WIDGETS LTD.")))
+    assert len(register.named("acme widgets", "GB")) == 1
+
+
+def test_named_near_miss_rejected() -> None:
+    register = _register(FakeGet(_search_body("ACME WIDGET LTD", "ACME WIDGETS UK LTD")))
+    assert register.named("Acme Widgets Ltd", "GB") == []
+
+
+def test_named_two_exact_matches_both_returned() -> None:
+    register = _register(FakeGet(_search_body("ACME WIDGETS LTD", "Acme Widgets PLC")))
+    assert len(register.named("Acme Widgets", "GB")) == 2
+
+
+@pytest.mark.parametrize("body", [b"", b'{"items": []}', b"{}"])
+def test_named_not_found_or_empty(body: bytes) -> None:
+    assert _register(FakeGet(body)).named("Acme Widgets", "GB") == []
+
+
+def test_named_other_country_makes_no_request() -> None:
+    get = FakeGet(_search_body("ACME WIDGETS LTD"))
+    assert _register(get).named("Acme Widgets", "FI") == [] and get.calls == []
+
+
+def test_named_offline_records_query() -> None:
+    get = FakeGet(b"")
+    register = ChApiRegister(name="ch", get=get, key=lambda: None, offline=True)
+    assert register.named("Acme Widgets", "GB") == []
+    assert register.would_fetch == {"Acme Widgets"} and get.calls == []
+
+
+def test_named_key_never_in_errors() -> None:
+    secret = "sekrit-key-value"
+    register = ChApiRegister(name="ch", get=FakeGet(OSError(secret)), key=lambda: secret)
+    with pytest.raises(RegisterError) as info:
+        register.named("Acme Widgets", "GB")
+    assert secret not in str(info.value)
+    register = ChApiRegister(name="ch", get=FakeGet(b"not json"), key=lambda: secret)
+    with pytest.raises(RegisterError) as info:
+        register.named("Acme Widgets", "GB")
+    assert secret not in str(info.value)
