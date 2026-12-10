@@ -262,3 +262,71 @@ def test_judge_batches() -> None:
         judge_batch=3,
     )  # fmt: skip
     assert len(judge.prompts) == 2 and out.grounded == 6 and out.accepted == 6
+
+
+class _SplitJudge(FakeLLM):
+    """Accepts every item; fails on batches larger than ``max_items`` or containing ``bad``."""
+
+    def __init__(self, max_items: int = 10**6, bad: str | None = None) -> None:
+        super().__init__("j", [])
+        self.max_items, self.bad, self.failed = max_items, bad, 0
+
+    def complete(self, prompt: str, **kw: object) -> LlmResult:  # type: ignore[override]
+        from adapters.llm import LlmError
+
+        self.prompts.append(prompt)
+        n = prompt.count("[item ")
+        if n > self.max_items or (self.bad is not None and self.bad in prompt):
+            self.failed += 1
+            raise LlmError(f"truncated {n}")
+        verdicts = [{"id": k, "verdict": "accept", "reason": ""} for k in range(1, n + 1)]
+        return LlmResult("", {"verdicts": verdicts}, 100, 10, 0.01, False)
+
+
+def _run_split(judge: _SplitJudge, n_items: int = 8, batch: int = 8) -> dx.EntityOutcome:
+    from adapters.llm import LlmError
+
+    reply = _extract_reply()
+    reply["service"] = [
+        {"text": f"S{n}", "quote": "Annual service contracts", "page": 2} for n in range(n_items - 1)
+    ]
+    ext = FakeLLM("m", [reply])
+    return dx.run_entity(
+        1, PAGES, extractor=ext, judge=judge, run_id=1, link_terms=(), input_cap=10**5,
+        judge_batch=batch, catch=(LlmError,),
+    )  # fmt: skip
+
+
+def test_judge_split_halves_until_success_and_sums_costs() -> None:
+    judge = _SplitJudge(max_items=2)
+    out = _run_split(judge)
+    # 8 fails -> 4,4 fail -> 2,2,2,2 succeed: 3 failed, 4 successful calls
+    assert out.grounded == 8 and out.accepted == 8
+    assert len(judge.prompts) == 7 and judge.failed == 3
+    assert out.tokens_in == 100 + 4 * 100 and out.cost_usd == pytest.approx(0.05)
+    assert out.error and out.error.startswith("3 judge call(s) failed; judge: truncated 8")
+
+
+def test_judge_split_isolates_single_bad_item() -> None:
+    judge = _SplitJudge(bad="statement: S3\n")
+    out = _run_split(judge)
+    unjudged = [i for i in out.items if i.grounded and i.verdict is None]
+    assert [i.text for i in unjudged] == ["S3"]
+    assert out.accepted == 7 and judge.failed == 4  # 8, 4, 2, 1
+    assert out.error and out.error.startswith("4 judge call(s) failed")
+
+
+def test_judge_split_always_failing_leaves_all_unjudged() -> None:
+    judge = _SplitJudge(max_items=0)
+    out = _run_split(judge)
+    assert out.accepted == 0 and all(i.verdict is None for i in out.items)
+    assert judge.failed == 15 and len(judge.prompts) == 15  # 1 + 2 + 4 + 8
+    assert out.error and out.error.startswith("15 judge call(s) failed")
+    assert out.tokens_in == 100
+
+
+def test_judge_split_success_keeps_call_count() -> None:
+    judge = _SplitJudge()
+    out = _run_split(judge, n_items=8, batch=3)
+    assert len(judge.prompts) == 3 and judge.failed == 0
+    assert out.accepted == 8 and out.error is None

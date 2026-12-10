@@ -384,21 +384,40 @@ def run_entity(
     grounded = [i for i in out.items if i.grounded]
     errors: list[str] = []
     for start in range(0, len(grounded), judge_batch):
-        batch = grounded[start : start + judge_batch]
-        try:
-            jr = judge.complete(
-                judge_prompt(batch), purpose=JUDGE_PURPOSE, run_id=run_id, json_schema=JUDGE_SCHEMA
-            )
-        except catch as exc:  # this batch stays unjudged, so not accepted
-            errors.append(f"judge: {str(exc)[:200]}")
-            continue
-        out.tokens_in += jr.tokens_in
-        out.tokens_out += jr.tokens_out
-        out.cost_usd += jr.cost
-        apply_verdicts(batch, jr.parsed, judge_model=judge.model)
+        _judge_split(grounded[start : start + judge_batch], out, errors, judge, run_id, catch)
     if errors:
-        out.error = f"{len(errors)} judge batch(es) failed; {errors[0]}"
+        out.error = f"{len(errors)} judge call(s) failed; {errors[0]}"
     return out
+
+
+def _judge_split(
+    batch: Sequence[DossierItem],
+    out: EntityOutcome,
+    errors: list[str],
+    judge: LLM,
+    run_id: int,
+    catch: tuple[type[Exception], ...],
+) -> None:
+    """Judge ``batch``; on a caught failure retry each half, down to single items.
+
+    Every failed call is appended to ``errors``; a single item whose call fails stays
+    unjudged (so not accepted). Tokens and cost of every successful call are summed.
+    """
+    try:
+        jr = judge.complete(
+            judge_prompt(batch), purpose=JUDGE_PURPOSE, run_id=run_id, json_schema=JUDGE_SCHEMA
+        )
+    except catch as exc:
+        errors.append(f"judge: {str(exc)[:200]}")
+        if len(batch) > 1:
+            mid = len(batch) // 2
+            _judge_split(batch[:mid], out, errors, judge, run_id, catch)
+            _judge_split(batch[mid:], out, errors, judge, run_id, catch)
+        return
+    out.tokens_in += jr.tokens_in
+    out.tokens_out += jr.tokens_out
+    out.cost_usd += jr.cost
+    apply_verdicts(batch, jr.parsed, judge_model=judge.model)
 
 
 def estimate_usd(
