@@ -3978,6 +3978,7 @@ def run_mosaic(
             typer.echo(f"error: cannot create {entity_dir}: {exc.strerror or exc}", err=True)
             raise typer.Exit(2) from None
         registered: dict[str, str] = {}
+        fallback: set[str] = set()  # CAPMAP-616: unnamed ids keep a served title
         with_map = (
             review_root is not None
             and (entity_dir / f"{capability_map_mod.MAP_PAGE_ID}.html").is_file()
@@ -3995,6 +3996,8 @@ def run_mosaic(
             _write_atomic(entity_dir / f"{entity_slug(entity)}.html", text)
             label = names[entity][0] if names and entity in names else f"entity {entity}"
             registered[entity_slug(entity)] = label
+            if not (names and entity in names):
+                fallback.add(entity_slug(entity))
         page = render_mosaic(
             pack,
             score_rows,
@@ -4021,7 +4024,12 @@ def run_mosaic(
             existing = {}
         if not isinstance(existing, dict):
             existing = {}
-        existing.update({_MOSAIC_PAGE: "mosaic", **registered})
+        kept = {
+            k for k in fallback if isinstance(existing.get(k), str) and str(existing.get(k)).strip()
+        }
+        existing.update(
+            {_MOSAIC_PAGE: "mosaic", **{k: v for k, v in registered.items() if k not in kept}}
+        )
         ordered = dict(sorted(existing.items()))
         if capability_map_mod.MAP_PAGE_ID in ordered:  # CAPMAP-PAGE-594: map stays first
             ordered = capability_map_mod.register_map(ordered)
