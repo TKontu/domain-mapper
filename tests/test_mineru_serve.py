@@ -12,7 +12,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "mineru_serve.sh"
 @unittest.skipUnless(shutil.which("bash"), "needs bash")
 class PortTests(unittest.TestCase):
     def run_with(self, port):
-        # empty PATH apart from bash's own dir: a check that passed would fail on uvx, not start it
+        # empty PATH apart from bash's own dir: a check that passed would fail on uv, not start it
         env = {**os.environ, "PORT": port, "PATH": str(Path(shutil.which("bash")).parent)}
         return subprocess.run(
             ["bash", str(SCRIPT)], capture_output=True, text=True, env=env, check=False, timeout=30
@@ -36,6 +36,29 @@ class PortTests(unittest.TestCase):
         for port in ("1", "8000", "65535"):
             with self.subTest(port=port):
                 self.assertNotIn("PORT must be", self.run_with(port).stderr)
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class LauncherTests(unittest.TestCase):
+    def test_runs_through_uv_tool_run_without_uvx(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "uv"
+            fake.write_text('#!/usr/bin/env bash\necho "uv $*"\n')
+            fake.chmod(0o755)
+            path = f"{tmp}:{Path(shutil.which('bash')).parent}"
+            done = subprocess.run(
+                ["bash", str(SCRIPT)],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PORT": "8123", "PATH": path},
+                check=False,
+                timeout=30,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("uv tool run --from mineru[core]==3.4.5 --with six mineru-api", done.stdout)
+        self.assertIn("--port 8123", done.stdout)
 
 
 if __name__ == "__main__":
