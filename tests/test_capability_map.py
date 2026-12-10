@@ -508,3 +508,13 @@ def test_fact_without_receipt_keeps_row_origin() -> None:
     assert cell.detail["run_id"] == 7
     assert cell.detail["model"] == "assess-model"
     assert cell.detail["version"] == "rubric 3"
+
+
+def test_fact_with_receipt_title_shows_register_sha256() -> None:
+    cell = cm._fact_value({"value": "x", "receipt": _RECEIPT}, _ROW)
+    assert cell is not None and cell.title == "basis: stated · register sha256: 35aa"
+
+
+def test_fact_without_receipt_title_is_basis_only() -> None:
+    cell = cm._fact_value({"value": "x"}, _ROW)
+    assert cell is not None and cell.title == "basis: stated"
