@@ -1161,21 +1161,34 @@ def run_candidates_load(list_file: Path, channel: str, apply: bool) -> None:
         typer.echo("dry run: nothing written (use --apply)")
 
 
-def run_recall_estimate(format: str) -> None:
-    """Print capture-recapture estimates per segment x country; exit 2 on bad input."""
+def run_recall_estimate(format: str, key: str = "domain") -> None:
+    """Print capture-recapture estimates per segment x country; exit 2 on bad input.
+
+    ``key="entity"`` counts overlap on resolved entity and reports skipped unresolved rows;
+    the default ``domain`` output is unchanged.
+    """
     if format not in ("text", "json"):
         typer.echo("error: --format must be text or json", err=True)
         raise typer.Exit(2)
+    if key not in ("domain", "entity"):
+        typer.echo("error: --key must be domain or entity", err=True)
+        raise typer.Exit(2)
     engine = _open_engine(load_settings())
+    stats: dict[str, int] = {}
     try:
-        strata = recapture_estimates(iter_candidate_observations(engine))
+        if key == "entity":
+            strata = recapture_estimates(
+                iter_candidate_observations(engine, key="entity", stats=stats)
+            )
+        else:
+            strata = recapture_estimates(iter_candidate_observations(engine))
     except SQLAlchemyError as exc:  # URL never echoed
         typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
         raise typer.Exit(2) from None
     finally:
         engine.dispose()
     if format == "json":
-        obj = {
+        obj: dict[str, object] = {
             "strata": [
                 {
                     "segment": s.stratum[0],
@@ -1201,8 +1214,13 @@ def run_recall_estimate(format: str) -> None:
                 for s in strata
             ]
         }
+        if key == "entity":
+            obj["key"] = "entity"
+            obj["skipped"] = stats.get("skipped", 0)
         typer.echo(json.dumps(obj, sort_keys=True))
         return
+    if key == "entity":
+        typer.echo(f"key entity: skipped {stats.get('skipped', 0)} unresolved candidate(s)")
     if not strata:
         typer.echo("no candidates")
     for s in strata:
@@ -6460,9 +6478,12 @@ def candidates_load_cmd(
 )
 def recall_estimate_cmd(
     format: Annotated[str, typer.Option("--format", help="text or json.")] = "text",
+    key: Annotated[
+        str, typer.Option("--key", help="Overlap key: domain (default) or entity.")
+    ] = "domain",
 ) -> None:
-    """Print per stratum: observed distinct domains and per channel-pair estimates."""
-    run_recall_estimate(format)
+    """Print per stratum: observed distinct keys and per channel-pair estimates."""
+    run_recall_estimate(format, key)
 
 
 @app.command(

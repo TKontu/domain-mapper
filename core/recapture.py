@@ -19,6 +19,10 @@ Assumptions (not modelled): independent channels, closed population, no capture 
 Scale: :func:`iter_candidate_observations` streams in id-keyed batches (<= 1000 rows);
 :func:`recapture_estimates` holds only distinct domain sets per stratum x channel, plus one
 pooled set per channel.
+Key (RC-01 residual from docs/runs/RC-636.md): by default overlap is counted on the normalised
+domain. With ``key="entity"`` the observation key is ``Candidate.resolved_entity_id`` (as a
+string), so one entity reached through different hosts counts as a recapture; candidates with no
+resolved entity are skipped and counted in ``stats["skipped"]``.
 Production caller: ``landscape recall-estimate``.
 """
 
@@ -35,6 +39,7 @@ from core.candidate_store import Candidate
 from core.resolve import normalize_domain
 
 MAX_BATCH = 1000
+KEYS = ("domain", "entity")
 ANY = "*"
 POOLED = ("<all>", "<all>")
 
@@ -108,11 +113,23 @@ def recapture_estimates(observations: Iterable[Observation]) -> list[StratumEsti
 
 
 def iter_candidate_observations(
-    engine: Engine, batch_size: int = MAX_BATCH
+    engine: Engine,
+    batch_size: int = MAX_BATCH,
+    key: str = "domain",
+    stats: dict[str, int] | None = None,
 ) -> Iterator[Observation]:
-    """Yield ``(domain, channel, (segment, country))`` per candidate; bad URLs skipped."""
+    """Yield ``(key, channel, (segment, country))`` per candidate.
+
+    ``key="domain"``: normalised domain, bad URLs skipped silently. ``key="entity"``:
+    ``resolved_entity_id`` as a string; unresolved candidates skipped and counted in
+    ``stats["skipped"]`` when ``stats`` is given.
+    """
     if not 1 <= batch_size <= MAX_BATCH:
         raise ValueError(f"batch_size must be in 1..{MAX_BATCH}")
+    if key not in KEYS:
+        raise ValueError(f"key must be one of {KEYS}")
+    if stats is not None and key == "entity":
+        stats.setdefault("skipped", 0)
     last_id = 0
     while True:
         stmt = (
@@ -122,6 +139,7 @@ def iter_candidate_observations(
                 Candidate.channel,
                 Candidate.segment_hint,
                 Candidate.country_hint,
+                Candidate.resolved_entity_id,
             )
             .where(Candidate.id > last_id)
             .order_by(Candidate.id)
@@ -131,8 +149,16 @@ def iter_candidate_observations(
             batch = conn.execute(stmt).all()
         if not batch:
             return
-        for _, url, channel, segment, country in batch:
+        for _, url, channel, segment, country, entity_id in batch:
+            stratum = (segment or ANY, country or ANY)
+            if key == "entity":
+                if entity_id is None:
+                    if stats is not None:
+                        stats["skipped"] += 1
+                    continue
+                yield str(entity_id), channel, stratum
+                continue
             domain = normalize_domain(url)
             if domain is not None:
-                yield domain, channel, (segment or ANY, country or ANY)
+                yield domain, channel, stratum
         last_id = batch[-1][0]

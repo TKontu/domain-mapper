@@ -19,7 +19,7 @@ from core.recapture import (
 from typer.testing import CliRunner
 
 from app.cli import app
-from core.candidate_store import NewCandidate, record_candidates
+from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.runs import create_all
 
 FOUND_AT = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
@@ -206,3 +206,87 @@ class RecallEstimateCliTest(unittest.TestCase):
             res = self.runner.invoke(app, ["recall-estimate"])
         self.assertEqual(res.exit_code, 2)
         self.assertEqual(res.stderr, "error: database unavailable (OperationalError)\n")
+
+
+class EntityKeyTest(unittest.TestCase):
+    """RC-01 residual: channels share entities through different domains."""
+
+    def setUp(self) -> None:
+        self.runner = CliRunner()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("DM_")}
+        patcher = mock.patch.dict(os.environ, clean, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        url = f"sqlite:///{tmp.name}/dm.sqlite"
+        os.environ["DM_DATABASE_URL"] = url
+        self.engine = sa.create_engine(url)
+        self.addCleanup(self.engine.dispose)
+        create_all(self.engine)
+        # (domain, channel, entity); search and registry never share a domain.
+        rows = [
+            ("a1", "search", 1),
+            ("b1", "search", 2),
+            ("c1", "search", 3),
+            ("a2", "registry", 1),
+            ("b2", "registry", 2),
+            ("d2", "registry", 4),
+            ("u2", "registry", None),  # unresolved: skipped under entity key
+        ]
+        record_candidates(
+            self.engine,
+            [
+                NewCandidate("n", f"https://{d}.example", c, None, FOUND_AT, "XA", "seg-a")
+                for d, c, _ in rows
+            ],
+        )
+        with self.engine.begin() as conn:
+            for d, _, ent in rows:
+                conn.execute(
+                    sa.update(Candidate)
+                    .where(Candidate.url == f"https://{d}.example")
+                    .values(resolved_entity_id=ent)
+                )
+
+    def test_iter_entity_key_counts_skipped(self) -> None:
+        stats: dict[str, int] = {}
+        got = list(iter_candidate_observations(self.engine, key="entity", stats=stats))
+        self.assertEqual(len(got), 6)
+        self.assertEqual(stats, {"skipped": 1})
+        self.assertEqual(sorted({o[0] for o in got}), ["1", "2", "3", "4"])
+
+    def test_bad_key_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            list(iter_candidate_observations(self.engine, key="host"))
+
+    def test_json_domain_vs_entity(self) -> None:
+        res = self.runner.invoke(app, ["recall-estimate", "--format", "json"])
+        self.assertEqual(res.exit_code, 0, res.output)
+        obj = json.loads(res.output)
+        self.assertNotIn("skipped", obj)
+        self.assertEqual(obj["strata"][0]["pairs"][0]["m"], 0)
+        res = self.runner.invoke(app, ["recall-estimate", "--key", "entity", "--format", "json"])
+        self.assertEqual(res.exit_code, 0, res.output)
+        obj = json.loads(res.output)
+        self.assertEqual((obj["key"], obj["skipped"]), ("entity", 1))
+        st = obj["strata"][0]
+        self.assertEqual(st["observed"], 4)
+        (p,) = st["pairs"]
+        self.assertEqual((p["n1"], p["n2"], p["m"]), (3, 3, 2))
+        est, var = chapman(3, 3, 2)
+        self.assertAlmostEqual(p["estimate"], est)
+        self.assertAlmostEqual(p["estimate"], 4 * 4 / 3 - 1)
+        self.assertAlmostEqual(p["variance"], var)
+        self.assertAlmostEqual(p["recall"], 4 / est)
+
+    def test_text_entity(self) -> None:
+        res = self.runner.invoke(app, ["recall-estimate", "--key", "entity"])
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertIn("key entity: skipped 1 unresolved candidate(s)", res.output)
+        self.assertIn("registry/search n1=3 n2=3 m=2 N=4.3", res.output)
+
+    def test_bad_key_cli(self) -> None:
+        res = self.runner.invoke(app, ["recall-estimate", "--key", "host"])
+        self.assertEqual(res.exit_code, 2)
+        self.assertIn("--key must be domain or entity", res.stderr)
