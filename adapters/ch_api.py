@@ -168,6 +168,7 @@ class ChApiRegister:
         self._receipts: dict[str, RegisterReceipt] = {}
         self._offline = offline
         self.would_fetch: set[str] = set()
+        self.requests = 0  # live HTTP requests made (profile + search)
 
     def lookup(self, register_id: str) -> BusinessRecord | None:
         number = _require_text(register_id, "register_id").strip().upper()
@@ -180,6 +181,7 @@ class ChApiRegister:
         if not api_key:
             raise RegisterError(f"register {self.name}: {KEY_ENV} is not set")
         url = API + number
+        self.requests += 1
         try:
             body = self._get(url, api_key)
         except OSError as exc:
@@ -229,6 +231,7 @@ class ChApiRegister:
         if not api_key:
             raise RegisterError(f"register {self.name}: {KEY_ENV} is not set")
         url = SEARCH_API + urllib.parse.quote(query)
+        self.requests += 1
         try:
             body = self._get(url, api_key)
         except OSError as exc:
