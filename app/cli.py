@@ -2675,15 +2675,34 @@ def _same_register_value(stored: object, value: object) -> bool:
     return stored == value
 
 
+def _live_register_country(
+    register: CsvBusinessRegister | YtjApiRegister | ChApiRegister | ScbApiRegister,
+) -> str | None:
+    """The one country a live register serves; None for a (multi-country) CSV register."""
+    if isinstance(register, ChApiRegister):
+        return "GB"
+    if isinstance(register, ScbApiRegister):
+        return "SE"
+    if isinstance(register, YtjApiRegister):
+        return "FI"
+    return None
+
+
 def _register_by_identifier(
     register: CsvBusinessRegister | YtjApiRegister | ChApiRegister | ScbApiRegister,
     idents: Sequence[EntityIdentifierRow],
 ) -> BusinessRecord | None:
-    """The one entry a checkable identifier names in its own country; None when not exactly one."""
+    """The one entry a checkable identifier names in its own country; None when not exactly one.
+
+    A single-country live register (``ytj_api`` FI, ``ch_api`` GB, ``scb_api`` SE) is only asked
+    about identifiers of its own country (UK01-LIVE-645): another country's id is never sent.
+    """
+    own = _live_register_country(register)
     found = {
         record.register_id: record
         for ident in idents
         if checkable(ident.confidence) and ident.value.strip()
+        if own is None or ident.country == own
         for record in [register.lookup(ident.value.strip())]
         if record is not None and record.country == ident.country
     }
