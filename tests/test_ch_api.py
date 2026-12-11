@@ -209,3 +209,32 @@ def test_named_key_never_in_errors() -> None:
     with pytest.raises(RegisterError) as info:
         register.named("Acme Widgets", "GB")
     assert secret not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Example Oy", "Example OYJ", "Example AB", "Example A/S", "Example GmbH.", "Example B.V.",
+     "Example N.V.", "Example Sp. z o.o.", "Example S.r.l.", "Example S.p.A.", "Example OÜ",
+     "Example ApS", "Example AG", "Example ASA", "Example Abp"],
+)  # fmt: skip
+def test_named_skips_foreign_legal_form_without_request(name: str) -> None:
+    """UK01-FORM-662: a clearly non-UK legal form is never searched at Companies House."""
+    get = FakeGet(_search_body("EXAMPLE OY"))
+    register = _register(get)
+    assert register.named(name, "GB") == []
+    assert get.calls == [] and register.requests == 0 and register.skipped_foreign == 1
+
+
+@pytest.mark.parametrize("name", ["Example Ltd", "Example SA", "Example PLC", "Example Inc",
+                                  "Example Limited", "Example LLP", "Example SL", "Boy"])  # fmt: skip
+def test_named_still_searches_uk_or_ambiguous_forms(name: str) -> None:
+    get = FakeGet(b'{"items": []}')
+    register = _register(get)
+    assert register.named(name, "GB") == []
+    assert len(get.calls) == 1 and register.skipped_foreign == 0
+
+
+def test_named_offline_foreign_form_not_in_would_fetch() -> None:
+    register = ChApiRegister(name="ch", get=FakeGet(b""), key=lambda: None, offline=True)
+    assert register.named("Example Oy", "GB") == []
+    assert register.would_fetch == set() and register.skipped_foreign == 1

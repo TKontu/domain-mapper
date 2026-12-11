@@ -148,6 +148,20 @@ def _record(profile: dict[str, Any]) -> BusinessRecord:
     )
 
 
+# UK01-FORM-662: clearly non-UK legal forms (final token, case-insensitive, trailing punctuation
+# dropped). Ambiguous forms (SA, SL, Ltd, Limited, LLP, PLC, Inc) are deliberately absent.
+FOREIGN_FORMS = frozenset(
+    {"oy", "oyj", "ab", "abp", "as", "a/s", "asa", "aps", "gmbh", "ag", "bv", "b.v", "nv", "n.v",
+     "sp. z o.o", "s.r.l", "s.p.a", "oü"}
+)  # fmt: skip
+
+
+def foreign_legal_form(name: str) -> bool:
+    """True when ``name`` ends in a clearly non-UK legal-form suffix."""
+    text = " ".join(name.split()).rstrip(" .,;:").casefold()
+    return any(text.endswith(" " + form) for form in FOREIGN_FORMS)
+
+
 class ChApiRegister:
     """Business register read live from the Companies House API, one receipt per response."""
 
@@ -169,6 +183,7 @@ class ChApiRegister:
         self._offline = offline
         self.would_fetch: set[str] = set()
         self.requests = 0  # live HTTP requests made (profile + search)
+        self.skipped_foreign = 0  # name searches skipped for a non-UK legal form
 
     def lookup(self, register_id: str) -> BusinessRecord | None:
         number = _require_text(register_id, "register_id").strip().upper()
@@ -223,6 +238,9 @@ class ChApiRegister:
             return []
         wanted = normalize_name(query)
         if not wanted:
+            return []
+        if foreign_legal_form(query):
+            self.skipped_foreign += 1
             return []
         if self._offline:
             self.would_fetch.add(query)
