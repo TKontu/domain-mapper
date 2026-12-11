@@ -61,5 +61,30 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("--port 8123", done.stdout)
 
 
+    def test_forces_cpu_so_no_cuda_work_runs_outside_a_gpu_lease(self):
+        # round 670: on a host with free-looking GPUs MinerU picked cuda:0 under a cpu-only lease
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "uv"
+            fake.write_text(
+                '#!/usr/bin/env bash\necho "cvd=[${CUDA_VISIBLE_DEVICES-unset}]'
+                ' mode=[${MINERU_DEVICE_MODE-unset}]"\n'
+            )
+            fake.chmod(0o755)
+            path = f"{tmp}:{Path(shutil.which('bash')).parent}"
+            env = {**os.environ, "PORT": "8123", "PATH": path, "CUDA_VISIBLE_DEVICES": "0"}
+            done = subprocess.run(
+                ["bash", str(SCRIPT)],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+                timeout=30,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("cvd=[] mode=[cpu]", done.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
