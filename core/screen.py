@@ -17,7 +17,7 @@ import math
 from dataclasses import dataclass
 from typing import Final
 
-from adapters.llm import LLM
+from adapters.llm import LLM, LlmSchemaError
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.scope_pack import ScopePack
 
@@ -102,7 +102,8 @@ def screen_entity(
     """Classify one entity from already-fetched page text.
 
     An output that fails validation is asked for again, at most ``attempts`` calls in all; the
-    last ``ScreenError`` is raised when every one fails. ``LlmError`` propagates at once.
+    last error is raised when every one fails. Model output that is not valid JSON
+    (``LlmSchemaError``) is retried the same way; any other ``LlmError`` propagates at once.
     """
     if max_chars < 1:
         raise ValueError("max_chars must be >= 1")
@@ -112,10 +113,10 @@ def screen_entity(
     schema = screen_schema(scope)
     segment_ids = [g.id for g in scope.scope.segments]
     for attempt in range(1, attempts + 1):
-        result = llm.complete(prompt, purpose=PURPOSE, run_id=run_id, json_schema=schema)
         try:
+            result = llm.complete(prompt, purpose=PURPOSE, run_id=run_id, json_schema=schema)
             return _validate(result.parsed, segment_ids)
-        except ScreenError:
+        except (ScreenError, LlmSchemaError):
             if attempt == attempts:
                 raise
     raise AssertionError("unreachable")  # pragma: no cover
