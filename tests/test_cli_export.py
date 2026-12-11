@@ -28,6 +28,7 @@ KEYS = {
     "support",
     "support_judge",
     "own_abstain_reason",
+    "vote_statuses",
     "origin",
     "cell_state",
     "receipt",
@@ -158,6 +159,7 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
         "support": "unchecked",
         "support_judge": None,
         "own_abstain_reason": None,
+        "vote_statuses": [],
         "origin": None,
     }
     assert second["evidence"] == [
