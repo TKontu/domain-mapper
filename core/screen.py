@@ -27,6 +27,8 @@ PURPOSE = "screen"
 PROMPT_VERSION: Final[str] = "v2"  # PV-02: bump on any prompt-template change
 # SC-08: same text, same verdict. Sent with every call and part of the CLI's screen unit digest.
 SCREEN_TEMPERATURE: Final = 0.0
+# SCRETRY-673: total model calls per entity when the output fails validation (ScreenError).
+PARSE_ATTEMPTS: Final = 2
 
 
 class ScreenError(ValueError):
@@ -95,17 +97,28 @@ def screen_entity(
     text: str,
     run_id: int,
     max_chars: int = 8000,
+    attempts: int = PARSE_ATTEMPTS,
 ) -> ScreenResult:
-    """Classify one entity from already-fetched page text. ``LlmError`` propagates."""
+    """Classify one entity from already-fetched page text.
+
+    An output that fails validation is asked for again, at most ``attempts`` calls in all; the
+    last ``ScreenError`` is raised when every one fails. ``LlmError`` propagates at once.
+    """
     if max_chars < 1:
         raise ValueError("max_chars must be >= 1")
-    result = llm.complete(
-        build_prompt(scope, name=name, domain=domain, text=text, max_chars=max_chars),
-        purpose=PURPOSE,
-        run_id=run_id,
-        json_schema=screen_schema(scope),
-    )
-    return _validate(result.parsed, [g.id for g in scope.scope.segments])
+    if attempts < 1:
+        raise ValueError("attempts must be >= 1")
+    prompt = build_prompt(scope, name=name, domain=domain, text=text, max_chars=max_chars)
+    schema = screen_schema(scope)
+    segment_ids = [g.id for g in scope.scope.segments]
+    for attempt in range(1, attempts + 1):
+        result = llm.complete(prompt, purpose=PURPOSE, run_id=run_id, json_schema=schema)
+        try:
+            return _validate(result.parsed, segment_ids)
+        except ScreenError:
+            if attempt == attempts:
+                raise
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _validate(parsed: object, segment_ids: list[str]) -> ScreenResult:

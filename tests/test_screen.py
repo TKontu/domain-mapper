@@ -229,3 +229,71 @@ def test_llm_error_propagates(scope: ScopePack) -> None:
     with pytest.raises(LlmError) as e:
         run(FakeLLM(error=err), scope)
     assert e.value is err
+
+
+# SCRETRY-673 (SC-06 residual): a malformed screen output is retried, LlmError is not.
+
+
+class SeqLLM(FakeLLM):
+    """Returns the queued ``parsed`` outputs in order, one per call."""
+
+    def __init__(self, outputs: list[object]) -> None:
+        super().__init__()
+        self.outputs = list(outputs)
+
+    def complete(self, prompt: str, **kw: object) -> LlmResult:  # type: ignore[override]
+        self.parsed = self.outputs[len(self.calls)]
+        return super().complete(prompt, **kw)  # type: ignore[arg-type]
+
+
+def _missing_enough_text(scope: ScopePack) -> dict[str, object]:
+    out = valid(scope)
+    del out["enough_text"]
+    return out
+
+
+def test_retry_after_malformed_output_returns_valid_result(scope: ScopePack) -> None:
+    llm = SeqLLM([_missing_enough_text(scope), valid(scope)])
+    result = run(llm, scope)
+    assert result.in_scope is True and result.enough_text is True
+    assert len(llm.calls) == 2
+
+
+def test_all_attempts_malformed_raises_last_error(scope: ScopePack) -> None:
+    bad = valid(scope)
+    bad["confidence"] = 2.0
+    llm = SeqLLM([_missing_enough_text(scope), _missing_enough_text(scope), bad])
+    with pytest.raises(ScreenError, match="confidence"):
+        run(llm, scope, attempts=3)
+    assert len(llm.calls) == 3
+
+
+def test_default_attempts_bounds_calls(scope: ScopePack) -> None:
+    from core.screen import PARSE_ATTEMPTS
+
+    assert PARSE_ATTEMPTS == 2
+    llm = FakeLLM(parsed=_missing_enough_text(scope))
+    with pytest.raises(ScreenError, match="enough_text"):
+        run(llm, scope)
+    assert len(llm.calls) == PARSE_ATTEMPTS
+
+
+def test_valid_first_makes_one_call(scope: ScopePack) -> None:
+    llm = FakeLLM(parsed=valid(scope))
+    run(llm, scope)
+    assert len(llm.calls) == 1
+
+
+def test_llm_error_is_not_retried(scope: ScopePack) -> None:
+    llm = FakeLLM(error=LlmError("down"))
+    with pytest.raises(LlmError):
+        run(llm, scope, attempts=3)
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.parametrize("attempts", [0, -1])
+def test_attempts_below_one_rejected(scope: ScopePack, attempts: int) -> None:
+    llm = FakeLLM(parsed=valid(scope))
+    with pytest.raises(ValueError, match="attempts"):
+        run(llm, scope, attempts=attempts)
+    assert llm.calls == []
