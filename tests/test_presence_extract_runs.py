@@ -41,7 +41,7 @@ def units(engine: Engine) -> dict[str, tuple[str, int]]:
 def test_first_run_one_run_row_and_done_units(engine):
     result = extract("--entity", "1", "--entity", "2")
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines() == [*MATCHES, "extracted 3"]
+    assert result.output.splitlines() == [*MATCHES, "extracted 3 incidental_skipped 0"]
     assert runs(engine) == [("presence-extract", "finished")]
     assert units(engine) == {"1:site": ("done", 1), "2:site": ("done", 1)}
 
@@ -51,7 +51,7 @@ def test_rerun_unchanged_skips_without_duplicates(engine):
     before = rows(engine)
     result = extract("--entity", "1", "--entity", "2")
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines() == ["extracted 0", "skipped 2"]
+    assert result.output.splitlines() == ["extracted 0 incidental_skipped 0", "skipped 2"]
     assert rows(engine) == before
     assert units(engine) == {"1:site": ("done", 1), "2:site": ("done", 1)}
 
@@ -67,7 +67,7 @@ def test_added_chunk_reruns_only_that_unit(engine):
     assert result.output.splitlines() == [
         "entity 2 country XA chunk 202",
         "entity 2 country XC chunk 200",
-        "extracted 2",
+        "extracted 2 incidental_skipped 0",
         "skipped 1",
     ]
     assert units(engine)["1:site"] == ("done", 1)
@@ -78,14 +78,14 @@ def test_added_chunk_reruns_only_that_unit(engine):
 def test_all_entities_streamed_as_units(engine):
     result = extract()
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines() == [*MATCHES, "extracted 3"]
+    assert result.output.splitlines() == [*MATCHES, "extracted 3 incidental_skipped 0"]
     assert set(units(engine)) == {"1:site", "2:site", "3:site"}
 
 
 def test_dry_run_writes_no_run_or_units(engine):
     result = extract("--dry-run")
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines() == [*MATCHES, "extracted 3"]
+    assert result.output.splitlines() == [*MATCHES, "extracted 3 incidental_skipped 0"]
     assert runs(engine) == [] and units(engine) == {} and rows(engine) == []
 
 

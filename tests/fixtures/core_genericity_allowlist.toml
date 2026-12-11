@@ -84,3 +84,9 @@ file = "scripts/live_m1_run.py"
 term = "translation agency"
 verdict = "generic-keep"
 reason = "neutral seed chunk text for the live smoke run; not domain logic"
+
+[[hit]]
+file = "core/presence_extract.py"
+term = "certification"
+verdict = "generic-keep"
+reason = "incidental-context marker in `INCIDENTAL_MARKERS` (UK01-INCID-663); a generic boilerplate cue, not domain logic"

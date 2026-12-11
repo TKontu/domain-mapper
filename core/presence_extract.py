@@ -5,6 +5,8 @@ A scope pack's optional ``presence_terms`` maps an uppercase alpha-2 country to 
 :func:`extract_presence` streams each entity's chunks (``chunk.snapshot_id`` ->
 ``snapshot.entity_id``) in id order and returns one :class:`PresenceMatch` per matched
 (entity, country) citing the lowest matching chunk id. No LLM, no type inference.
+UK01-INCID-663: by default a match whose sentence (split on ``.!?`` or newline, bounded to
+300 chars around the match) contains an :data:`INCIDENTAL_MARKERS` term does not count.
 Production caller: ``app.cli.run_presence_extract``.
 """
 
@@ -21,6 +23,50 @@ from core.chunk_store import ChunkRow
 from core.snapshot_store import SnapshotRow
 
 _STREAM_BATCH = 500
+_SENTENCE_WINDOW = 300
+
+INCIDENTAL_MARKERS: tuple[str, ...] = (
+    "privacy",
+    "personal data",
+    "data protection",
+    "GDPR",
+    "cookie",
+    "cookies",
+    "transfer of data",
+    "transfers of data",
+    "transferred of data",
+    "adequacy",
+    "regulation",
+    "regulations",
+    "regulatory",
+    "certified",
+    "certification",
+    "accredited",
+    "accreditation",
+    "scheme",
+    "shipping",
+    "delivery",
+    "delivered",
+    "deliveries",
+    "courier",
+)
+_INCIDENTAL = re.compile(
+    rf"(?<!\w)(?:{'|'.join(re.escape(m) for m in INCIDENTAL_MARKERS)})(?!\w)", re.IGNORECASE
+)
+_BOUNDARY = re.compile(r"[.!?\n]")
+
+
+def _sentence(text: str, start: int, end: int) -> str:
+    """The sentence containing ``text[start:end]``, bounded to 300 chars either side."""
+    lo = max(0, start - _SENTENCE_WINDOW)
+    hi = min(len(text), end + _SENTENCE_WINDOW)
+    before = [m.end() for m in _BOUNDARY.finditer(text, lo, start)]
+    after = _BOUNDARY.search(text, end, hi)
+    return text[before[-1] if before else lo : after.start() if after else hi]
+
+
+def is_incidental(text: str, start: int, end: int) -> bool:
+    return _INCIDENTAL.search(_sentence(text, start, end)) is not None
 
 
 @dataclass(frozen=True)
@@ -49,9 +95,19 @@ def compile_terms(presence_terms: Mapping[str, Sequence[str]]) -> CompiledTerms:
 
 
 def extract_presence(
-    session: Session, compiled: CompiledTerms, entity_ids: Iterable[int]
+    session: Session,
+    compiled: CompiledTerms,
+    entity_ids: Iterable[int],
+    *,
+    skip_incidental: bool = True,
+    stats: dict[str, int] | None = None,
 ) -> list[PresenceMatch]:
-    """Return matches sorted by (entity, country); one streamed chunk query per entity."""
+    """Return matches sorted by (entity, country); one streamed chunk query per entity.
+
+    With ``skip_incidental`` an incidental-context match is skipped and counted in
+    ``stats["incidental_skipped"]`` when ``stats`` is given.
+    """
+    skipped = 0
     every = set().union(*compiled.countries.values()) if compiled.countries else set()
     found: list[PresenceMatch] = []
     for entity_id in entity_ids:
@@ -67,6 +123,12 @@ def extract_presence(
         try:
             for chunk_id, text in result:
                 for match in compiled.pattern.finditer(text):
+                    countries = compiled.countries.get(match.group(0).casefold(), ())
+                    if all(c in first for c in countries):
+                        continue
+                    if skip_incidental and is_incidental(text, match.start(), match.end()):
+                        skipped += 1
+                        continue
                     for country in compiled.countries.get(match.group(0).casefold(), ()):
                         first.setdefault(country, chunk_id)
                 if len(first) == len(every):
@@ -74,4 +136,6 @@ def extract_presence(
         finally:
             result.close()
         found.extend(PresenceMatch(entity_id, c, first[c]) for c in sorted(first))
+    if stats is not None:
+        stats["incidental_skipped"] = stats.get("incidental_skipped", 0) + skipped
     return found
