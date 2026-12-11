@@ -12,18 +12,24 @@ Input is bounded: pages are packed priority first (URL matches a scope ``priorit
 then in bundle order, until ``input_cap`` estimated tokens. Scraped text is untrusted and is
 delimited and neutralised as in :mod:`core.assess`.
 
+Each finished entity is appended to an outcome log (``outcomes.jsonl``, DX-691), synced per line,
+with the run parameters and a digest of its bundle, so ``dossier-extract --resume`` can keep the
+error-free entities unpaid. The last line of an entity is the current one.
+
 Production callers: ``landscape dossier-extract`` and ``landscape dossier-render``
 (:mod:`app.cli`).
 """
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
-from collections.abc import Mapping, Sequence
+import os
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Final, Protocol
+from typing import BinaryIO, Final, Protocol
 
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.dossier import estimate_tokens
@@ -465,6 +471,121 @@ def item_row(item: DossierItem) -> dict[str, object]:
     row = asdict(item)
     row["accepted"] = item.accepted
     return row
+
+
+@dataclass(frozen=True)
+class OutcomeSummary:
+    """Counts of one finished entity, without its items."""
+
+    entity_id: int
+    proposed: int
+    invalid: int
+    grounded: int
+    ungrounded: int
+    accepted: int
+    pages_dropped: int
+    tokens_in: int
+    tokens_out: int
+    cost_usd: float
+    error: str | None
+
+
+@dataclass(frozen=True)
+class StoredOutcome:
+    """Index entry of one outcome-log line; its items stay on disk at ``offset``."""
+
+    offset: int
+    params: Mapping[str, object]
+    bundle: str
+    summary: OutcomeSummary
+
+
+def summarise_outcome(out: EntityOutcome) -> OutcomeSummary:
+    return OutcomeSummary(
+        entity_id=out.entity_id,
+        proposed=out.proposed,
+        invalid=out.invalid,
+        grounded=out.grounded,
+        ungrounded=len(out.items) - out.grounded,
+        accepted=out.accepted,
+        pages_dropped=out.pages_dropped,
+        tokens_in=out.tokens_in,
+        tokens_out=out.tokens_out,
+        cost_usd=out.cost_usd,
+        error=out.error,
+    )
+
+
+def bundle_digest(pages: Sequence[BundlePage]) -> str:
+    """SHA-256 over every field of the bundle's pages, in order."""
+    digest = hashlib.sha256()
+    for page in pages:
+        digest.update(json.dumps(asdict(page), sort_keys=True).encode() + b"\n")
+    return digest.hexdigest()
+
+
+def open_outcome_log(path: Path, keep: int) -> BinaryIO:
+    """``path`` open for append after its first ``keep`` bytes (0 starts it anew).
+
+    ``keep`` is the end returned by :func:`read_outcomes`, so a torn last line is cut off.
+    """
+    log = path.open("ab+")
+    log.truncate(keep)
+    if keep:
+        log.seek(keep - 1)
+        if log.read(1) != b"\n":
+            log.write(b"\n")
+    return log
+
+
+def append_outcome(
+    log: BinaryIO, out: EntityOutcome, *, params: Mapping[str, object], bundle: str
+) -> None:
+    """Append one finished entity as a JSON line and sync it to disk."""
+    row = {
+        "params": params,
+        "bundle": bundle,
+        "summary": asdict(summarise_outcome(out)),
+        "items": [item_row(i) for i in out.items],
+    }
+    log.write(json.dumps(row).encode() + b"\n")
+    log.flush()
+    os.fsync(log.fileno())
+
+
+def read_outcomes(path: Path) -> tuple[dict[int, StoredOutcome], int]:
+    """Latest outcome per entity in id order, and the byte length of the intact lines.
+
+    Reads line by line. An unreadable last line without a newline (an interrupted write) is
+    ignored; any other unreadable line raises ``ValueError``. A missing file holds nothing.
+    """
+    stored: dict[int, StoredOutcome] = {}
+    end = 0
+    if not path.exists():
+        return stored, end
+    with path.open("rb") as lines:
+        for number, line in enumerate(lines, start=1):
+            try:
+                row = json.loads(line)
+                summary = OutcomeSummary(**row["summary"])
+                entry = StoredOutcome(end, dict(row["params"]), str(row["bundle"]), summary)
+            except (ValueError, KeyError, TypeError) as exc:
+                if not line.endswith(b"\n"):
+                    break
+                raise ValueError(f"{path}:{number}: unreadable outcome line") from exc
+            stored[summary.entity_id] = entry
+            end += len(line)
+    return dict(sorted(stored.items())), end
+
+
+def stored_item_rows(
+    path: Path, stored: Mapping[int, StoredOutcome]
+) -> Iterator[Mapping[str, object]]:
+    """Item rows of the ``stored`` outcomes of log ``path``, one entity in memory at a time."""
+    with path.open("rb") as lines:
+        for entry in stored.values():
+            lines.seek(entry.offset)
+            yield from json.loads(lines.readline())["items"]
 
 
 def render_section(items: Sequence[Mapping[str, object]]) -> str:
