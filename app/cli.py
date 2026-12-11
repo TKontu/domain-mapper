@@ -236,6 +236,7 @@ from core.entity_identifier_store import (
     normalise_confidence,
     record_identifier,
 )
+from core.entity_name import is_title_form, record_name_origin, resolve_name
 from core.entity_store import (
     STATUS_MERGED,
     STATUS_UNSCREENED,
@@ -3032,6 +3033,75 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
     )
     if failed:
         raise typer.Exit(1)
+
+
+def run_entity_names(scope: Path, apply: bool) -> None:
+    """Replace title-form entity names from structured page data (UK01-NAME-657).
+
+    For each unmerged entity whose name is in title form (:func:`core.entity_name.is_title_form`),
+    the raw bodies of its stored snapshots are read (no fetch) and
+    :func:`core.entity_name.resolve_name` derives a schema.org or og:site_name name. Prints one
+    ``entity <id> renamed <origin> snapshot <sid>`` or ``entity <id> flagged <reason>`` line each
+    (ids only, no names), then ``dry run: `` (unless ``--apply``) ``entities E title_form T
+    renamed R flagged F missing_raw M``. With ``--apply`` a run row is opened, the name is
+    replaced and one ``entity_name_origin`` row is written per title-form entity (flags too).
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    engine = _open_engine(settings)
+    blob_store = FilesystemBlobStore(raw_store_root(os.environ))
+    counts = dict.fromkeys(("entities", "title_form", "renamed", "flagged", "missing_raw"), 0)
+    run_id: int | None = None
+    try:
+        if apply:
+            run_id = _open_run(engine, "entity-names")
+        for ref in iter_entities(engine, pack.scope.id):
+            counts["entities"] += 1
+            if not is_title_form(ref.name):
+                continue
+            counts["title_form"] += 1
+            with Session(engine) as session:
+                snaps = list(
+                    session.execute(
+                        select(SnapshotRow.id, SnapshotRow.sha256)
+                        .where(SnapshotRow.entity_id == ref.id)
+                        .order_by(SnapshotRow.fetched_at, SnapshotRow.id)
+                    )
+                )
+
+            def pages(snaps: list[Any] = snaps) -> Iterator[tuple[int, bytes]]:
+                for sid, digest in snaps:
+                    try:
+                        yield sid, blob_store.get(digest)
+                    except BlobNotFound:
+                        counts["missing_raw"] += 1
+
+            result = resolve_name(pages())
+            if result.name is None:
+                counts["flagged"] += 1
+                typer.echo(f"entity {ref.id} flagged {result.origin}")
+            else:
+                counts["renamed"] += 1
+                typer.echo(f"entity {ref.id} renamed {result.origin} snapshot {result.snapshot_id}")
+            if run_id is not None:
+                with Session(engine) as session, session.begin():
+                    record_name_origin(session, ref.id, ref.name, result, run_id)
+                    if result.name is not None:
+                        entity = session.get(Entity, ref.id)
+                        if entity is not None:
+                            entity.name = result.name
+        if run_id is not None:
+            _close_run(engine, run_id, FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    except BaseException as exc:
+        if run_id is not None:
+            _close_run_aborting(engine, run_id, exc)
+        raise
+    finally:
+        engine.dispose()
+    line = " ".join(f"{k} {v}" for k, v in counts.items())
+    typer.echo(line if apply else f"dry run: {line}")
 
 
 def _parse_extra_terms(raw: list[str] | None) -> dict[str, list[str]]:
@@ -7604,6 +7674,15 @@ def rechunk(
 ) -> None:
     """Re-chunk each entity's snapshots with the current chunker, then strip boilerplate."""
     run_rechunk(scope, entity_ids, dry_run)
+
+
+@app.command(name="entity-names", help="Replace title-form entity names from page metadata.")
+def entity_names(
+    scope: ScopeOpt,
+    apply: Annotated[bool, typer.Option("--apply", help="Write names and origins.")] = False,
+) -> None:
+    """Replace title-form names with schema.org / og:site_name names; flag the rest."""
+    run_entity_names(scope, apply)
 
 
 @app.command(name="presence-extract", help="Extract market presence from stored chunks.")
