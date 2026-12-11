@@ -1526,7 +1526,7 @@ def run_screen(
                     if not text.strip():
                         window.append((entity, None))
                         continue
-                    digest = _screen_unit_digest(pack.scope.id, text)
+                    digest = _screen_unit_digest(pack.scope.id, text, cloud=cloud)
                     if rescreen_changed and not is_screen_owed(engine, entity.id, digest):
                         unchanged += 1
                         continue
@@ -5061,13 +5061,16 @@ def _brief_labels_changed(engine: Engine, brief: CurrentBrief, terms: Sequence[s
     return labels_changed(engine, stored, terms)
 
 
-def _screen_unit_digest(scope_id: str, text: str) -> str:
+def _screen_unit_digest(scope_id: str, text: str, *, cloud: bool = False) -> str:
     """Screen skip-state digest; joins ``screen.PROMPT_VERSION`` only when != "v1" (PV-02).
 
     ``screen.SCREEN_TEMPERATURE`` always joins (SC-08), so a verdict taken with the server's
-    default sampling is owed again under ``--rescreen-changed``.
+    default sampling is owed again under ``--rescreen-changed``. ``cloud`` (``screen --cloud``,
+    SC-06) sends no temperature, so its digest joins ``temperature=None`` instead: a cloud verdict
+    is not current for a later local temperature-0 re-screen. Local digests are unchanged.
     """
-    key = f"{scope_id}\0{text}\0temperature={screen_mod.SCREEN_TEMPERATURE}"
+    temperature = None if cloud else screen_mod.SCREEN_TEMPERATURE
+    key = f"{scope_id}\0{text}\0temperature={temperature}"
     if screen_mod.PROMPT_VERSION != "v1":
         key += f"\0{screen_mod.PROMPT_VERSION}"
     return hashlib.sha256(key.encode()).hexdigest()

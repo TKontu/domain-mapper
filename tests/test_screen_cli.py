@@ -947,7 +947,7 @@ def test_verdict_of_the_old_prompt_is_asked_again_once_with_the_flag(engine, mon
 # --- SC-08: screen at temperature 0 ------------------------------------------------
 
 
-def _pre_sc08_digest(scope_id: str, text: str) -> str:
+def _pre_sc08_digest(scope_id: str, text: str, *, cloud: bool = False) -> str:
     """The unit digest of verdicts taken with the server's default sampling."""
     return hashlib.sha256(f"{scope_id}\0{text}".encode()).hexdigest()
 
@@ -980,6 +980,14 @@ def test_screen_digest_differs_from_the_one_without_temperature(monkeypatch) -> 
     assert current != _pre_sc08_digest("example", "some text")
     monkeypatch.setattr(cli.screen_mod, "SCREEN_TEMPERATURE", 0.5)
     assert cli._screen_unit_digest("example", "some text") != current
+
+
+def test_cloud_screen_digest_differs_from_the_local_one() -> None:
+    local = cli._screen_unit_digest("example", "some text")
+    cloud = cli._screen_unit_digest("example", "some text", cloud=True)
+    assert cloud != local
+    assert cloud != _pre_sc08_digest("example", "some text")
+    assert cloud == cli._screen_unit_digest("example", "some text", cloud=True)
 
 
 def test_verdict_under_the_old_digest_is_screened_again_once(engine, monkeypatch) -> None:
