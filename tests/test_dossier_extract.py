@@ -355,3 +355,91 @@ def test_cli_render_entity_filter(tmp_path: Path) -> None:
     assert (pages / "8-b.html").read_text() == "<html><body>OLD</body></html>"
     assert (pages / "9-c.html").read_text() == "<html><body>OLD</body></html>"
     assert "pages updated: 1" in res.output
+
+
+def _five_pages() -> list[dx.BundlePage]:
+    return [
+        dx.BundlePage(f"https://a.example/p{n}", "t", f"s{n}", f"Page {n} offers service{n}.")
+        for n in range(1, 6)
+    ]
+
+
+def _group_reply(page: int, n: int) -> dict[str, object]:
+    return {
+        "business_model": [],
+        "service": [{"text": f"Service {n}", "quote": f"offers service{n}", "page": page}],
+    }
+
+
+def test_pages_per_call_splits_groups_and_sums() -> None:
+    ext = FakeLLM("m", [_group_reply(2, 2), _group_reply(1, 3), _group_reply(1, 5)])
+    judge = FakeLLM(
+        "j", [{"verdicts": [{"id": i, "verdict": "accept", "reason": ""} for i in (1, 2, 3)]}]
+    )
+    out = dx.run_entity(
+        1, _five_pages(), extractor=ext, judge=judge, run_id=1, link_terms=(),
+        input_cap=100_000, pages_per_call=2,
+    )  # fmt: skip
+    assert len(ext.prompts) == 3
+    counts = [sum(f"Page {n} offers" in p for n in range(1, 6)) for p in ext.prompts]
+    assert counts == [2, 2, 1]
+    # page refs are per group: group 2 page 1 is p3, group 3 page 1 is p5
+    assert [i.url for i in out.items] == [
+        "https://a.example/p2", "https://a.example/p3", "https://a.example/p5",
+    ]  # fmt: skip
+    assert out.grounded == 3 and out.accepted == 3 and out.error is None
+    assert out.tokens_in == 400 and out.cost_usd == pytest.approx(0.04)
+
+
+def test_pages_per_call_zero_is_single_call() -> None:
+    ext = FakeLLM("m", [{"business_model": [], "service": []}])
+    dx.run_entity(
+        1, _five_pages(), extractor=ext, judge=FakeLLM("j", []), run_id=1, link_terms=(),
+        input_cap=100_000,
+    )  # fmt: skip
+    assert len(ext.prompts) == 1
+
+
+def test_pages_per_call_group_error_keeps_other_groups() -> None:
+    class Flaky(FakeLLM):
+        def complete(self, prompt: str, **kw: object) -> LlmResult:  # type: ignore[override]
+            if len(self.prompts) == 1:
+                self.prompts.append(prompt)
+                raise RuntimeError("timeout")
+            return super().complete(prompt, **kw)  # type: ignore[arg-type]
+
+    ext = Flaky("m", [_group_reply(1, 1), _group_reply(1, 5)])
+    judge = FakeLLM("j", [{"verdicts": [{"id": i, "verdict": "accept"} for i in (1, 2)]}])
+    out = dx.run_entity(
+        1, _five_pages(), extractor=ext, judge=judge, run_id=1, link_terms=(),
+        input_cap=100_000, pages_per_call=2, catch=(RuntimeError,),
+    )  # fmt: skip
+    assert out.error is not None and out.error.startswith("extract group 2/3: timeout")
+    assert [i.url for i in out.items] == ["https://a.example/p1", "https://a.example/p5"]
+    assert out.accepted == 2 and len(judge.prompts) == 1
+
+
+def test_estimate_usd_counts_extract_calls() -> None:
+    kw: dict[str, object] = {
+        "input_cap": 100_000, "extract_rates": (0.5, 2.0), "judge_rates": (2.0, 10.0),
+    }  # fmt: skip
+    one = dx.estimate_usd([50_000], **kw)  # type: ignore[arg-type]
+    three = dx.estimate_usd([50_000], extract_calls=[3], **kw)  # type: ignore[arg-type]
+    assert one == dx.estimate_usd([50_000], extract_calls=[1], **kw)  # type: ignore[arg-type]
+    assert three == pytest.approx(one + 2 * (2_000 * 0.5 + 8_000 * 2.0) / 1e6)
+
+
+def test_cli_pages_per_call_estimate_and_min(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _cli_setup(monkeypatch, engine)
+    _bundle(tmp_path / "b")
+    base = ["dossier-extract", "--scope", str(EXAMPLE_SCOPE), "--bundles", str(tmp_path / "b"),
+            "--out", str(tmp_path / "o"), "--dry-run"]  # fmt: skip
+
+    def usd(extra: list[str]) -> float:
+        res = CliRunner().invoke(cli.app, base + extra)
+        assert res.exit_code == 0, res.output
+        return float(res.output.split("up to ")[1].split(" USD")[0])
+
+    assert usd(["--pages-per-call", "1"]) > usd([]) == usd(["--pages-per-call", "2"])
+    res = CliRunner().invoke(cli.app, base + ["--pages-per-call", "-1"])
+    assert res.exit_code == 2

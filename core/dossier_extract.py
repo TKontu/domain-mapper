@@ -354,9 +354,13 @@ def run_entity(
     input_cap: int,
     judge_batch: int = 8,
     catch: tuple[type[Exception], ...] = (),
+    pages_per_call: int = 0,
 ) -> EntityOutcome:
-    """Extract, ground and judge one entity: one extractor call, judge calls per batch.
+    """Extract, ground and judge one entity: extractor call(s), judge calls per batch.
 
+    ``pages_per_call`` > 0 splits the packed pages into consecutive groups of at most that
+    many pages, one extractor call each; items are parsed and grounded against their own
+    group's pages. A caught failure of one group is recorded and the other groups are kept.
     Exceptions in ``catch`` (the caller's LLM errors) are recorded on the outcome, not raised.
     """
     out = EntityOutcome(entity_id)
@@ -364,29 +368,39 @@ def run_entity(
     out.pages_used, out.pages_dropped = len(packed.pages), packed.pages_dropped
     if not packed.pages:
         return out
-    try:
-        res = extractor.complete(
-            extract_prompt(packed.pages),
-            purpose=EXTRACT_PURPOSE,
-            run_id=run_id,
-            json_schema=EXTRACT_SCHEMA,
-        )
-    except catch as exc:
-        out.error = f"extract: {str(exc)[:200]}"
+    size = pages_per_call if pages_per_call > 0 else len(packed.pages)
+    groups = [packed.pages[s : s + size] for s in range(0, len(packed.pages), size)]
+    extract_errors: list[str] = []
+    for n, group in enumerate(groups, start=1):
+        try:
+            res = extractor.complete(
+                extract_prompt(group),
+                purpose=EXTRACT_PURPOSE,
+                run_id=run_id,
+                json_schema=EXTRACT_SCHEMA,
+            )
+        except catch as exc:
+            where = f"extract group {n}/{len(groups)}" if len(groups) > 1 else "extract"
+            extract_errors.append(f"{where}: {str(exc)[:200]}")
+            continue
+        out.tokens_in += res.tokens_in
+        out.tokens_out += res.tokens_out
+        out.cost_usd += res.cost
+        items, invalid = parse_items(res.parsed, group, entity_id=entity_id, model=extractor.model)
+        ground_items(items, group)
+        out.items.extend(items)
+        out.invalid += invalid
+    if len(extract_errors) == len(groups):
+        out.error = extract_errors[0]
         return out
-    out.tokens_in += res.tokens_in
-    out.tokens_out += res.tokens_out
-    out.cost_usd += res.cost
-    out.items, out.invalid = parse_items(
-        res.parsed, packed.pages, entity_id=entity_id, model=extractor.model
-    )
-    ground_items(out.items, packed.pages)
     grounded = [i for i in out.items if i.grounded]
     errors: list[str] = []
     for start in range(0, len(grounded), judge_batch):
         _judge_split(grounded[start : start + judge_batch], out, errors, judge, run_id, catch)
     if errors:
-        out.error = f"{len(errors)} judge call(s) failed; {errors[0]}"
+        extract_errors.append(f"{len(errors)} judge call(s) failed; {errors[0]}")
+    if extract_errors:
+        out.error = "; ".join(extract_errors)
     return out
 
 
@@ -431,11 +445,17 @@ def estimate_usd(
     judge_in: int = 2_000,
     judge_out: int = 3_000,
     judge_calls: int = 1,
+    extract_calls: Sequence[int] | None = None,
 ) -> float:
-    """Estimate (USD) of one extraction plus ``judge_calls`` judge calls per entity."""
+    """Estimate (USD) of the extraction plus ``judge_calls`` judge calls per entity.
+
+    ``extract_calls`` gives the extractor calls per entity (default one each); every call
+    adds the prompt overhead and the full output bound.
+    """
     n = len(entity_tokens)
-    ext_in = sum(min(t, input_cap) + prompt_overhead for t in entity_tokens)
-    ext = (ext_in * extract_rates[0] + n * extract_out * extract_rates[1]) / 1e6
+    calls = sum(extract_calls) if extract_calls is not None else n
+    ext_in = sum(min(t, input_cap) for t in entity_tokens) + calls * prompt_overhead
+    ext = (ext_in * extract_rates[0] + calls * extract_out * extract_rates[1]) / 1e6
     jud = n * judge_calls * (judge_in * judge_rates[0] + judge_out * judge_rates[1]) / 1e6
     return ext + jud
 
