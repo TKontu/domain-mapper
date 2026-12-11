@@ -273,6 +273,24 @@ def test_cli_map_writes_grid_pages_and_fill(tmp_path: Path) -> None:
     assert fill["before"]["pct"] == 0.0 and fill["after"]["overall"]["pct"] > 0
 
 
+def test_cli_map_warns_register_checks_without_identifiers(tmp_path: Path) -> None:
+    """ACCRED-675: without --entity-names-db 'checked, not listed' cells are silently blank."""
+    items = _write_items(tmp_path / "items.jsonl")
+    s1, s2, _ = (i.id for i in items)
+    (tmp_path / "tax.json").write_text(json.dumps({"services": {"A": [s1, s2]}, "sectors": {}}))
+    export = [{"entity_id": 2, "criterion_id": "c17025", "facts": {}, "register": REG_NO}]
+    (tmp_path / "export.jsonl").write_text(json.dumps(export[0]))
+    args = ["capability-map", "--items", str(tmp_path / "items.jsonl"), "--taxonomy",
+            str(tmp_path / "tax.json"), "--export", str(tmp_path / "export.jsonl")]  # fmt: skip
+    res = CliRunner().invoke(cli.app, [*args, "--out", str(tmp_path / "out")])
+    assert res.exit_code == 0, res.output
+    assert "warning: export has register checks but no identifiers" in res.output
+    plain = [{"entity_id": 2, "criterion_id": "c1", "facts": {}}]
+    (tmp_path / "export.jsonl").write_text(json.dumps(plain[0]))
+    res = CliRunner().invoke(cli.app, [*args, "--out", str(tmp_path / "out2")])
+    assert res.exit_code == 0 and "warning" not in res.output
+
+
 def test_cli_map_writes_minimal_page_for_provider_without_page(monkeypatch, tmp_path: Path) -> None:
     """CAPMAP-PAGE-603: verified items but no rubric page -> minimal linked entity page."""
     items = _write_items(tmp_path / "items.jsonl")
