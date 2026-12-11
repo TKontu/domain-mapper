@@ -2667,6 +2667,8 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
         line += f" would_fetch {len(register.would_fetch)}"
     if isinstance(register, ChApiRegister) and apply:
         line += f" requests {register.requests}"
+    if hasattr(register, "skipped_foreign"):
+        line += f" skipped_foreign {register.skipped_foreign}"
     typer.echo(line if apply else f"dry run: {line}")
     if isinstance(register, ChApiRegister):  # operator ruling r643: OGL v3.0 attribution
         typer.echo(OGL_NOTICE)

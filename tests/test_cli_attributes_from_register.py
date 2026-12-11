@@ -649,3 +649,16 @@ def test_ch_api_apply_reports_requests_made(engine, tmp_path, monkeypatch) -> No
     assert result.exit_code == 0, result.output
     assert len(urls) == 1
     assert "by_identifier 1 requests 1" in result.output
+
+
+def test_ch_api_reports_skipped_foreign(engine, tmp_path, monkeypatch) -> None:
+    """UK01-FORM-662: a GB presence of an ``Oy`` company is skipped and counted, not searched."""
+    urls = _fake_ch(monkeypatch, {})
+    with Session(engine) as session, session.begin():
+        session.add(Entity(id=70, scope_id="example", name="Example Oy",
+                           primary_domain="oy.example", status="in_scope"))  # fmt: skip
+        session.flush()
+        record_presence(session, 70, "GB", "site")
+    result = _invoke_ch(_ch_pack(tmp_path))
+    assert result.exit_code == 0, result.output
+    assert urls == [] and "skipped_foreign 1" in result.output
