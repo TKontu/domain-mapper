@@ -53,7 +53,7 @@ from core.scope_pack import (
     Topic,
     section_groups,
 )
-from core.screen_store import STATUS_OUT_OF_SCOPE
+from core.screen_store import STATUS_INSUFFICIENT_TEXT, STATUS_OUT_OF_SCOPE
 from core.support_check import UNVERIFIED
 
 _STYLE = """
@@ -86,6 +86,7 @@ _WHY_WORDS: Final[Mapping[str, str]] = {
     "silent": "silent",
     "silent_not_recorded": "silent: reason not recorded",
     "out_of_scope": "entity out of scope",
+    "insufficient_text": "too little text to decide scope",
     "not_applicable": "criterion not applicable to the entity's segments",
     "not_run": "not run",
     "withheld": "withheld by the publish gate (unverified)",
@@ -137,6 +138,8 @@ def _why(
     status, segments = line.get("entity_status"), line.get("segments")
     if status == STATUS_OUT_OF_SCOPE:
         return _Why("out_of_scope")
+    if status == STATUS_INSUFFICIENT_TEXT:  # SC-06: neither in nor out of scope
+        return _Why("insufficient_text")
     if not status or not isinstance(segments, list):
         return _Why("unassessed_not_recorded")
     if not criterion_applies(topic, criterion, [str(s) for s in segments]):
@@ -542,11 +545,14 @@ def knowable_only(
     hidden: Collection[str] = (),
 ) -> tuple[ScopePack, frozenset[str], Knowable]:
     """'Op r545 knowable only': (pack without unknowable fact columns, hidden + unknowable
-    criterion ids, the split). In-scope entities are the ``score_rows`` not ``out_of_scope``;
+    criterion ids, the split). In-scope entities are the ``score_rows`` neither ``out_of_scope``
+    nor ``insufficient_text`` (SC-06: too little text to decide is not in scope);
     recomputed on every render, nothing stored. Hidden criteria and their disclosure n/N go
     together, so excluded columns also leave the row and section counts."""
     entities = {
-        str(r.get("entity_id")) for r in score_rows if r.get("entity_status") != STATUS_OUT_OF_SCOPE
+        str(r.get("entity_id"))
+        for r in score_rows
+        if r.get("entity_status") not in (STATUS_OUT_OF_SCOPE, STATUS_INSUFFICIENT_TEXT)
     }
     criteria = [c.id for t in pack.rubric.topics for c in t.criteria if c.id not in hidden]
     attributes = pack.attributes.attributes
