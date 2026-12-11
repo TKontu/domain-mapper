@@ -29,7 +29,8 @@ def test_export_shows_vote_statuses_sa09(engine, tmp_path) -> None:  # noqa: F81
     store_brief(engine, voted, [offering(ids[0])])
     store_brief(engine, single, [offering(ids2[0])])
     res = invoke(
-        FakeLLM(*(_answer(s, ids[0]) for s in ("standard", "weak", "weak"))), FakeLLM(VERIFIER), "--entity", str(voted),
+        FakeLLM(*(_answer(s, ids[0]) for s in ("standard", "weak", "weak"))),
+        FakeLLM(VERIFIER), "--entity", str(voted),
         "--criterion", "iso17100", *STAGED_NO_VOTE, "--quote-vote", "3",
     )  # fmt: skip
     assert res.exit_code == 0, res.output
