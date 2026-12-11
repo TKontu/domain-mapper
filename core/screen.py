@@ -7,7 +7,8 @@ Out-of-scope entities keep only their reason. Every verdict with a confidence un
 model says the text does not tell what the entity does (``enough_text`` false, SC-06), it has no
 segments and is not borderline: it is an outcome of its own, not a doubtful yes or no.
 
-Unwired by design: the production caller is the SC-02 row (``landscape screen``).
+Production caller: ``landscape screen`` (``app.cli``), which stores verdicts through
+``core.screen_store``.
 """
 
 from __future__ import annotations
