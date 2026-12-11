@@ -174,6 +174,7 @@ from core.assessment_store import (
     BASIS_ASSERTED,
     BASIS_STATED,
     PIPELINE_STAGED,
+    AssessmentVoteRow,
     CurrentAssessment,
     current_assessments,
     iter_current_assessments,
@@ -4285,6 +4286,7 @@ def _export_object(
     row: CurrentAssessment,
     receipt: Receipt | None = None,
     support: tuple[str, str, tuple[str, ...]] | None = None,
+    votes: Sequence[str] = (),
 ) -> dict[str, object]:
     """One JSON Lines object for a current assessment, with its evidence nested per row.
 
@@ -4329,6 +4331,7 @@ def _export_object(
         "support": support[0] if support else support_check_mod.UNCHECKED,
         "support_judge": support[1] if support else None,
         "own_abstain_reason": row.own_abstain_reason,  # SA-11: SA-07 extractor reason
+        "vote_statuses": list(votes),  # SA-09: per-sample statuses, [] when unvoted
     }
 
 
@@ -4365,6 +4368,7 @@ EXPORT_CSV_HEADER = (
     "support",
     "support_judge",
     "own_abstain_reason",
+    "vote_statuses",
 )
 
 
@@ -4459,6 +4463,7 @@ def _export_csv_row(
     row: CurrentAssessment,
     receipt: Receipt | None = None,
     support: tuple[str, str, tuple[str, ...]] | None = None,
+    votes: Sequence[str] = (),
 ) -> list[str]:
     """Flatten one current assessment into the XP-04 CSV row (``EXPORT_CSV_HEADER`` order)."""
     first = row.evidence[0] if row.evidence else None
@@ -4481,8 +4486,20 @@ def _export_csv_row(
         support[0] if support else support_check_mod.UNCHECKED,
         support[1] if support else None,
         row.own_abstain_reason,
+        ";".join(votes),
     ]
     return [_csv_cell(value) for value in values]
+
+
+def _vote_statuses(conn: Connection) -> dict[int, list[str]]:
+    """SA-09: every stored ``assessment_vote`` status by assessment id, in sample order."""
+    t = AssessmentVoteRow.__table__
+    out: dict[int, list[str]] = {}
+    for aid, status in conn.execute(
+        select(t.c.assessment_id, t.c.status).order_by(t.c.assessment_id, t.c.sample)
+    ):
+        out.setdefault(aid, []).append(status)
+    return out
 
 
 def run_export(
@@ -4541,6 +4558,10 @@ def run_export(
     TENDER-MATCH (r581): a JSON object whose entity has matched TED awards dated within the last
     five years carries ``track_record`` (count, newest award with notice URL, ``third_party``
     tier; :func:`core.tender_match.track_records_many`); other objects and CSV are unchanged.
+
+    SA-09: ``vote_statuses`` (JSON list, CSV ``;``-joined, last ``EXPORT_CSV_HEADER`` column)
+    holds a voted cell's stored per-sample statuses in sample order (:func:`_vote_statuses`,
+    one query per export); empty for cells without vote rows.
 
     SA-08: every JSON object ends with ``criterion_stale`` and every CSV row with a final
     ``criterion_stale`` column: true when the stored ``criterion_sha256`` differs from the pack
@@ -4601,6 +4622,7 @@ def run_export(
             try:
                 # One connection serves the row stream and the receipt reads (no second checkout).
                 conn = engine.connect()
+                votes = _vote_statuses(conn)  # SA-09: one query per export
                 rows = iter_current_assessments(
                     conn,
                     entity_id=entity_id,
@@ -4648,7 +4670,7 @@ def run_export(
                             None if releases is None else releases.get(row.criterion_id, UNGATED)
                         )
                         if writer is not None:
-                            cells = _export_csv_row(row, receipt, support)
+                            cells = _export_csv_row(row, receipt, support, votes.get(row.id, ()))
                             if label is not None:
                                 cells.append(_csv_cell(label))
                             if gate is not None:
@@ -4663,7 +4685,7 @@ def run_export(
                             cells.append(_csv_cell(stale))
                             writer.writerow(cells)
                         else:
-                            obj = _export_object(row, receipt, support)
+                            obj = _export_object(row, receipt, support, votes.get(row.id, ()))
                             if label is not None:
                                 obj["release"] = label
                             if gate is not None:
