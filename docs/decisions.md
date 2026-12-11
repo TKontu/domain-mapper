@@ -242,3 +242,18 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
 - **Storage:** nothing is deleted or flagged; the rule is computed at render time
   (`landscape mosaic --knowable-only`), so a column returns once any company discloses.
 - **Carried in:** `todo.md` RD-00 row, `docs/runs/M1-545.md`.
+
+## LM r653 SC-06 cloud default sampling (2026-12-10, loop manager under Op r471; drafted by planner, operator-owned per D-002)
+
+- **Context:** SC-06's acceptance asks for two repeats at temperature 0. The cloud screen backend
+  refuses any temperature parameter, and the standing cloud-only ruling excludes a local temp-0
+  rerun. Round 651 ran two cloud repeats (runs 1427/1428, 0.96 USD): both bounds held, 37 of 38
+  entities agreed (PR #824, `docs/runs/SC-06.md` section 5).
+- **Ruling:** (D) item takes the recommended option (Op r471): SC-06 is accepted on the cloud
+  model's default sampling; temperature 0 is dropped from its acceptance.
+- **Reason:** the cloud model refuses temperature 0, so the rule as written cannot be met on the
+  only permitted backend.
+- **Effect on reproducibility:** verdicts are not deterministic; a rerun on identical text may
+  differ (1 of 38 did here). Repeatability is shown by agreement across repeats, not by identical
+  output, and any rule that leans on screen verdicts states the repeat agreement it rests on.
+- **Carried in:** `todo.md` SC-06 row, PR #824.
