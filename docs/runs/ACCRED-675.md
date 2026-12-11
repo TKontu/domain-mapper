@@ -4,7 +4,7 @@ Follow-up for CAPMAP-582 (HANDOFF r674). Base 79439c7. Offline, 0 USD. Aggregate
 
 ## Answer
 
-No render after CAPMAP-582 lost accreditation except PDFFILL-670. That run called
+No render after CAPMAP-582 lost accreditation except PDFFILL-670. That run is consistent with calling
 `capability-map` **without `--entity-names-db`**. Without it the renderer has no identifier
 confidence (`_identifiers` returns `{}`), so:
 
