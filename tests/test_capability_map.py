@@ -546,9 +546,7 @@ def _screen_db(path: Path, rows: list[tuple[int, str, str]]) -> Path:
 
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE entity (id INTEGER, name TEXT, primary_domain TEXT, status TEXT)")
-    con.executemany(
-        "INSERT INTO entity VALUES (?, 'x', ?, ?)", [(i, d, s) for i, d, s in rows]
-    )
+    con.executemany("INSERT INTO entity VALUES (?, 'x', ?, ?)", [(i, d, s) for i, d, s in rows])
     con.commit()
     con.close()
     return path
@@ -579,9 +577,7 @@ def test_cli_map_screen_db_drops_providers_not_in_scope(tmp_path: Path) -> None:
     assert "entity 2" in (tmp_path / "p" / "capability-map.html").read_text()
 
 
-def test_cli_map_screen_db_domain_mismatch_with_names_db_exits(
-    monkeypatch, tmp_path: Path
-) -> None:
+def test_cli_map_screen_db_domain_mismatch_with_names_db_exits(monkeypatch, tmp_path: Path) -> None:
     """Cross-lineage stores join by id only when primary_domain agrees (checkable key)."""
     args = _screen_args(tmp_path)
     db = _screen_db(tmp_path / "s.db", [(1, "a.fi", "in_scope"), (2, "other.fi", "in_scope")])
