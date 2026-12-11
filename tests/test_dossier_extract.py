@@ -443,3 +443,248 @@ def test_cli_pages_per_call_estimate_and_min(monkeypatch, tmp_path: Path, engine
     assert usd(["--pages-per-call", "1"]) > usd([]) == usd(["--pages-per-call", "2"])
     res = CliRunner().invoke(cli.app, base + ["--pages-per-call", "-1"])
     assert res.exit_code == 2
+
+
+# --- DX-691: --resume ---------------------------------------------------------------------------
+
+
+class _ResumeLLM:
+    """Extractor or judge that fails (or aborts the process) for entities named in its sets."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+        self.calls: list[int] = []
+        self.fail: set[int] = set()
+        self.abort: set[int] = set()
+        self.tag = "first"
+
+    def complete(self, prompt: str, *, purpose: str, **kw: object) -> LlmResult:
+        from adapters.llm import LlmError
+
+        eid = next(n for n in range(1, 10) if f"service{n}" in prompt)
+        self.calls.append(eid)
+        if eid in self.abort:
+            raise KeyboardInterrupt
+        if eid in self.fail:
+            raise LlmError("timeout")
+        if purpose == dx.JUDGE_PURPOSE:
+            reply: dict[str, object] = {"verdicts": [{"id": 1, "verdict": "accept", "reason": ""}]}
+        else:
+            item = {"text": f"{self.tag} {eid}", "quote": f"offers service{eid}", "page": 1}
+            reply = {"business_model": [], "service": [item]}
+        return LlmResult("", reply, 100, 10, 0.01, False)
+
+
+class _Resume:
+    """Three one-page entity bundles and an invoker of ``dossier-extract``."""
+
+    def __init__(self, monkeypatch, root: Path, engine) -> None:  # noqa: F811
+        _cli_setup(monkeypatch, engine)
+        self.ext, self.judge = _ResumeLLM("deepseek-v4-flash"), _ResumeLLM("kimi-k2")
+        self.bundles, self.out, self.built = root / "b", root / "o", 0
+        for n in (1, 2, 3):
+            self.bundle(n, f"Entity offers service{n}.")
+
+        def make(s: object, db: object, named, **kw: object) -> _ResumeLLM:
+            self.built += 1
+            return self.ext if named.model == self.ext.model else self.judge
+
+        monkeypatch.setattr(cli, "_make_dossier_llm", make)
+
+    def bundle(self, n: int, text: str) -> None:
+        (self.bundles / str(n)).mkdir(parents=True, exist_ok=True)
+        row = {"url": f"https://a.example/{n}", "retrieved_utc": "t", "sha256": "s", "text": text}
+        (self.bundles / str(n) / "pages.jsonl").write_text(json.dumps(row) + "\n")
+
+    def run(self, *extra: str):
+        self.ext.calls.clear()
+        self.judge.calls.clear()
+        self.built = 0
+        return CliRunner().invoke(
+            cli.app,
+            ["dossier-extract", "--scope", str(EXAMPLE_SCOPE), "--bundles", str(self.bundles),
+             "--out", str(self.out), *extra],
+        )  # fmt: skip
+
+    def items(self) -> list[tuple[int, str]]:
+        rows = [json.loads(x) for x in (self.out / "items.jsonl").read_text().splitlines()]
+        return [(r["entity_id"], r["text"]) for r in rows]
+
+    def report(self) -> dict:
+        return json.loads((self.out / "report.json").read_text())
+
+    def files(self) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in self.out.iterdir()}
+
+
+@pytest.fixture
+def rs(monkeypatch, tmp_path: Path, engine) -> _Resume:  # noqa: F811
+    return _Resume(monkeypatch, tmp_path, engine)
+
+
+def _usd(output: str) -> float:
+    return float(output.split("up to ")[1].split(" USD")[0])
+
+
+def test_resume_reruns_only_errors_and_reports_all(rs: _Resume) -> None:
+    rs.ext.fail = {2}
+    first = rs.run()
+    assert first.exit_code == 0, first.output
+    assert "resume" not in rs.report() and rs.items() == [(1, "first 1"), (3, "first 3")]
+    rs.ext.fail, rs.ext.tag = set(), "second"
+    res = rs.run("--resume", "--max-usd", str(_usd(first.output) / 2))
+    assert res.exit_code == 0, res.output
+    assert rs.ext.calls == [2] and rs.judge.calls == [2]
+    assert _usd(res.output) == pytest.approx(_usd(first.output) / 3, abs=1e-3)
+    assert rs.items() == [(1, "first 1"), (2, "second 2"), (3, "first 3")]
+    report = rs.report()
+    assert (report["entities"], report["accepted"], report["errors"]) == (3, 3, 0)
+    assert [r["entity_id"] for r in report["per_entity"]] == [1, 2, 3]
+    assert [r["kept"] for r in report["per_entity"]] == [True, False, True]
+    assert report["resume"] == {
+        "kept_entities": 2, "run_entities": 1, "kept_usd": 0.04, "run_usd": 0.02,
+    }  # fmt: skip
+
+
+def test_resume_replaces_partial_items_of_errored_entity(rs: _Resume) -> None:
+    rs.judge.fail = {2}  # item stored, unjudged, entity in error
+    rs.run()
+    assert (2, "first 2") in rs.items()
+    rs.judge.fail, rs.ext.tag = set(), "second"
+    assert rs.run("--resume").exit_code == 0
+    assert rs.items() == [(1, "first 1"), (2, "second 2"), (3, "first 3")]
+
+
+@pytest.mark.parametrize("torn", [b"", b'{"entity_id": 2, "par', b"\xff\x00"])
+def test_resume_after_abort_and_torn_line(rs: _Resume, torn: bytes) -> None:
+    rs.ext.abort = {2}
+    rs.run()
+    assert not (rs.out / "report.json").exists()
+    with (rs.out / "outcomes.jsonl").open("ab") as log:
+        log.write(torn)
+    # a second interruption, now during the resumed run, loses nothing either
+    rs.ext.abort = {3}
+    rs.run("--resume")
+    assert rs.ext.calls == [2, 3] and (1, "first 1") in rs.items()
+    rs.ext.abort = set()
+    res = rs.run("--resume")
+    assert res.exit_code == 0, res.output
+    assert rs.ext.calls == [3]
+    assert rs.items() == [(1, "first 1"), (2, "first 2"), (3, "first 3")]
+    assert rs.report()["accepted"] == 3
+
+
+def test_resume_last_line_without_newline_is_kept(rs: _Resume) -> None:
+    rs.ext.abort = {2}
+    rs.run()
+    log = rs.out / "outcomes.jsonl"
+    log.write_bytes(log.read_bytes().rstrip(b"\n"))
+    rs.ext.abort = set()
+    assert rs.run("--resume").exit_code == 0
+    assert rs.ext.calls == [2, 3] and len(rs.items()) == 3
+    assert len(log.read_text().splitlines()) == 3
+
+
+def test_resume_corrupt_middle_line_is_refused(rs: _Resume) -> None:
+    rs.run()
+    log = rs.out / "outcomes.jsonl"
+    log.write_bytes(b"{broken\n" + log.read_bytes())
+    before = rs.files()
+    res = rs.run("--resume")
+    assert res.exit_code == 2 and "outcomes.jsonl:1" in res.output
+    assert rs.files() == before and rs.built == 0
+
+
+def test_resume_nothing_left_rebuilds_files_without_llm(rs: _Resume) -> None:
+    rs.run()
+    items = (rs.out / "items.jsonl").read_bytes()
+    (rs.out / "items.jsonl").unlink()
+    (rs.out / "report.json").unlink()
+    res = rs.run("--resume", "--max-usd", "0")
+    assert res.exit_code == 0, res.output
+    assert rs.built == 0 and rs.ext.calls == []
+    assert (rs.out / "items.jsonl").read_bytes() == items
+    assert rs.report()["spend_usd"] == 0 and rs.report()["resume"]["kept_usd"] == 0.06
+
+
+@pytest.mark.parametrize(
+    ("extra", "env", "name"),
+    [
+        (["--input-cap", "5000"], {}, "input_cap"),
+        (["--pages-per-call", "1"], {}, "pages_per_call"),
+        ([], {"DM_EXTRACTOR_MODEL": "kimi/kimi-k2", "DM_JUDGE_MODEL": "deepseek/deepseek-v4-flash"},
+         "extractor, judge"),
+    ],
+)  # fmt: skip
+def test_resume_changed_params_refused(
+    rs: _Resume, monkeypatch, extra: list[str], env: dict[str, str], name: str
+) -> None:
+    rs.run()
+    before = rs.files()
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    res = rs.run("--resume", *extra)
+    assert res.exit_code == 2 and name in res.output, res.output
+    assert rs.built == 0 and rs.files() == before
+
+
+def test_resume_changed_bundle_reruns_that_entity(rs: _Resume) -> None:
+    rs.run()
+    rs.bundle(3, "Entity now offers service3.")
+    rs.ext.tag = "second"
+    res = rs.run("--resume")
+    assert res.exit_code == 0, res.output
+    assert "bundle changed, re-running: 3" in res.output and rs.ext.calls == [3]
+    assert rs.items() == [(1, "first 1"), (2, "first 2"), (3, "second 3")]
+
+
+def test_resume_entity_filter_keeps_the_others(rs: _Resume) -> None:
+    rs.ext.fail = {2, 3}
+    rs.run()
+    rs.ext.fail = set()
+    assert rs.run("--resume", "--entity", "2").exit_code == 0
+    assert rs.ext.calls == [2] and rs.items() == [(1, "first 1"), (2, "first 2")]
+    assert rs.report()["entities"] == 3 and rs.report()["errors"] == 1
+    # an unselected entity whose bundle changed cannot be kept silently
+    rs.bundle(1, "Entity now offers service1.")
+    res = rs.run("--resume", "--entity", "3")
+    assert res.exit_code == 2 and "not selected: 1" in res.output and rs.ext.calls == []
+
+
+def test_resume_missing_or_empty_out_is_fresh(rs: _Resume) -> None:
+    assert rs.run("--resume").exit_code == 0
+    report = rs.report()
+    assert "resume" not in report and rs.ext.calls == [1, 2, 3] and len(rs.items()) == 3
+    for path in rs.out.iterdir():
+        path.unlink()
+    assert rs.run("--resume").exit_code == 0
+    assert rs.report() == report
+
+
+def test_resume_refuses_run_without_outcome_log(rs: _Resume) -> None:
+    rs.run()
+    (rs.out / "outcomes.jsonl").unlink()
+    before = rs.files()
+    res = rs.run("--resume")
+    assert res.exit_code == 2 and "outcomes.jsonl" in res.output
+    assert rs.files() == before
+
+
+def test_resume_dry_run_writes_nothing(rs: _Resume) -> None:
+    assert rs.run("--resume", "--dry-run").exit_code == 0 and not rs.out.exists()
+    rs.ext.fail = {2}
+    rs.run()
+    with (rs.out / "outcomes.jsonl").open("ab") as log:
+        log.write(b'{"torn')
+    before = rs.files()
+    res = rs.run("--resume", "--dry-run")
+    assert res.exit_code == 0 and "estimate: 1 entities" in res.output
+    assert rs.files() == before and rs.built == 0
+
+
+def test_fresh_run_discards_earlier_outcomes(rs: _Resume) -> None:
+    rs.run()
+    rs.ext.tag = "second"
+    rs.run()
+    assert rs.ext.calls == [1, 2, 3] and rs.items() == [(n, f"second {n}") for n in (1, 2, 3)]
+    assert len((rs.out / "outcomes.jsonl").read_text().splitlines()) == 3
