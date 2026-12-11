@@ -6801,11 +6801,17 @@ def dossier_extract_cmd(
     judge_max_tokens: Annotated[
         int, typer.Option("--judge-max-tokens", min=256, help="Judge output token limit.")
     ] = 4_000,
+    pages_per_call: Annotated[
+        int,
+        typer.Option(
+            "--pages-per-call", min=0, help="Pages per extractor call (0 = all in one call)."
+        ),
+    ] = 0,
 ) -> None:
     """Print the estimate, stop above ``--max-usd``; else extract, ground and judge."""
     run_dossier_extract(
         scope, bundles, out, max_usd=max_usd, input_cap=input_cap, entities=entity,
-        dry_run=dry_run, judge_max_tokens=judge_max_tokens,
+        dry_run=dry_run, judge_max_tokens=judge_max_tokens, pages_per_call=pages_per_call,
     )  # fmt: skip
 
 
@@ -6839,6 +6845,7 @@ def run_dossier_extract(
     entities: list[int] | None = None,
     dry_run: bool = False,
     judge_max_tokens: int = 4_000,
+    pages_per_call: int = 0,
 ) -> None:
     """Write ``items.jsonl`` and ``report.json`` under ``out``; exit 2 on bad setup or estimate."""
     try:
@@ -6863,10 +6870,19 @@ def run_dossier_extract(
         ids = [i for i in ids if i in set(entities)]
     loaded = {i: dossier_extract_mod.load_bundle(bundles / str(i)) for i in ids}
     tokens = [sum(estimate_tokens(p.text) for p in pages) for pages in loaded.values()]
+    terms = tuple(filter(None, map(fold_link_term, pack.scope.crawl.priority_links)))
+    calls = [
+        max(1, -(-len(packed.pages) // pages_per_call)) if pages_per_call > 0 else 1
+        for packed in (
+            dossier_extract_mod.pack_pages(pages, link_terms=terms, input_cap=input_cap)
+            for pages in loaded.values()
+        )
+    ]
     estimate = dossier_extract_mod.estimate_usd(
         tokens, input_cap=input_cap, extract_rates=(extractor.rate_in, extractor.rate_out),
         judge_rates=(judge.rate_in, judge.rate_out), judge_out=judge_max_tokens,
         extract_out=DOSSIER_EXTRACT_MAX_TOKENS, judge_calls=DOSSIER_JUDGE_CALLS,
+        extract_calls=calls,
     )  # fmt: skip
     typer.echo(
         f"estimate: {len(ids)} entities, up to {estimate:.4f} USD; extractor {extractor.model}"
@@ -6878,7 +6894,6 @@ def run_dossier_extract(
         raise typer.Exit(2)
     if dry_run:
         return
-    terms = tuple(filter(None, map(fold_link_term, pack.scope.crawl.priority_links)))
     engine = _open_engine(settings)
     spend = RunSpend()
     out.mkdir(parents=True, exist_ok=True)
@@ -6903,6 +6918,7 @@ def run_dossier_extract(
                     outcome = dossier_extract_mod.run_entity(
                         entity_id, pages, extractor=ext_llm, judge=judge_llm, run_id=run_id,
                         link_terms=terms, input_cap=input_cap, catch=(LlmError,),
+                        pages_per_call=pages_per_call,
                     )  # fmt: skip
                 except LlmError as exc:
                     outcome = dossier_extract_mod.EntityOutcome(entity_id, error=str(exc)[:200])
