@@ -102,7 +102,7 @@ def test_sub_flag_override_wins(
 
 
 def test_batch_default_keeps_single_sample(captured: list[dict[str, Any]]) -> None:
-    """``--quote-vote`` N > 1 is rejected with ``--batch``, so the batch default stays 1."""
+    """The batch default stays 1 sample (CV-15); ``--quote-vote`` N opts in (SA-09)."""
     result = invoke("--entity", "1", "--batch")
     assert result.exit_code == 0, result.output
     assert captured[0]["staged"] is True and captured[0]["quote_vote"] == 1

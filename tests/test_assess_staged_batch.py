@@ -406,3 +406,61 @@ def test_batch_outcome_reports_omitted_count() -> None:  # AS-20
         llm, FakeLLM(VERDICT), RUBRIC, units, brief(), run_id=1, max_chars=45
     )
     assert (out["public_terms"].omitted, out["iso17100"].omitted) == (2, 0)
+
+
+def _votes(db: sa.Engine) -> dict[str, list[tuple[int, str]]]:
+    from core.assessment_store import AssessmentVoteRow
+
+    got: dict[str, list[tuple[int, str]]] = {}
+    ids = {r.id: cid for cid, r in rows(db).items()}
+    with Session(db) as session:
+        for v in session.scalars(
+            sa.select(AssessmentVoteRow).order_by(
+                AssessmentVoteRow.assessment_id, AssessmentVoteRow.sample
+            )
+        ):
+            got.setdefault(ids[v.assessment_id], []).append((v.sample, v.status))
+    return got
+
+
+def test_batch_quote_vote_stores_sample_statuses_sa09(engine) -> None:  # noqa: F811
+    """SA-09: ``--batch --quote-vote 3`` samples each batch three times and stores each
+    criterion's sample statuses as ``assessment_vote`` rows in sample order."""
+    eid, ids = two_pages(engine)
+    iso = ("iso17100", ids[0], "certified translation under ISO 17100")
+    terms = ("public_terms", ids[1], "general terms and conditions")
+
+    def batch(iso_status: str, terms_status: str) -> dict[str, Any]:
+        return {
+            "answers": [
+                answer(*iso[:1], iso_status, *iso[1:]),
+                answer(*terms[:1], terms_status, *terms[1:]),
+            ]
+        }
+
+    llm = FakeLLM(batch("standard", "weak"), batch("weak", "weak"), batch("standard", "standard"))
+    flags = [f for f in BARE_STAGED if f not in ("--quote-vote", "1")]
+    result = invoke(
+        llm, FakeLLM(VERDICT), "--entity", str(eid), *flags, "--quote-vote", "3", "--batch"
+    )
+    assert result.exit_code == 0, result.output
+    assert llm.purposes == [assess_staged.BATCH_PURPOSE] * 3
+    assert _votes(engine) == {
+        "iso17100": [(0, "standard"), (1, "weak"), (2, "standard")],
+        "public_terms": [(0, "weak"), (1, "weak"), (2, "standard")],
+    }
+
+
+def test_batch_quote_vote_one_stores_no_votes_sa09(engine) -> None:  # noqa: F811
+    eid, ids = two_pages(engine)
+    llm = FakeLLM(
+        {
+            "answers": [
+                answer("iso17100", "standard", ids[0], "certified translation under ISO 17100"),
+                answer("public_terms", "standard", ids[1], "general terms and conditions"),
+            ]
+        }
+    )
+    result = invoke(llm, FakeLLM(VERDICT), "--entity", str(eid), *BARE_STAGED, "--batch")
+    assert result.exit_code == 0, result.output
+    assert len(rows(engine)) == 2 and _votes(engine) == {}
