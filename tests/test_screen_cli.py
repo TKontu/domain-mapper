@@ -108,8 +108,10 @@ def answer(
     segments: list[str] | None = None,
     confidence: float = 0.9,
     reason: str = "because",
+    enough_text: bool = True,
 ) -> dict[str, object]:
     return {
+        "enough_text": enough_text,
         "in_scope": in_scope,
         "segments": list(SEGMENTS[:1]) if segments is None else segments,
         "confidence": confidence,
@@ -757,7 +759,7 @@ def test_rescreen_changed_screens_changed_entity_only(engine, monkeypatch) -> No
     assert len(fake.calls) == 1
 
 
-@pytest.mark.parametrize("status", ["in_scope", "out_of_scope", "borderline"])
+@pytest.mark.parametrize("status", ["in_scope", "out_of_scope", "borderline", "insufficient_text"])
 def test_rescreen_changed_takes_every_screened_status(engine, monkeypatch, status: str) -> None:
     (entity_id,), fake = _screened(engine, monkeypatch, "Acme")
     _set_status(engine, entity_id, status)
@@ -893,10 +895,59 @@ def test_rescreen_changed_keeps_the_verdict_when_the_text_is_gone(engine, monkey
     assert entity_status(engine, entity_id) == "in_scope"
 
 
+# --- SC-06: too little text to decide ----------------------------------------------
+
+
+@pytest.mark.parametrize("in_scope", [True, False])
+@pytest.mark.parametrize("confidence", [0.2, 0.95])
+def test_too_little_text_is_stored_apart_and_owed_only_on_change(
+    engine, monkeypatch, in_scope: bool, confidence: float
+) -> None:
+    entity_id = seed_entity(engine, "Acme", [[(0, "welcome")]])
+    thin = answer(enough_text=False, in_scope=in_scope, confidence=confidence)
+    use_llm(monkeypatch, FakeLLM({"Acme": thin}))
+
+    result = invoke()
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        f"ok {entity_id} insufficient_text {confidence:.2f} -",
+        "screened 1 skipped 0 errors 0",
+    ]
+    assert [r[2:] for r in result_rows(engine)] == [(in_scope, [], confidence, False)]
+    assert entity_status(engine, entity_id) == "insufficient_text"
+
+    fake = FakeLLM({"Acme": answer()})
+    use_llm(monkeypatch, fake)
+    unchanged = invoke("--rescreen-changed")
+    assert unchanged.output.splitlines() == ["unchanged 1", "screened 0 skipped 0 errors 0"]
+    assert fake.calls == []
+
+    add_page(engine, entity_id, "more", [(0, "what the entity does")])
+    assert invoke("--rescreen-changed").exit_code == 0
+    assert len(fake.calls) == 1
+    assert entity_status(engine, entity_id) == "in_scope"
+
+
+def test_verdict_of_the_old_prompt_is_asked_again_once_with_the_flag(engine, monkeypatch) -> None:
+    with monkeypatch.context() as old:
+        old.setattr(cli.screen_mod, "PROMPT_VERSION", "v1")
+        (entity_id,), fake = _screened(engine, old, "Acme")
+    use_llm(monkeypatch, fake)
+
+    assert invoke().output.splitlines() == ["screened 0 skipped 0 errors 0"]
+    assert fake.calls == []  # a plain run takes unscreened entities only
+
+    assert "screened 1 skipped 0 errors 0" in invoke("--rescreen-changed").output
+    assert "unchanged 1" in invoke("--rescreen-changed").output
+    assert len(fake.calls) == 1
+    assert entity_status(engine, entity_id) == "out_of_scope"
+
+
 # --- SC-08: screen at temperature 0 ------------------------------------------------
 
 
-def _pre_sc08_digest(scope_id: str, text: str) -> str:
+def _pre_sc08_digest(scope_id: str, text: str, *, cloud: bool = False) -> str:
     """The unit digest of verdicts taken with the server's default sampling."""
     return hashlib.sha256(f"{scope_id}\0{text}".encode()).hexdigest()
 
@@ -931,6 +982,14 @@ def test_screen_digest_differs_from_the_one_without_temperature(monkeypatch) -> 
     assert cli._screen_unit_digest("example", "some text") != current
 
 
+def test_cloud_screen_digest_differs_from_the_local_one() -> None:
+    local = cli._screen_unit_digest("example", "some text")
+    cloud = cli._screen_unit_digest("example", "some text", cloud=True)
+    assert cloud != local
+    assert cloud != _pre_sc08_digest("example", "some text")
+    assert cloud == cli._screen_unit_digest("example", "some text", cloud=True)
+
+
 def test_verdict_under_the_old_digest_is_screened_again_once(engine, monkeypatch) -> None:
     with monkeypatch.context() as old:
         old.setattr(cli, "_screen_unit_digest", _pre_sc08_digest)
@@ -957,3 +1016,57 @@ def test_verdict_under_the_old_digest_is_screened_again_once(engine, monkeypatch
     assert third.exit_code == 0, third.output
     assert "unchanged 1" in third.output.splitlines()
     assert len(fake.calls) == 1
+
+
+def test_cloud_flag_screens_on_cloud_seam_only(engine, monkeypatch) -> None:
+    """SC-06: ``--cloud`` builds the screen model from the cloud seam, never the local one."""
+    eid = seed_entity(engine, "Acme", [[(0, "Acme page text")]])
+    fake = FakeLLM({"Acme": answer(segments=["agency"])})
+    monkeypatch.setattr(cli, "_make_screen_cloud_llm", lambda settings, db: fake)
+
+    def no_local(settings, db):  # type: ignore[no-untyped-def]
+        raise AssertionError("local seam used")
+
+    monkeypatch.setattr(cli, "_make_screen_llm", no_local)
+    result = invoke("--cloud")
+    assert result.exit_code == 0, result.output
+    assert len(fake.calls) == 1
+    assert entity_status(engine, eid) == "in_scope"
+
+
+def test_cloud_seam_builds_cloud_backend_with_run_budget(monkeypatch, tmp_path) -> None:
+    """The cloud seam goes through build_llm("cloud") with the run budget and no temperature."""
+    from core.config import load_settings
+
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", "6")
+    settings = load_settings(tmp_path / "none.env")
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_build(settings, backend, **kwargs):  # type: ignore[no-untyped-def]
+        seen.append((backend, kwargs))
+        return "llm"
+
+    monkeypatch.setattr(cli, "build_llm", fake_build)
+    assert cli._make_screen_cloud_llm(settings, "sqlite://") == "llm"
+    backend, kwargs = seen[0]
+    assert backend == "cloud"
+    assert kwargs["budget_usd"] == 6.0
+    assert kwargs.get("temperature") is None
+
+
+def test_cloud_ledger_refusal_exits_2_before_any_run(engine, monkeypatch) -> None:
+    """A CS-01 ledger refusal is bad setup: exit 2, no run row, entity stays unscreened."""
+    from adapters.llm import CloudSpendRefused
+
+    eid = seed_entity(engine, "Acme", [[(0, "Acme page text")]])
+
+    def refuse(settings, backend, **kwargs):  # type: ignore[no-untyped-def]
+        raise CloudSpendRefused("cloud spend cap reached")
+
+    monkeypatch.setattr(cli, "build_llm", refuse)
+    result = invoke("--cloud")
+    assert result.exit_code == 2, result.output
+    assert "cloud spend cap reached" in result.output
+    with Session(engine) as session:
+        assert session.scalars(sa.select(Run)).all() == []
+    assert entity_status(engine, eid) == STATUS_UNSCREENED

@@ -44,13 +44,15 @@ and prints ``created C linked L skipped K``.
 ``screen`` (SC-02) streams the scope's ``unscreened`` entities in id order and classifies each
 with the small local model via :func:`~core.screen.screen_entity` over that entity's stored chunk
 text. One ``screen_result`` row is written and the entity status moved to ``in_scope``,
-``out_of_scope`` or ``borderline`` in one transaction per entity. It prints ``ok <id> <status>
-<confidence> <segments>``, ``skipped <id> no-text`` for an entity without chunk text, and
+``out_of_scope``, ``borderline`` or ``insufficient_text`` (SC-06: too little text to decide) in one
+transaction per entity. It prints ``ok <id> <status> <confidence> <segments>``,
+``skipped <id> no-text`` for an entity without chunk text, and
 ``error <id> <ErrorName>: <message>`` for invalid model output or a failed call (the entity stays
 ``unscreened`` and the run exits 1). Spend is capped per run by ``DM_LLM_BUDGET_USD`` (LB-01):
 ``LlmBudgetExceeded`` stops screening, leaving that and later entities ``unscreened``; the last
 line is ``screened S skipped K errors E``. ``--rescreen-changed`` (SC-03) also takes screened
-entities whose sampled text changed since their last verdict, and prints ``unchanged U`` before it.
+entities whose sampled text or prompt version changed since their last verdict, and prints
+``unchanged U`` before it.
 
 ``index`` (IX-02, IX-05) embeds pending chunks: settings load, the embedder builds through the
 test seam :func:`_make_embedder` (``build_embedder(settings, model)``), a ``run`` row (stage
@@ -1331,6 +1333,22 @@ def _make_screen_llm(settings: Settings, db: DbTarget) -> LLM:
     )
 
 
+def _make_screen_cloud_llm(settings: Settings, db: DbTarget) -> LLM:
+    """Cloud model (``DM_CLOUD_LLM_MODEL``) for ``screen --cloud`` (SC-06); test seam.
+
+    Goes through ``build_llm(..., "cloud")``: the CS-01 cumulative guard and ledger line, and
+    ``settings.llm_budget_usd`` as the per-run cap. No temperature is sent: ``build_llm`` refuses
+    sampling parameters for the cloud backend (CV-10-DT), so SC-08's temperature 0 is local-only.
+    """
+    return build_llm(
+        settings,
+        "cloud",
+        db=db,
+        budget_usd=settings.llm_budget_usd,
+        timeout=settings.llm_timeout_s,
+    )
+
+
 def _refuse_run_budget(
     projected: float, budget: float, model: str, *, basis: str | None = None, measured: bool = False
 ) -> NoReturn:
@@ -1419,6 +1437,7 @@ def run_screen(
     dry_run: bool,
     jobs: int = 1,
     rescreen_changed: bool = False,
+    cloud: bool = False,
 ) -> None:
     """Screen each ``unscreened`` entity of ``scope``'s id with the small local model.
 
@@ -1431,9 +1450,14 @@ def run_screen(
     running ones finish and their results are discarded (those entities stay unscreened).
 
     ``rescreen_changed`` (SC-03) reads every entity of the scope and also screens those whose
-    current text is not the text of their last verdict. ``limit`` then counts the entities sent to
-    the model, so unchanged ones do not use it up. A failed call keeps the old verdict and status.
-    The flag is removed, and this becomes the default, after a live run has been read.
+    current text, or the prompt version, is not that of their last verdict. ``limit`` then counts
+    the entities sent to the model, so unchanged ones do not use it up. A failed call keeps the
+    old verdict and status. The flag is removed, and this becomes the default, after a live run has
+    been read.
+
+    ``cloud`` (``screen --cloud``, SC-06) screens on the cloud model via
+    :func:`_make_screen_cloud_llm`: the CS-01 ledger guard refuses before any call or run row
+    (exit 2), and ``settings.llm_budget_usd`` caps the run's spend.
     """
     settings = _load(scope)
     if dry_run:
@@ -1449,7 +1473,11 @@ def run_screen(
     run_id: int | None = None
     try:
         try:
-            llm = _make_screen_llm(settings, engine)
+            llm = (
+                _make_screen_cloud_llm(settings, engine)
+                if cloud
+                else _make_screen_llm(settings, engine)
+            )
         except (ValueError, LlmError) as exc:  # unbuildable backend: bad setup, exit 2
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -1500,7 +1528,7 @@ def run_screen(
                     if not text.strip():
                         window.append((entity, None))
                         continue
-                    digest = _screen_unit_digest(pack.scope.id, text)
+                    digest = _screen_unit_digest(pack.scope.id, text, cloud=cloud)
                     if rescreen_changed and not is_screen_owed(engine, entity.id, digest):
                         unchanged += 1
                         continue
@@ -5127,13 +5155,16 @@ def _brief_labels_changed(engine: Engine, brief: CurrentBrief, terms: Sequence[s
     return labels_changed(engine, stored, terms)
 
 
-def _screen_unit_digest(scope_id: str, text: str) -> str:
+def _screen_unit_digest(scope_id: str, text: str, *, cloud: bool = False) -> str:
     """Screen skip-state digest; joins ``screen.PROMPT_VERSION`` only when != "v1" (PV-02).
 
     ``screen.SCREEN_TEMPERATURE`` always joins (SC-08), so a verdict taken with the server's
-    default sampling is owed again under ``--rescreen-changed``.
+    default sampling is owed again under ``--rescreen-changed``. ``cloud`` (``screen --cloud``,
+    SC-06) sends no temperature, so its digest joins ``temperature=None`` instead: a cloud verdict
+    is not current for a later local temperature-0 re-screen. Local digests are unchanged.
     """
-    key = f"{scope_id}\0{text}\0temperature={screen_mod.SCREEN_TEMPERATURE}"
+    temperature = None if cloud else screen_mod.SCREEN_TEMPERATURE
+    key = f"{scope_id}\0{text}\0temperature={temperature}"
     if screen_mod.PROMPT_VERSION != "v1":
         key += f"\0{screen_mod.PROMPT_VERSION}"
     return hashlib.sha256(key.encode()).hexdigest()
@@ -7339,9 +7370,13 @@ def screen(
             " (opt-in until a live run has been read, then the default).",
         ),
     ] = False,
+    cloud: Annotated[
+        bool,
+        typer.Option("--cloud", help="Screen on the cloud model (DM_CLOUD_LLM_MODEL, SC-06)."),
+    ] = False,
 ) -> None:
     """Classify each ``unscreened`` entity of the scope from its stored chunk text."""
-    run_screen(scope, layer, limit, dry_run, jobs, rescreen_changed)
+    run_screen(scope, layer, limit, dry_run, jobs, rescreen_changed, cloud)
 
 
 @app.command(name="assess", help="Assess one entity against one rubric criterion.")

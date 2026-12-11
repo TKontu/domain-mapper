@@ -21,14 +21,16 @@ from tests.test_cli_assess import (  # noqa: F401  (engine fixture)
 TEXT = "Our general terms and conditions are published here."
 
 
-def test_prompt_version_constants_start_at_v1() -> None:
-    assert screen.PROMPT_VERSION == "v1"
+def test_prompt_version_constants() -> None:
+    assert screen.PROMPT_VERSION == "v2"  # SC-06: the prompt asks for enough_text
     assert verify.PROMPT_VERSION == "v1"
 
 
 def test_screen_digest_v1_omits_the_version_and_bump_changes_it(monkeypatch) -> None:
     # SC-08: the temperature always joins; "v1" itself still does not.
     pre = hashlib.sha256(b"example\x00some text\x00temperature=0.0").hexdigest()
+    assert cli._screen_unit_digest("example", "some text") != pre  # the current version (v2)
+    monkeypatch.setattr(screen, "PROMPT_VERSION", "v1")
     assert cli._screen_unit_digest("example", "some text") == pre
     monkeypatch.setattr(screen, "PROMPT_VERSION", "v2")
     bumped = cli._screen_unit_digest("example", "some text")
