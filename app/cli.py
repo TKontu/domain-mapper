@@ -2691,6 +2691,8 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
         line += f" invalid_ids {len(register.skipped)}"
     if isinstance(register, YtjApiRegister | ChApiRegister | ScbApiRegister) and not apply:
         line += f" would_fetch {len(register.would_fetch)}"
+    if isinstance(register, ChApiRegister) and apply:
+        line += f" requests {register.requests}"
     typer.echo(line if apply else f"dry run: {line}")
     if isinstance(register, ChApiRegister):  # operator ruling r643: OGL v3.0 attribution
         typer.echo(OGL_NOTICE)
@@ -3060,8 +3062,25 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
         raise typer.Exit(1)
 
 
+def _parse_extra_terms(raw: list[str] | None) -> dict[str, list[str]]:
+    """Parse repeatable ``--term CC:TERM`` (UK01-GB-650); a malformed value exits 2."""
+    out: dict[str, list[str]] = {}
+    for item in raw or ():
+        country, sep, term = item.partition(":")
+        valid = len(country) == 2 and country.isascii() and country.isalpha()
+        if not sep or not valid or not country.isupper() or not term.strip():
+            typer.echo(f"error: --term must be CC:TERM (alpha-2), got {item!r}", err=True)
+            raise typer.Exit(2)
+        out.setdefault(country, []).append(term.strip())
+    return out
+
+
 def run_presence_extract(
-    scope: Path, presence_type: str, entity_ids: list[int] | None, dry_run: bool
+    scope: Path,
+    presence_type: str,
+    entity_ids: list[int] | None,
+    dry_run: bool,
+    extra_terms: list[str] | None = None,
 ) -> None:
     """Record presence found by the pack's ``presence_terms`` in stored chunks (MP-03).
 
@@ -3071,7 +3090,12 @@ def run_presence_extract(
     ``--dry-run`` each entity is one StageRunner unit (RT-01, see
     :func:`_run_presence_extract_units`); unchanged done units are skipped and a final
     ``skipped S`` line prints when S > 0.
+
+    ``extra_terms`` (``--term CC:TERM``, UK01-GB-650) adds literal terms for this run to the
+    pack's ``presence_terms``, for packs kept in a separate private repository; matches are
+    recorded with the same stated basis and cited chunk, and the terms enter the unit input hash.
     """
+    extra = _parse_extra_terms(extra_terms)
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
     if presence_type not in PRESENCE_TYPES:
@@ -3081,10 +3105,13 @@ def run_presence_extract(
             err=True,
         )
         raise typer.Exit(2)
-    if not pack.scope.presence_terms:
+    terms: dict[str, list[str]] = {c: list(t) for c, t in (pack.scope.presence_terms or {}).items()}
+    for country, words in extra.items():
+        terms.setdefault(country, []).extend(words)
+    if not terms:
         typer.echo("error: scope pack declares no presence_terms", err=True)
         raise typer.Exit(2)
-    compiled = compile_terms(pack.scope.presence_terms)
+    compiled = compile_terms(terms)
     engine = _open_engine(settings)
     if not dry_run:
         try:
@@ -3097,7 +3124,7 @@ def run_presence_extract(
                             typer.echo(f"error: unknown entity {entity_id}", err=True)
                             raise typer.Exit(2)
             extracted, skipped = _run_presence_extract_units(
-                engine, pack, compiled, presence_type, ids
+                engine, pack, compiled, presence_type, ids, terms
             )
         except SQLAlchemyError as exc:
             _exit_database_unavailable(engine, None, exc)
@@ -3133,17 +3160,20 @@ def _run_presence_extract_units(
     compiled: CompiledTerms,
     presence_type: str,
     entity_ids: Iterable[int] | None,
+    presence_terms: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[int, int]:
     """RT-01: one :class:`core.runs.StageRunner` unit per entity under one run row.
 
     Stage ``presence-extract``, unit key ``"<entity_id>:<presence_type>"``, input hash = sha256
-    over the scope id, the type, the canonical JSON of ``presence_terms`` and the entity's chunk
-    count + max chunk id (one aggregate query per unit). Entity ids stream via
+    over the scope id, the type, the canonical JSON of the effective ``presence_terms`` and the
+    entity's chunk count + max chunk id (one aggregate query per unit). Entity ids stream via
     :func:`iter_entities` when ``entity_ids`` is ``None``. A unit already ``done`` for the same
     hash is skipped; each executed unit extracts and records (idempotent) in its own transaction
     and prints its match lines. Returns ``(extracted, skipped)``.
     """
-    terms = json.dumps(pack.scope.presence_terms, sort_keys=True)
+    terms = json.dumps(
+        pack.scope.presence_terms if presence_terms is None else presence_terms, sort_keys=True
+    )
     stream: Iterable[int] = (
         entity_ids
         if entity_ids is not None
@@ -7618,9 +7648,16 @@ def presence_extract(
         list[int] | None, typer.Option("--entity", help="Entity id (repeatable).")
     ] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Print matches only.")] = False,
+    extra_terms: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--term",
+            help="CC:TERM literal term added to the pack's presence_terms (repeatable).",
+        ),
+    ] = None,
 ) -> None:
     """Match the pack's presence_terms in each entity's chunks and record presence."""
-    run_presence_extract(scope, presence_type, entity_ids, dry_run)
+    run_presence_extract(scope, presence_type, entity_ids, dry_run, extra_terms)
 
 
 @app.command(name="presences", help="List an entity's market presence and derived layers.")

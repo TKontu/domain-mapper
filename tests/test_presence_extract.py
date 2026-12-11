@@ -164,3 +164,43 @@ def test_extract_presence_function(engine):
     assert [(m.entity_id, m.country, m.chunk_id) for m in found] == [
         (2, "XC", 200), (1, "XA", 101), (1, "XB", 103),
     ]  # fmt: skip
+
+
+# UK01-GB-650: --term CC:TERM adds literal terms to the pack's presence_terms for one run.
+
+
+def test_extra_term_records_country_with_cited_chunk(engine):
+    result = invoke(
+        "presence-extract", "--scope", str(SCOPE), "--type", "hq", "--term", "XD:Calvessa"
+    )
+    assert result.exit_code == 0, result.output
+    assert "entity 2 country XD chunk 200" in result.output.splitlines()
+    assert (2, "XD", "hq", 200) in rows(engine)
+    assert (2, "XC", "hq", 200) in rows(engine)  # pack terms still apply
+
+
+def test_extra_term_works_without_pack_terms(engine, tmp_path):
+    pack = _copy_scope(tmp_path, lambda d: d.pop("presence_terms"))
+    result = invoke(
+        "presence-extract", "--scope", str(pack), "--type", "hq", "--term", "XD:Brennmark",
+        "--dry-run",
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ["entity 1 country XD chunk 103", "extracted 1"]
+    assert rows(engine) == []
+
+
+@pytest.mark.parametrize("bad", ["xd:Calvessa", "XD", "XD: ", "XDD:Calvessa"])
+def test_bad_extra_term_exits_2(engine, bad):
+    result = invoke("presence-extract", "--scope", str(SCOPE), "--type", "hq", "--term", bad)
+    assert result.exit_code == 2
+    assert rows(engine) == []
+
+
+def test_extra_term_changes_input_hash(engine):
+    invoke("presence-extract", "--scope", str(SCOPE), "--type", "hq")
+    result = invoke(
+        "presence-extract", "--scope", str(SCOPE), "--type", "hq", "--term", "XD:Calvessa"
+    )
+    assert result.exit_code == 0, result.output
+    assert (2, "XD", "hq", 200) in rows(engine)
