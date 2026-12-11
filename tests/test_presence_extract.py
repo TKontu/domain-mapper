@@ -83,7 +83,7 @@ def test_extract_records_lowest_chunk_and_respects_word_boundary(engine):
         "entity 1 country XA chunk 101",
         "entity 1 country XB chunk 103",
         "entity 2 country XC chunk 200",
-        "extracted 3",
+        "extracted 3 incidental_skipped 0",
     ]
     assert rows(engine) == [(1, "XA", "site", 101), (1, "XB", "site", 103), (2, "XC", "site", 200)]
 
@@ -99,20 +99,20 @@ def test_rerun_is_idempotent(engine):
 def test_entity_filter_and_no_cross_attribution(engine):
     result = invoke("presence-extract", "--scope", str(SCOPE), "--type", "sales", "--entity", "2")
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines() == ["entity 2 country XC chunk 200", "extracted 1"]
+    assert result.output.splitlines() == ["entity 2 country XC chunk 200", "extracted 1 incidental_skipped 0"]
     assert rows(engine) == [(2, "XC", "sales", 200)]
 
 
 def test_entity_without_chunks_matches_nothing(engine):
     result = invoke("presence-extract", "--scope", str(SCOPE), "--type", "hq", "--entity", "3")
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines() == ["extracted 0"]
+    assert result.output.splitlines() == ["extracted 0 incidental_skipped 0"]
 
 
 def test_dry_run_writes_nothing(engine):
     result = invoke("presence-extract", "--scope", str(SCOPE), "--type", "site", "--dry-run")
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines()[-1] == "extracted 3"
+    assert result.output.splitlines()[-1] == "extracted 3 incidental_skipped 0"
     assert rows(engine) == []
 
 
@@ -186,7 +186,7 @@ def test_extra_term_works_without_pack_terms(engine, tmp_path):
         "--dry-run",
     )  # fmt: skip
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines() == ["entity 1 country XD chunk 103", "extracted 1"]
+    assert result.output.splitlines() == ["entity 1 country XD chunk 103", "extracted 1 incidental_skipped 0"]
     assert rows(engine) == []
 
 

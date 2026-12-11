@@ -237,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         for eid in sorted(set(eids)):
             args += ["--entity", str(eid)]
         stdout = landscape(args, env, steps)
-        m = re.search(r"^extracted (\d+)$", stdout, re.MULTILINE)
+        m = re.search(r"^extracted (\d+)\b", stdout, re.MULTILINE)
         if m is None:
             raise SystemExit(f"no extracted count from: landscape {' '.join(args)}")
         extracted += int(m.group(1))

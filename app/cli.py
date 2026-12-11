@@ -3157,7 +3157,8 @@ def run_presence_extract(
 ) -> None:
     """Record presence found by the pack's ``presence_terms`` in stored chunks (MP-03).
 
-    Prints ``entity E country CC chunk N`` per match then ``extracted K``; ``--dry-run`` prints
+    Prints ``entity E country CC chunk N`` per match then ``extracted K incidental_skipped N``
+    (UK01-INCID-663: matches skipped as incidental context); ``--dry-run`` prints
     the same and writes nothing. An unknown type, or a pack without ``presence_terms``, exits 2
     with one line. Without ``--entity`` every entity of the scope is scanned. Without
     ``--dry-run`` each entity is one StageRunner unit (RT-01, see
@@ -3196,14 +3197,14 @@ def run_presence_extract(
                         if not _entity_in_scope(session, entity_id, pack.scope.id):
                             typer.echo(f"error: unknown entity {entity_id}", err=True)
                             raise typer.Exit(2)
-            extracted, skipped = _run_presence_extract_units(
+            extracted, skipped, incidental = _run_presence_extract_units(
                 engine, pack, compiled, presence_type, ids, terms
             )
         except SQLAlchemyError as exc:
             _exit_database_unavailable(engine, None, exc)
         finally:
             engine.dispose()
-        typer.echo(f"extracted {extracted}")
+        typer.echo(f"extracted {extracted} incidental_skipped {incidental}")
         if skipped:
             typer.echo(f"skipped {skipped}")
         return
@@ -3217,14 +3218,15 @@ def run_presence_extract(
                         raise typer.Exit(2)
             else:
                 ids = scope_entity_ids(session, pack.scope.id)
-            matches = extract_presence(session, compiled, ids)
+            stats: dict[str, int] = {}
+            matches = extract_presence(session, compiled, ids, stats=stats)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
     finally:
         engine.dispose()
     for m in matches:
         typer.echo(f"entity {m.entity_id} country {m.country} chunk {m.chunk_id}")
-    typer.echo(f"extracted {len(matches)}")
+    typer.echo(f"extracted {len(matches)} incidental_skipped {stats['incidental_skipped']}")
 
 
 def _run_presence_extract_units(
@@ -3234,7 +3236,7 @@ def _run_presence_extract_units(
     presence_type: str,
     entity_ids: Iterable[int] | None,
     presence_terms: Mapping[str, Sequence[str]] | None = None,
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     """RT-01: one :class:`core.runs.StageRunner` unit per entity under one run row.
 
     Stage ``presence-extract``, unit key ``"<entity_id>:<presence_type>"``, input hash = sha256
@@ -3242,7 +3244,7 @@ def _run_presence_extract_units(
     entity's chunk count + max chunk id (one aggregate query per unit). Entity ids stream via
     :func:`iter_entities` when ``entity_ids`` is ``None``. A unit already ``done`` for the same
     hash is skipped; each executed unit extracts and records (idempotent) in its own transaction
-    and prints its match lines. Returns ``(extracted, skipped)``.
+    and prints its match lines. Returns ``(extracted, skipped, incidental_skipped)``.
     """
     terms = json.dumps(
         pack.scope.presence_terms if presence_terms is None else presence_terms, sort_keys=True
@@ -3253,6 +3255,7 @@ def _run_presence_extract_units(
         else (entity.id for entity in iter_entities(engine, pack.scope.id))
     )
     extracted = 0
+    stats: dict[str, int] = {"incidental_skipped": 0}
 
     def units() -> Iterator[tuple[str, str]]:
         for entity_id in stream:
@@ -3271,7 +3274,7 @@ def _run_presence_extract_units(
         nonlocal extracted
         entity_id = int(key.split(":", 1)[0])
         with Session(engine) as session, session.begin():
-            matches = extract_presence(session, compiled, [entity_id])
+            matches = extract_presence(session, compiled, [entity_id], stats=stats)
             for m in matches:
                 record_presence(
                     session, m.entity_id, m.country, presence_type, m.chunk_id, basis=BASIS_STATED
@@ -3281,7 +3284,7 @@ def _run_presence_extract_units(
         extracted += len(matches)
 
     summary = StageRunner(engine).run("presence-extract", units(), handle, catch=())
-    return extracted, summary.skipped
+    return extracted, summary.skipped, stats["incidental_skipped"]
 
 
 def run_attributes(scope: Path, entity_id: int) -> None:

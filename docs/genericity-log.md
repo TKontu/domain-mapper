@@ -25,5 +25,6 @@ Verdicts: `generic-keep` (a generic word that merely coincides with an `_example
 | `scripts/live_m1_run.py` | `agency` | generic-keep | neutral seed chunk text for the live smoke run; not domain logic |
 | `scripts/live_m1_run.py` | `terms` | generic-keep | neutral seed chunk text (terms of service) for the live smoke run; not domain logic |
 | `scripts/live_m1_run.py` | `translation agency` | generic-keep | neutral seed chunk text for the live smoke run; not domain logic |
+| `core/presence_extract.py` | `certification` | generic-keep | incidental-context marker in `INCIDENTAL_MARKERS` (UK01-INCID-663); a generic boilerplate cue, not domain logic |
 
 No leaked domain logic found at round 175 (core/) or round 176 (app/) or round 177 (scripts/).
