@@ -164,6 +164,7 @@ from core import capability_map as capability_map_mod
 from core import cell_flag as cell_flag_mod
 from core import dossier_extract as dossier_extract_mod
 from core import entity_merge as entity_merge_mod
+from core import presence_extract as presence_extract_module
 from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
 from core import support_check as support_check_mod
@@ -3241,7 +3242,8 @@ def _run_presence_extract_units(
 
     Stage ``presence-extract``, unit key ``"<entity_id>:<presence_type>"``, input hash = sha256
     over the scope id, the type, the canonical JSON of the effective ``presence_terms`` and the
-    entity's chunk count + max chunk id (one aggregate query per unit). Entity ids stream via
+    entity's chunk count + max chunk id (one aggregate query per unit) and the incidental
+    markers. Entity ids stream via
     :func:`iter_entities` when ``entity_ids`` is ``None``. A unit already ``done`` for the same
     hash is skipped; each executed unit extracts and records (idempotent) in its own transaction
     and prints its match lines. Returns ``(extracted, skipped, incidental_skipped)``.
@@ -3254,6 +3256,8 @@ def _run_presence_extract_units(
         if entity_ids is not None
         else (entity.id for entity in iter_entities(engine, pack.scope.id))
     )
+    # UK01-PRIM-664: a changed incidental filter re-executes done units.
+    markers = json.dumps(presence_extract_module.INCIDENTAL_MARKERS)
     extracted = 0
     stats: dict[str, int] = {"incidental_skipped": 0}
 
@@ -3266,7 +3270,7 @@ def _run_presence_extract_units(
                     .where(SnapshotRow.entity_id == entity_id)
                 ).one()
             digest = hashlib.sha256(
-                f"{pack.scope.id}\0{presence_type}\0{terms}\0{n}\0{top}".encode()
+                f"{pack.scope.id}\0{presence_type}\0{terms}\0{n}\0{top}\0{markers}".encode()
             ).hexdigest()
             yield f"{entity_id}:{presence_type}", digest
 

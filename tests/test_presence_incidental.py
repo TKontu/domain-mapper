@@ -103,3 +103,35 @@ def test_cli_line_shows_incidental_skipped(tmp_path, monkeypatch, dry_run):
     assert result.exit_code == 0, result.output
     assert "entity 1 country GB chunk 101" in result.output
     assert "extracted 1 incidental_skipped 1" in result.output.splitlines()
+
+
+# UK01-PRIM-664: gaps seen on the store copy.
+EEA = (
+    "If you are located in the European Economic Area (EEA), the United Kingdom (UK), or"
+    " Switzerland, we will implement appropriate measures."
+)
+PERSONAL_INFO = "We safeguard personal information collected in the United Kingdom."
+LIST_LEAD_IN = "We run three sample shipping hubs:\n\n- Espoo, Finland\n- Leeds, United Kingdom\n"
+
+
+@pytest.mark.parametrize("text", [EEA, PERSONAL_INFO, LIST_LEAD_IN])
+def test_store_copy_gaps_do_not_match(tmp_path, monkeypatch, text):
+    assert _found(_engine(tmp_path, monkeypatch, [text])) == []
+
+
+def test_plain_list_item_still_matches(tmp_path, monkeypatch):
+    engine = _engine(tmp_path, monkeypatch, ["Our offices:\n\n- Espoo, Finland\n- Leeds, UK\n"])
+    assert _found(engine) == [("GB", 100)]
+
+
+def test_filter_change_reruns_done_units(tmp_path, monkeypatch):
+    _engine(tmp_path, monkeypatch, ["Our plant in the United Kingdom."])
+    args = ["presence-extract", "--scope", str(SCOPE), "--type", "site",
+            "--term", "GB:United Kingdom"]  # fmt: skip
+    assert CliRunner().invoke(cli.app, args).exit_code == 0
+    first = CliRunner().invoke(cli.app, args)
+    assert "skipped 1" in first.output.splitlines()
+    monkeypatch.setattr("core.presence_extract.INCIDENTAL_MARKERS", ("other",))
+    rerun = CliRunner().invoke(cli.app, args)
+    assert rerun.exit_code == 0, rerun.output
+    assert "skipped 1" not in rerun.output.splitlines()

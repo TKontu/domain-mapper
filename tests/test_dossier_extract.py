@@ -288,7 +288,8 @@ def _run_split(judge: _SplitJudge, n_items: int = 8, batch: int = 8) -> dx.Entit
 
     reply = _extract_reply()
     reply["service"] = [
-        {"text": f"S{n}", "quote": "Annual service contracts", "page": 2} for n in range(n_items - 1)
+        {"text": f"S{n}", "quote": "Annual service contracts", "page": 2}
+        for n in range(n_items - 1)
     ]
     ext = FakeLLM("m", [reply])
     return dx.run_entity(

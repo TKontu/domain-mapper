@@ -318,7 +318,7 @@ def test_entity_with_only_boilerplate_still_gets_text(engine) -> None:
     assert load_entity_text(engine, entity_id) == BANNER
 
 
-SCRIPT_TEXT = 'window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}'
+SCRIPT_TEXT = "window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}"
 STYLE_TEXT = ".hero{color:#fff;margin:0} .nav a{display:none;padding:2px}"
 JSON_TEXT = '{"props":{"pageProps":{"id":1}},"page":"/","buildId":"abc"}'
 
