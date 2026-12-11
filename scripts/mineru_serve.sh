@@ -2,7 +2,9 @@
 # Start a MinerU 3.4.5 `mineru-api` server on loopback for PDF parsing (SO-01, LR-04).
 #
 # MinerU 4 has no `mineru-api` and no `POST /file_parse` (see adapters/mineru.py), so the version
-# is pinned. CPU by default (MinerU's own device selection; no GPU flag is passed). `--with six` is
+# is pinned. CPU only: CUDA_VISIBLE_DEVICES is emptied and MINERU_DEVICE_MODE=cpu, because MinerU's
+# own device selection takes a GPU when one is visible (round 670: it took a busy GPU under a
+# cpu-only gpuqueue lease). GPU MinerU is the shared mineru-api service, leased as `mineru`. `--with six` is
 # part of the known-good invocation recorded for LR-04. Runs via `uv tool run` (= uvx).
 #
 # Usage: PORT=8000 scripts/mineru_serve.sh   (runs in the foreground; Ctrl-C stops it)
@@ -23,5 +25,6 @@ if ! command -v uv >/dev/null 2>&1; then
   exit 2
 fi
 
+export CUDA_VISIBLE_DEVICES="" MINERU_DEVICE_MODE=cpu
 echo "export MINERU_URL=http://127.0.0.1:${PORT}"
 exec uv tool run --from 'mineru[core]==3.4.5' --with six mineru-api --host 127.0.0.1 --port "${PORT}"
