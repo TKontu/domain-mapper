@@ -21,14 +21,14 @@ ones); the 23 were re-screened because their verdicts predate `enough_text`.
 ## Commands
 
 `.env` loaded into the process env only; `DM_DATABASE_URL` at the copy; gateway URL/key overridden
-to the DeepSeek endpoint; rates 0.5/2 USD per Mtok; `DM_LLM_BUDGET_USD` 0.40.
+to the DeepSeek endpoint; rates 0.5/2 USD per Mtok; `DM_LLM_BUDGET_USD` 0.40 (the cap).
 
 | Step | Command | rc | Result |
 | --- | --- | --- | --- |
 | baseline | filter copy (VERIFY-671 rule: keep candidates whose entity is `in_scope`) + `landscape recall-estimate --key entity` / `--key domain` | 0, 0 | reproduces VERIFY-671 deepseek-only exactly (observed 26 / 28) |
 | reset | 23 entities set to `unscreened` on the copy (old `screen_result` rows kept) | - | - |
 | dry run | `landscape screen --scope <pack copy> --dry-run` | 0 | plan only |
-| screen 1 | `landscape screen --scope <pack copy> --jobs 4` (base code) | 1 | screened 22, skipped 17 (no text), errors 1 (`LlmSchemaError`: output not valid JSON) |
+| screen 1 | `landscape screen --scope <pack copy> --jobs 4` (base code incl. SCRETRY-673) | 1 | screened 22, skipped 17 (no text), errors 1 (`LlmSchemaError`: output not valid JSON) |
 | fix | invalid-JSON output now retried within `PARSE_ATTEMPTS` (TDD, this PR) | - | - |
 | screen 2 | same, `--jobs 2`, fixed code | 0 | screened 1, errors 0 |
 | estimate | filter + `recall-estimate` on a second copy | 0, 0 | below |
@@ -74,7 +74,7 @@ in-scope providers** for the pooled FI stratum, against 22 verified observed (wa
 ## Cost
 
 26 screen calls (25 in screen 1, 1 in screen 2), 1 error row, 0 cache hits: 0.0692 USD (`llm_call`
-rows since the run start). Cap 1.50 USD, not reached. No crawl, no local compute (no gq lease needed).
+rows since the run start). Cap 0.40 USD (DM_LLM_BUDGET_USD), not reached. No crawl, no local compute (no gq lease needed).
 
 ## Residuals
 
