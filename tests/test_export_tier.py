@@ -109,7 +109,7 @@ def test_release_precedes_only_the_origin_csv_columns(engine, tmp_path) -> None:
     n = (
         len(cli.EXPORT_ORIGIN_HEADER) + 1
     )  # SA-08 criterion_stale last; RD-00 origin columns follow release
-    assert header[-11 - n : -n] == [
+    assert header[-12 - n : -n] == [
         "abstain_reason",
         "evidence_tiers",
         "basis",
@@ -120,10 +120,11 @@ def test_release_precedes_only_the_origin_csv_columns(engine, tmp_path) -> None:
         "support",
         "support_judge",
         "own_abstain_reason",
+        "vote_statuses",
         "release",
     ]
-    assert row[-11 - n : -n] == [
-        "", "marketing_page", "", "evidenced", "", "", "", "unchecked", "", "", "release"
+    assert row[-12 - n : -n] == [
+        "", "marketing_page", "", "evidenced", "", "", "", "unchecked", "", "", "", "release"
     ]  # fmt: skip
 
 

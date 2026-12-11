@@ -176,6 +176,7 @@ from core.assessment_store import (
     BASIS_ASSERTED,
     BASIS_STATED,
     PIPELINE_STAGED,
+    AssessmentVoteRow,
     CurrentAssessment,
     current_assessments,
     iter_current_assessments,
@@ -238,6 +239,7 @@ from core.entity_identifier_store import (
     normalise_confidence,
     record_identifier,
 )
+from core.entity_name import is_title_form, record_name_origin, resolve_name
 from core.entity_store import (
     STATUS_MERGED,
     STATUS_UNSCREENED,
@@ -3062,6 +3064,75 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
         raise typer.Exit(1)
 
 
+def run_entity_names(scope: Path, apply: bool) -> None:
+    """Replace title-form entity names from structured page data (UK01-NAME-657).
+
+    For each unmerged entity whose name is in title form (:func:`core.entity_name.is_title_form`),
+    the raw bodies of its stored snapshots are read (no fetch) and
+    :func:`core.entity_name.resolve_name` derives a schema.org or og:site_name name. Prints one
+    ``entity <id> renamed <origin> snapshot <sid>`` or ``entity <id> flagged <reason>`` line each
+    (ids only, no names), then ``dry run: `` (unless ``--apply``) ``entities E title_form T
+    renamed R flagged F missing_raw M``. With ``--apply`` a run row is opened, the name is
+    replaced and one ``entity_name_origin`` row is written per title-form entity (flags too).
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    engine = _open_engine(settings)
+    blob_store = FilesystemBlobStore(raw_store_root(os.environ))
+    counts = dict.fromkeys(("entities", "title_form", "renamed", "flagged", "missing_raw"), 0)
+    run_id: int | None = None
+    try:
+        if apply:
+            run_id = _open_run(engine, "entity-names")
+        for ref in iter_entities(engine, pack.scope.id):
+            counts["entities"] += 1
+            if not is_title_form(ref.name):
+                continue
+            counts["title_form"] += 1
+            with Session(engine) as session:
+                snaps = list(
+                    session.execute(
+                        select(SnapshotRow.id, SnapshotRow.sha256)
+                        .where(SnapshotRow.entity_id == ref.id)
+                        .order_by(SnapshotRow.fetched_at, SnapshotRow.id)
+                    )
+                )
+
+            def pages(snaps: list[Any] = snaps) -> Iterator[tuple[int, bytes]]:
+                for sid, digest in snaps:
+                    try:
+                        yield sid, blob_store.get(digest)
+                    except BlobNotFound:
+                        counts["missing_raw"] += 1
+
+            result = resolve_name(pages())
+            if result.name is None:
+                counts["flagged"] += 1
+                typer.echo(f"entity {ref.id} flagged {result.origin}")
+            else:
+                counts["renamed"] += 1
+                typer.echo(f"entity {ref.id} renamed {result.origin} snapshot {result.snapshot_id}")
+            if run_id is not None:
+                with Session(engine) as session, session.begin():
+                    record_name_origin(session, ref.id, ref.name, result, run_id)
+                    if result.name is not None:
+                        entity = session.get(Entity, ref.id)
+                        if entity is not None:
+                            entity.name = result.name
+        if run_id is not None:
+            _close_run(engine, run_id, FINISHED)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, run_id, exc)
+    except BaseException as exc:
+        if run_id is not None:
+            _close_run_aborting(engine, run_id, exc)
+        raise
+    finally:
+        engine.dispose()
+    line = " ".join(f"{k} {v}" for k, v in counts.items())
+    typer.echo(line if apply else f"dry run: {line}")
+
+
 def _parse_extra_terms(raw: list[str] | None) -> dict[str, list[str]]:
     """Parse repeatable ``--term CC:TERM`` (UK01-GB-650); a malformed value exits 2."""
     out: dict[str, list[str]] = {}
@@ -4313,6 +4384,7 @@ def _export_object(
     row: CurrentAssessment,
     receipt: Receipt | None = None,
     support: tuple[str, str, tuple[str, ...]] | None = None,
+    votes: Sequence[str] = (),
 ) -> dict[str, object]:
     """One JSON Lines object for a current assessment, with its evidence nested per row.
 
@@ -4357,6 +4429,7 @@ def _export_object(
         "support": support[0] if support else support_check_mod.UNCHECKED,
         "support_judge": support[1] if support else None,
         "own_abstain_reason": row.own_abstain_reason,  # SA-11: SA-07 extractor reason
+        "vote_statuses": list(votes),  # SA-09: per-sample statuses, [] when unvoted
     }
 
 
@@ -4393,6 +4466,7 @@ EXPORT_CSV_HEADER = (
     "support",
     "support_judge",
     "own_abstain_reason",
+    "vote_statuses",
 )
 
 
@@ -4487,6 +4561,7 @@ def _export_csv_row(
     row: CurrentAssessment,
     receipt: Receipt | None = None,
     support: tuple[str, str, tuple[str, ...]] | None = None,
+    votes: Sequence[str] = (),
 ) -> list[str]:
     """Flatten one current assessment into the XP-04 CSV row (``EXPORT_CSV_HEADER`` order)."""
     first = row.evidence[0] if row.evidence else None
@@ -4509,8 +4584,20 @@ def _export_csv_row(
         support[0] if support else support_check_mod.UNCHECKED,
         support[1] if support else None,
         row.own_abstain_reason,
+        ";".join(votes),
     ]
     return [_csv_cell(value) for value in values]
+
+
+def _vote_statuses(conn: Connection) -> dict[int, list[str]]:
+    """SA-09: every stored ``assessment_vote`` status by assessment id, in sample order."""
+    t = AssessmentVoteRow.__table__
+    out: dict[int, list[str]] = {}
+    for aid, status in conn.execute(
+        select(t.c.assessment_id, t.c.status).order_by(t.c.assessment_id, t.c.sample)
+    ):
+        out.setdefault(aid, []).append(status)
+    return out
 
 
 def run_export(
@@ -4569,6 +4656,10 @@ def run_export(
     TENDER-MATCH (r581): a JSON object whose entity has matched TED awards dated within the last
     five years carries ``track_record`` (count, newest award with notice URL, ``third_party``
     tier; :func:`core.tender_match.track_records_many`); other objects and CSV are unchanged.
+
+    SA-09: ``vote_statuses`` (JSON list, CSV ``;``-joined, last ``EXPORT_CSV_HEADER`` column)
+    holds a voted cell's stored per-sample statuses in sample order (:func:`_vote_statuses`,
+    one query per export); empty for cells without vote rows.
 
     SA-08: every JSON object ends with ``criterion_stale`` and every CSV row with a final
     ``criterion_stale`` column: true when the stored ``criterion_sha256`` differs from the pack
@@ -4629,6 +4720,7 @@ def run_export(
             try:
                 # One connection serves the row stream and the receipt reads (no second checkout).
                 conn = engine.connect()
+                votes = _vote_statuses(conn)  # SA-09: one query per export
                 rows = iter_current_assessments(
                     conn,
                     entity_id=entity_id,
@@ -4676,7 +4768,7 @@ def run_export(
                             None if releases is None else releases.get(row.criterion_id, UNGATED)
                         )
                         if writer is not None:
-                            cells = _export_csv_row(row, receipt, support)
+                            cells = _export_csv_row(row, receipt, support, votes.get(row.id, ()))
                             if label is not None:
                                 cells.append(_csv_cell(label))
                             if gate is not None:
@@ -4691,7 +4783,7 @@ def run_export(
                             cells.append(_csv_cell(stale))
                             writer.writerow(cells)
                         else:
-                            obj = _export_object(row, receipt, support)
+                            obj = _export_object(row, receipt, support, votes.get(row.id, ()))
                             if label is not None:
                                 obj["release"] = label
                             if gate is not None:
@@ -5431,6 +5523,7 @@ def _run_assess_batch(
             calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
             calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
             subject_match=subject_match, conjunct_cap=conjunct_cap, temperature=temperature,
+            quote_vote=quote_vote,
             partial_support=partial_support, entity_identity=entity_identity,
             extractor_model=llm.model, verifier_model=verify_llm.model,
             default_models=default_models,
@@ -5449,6 +5542,7 @@ def _run_assess_batch(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
+                    quote_vote=quote_vote,
                     temperature=temperature, partial_support=partial_support,
                     entity_identity=entity_identity, before_sd04=at,
                     extractor_model=llm.model, verifier_model=verify_llm.model,
@@ -5478,7 +5572,7 @@ def _run_assess_batch(
                 headings=chunk_labels(engine, all_ids), calibrate_weak=calibrate_weak,
                 calibrate_weak_skip=calibrate_weak_skip, subject_match=subject_match,
                 partial_support=partial_support,
-                conjunct_cap=conjunct_cap,
+                conjunct_cap=conjunct_cap, quote_vote=quote_vote,
                 identity=_entity_identity(engine, entity_id) if entity_identity else None,
             )  # fmt: skip
     except _AssessUnitFailed as exc:
@@ -5497,7 +5591,7 @@ def _run_assess_batch(
                 gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
                 gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
-                temperature=temperature,
+                quote_vote=quote_vote, temperature=temperature,
                 partial_support=partial_support, entity_identity=entity_identity,
                 default_models=default_models,
             )  # fmt: skip
@@ -5677,8 +5771,9 @@ def run_assess(
     (``subject_not_direct``). ``conjunct_cap`` (CV-10 r288, opt-in; same lifecycle) needs
     ``--staged``: for a criterion with ``partial_cap`` the verifier also reports coverage and a
     ``partial`` answer caps the status (:func:`core.assess_staged.conjunct_capped`).
-    ``quote_vote`` N (CV-10 r288; same lifecycle) needs ``--staged`` without ``--batch`` when
-    N != 1: N extractor samples, majority status (ties lower; :func:`core.assess_staged.vote`).
+    ``quote_vote`` N (CV-10 r288; same lifecycle) needs ``--staged`` when N != 1: N extractor
+    samples (with ``--batch``: N calls per batch, SA-09), majority status (ties lower;
+    :func:`core.assess_staged.vote`).
     Each adds its version to the unit hash only when set.
     ``all_entities`` (CV-07-ALL) needs ``--staged --batch`` without ``--entity`` or
     ``--criterion`` (exit 2, no run row) and runs :func:`_run_assess_all` in one run: exit 1
@@ -5730,8 +5825,8 @@ def run_assess(
     if conjunct_cap and not staged:
         typer.echo("error: --conjunct-cap needs --staged", err=True)
         raise typer.Exit(2)
-    if quote_vote < 1 or (quote_vote != 1 and (not staged or batch)):
-        typer.echo("error: --quote-vote needs --staged, no --batch and N >= 1", err=True)
+    if quote_vote < 1 or (quote_vote != 1 and not staged):
+        typer.echo("error: --quote-vote needs --staged and N >= 1", err=True)
         raise typer.Exit(2)
     gate_level = gate_confidence or assess_staged.GATE_CONFIDENCE_DEFAULT
     if all_entities and (entity_id is not None or criterion_id is not None):
@@ -5819,7 +5914,7 @@ def run_assess(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
-                    temperature=temperature,
+                    quote_vote=quote_vote, temperature=temperature,
                     partial_support=partial_support, entity_identity=entity_identity,
                     default_models=default_models,
                 )  # fmt: skip
@@ -5842,7 +5937,7 @@ def run_assess(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
-                    temperature=temperature,
+                    quote_vote=quote_vote, temperature=temperature,
                     partial_support=partial_support, entity_identity=entity_identity,
                     default_models=default_models,
                 )  # fmt: skip
@@ -7380,8 +7475,8 @@ def assess(
         int | None,
         typer.Option(
             "--quote-vote",
-            help="With --staged, no --batch: N extractor samples, majority status "
-            "(default 3 staged single-criterion, else 1; CV-15).",
+            help="With --staged: N extractor samples (--batch: N calls per batch), majority "
+            "status (default 3 staged single-criterion, else 1; CV-15).",
         ),
     ] = None,
     all_entities: Annotated[
@@ -7639,6 +7734,15 @@ def rechunk(
 ) -> None:
     """Re-chunk each entity's snapshots with the current chunker, then strip boilerplate."""
     run_rechunk(scope, entity_ids, dry_run)
+
+
+@app.command(name="entity-names", help="Replace title-form entity names from page metadata.")
+def entity_names(
+    scope: ScopeOpt,
+    apply: Annotated[bool, typer.Option("--apply", help="Write names and origins.")] = False,
+) -> None:
+    """Replace title-form names with schema.org / og:site_name names; flag the rest."""
+    run_entity_names(scope, apply)
 
 
 @app.command(name="presence-extract", help="Extract market presence from stored chunks.")
