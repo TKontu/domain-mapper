@@ -7171,6 +7171,28 @@ def _identifiers(db: Path | None) -> dict[int, dict[str, str]]:
     return out
 
 
+def _screen_statuses(db: Path) -> dict[int, tuple[str, str]]:
+    """SCREENMAP-684: entity id -> (primary_domain, status) from sqlite ``db``; exit 2 if unread.
+
+    ``record_screen_result`` moves ``entity.status`` with each verdict, so the status is the
+    latest screen verdict.
+    """
+    raw = str(db).removeprefix("sqlite:///")
+    if not Path(raw).is_file():
+        typer.echo(f"error: screen db not found: {raw}", err=True)
+        raise typer.Exit(2)
+    try:
+        con = sqlite3.connect(f"file:{raw}?mode=ro", uri=True)
+        try:
+            rows = con.execute("SELECT id, primary_domain, status FROM entity").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        typer.echo(f"error: cannot read screen db: {exc}", err=True)
+        raise typer.Exit(2) from None
+    return {int(i): (str(d or ""), str(s or "")) for i, d, s in rows}
+
+
 @app.command(
     name="capability-map",
     help="CAPMAP-582: write the buyer capability map grid and entity-page profiles.",
@@ -7190,6 +7212,12 @@ def capability_map_cmd(
     before_mosaic: Annotated[
         Path | None, typer.Option("--before-mosaic", help="Old mosaic page for fill before.")
     ] = None,
+    screen_db: Annotated[
+        Path | None,
+        typer.Option(
+            "--screen-db", help="sqlite store: keep only providers whose screen status is in_scope."
+        ),
+    ] = None,
 ) -> None:
     """Grid ``capability-map.html``, profiled entity pages and ``fill.json`` under ``--out``."""
     verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
@@ -7206,6 +7234,29 @@ def capability_map_cmd(
     rows = [json.loads(x) for x in export.read_text(encoding="utf-8").splitlines() if x.strip()]
     ids = sorted({int(r["entity_id"]) for r in rows} | {i.entity_id for i in verified})
     names = _private_entity_names(entity_names_db, [out]) if entity_names_db is not None else {}
+    if screen_db is not None:  # SCREENMAP-684: drop providers not in_scope in the screen store
+        status = _screen_statuses(screen_db)
+        if names:  # cross-lineage join by id is checked on primary_domain
+            bad = [e for e in ids if e in status and names.get(str(e), ("", ""))[1]
+                   and names[str(e)][1] != status[e][0]]  # fmt: skip
+            if bad:
+                typer.echo(
+                    f"error: screen db primary_domain differs for {len(bad)} provider(s); "
+                    "stores cannot be joined by id",
+                    err=True,
+                )
+                raise typer.Exit(2)
+        keep = [e for e in ids if status.get(e, ("", ""))[1] == STATUS_IN_SCOPE]
+        missing = sum(1 for e in ids if e not in status)
+        typer.echo(
+            f"screen filter: kept {len(keep)} of {len(ids)} providers "
+            f"(not in_scope {len(ids) - len(keep) - missing}, no verdict {missing})",
+            err=True,
+        )
+        kept_ids = set(keep)
+        ids = keep
+        verified = [i for i in verified if i.entity_id in kept_ids]
+        rows = [r for r in rows if int(r["entity_id"]) in kept_ids]
     out.mkdir(parents=True, exist_ok=True)
     pages_out = out / "pages"
     page_of: dict[int, str] = {}
