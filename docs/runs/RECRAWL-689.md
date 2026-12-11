@@ -1,5 +1,9 @@
 # RECRAWL-689: facts-only re-run, model probes (round 689 / A1)
 
+> Correction (round 691): the deepseek timeouts here and in r687a1 were a routing fault. The model
+> name had no provider prefix, so the calls went to the local gateway, which hangs on any request
+> for it. `deepseek/deepseek-v4-flash` (direct provider) answers. Options 1 and 2 below are moot.
+
 RECRAWL-681 step (3), facts-only variant (planner decision r688). Base fb23e09. Aggregates only
 (D-003). **Result: blocked. Both extractor models failed the long-call probe, and the full kimi-k2.6
 run would cost more than the 5.5 USD stop line.** No dossier-extract run, taxonomy or render. Spend
