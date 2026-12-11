@@ -519,3 +519,15 @@ def test_assess_pairs_silent_when_all_decided(
     pairs = mod.assess_pairs(db_url, ids, [("c1", frozenset())])  # type: ignore[attr-defined]
     assert pairs == [(ids[0], "c1")]
     assert capsys.readouterr() == ("", "")
+
+
+def test_screened_counts_includes_insufficient_text() -> None:
+    mod = _load_script()
+    counts = mod.screened_counts({"in_scope": 2, "insufficient_text": 3})  # type: ignore[attr-defined]
+    assert counts == {
+        "in_scope": 2,
+        "out_of_scope": 0,
+        "borderline": 0,
+        "insufficient_text": 3,
+        "unscreened": 0,
+    }

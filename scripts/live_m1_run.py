@@ -342,17 +342,20 @@ def db_counts(db_url: str, scope_id: str) -> dict[str, object]:
     finally:
         engine.dispose()
     return {
-        "screened": {
-            "in_scope": screened.get("in_scope", 0),
-            "out_of_scope": screened.get("out_of_scope", 0),
-            "borderline": screened.get("borderline", 0),
-            "unscreened": screened.get("unscreened", 0),
-        },
+        "screened": screened_counts(screened),
         "assessments": {"by_status": by_status, "by_route": by_route},
         # Entities to screen but no screen call returned ok (dead gateway, or no call ran).
         "degraded": sum(screened.values()) > 0 and screen_calls.get("ok", 0) == 0,
         "llm_calls": {"ok": calls.get("ok", 0), "error": calls.get("error", 0)},
         "tokens": {"in": int(tokens_in), "out": int(tokens_out)},
+    }
+
+
+def screened_counts(by_status: dict[str, int]) -> dict[str, int]:
+    """Screen status counts for the summary; every known status present, 0 when absent (SC-06)."""
+    return {
+        status: by_status.get(status, 0)
+        for status in ("in_scope", "out_of_scope", "borderline", "insufficient_text", "unscreened")
     }
 
 
