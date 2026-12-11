@@ -6,15 +6,15 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+
+from adapters.llm import LlmError, LlmResult, LlmSchemaError
+from core.scope_pack import ScopePack, load_scope_pack
 from core.screen import (
     BORDERLINE_HIGH,
     ScreenError,
     ScreenResult,
     screen_entity,
 )
-
-from adapters.llm import LlmError, LlmResult
-from core.scope_pack import ScopePack, load_scope_pack
 
 EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
 SECRET_TEXT = "PAGE-TEXT-MARKER-xyz"
@@ -242,7 +242,11 @@ class SeqLLM(FakeLLM):
         self.outputs = list(outputs)
 
     def complete(self, prompt: str, **kw: object) -> LlmResult:  # type: ignore[override]
-        self.parsed = self.outputs[len(self.calls)]
+        out = self.outputs[len(self.calls)]
+        if isinstance(out, Exception):
+            self.calls.append({"prompt": prompt, **kw})
+            raise out
+        self.parsed = out
         return super().complete(prompt, **kw)  # type: ignore[arg-type]
 
 
@@ -282,6 +286,20 @@ def test_valid_first_makes_one_call(scope: ScopePack) -> None:
     llm = FakeLLM(parsed=valid(scope))
     run(llm, scope)
     assert len(llm.calls) == 1
+
+
+def test_invalid_json_output_is_retried(scope: ScopePack) -> None:
+    llm = SeqLLM([LlmSchemaError("model output is not valid JSON"), valid(scope)])
+    result = run(llm, scope)
+    assert result.in_scope is True
+    assert len(llm.calls) == 2
+
+
+def test_invalid_json_every_attempt_raises(scope: ScopePack) -> None:
+    llm = SeqLLM([LlmSchemaError("a"), LlmSchemaError("b")])
+    with pytest.raises(LlmSchemaError, match="b"):
+        run(llm, scope)
+    assert len(llm.calls) == 2
 
 
 def test_llm_error_is_not_retried(scope: ScopePack) -> None:
