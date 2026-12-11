@@ -55,4 +55,3 @@ def test_knowable_only_excludes_insufficient_text_entities() -> None:
     _, _, split = knowable_only(pack, SCORES, export)
     assert split.report()["entities"] == 1
     assert "public_terms" in split.excluded_criteria
-
