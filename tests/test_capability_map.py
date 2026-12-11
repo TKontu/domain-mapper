@@ -536,3 +536,69 @@ def test_fact_with_receipt_title_shows_register_sha256() -> None:
 def test_fact_without_receipt_title_is_basis_only() -> None:
     cell = cm._fact_value({"value": "x"}, _ROW)
     assert cell is not None and cell.title == "basis: stated"
+
+
+# --- SCREENMAP-684: --screen-db keeps only providers whose latest verdict is in_scope ---------
+
+
+def _screen_db(path: Path, rows: list[tuple[int, str, str]]) -> Path:
+    import sqlite3
+
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE entity (id INTEGER, name TEXT, primary_domain TEXT, status TEXT)")
+    con.executemany(
+        "INSERT INTO entity VALUES (?, 'x', ?, ?)", [(i, d, s) for i, d, s in rows]
+    )
+    con.commit()
+    con.close()
+    return path
+
+
+def _screen_args(tmp_path: Path) -> list[str]:
+    items = _write_items(tmp_path / "items.jsonl")
+    s1, s2, _ = (i.id for i in items)
+    tax = {"services": {"Failure analysis": [s1, s2]}, "sectors": {}}
+    (tmp_path / "tax.json").write_text(json.dumps(tax))
+    export = [{"entity_id": 1, "facts": {}}, {"entity_id": 3, "facts": {}}]
+    (tmp_path / "export.jsonl").write_text("\n".join(json.dumps(r) for r in export))
+    return ["capability-map", "--items", str(tmp_path / "items.jsonl"), "--taxonomy",
+            str(tmp_path / "tax.json"), "--export", str(tmp_path / "export.jsonl")]  # fmt: skip
+
+
+def test_cli_map_screen_db_drops_providers_not_in_scope(tmp_path: Path) -> None:
+    args = _screen_args(tmp_path)
+    db = _screen_db(tmp_path / "s.db", [(1, "a.fi", "in_scope"), (2, "b.fi", "out_of_scope")])
+    res = CliRunner().invoke(cli.app, [*args, "--out", str(tmp_path / "o"), "--screen-db", str(db)])
+    assert res.exit_code == 0, res.output
+    # 1 kept; 2 out_of_scope; 3 has no verdict in the store -> dropped
+    assert "screen filter: kept 1 of 3 providers (not in_scope 1, no verdict 1)" in res.output
+    grid = (tmp_path / "o" / "capability-map.html").read_text()
+    assert "entity 1" in grid and "entity 2" not in grid and "entity 3" not in grid
+    plain = CliRunner().invoke(cli.app, [*args, "--out", str(tmp_path / "p")])
+    assert plain.exit_code == 0 and "screen filter" not in plain.output
+    assert "entity 2" in (tmp_path / "p" / "capability-map.html").read_text()
+
+
+def test_cli_map_screen_db_domain_mismatch_with_names_db_exits(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Cross-lineage stores join by id only when primary_domain agrees (checkable key)."""
+    args = _screen_args(tmp_path)
+    db = _screen_db(tmp_path / "s.db", [(1, "a.fi", "in_scope"), (2, "other.fi", "in_scope")])
+    (tmp_path / "n.db").write_text("")
+    names = {"1": ("A", "a.fi"), "2": ("B", "b.fi"), "3": ("C", "c.fi")}
+    monkeypatch.setattr(cli, "_private_entity_names", lambda d, outs: names)
+    monkeypatch.setattr(cli, "_identifiers", lambda d: {})
+    res = CliRunner().invoke(
+        cli.app, [*args, "--out", str(tmp_path / "o"), "--screen-db", str(db),
+                  "--entity-names-db", str(tmp_path / "n.db")],
+    )  # fmt: skip
+    assert res.exit_code == 2 and "primary_domain differs for 1 provider" in res.output
+
+
+def test_cli_map_screen_db_missing_exits(tmp_path: Path) -> None:
+    args = _screen_args(tmp_path)
+    res = CliRunner().invoke(
+        cli.app, [*args, "--out", str(tmp_path / "o"), "--screen-db", str(tmp_path / "no.db")]
+    )
+    assert res.exit_code == 2 and "screen db" in res.output
