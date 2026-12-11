@@ -5492,6 +5492,7 @@ def _run_assess_batch(
             calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
             calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
             subject_match=subject_match, conjunct_cap=conjunct_cap, temperature=temperature,
+            quote_vote=quote_vote,
             partial_support=partial_support, entity_identity=entity_identity,
             extractor_model=llm.model, verifier_model=verify_llm.model,
             default_models=default_models,
@@ -5510,6 +5511,7 @@ def _run_assess_batch(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
+                    quote_vote=quote_vote,
                     temperature=temperature, partial_support=partial_support,
                     entity_identity=entity_identity, before_sd04=at,
                     extractor_model=llm.model, verifier_model=verify_llm.model,
@@ -5539,7 +5541,7 @@ def _run_assess_batch(
                 headings=chunk_labels(engine, all_ids), calibrate_weak=calibrate_weak,
                 calibrate_weak_skip=calibrate_weak_skip, subject_match=subject_match,
                 partial_support=partial_support,
-                conjunct_cap=conjunct_cap,
+                conjunct_cap=conjunct_cap, quote_vote=quote_vote,
                 identity=_entity_identity(engine, entity_id) if entity_identity else None,
             )  # fmt: skip
     except _AssessUnitFailed as exc:
@@ -5558,7 +5560,7 @@ def _run_assess_batch(
                 gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
                 gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
             gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
-                temperature=temperature,
+                quote_vote=quote_vote, temperature=temperature,
                 partial_support=partial_support, entity_identity=entity_identity,
                 default_models=default_models,
             )  # fmt: skip
@@ -5738,8 +5740,9 @@ def run_assess(
     (``subject_not_direct``). ``conjunct_cap`` (CV-10 r288, opt-in; same lifecycle) needs
     ``--staged``: for a criterion with ``partial_cap`` the verifier also reports coverage and a
     ``partial`` answer caps the status (:func:`core.assess_staged.conjunct_capped`).
-    ``quote_vote`` N (CV-10 r288; same lifecycle) needs ``--staged`` without ``--batch`` when
-    N != 1: N extractor samples, majority status (ties lower; :func:`core.assess_staged.vote`).
+    ``quote_vote`` N (CV-10 r288; same lifecycle) needs ``--staged`` when N != 1: N extractor
+    samples (with ``--batch``: N calls per batch, SA-09), majority status (ties lower;
+    :func:`core.assess_staged.vote`).
     Each adds its version to the unit hash only when set.
     ``all_entities`` (CV-07-ALL) needs ``--staged --batch`` without ``--entity`` or
     ``--criterion`` (exit 2, no run row) and runs :func:`_run_assess_all` in one run: exit 1
@@ -5791,8 +5794,8 @@ def run_assess(
     if conjunct_cap and not staged:
         typer.echo("error: --conjunct-cap needs --staged", err=True)
         raise typer.Exit(2)
-    if quote_vote < 1 or (quote_vote != 1 and (not staged or batch)):
-        typer.echo("error: --quote-vote needs --staged, no --batch and N >= 1", err=True)
+    if quote_vote < 1 or (quote_vote != 1 and not staged):
+        typer.echo("error: --quote-vote needs --staged and N >= 1", err=True)
         raise typer.Exit(2)
     gate_level = gate_confidence or assess_staged.GATE_CONFIDENCE_DEFAULT
     if all_entities and (entity_id is not None or criterion_id is not None):
@@ -5880,7 +5883,7 @@ def run_assess(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
-                    temperature=temperature,
+                    quote_vote=quote_vote, temperature=temperature,
                     partial_support=partial_support, entity_identity=entity_identity,
                     default_models=default_models,
                 )  # fmt: skip
@@ -5903,7 +5906,7 @@ def run_assess(
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
-                    temperature=temperature,
+                    quote_vote=quote_vote, temperature=temperature,
                     partial_support=partial_support, entity_identity=entity_identity,
                     default_models=default_models,
                 )  # fmt: skip
@@ -7437,8 +7440,8 @@ def assess(
         int | None,
         typer.Option(
             "--quote-vote",
-            help="With --staged, no --batch: N extractor samples, majority status "
-            "(default 3 staged single-criterion, else 1; CV-15).",
+            help="With --staged: N extractor samples (--batch: N calls per batch), majority "
+            "status (default 3 staged single-criterion, else 1; CV-15).",
         ),
     ] = None,
     all_entities: Annotated[

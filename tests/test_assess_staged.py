@@ -711,7 +711,7 @@ def test_cli_rejects_new_flags_without_staged(engine) -> None:  # noqa: F811
         result = invoke(llm, ver, "--entity", "1", "--criterion", "iso17100", "--no-staged", *flag)
         assert result.exit_code == 2, result.output
         assert "needs --staged" in result.output
-    result = invoke(llm, ver, "--entity", "1", *BARE_STAGED, "--batch", "--quote-vote", "3")
+    result = invoke(llm, ver, "--entity", "1", *BARE_STAGED, "--batch", "--quote-vote", "0")
     assert result.exit_code == 2 and "--quote-vote" in result.output
 
 

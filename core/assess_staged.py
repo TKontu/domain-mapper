@@ -1131,6 +1131,7 @@ def assess_staged_batch(
     conjunct_cap: bool = False,
     partial_support: bool = False,
     identity: EntityIdentity | None = None,
+    quote_vote: int = 1,
 ) -> dict[str, StagedOutcome]:
     """Step 7c for several gated-in criteria with one extractor call per batch.
 
@@ -1141,9 +1142,14 @@ def assess_staged_batch(
     single-call fallback; an ``LlmError`` from a single call propagates.
     Criteria in ``calibrate_weak_skip`` (CV-10) are batched apart from the others, without
     :data:`CALIBRATE_WEAK`; empty leaves batching unchanged.
+    ``quote_vote`` N > 1 (SA-09) makes N calls per batch; each criterion keeps the
+    :func:`vote` majority and its sample statuses as ``votes``. A criterion missing from any
+    sample falls back to one voted :func:`assess_staged` call.
     """
     if max_batch_chars < 1:
         raise ValueError("max_batch_chars must be >= 1")
+    if quote_vote < 1:
+        raise ValueError("quote_vote must be >= 1")
     out: dict[str, StagedOutcome] = {}
     packed: list[tuple[BatchUnit, list[tuple[int, str]]]] = []
     dropped: dict[str, int] = {}
@@ -1155,7 +1161,7 @@ def assess_staged_batch(
                 run_id=run_id, max_chars=max_chars, headings=headings,
                 calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
                 subject_match=subject_match, conjunct_cap=conjunct_cap,
-                partial_support=partial_support, identity=identity,
+                partial_support=partial_support, identity=identity, quote_vote=quote_vote,
             )  # fmt: skip
             continue
         used, omitted = _pack_counted(unit.chunks, max_chars, PURPOSE, headings)
@@ -1169,38 +1175,49 @@ def assess_staged_batch(
     groups += [(g, False) for g in plan_batches(skipped, cap, headings, rubric=rubric)]
     for group, group_calibrate in groups:
         ids = [u.criterion.id for u, _ in group]
-        try:
-            result = llm.complete(
-                build_batch_prompt(
-                    rubric,
-                    group,
-                    brief,
-                    headings,
-                    calibrate_weak=group_calibrate,
-                    subject_match=subject_match,
-                    partial_support=partial_support,
-                    identity=identity,
-                ),  # fmt: skip
-                purpose=BATCH_PURPOSE,
-                run_id=run_id,
-                json_schema=batch_schema(rubric, group, subject_match, identity is not None),
-            )
-        except LlmError as exc:
-            _log.info("%s: batch call failed for %s: %s", BATCH_PURPOSE, ", ".join(ids), exc)
-            answers = {}
-        else:
-            answers = parse_batch(result.parsed, ids)
+        sampled: list[dict[str, dict[str, object]]] = []
+        for _ in range(quote_vote):
+            try:
+                result = llm.complete(
+                    build_batch_prompt(
+                        rubric,
+                        group,
+                        brief,
+                        headings,
+                        calibrate_weak=group_calibrate,
+                        subject_match=subject_match,
+                        partial_support=partial_support,
+                        identity=identity,
+                    ),  # fmt: skip
+                    purpose=BATCH_PURPOSE,
+                    run_id=run_id,
+                    json_schema=batch_schema(rubric, group, subject_match, identity is not None),
+                )
+            except LlmError as exc:
+                _log.info("%s: batch call failed for %s: %s", BATCH_PURPOSE, ", ".join(ids), exc)
+                answers = {}
+            else:
+                answers = parse_batch(result.parsed, ids)
+            sampled.append(answers)
         for unit, used in group:
             c = unit.criterion
-            entry = answers.get(c.id)
-            extraction = None
-            subject = None
-            if entry is not None:
+            picked: list[tuple[Extraction, str | None, dict[str, object]]] = []
+            for answers in sampled:
+                entry = answers.get(c.id)
+                if entry is None:
+                    break
                 try:
                     subject = parse_subject(entry) if subject_match else None
-                    extraction = _validate(entry, rubric, c, dict(used))
+                    picked.append((_validate(entry, rubric, c, dict(used)), subject, entry))
                 except AssessError as exc:
                     _log.info("%s: criterion %s unparseable: %s", BATCH_PURPOSE, c.id, exc)
+                    break
+            extraction = None
+            subject = None
+            votes: tuple[str, ...] = ()
+            if len(picked) == quote_vote:
+                extraction, subject, entry = picked[vote(rubric, [e for e, _, _ in picked])]
+                votes = tuple(e.status for e, _, _ in picked) if quote_vote > 1 else ()
             if extraction is None:
                 _log.info("%s: criterion %s falls back to a single call", BATCH_PURPOSE, c.id)
                 out[c.id] = assess_staged(
@@ -1208,19 +1225,19 @@ def assess_staged_batch(
                     run_id=run_id, max_chars=max_chars, headings=headings,
                     calibrate_weak=calibrate_weak, calibrate_weak_skip=calibrate_weak_skip,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
-                    partial_support=partial_support, identity=identity,
+                    partial_support=partial_support, identity=identity, quote_vote=quote_vote,
                 )  # fmt: skip
                 continue
             extraction, attribution, why = _attributed(extraction, entry, identity)
             if why is not None:
                 stored, routed, reason = _silent(extraction, why, extraction.rationale)
                 out[c.id] = StagedOutcome(
-                    stored, routed, reason, None, tuple(used), subject, dropped[c.id]
+                    stored, routed, reason, None, tuple(used), subject, dropped[c.id], votes=votes
                 )
                 continue
             done = _finish(
                 verify_llm, rubric, c, extraction, used, unit.items, run_id, headings, subject,
                 conjunct_cap=conjunct_cap,
             )  # fmt: skip
-            out[c.id] = replace(_cap_group(done, attribution), omitted=dropped[c.id])
+            out[c.id] = replace(_cap_group(done, attribution), omitted=dropped[c.id], votes=votes)
     return out
