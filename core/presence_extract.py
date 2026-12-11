@@ -7,6 +7,8 @@ A scope pack's optional ``presence_terms`` maps an uppercase alpha-2 country to 
 (entity, country) citing the lowest matching chunk id. No LLM, no type inference.
 UK01-INCID-663: by default a match whose sentence (split on ``.!?`` or newline, bounded to
 300 chars around the match) contains an :data:`INCIDENTAL_MARKERS` term does not count.
+UK01-PRIM-664: a match on a list item line (``-``, ``*``, ``•`` or ``N.``) also checks the
+nearest preceding non-list line (the list's lead-in, e.g. "our shipping hubs:").
 Production caller: ``app.cli.run_presence_extract``.
 """
 
@@ -28,6 +30,8 @@ _SENTENCE_WINDOW = 300
 INCIDENTAL_MARKERS: tuple[str, ...] = (
     "privacy",
     "personal data",
+    "personal information",
+    "European Economic Area",
     "data protection",
     "GDPR",
     "cookie",
@@ -54,6 +58,7 @@ _INCIDENTAL = re.compile(
     rf"(?<!\w)(?:{'|'.join(re.escape(m) for m in INCIDENTAL_MARKERS)})(?!\w)", re.IGNORECASE
 )
 _BOUNDARY = re.compile(r"[.!?\n]")
+_LIST_ITEM = re.compile(r"\s*(?:[-*\u2022]|\d+[.)])\s")
 
 
 def _sentence(text: str, start: int, end: int) -> str:
@@ -65,8 +70,21 @@ def _sentence(text: str, start: int, end: int) -> str:
     return text[before[-1] if before else lo : after.start() if after else hi]
 
 
+def _lead_in(text: str, start: int) -> str:
+    """For a match on a list item line, the nearest preceding non-blank, non-item line."""
+    line_start = text.rfind("\n", 0, start) + 1
+    if not _LIST_ITEM.match(text, line_start):
+        return ""
+    lo = max(0, line_start - _SENTENCE_WINDOW)
+    for line in reversed(text[lo:line_start].splitlines()):
+        if line.strip() and not _LIST_ITEM.match(line):
+            return line
+    return ""
+
+
 def is_incidental(text: str, start: int, end: int) -> bool:
-    return _INCIDENTAL.search(_sentence(text, start, end)) is not None
+    context = _sentence(text, start, end) + "\n" + _lead_in(text, start)
+    return _INCIDENTAL.search(context) is not None
 
 
 @dataclass(frozen=True)
