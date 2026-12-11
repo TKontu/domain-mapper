@@ -7229,6 +7229,13 @@ def capability_map_cmd(
         for e in ids
     ]
     identifiers = _identifiers(entity_names_db)
+    if not identifiers and any(isinstance(r.get("register"), dict) for r in rows):
+        # ACCRED-675: 'checked, not listed' and country need identifier confidence
+        typer.echo(
+            "warning: export has register checks but no identifiers (--entity-names-db); "
+            "'checked, not listed' and country cells stay blank",
+            err=True,
+        )
     columns = (
         capability_map_mod.service_columns(groups, verified, "services")
         + capability_map_mod.service_columns(groups, verified, "sectors")
