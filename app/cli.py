@@ -4131,7 +4131,8 @@ def run_mosaic(
     ``unit_rows`` (UNIT-699) is the private declaration of ``capability-map --unit-rows``: the
     declared rows show only evidence from the unit's own pages, read from ``entity_names_db``
     (:func:`core.unit_rows.filter_assessments`), and no topic score that rested on other evidence.
-    A bad declaration or store exits 2 before anything is written.
+    A bad declaration or store exits 2 before anything is written. The mosaic and the pages of the
+    declared rows carry the digest of the declaration (UNIT-701).
     """
     known_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED, STATUS_MERGED}
     for st in statuses or []:
@@ -4179,6 +4180,7 @@ def run_mosaic(
 
     listed = entity_dir is not None or knowable_only or unit_rows is not None
     declared: set[str] = set()
+    unit_digest: str | None = None
     try:
         if not listed:
             page = render_mosaic(
@@ -4202,7 +4204,7 @@ def run_mosaic(
         raise typer.Exit(1) from None
     if unit_rows is not None:
         ids = {int(e) for e in known if e.isdecimal()}
-        score_rows, export_rows, declared = _apply_unit_assessments(
+        score_rows, export_rows, declared, unit_digest = _apply_unit_assessments(
             unit_rows, entity_names_db, pack, score_rows, export_rows, ids
         )
     report: dict[str, Any] | None = None
@@ -4220,6 +4222,7 @@ def run_mosaic(
             hidden=hidden,
             flag_action=flag_action,
             names=names,
+            unit_digest=unit_digest,
         )
     if entity_dir is not None:
         rel_dir = Path(os.path.relpath(entity_dir.resolve(), out.resolve().parent)).as_posix()
@@ -4262,8 +4265,9 @@ def run_mosaic(
                         )
                     continue
             text = render_entity_page(
-                pack, line, by_entity.get(entity, {}), back, hidden, flag_action, names
-            )
+                pack, line, by_entity.get(entity, {}), back, hidden, flag_action, names,
+                unit_digest if entity in declared else None,
+            )  # fmt: skip
             if with_map:  # CAPMAP-PAGE-594: keep the map link across re-renders
                 text = capability_map_mod.insert_map_link(text)
             _write_atomic(target, text)
@@ -4277,6 +4281,7 @@ def run_mosaic(
             hidden=hidden,
             flag_action=flag_action,
             names=names,
+            unit_digest=unit_digest,
         )
         if with_map:
             page = capability_map_mod.insert_map_link(page)
@@ -4322,24 +4327,53 @@ def run_compare(
     gate_report: Path | None = None,
     hide_experimental: bool = False,
     only_differences: bool = False,
+    unit_rows: Path | None = None,
+    entity_names_db: Path | None = None,
 ) -> None:
     """Write the FE-08 page comparing 2 to 4 ``entities`` to ``out``.
 
     Offline: no settings or database. Inputs, gate flags and the atomic write are those of
     :func:`run_mosaic`. A bad entity selection, an id absent from ``scores``, a missing input or a
     bad pack exits 2; a malformed JSON line exits 1.
+    ``unit_rows`` (UNIT-701) applies the unit-row rule of :func:`run_mosaic` to the selected
+    entities, with page text from ``entity_names_db``; entities keep their ids as column heads.
     """
+    if entity_names_db is not None and unit_rows is None:
+        typer.echo("error: --entity-names-db is read only with --unit-rows", err=True)
+        raise typer.Exit(2)
     pack = _load_page_pack(scope, gate_report, hide_experimental)
     release, hidden = _load_page_inputs(scores, export, gate_report, hide_experimental)
+    score_rows: Iterable[Mapping[str, Any]] = _iter_jsonl(scores)
+    export_rows: Iterable[Mapping[str, Any]] = _iter_jsonl(export)
+    unit_ids: set[str] = set()
+    if unit_rows is not None:
+        known: set[str] = set()
+
+        def selected(lines: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
+            for line in lines:
+                known.add(str(line.get("entity_id")))
+                if str(line.get("entity_id")) in entities:
+                    yield line
+
+        try:
+            score_rows, export_rows = list(selected(score_rows)), list(selected(export_rows))
+        except ValueError as exc:  # json.JSONDecodeError
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(1) from None
+        ids = {int(e) for e in known if e.isdecimal()}
+        score_rows, export_rows, unit_ids, _ = _apply_unit_assessments(
+            unit_rows, entity_names_db, pack, score_rows, export_rows, ids, report=entities
+        )
     try:
         page = render_compare(
             pack,
             entities,
-            _iter_jsonl(scores),
-            _iter_jsonl(export),
+            score_rows,
+            export_rows,
             release=release,
             hidden=hidden,
             only_differences=only_differences,
+            unit_ids=unit_ids,
         )
     except ValueError as exc:  # CompareError, or a malformed line (json.JSONDecodeError)
         typer.echo(f"error: {exc}", err=True)
@@ -8344,14 +8378,17 @@ def _apply_unit_rows(
     db: Path | None,
     ids: Sequence[int],
     verified: Sequence[capability_map_mod.Item],
-) -> tuple[list[capability_map_mod.Item], dict[int, dict[str, int]]]:
-    """UNIT-698: ``verified`` under the unit-row rule of ``declared``, and its counts per row."""
-    kept, counts = _with_unit_rows(
+) -> tuple[list[capability_map_mod.Item], dict[int, dict[str, int]], str]:
+    """UNIT-698: ``verified`` under the unit-row rule, its counts per row, the rule's digest."""
+    (kept, counts), digest = _with_unit_rows(
         declared,
         db,
         ids,
-        lambda units, page_text: unit_rows_mod.filter_items(
-            verified, units, lambda item: page_text(item.url, item.sha256, None)
+        lambda units, page_text: (
+            unit_rows_mod.filter_items(
+                verified, units, lambda item: page_text(item.url, item.sha256, None)
+            ),
+            unit_rows_mod.declaration_digest(units),
         ),
     )
     for eid, n in sorted(counts.items()):
@@ -8361,7 +8398,23 @@ def _apply_unit_rows(
             f" {n['items_without_page_text']} items, {n['pages_without_text']} pages)",
             err=True,
         )
-    return kept, counts
+    return kept, counts, digest
+
+
+def _unit_page_warning(page: str, option: str, found: str | None, expected: str | None) -> None:
+    """UNIT-701: warn when ``page`` carries another unit-row digest than ``expected``."""
+    if found == expected:
+        return
+    how = (
+        "without the unit-row rule; it may show evidence about the group"
+        if found is None
+        else "with a different declaration; its evidence may not follow this one"
+    )
+    typer.echo(
+        f"warning: unit rows: {page} ({option}) was rendered {how}"
+        " (render it again with mosaic --unit-rows and this declaration)",
+        err=True,
+    )
 
 
 def _apply_unit_assessments(
@@ -8371,19 +8424,28 @@ def _apply_unit_assessments(
     score_rows: Sequence[Mapping[str, Any]],
     export_rows: Sequence[Mapping[str, Any]],
     ids: Collection[int],
-) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], set[str]]:
-    """UNIT-699: scores and export rows under the unit-row rule, and the declared entity ids."""
+    report: Collection[str] | None = None,
+) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], set[str], str]:
+    """UNIT-699: scores and export rows under the rule, the declared entity ids, the rule's digest.
+
+    The counts go to stderr; ``report`` limits them to these entity ids.
+    """
     criteria = [(t.id, c) for t in pack.rubric.topics for c in t.criteria]
     presence = {c.id for _, c in criteria if c.answer == PRESENCE}
-    rows, counts, hit = _with_unit_rows(
+    (rows, counts, hit), digest = _with_unit_rows(
         declared,
         db,
         ids,
-        lambda units, page_text: unit_rows_mod.filter_assessments(
-            export_rows, units, lambda url, snapshot: page_text(url, None, snapshot), presence
+        lambda units, page_text: (
+            unit_rows_mod.filter_assessments(
+                export_rows, units, lambda url, snapshot: page_text(url, None, snapshot), presence
+            ),
+            unit_rows_mod.declaration_digest(units),
         ),
     )
     for eid, n in sorted(counts.items()):
+        if report is not None and str(eid) not in report:
+            continue
         typer.echo(
             f"unit row {eid}: excluded {n['criteria_excluded']} of {n['criteria']} criteria and"
             f" {n['evidence_excluded']} of {n['evidence']} evidence rows (no stored page text:"
@@ -8393,7 +8455,7 @@ def _apply_unit_assessments(
             err=True,
         )
     scores = unit_rows_mod.withhold_scores(score_rows, hit, {c.id: t for t, c in criteria})
-    return scores, rows, {str(eid) for eid in counts}
+    return scores, rows, {str(eid) for eid in counts}, digest
 
 
 @app.command(
@@ -8471,8 +8533,11 @@ def capability_map_cmd(
         rows = [r for r in rows if int(r["entity_id"]) in kept_ids]
     with_items = {i.entity_id for i in verified}
     unit_counts: dict[int, dict[str, int]] = {}
+    unit_digest: str | None = None
     if unit_rows is not None:  # UNIT-698: a unit's row counts only the unit's own pages
-        verified, unit_counts = _apply_unit_rows(unit_rows, entity_names_db, ids, verified)
+        verified, unit_counts, unit_digest = _apply_unit_rows(
+            unit_rows, entity_names_db, ids, verified
+        )
     out.mkdir(parents=True, exist_ok=True)
     pages_out = out / "pages"
     page_of: dict[int, str] = {}
@@ -8524,8 +8589,16 @@ def capability_map_cmd(
                     unit_items[int(row["entity_id"])].append(row)
     for eid, page in sources.items():  # STYLE-597: profile, map evidence and the site shell
         profile = capability_map_mod.render_profile(verified, eid)
+        source = page.read_text(encoding="utf-8")
+        if unit_digest is not None:
+            _unit_page_warning(
+                f"the page of entity {eid}",
+                "--entity-pages",
+                unit_rows_mod.marked_digest(source),
+                unit_digest if eid in unit_counts else None,
+            )
         text = capability_map_mod.insert_profile(
-            strip_marker(page.read_text(encoding="utf-8")), profile
+            strip_marker(source), profile
         )  # CAPMAP-582: a capability-map page is never a mosaic-owned page
         if eid in unit_items and dossier_extract_mod.SECTION_MARKER in text:
             text = dossier_extract_mod.insert_section(
@@ -8544,7 +8617,12 @@ def capability_map_cmd(
     for mosaic in dict.fromkeys(d / f"{_MOSAIC_PAGE}.html" for d in mosaics):
         if mosaic.is_file():
             pages_out.mkdir(exist_ok=True)
-            text = capability_map_mod.insert_map_link(mosaic.read_text(encoding="utf-8"))
+            source = mosaic.read_text(encoding="utf-8")
+            if unit_digest is not None:
+                where = "--entity-pages" if mosaic.parent == entity_pages else "--out"
+                found = unit_rows_mod.marked_digest(source)
+                _unit_page_warning("the mosaic", where, found, unit_digest)
+            text = capability_map_mod.insert_map_link(source)
             text = review_site.wrap(text, _MOSAIC_PAGE)
             (pages_out / mosaic.name).write_text(text, encoding="utf-8")
             break
@@ -9416,11 +9494,26 @@ def compare(
         bool,
         typer.Option("--only-differences", help="Omit criteria where all statuses are equal."),
     ] = False,
+    unit_rows: Annotated[
+        Path | None,
+        typer.Option(
+            "--unit-rows",
+            help="Private JSON as for mosaic: these entities show only assessment evidence"
+            " whose stored page (--entity-names-db) names the unit or is listed as checked.",
+        ),
+    ] = None,
+    entity_names_db: Annotated[
+        Path | None,
+        typer.Option(
+            "--entity-names-db", help="sqlite entity store with the page text for --unit-rows."
+        ),
+    ] = None,
 ) -> None:
     """Write one self-contained comparison HTML page (FE-08) to ``--out``."""
     run_compare(
-        scope, scores, export, entity or [], out, gate_report, hide_experimental, only_differences
-    )
+        scope, scores, export, entity or [], out, gate_report, hide_experimental, only_differences,
+        unit_rows, entity_names_db,
+    )  # fmt: skip
 
 
 @app.command(

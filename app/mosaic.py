@@ -55,7 +55,7 @@ from core.scope_pack import (
 )
 from core.screen_store import STATUS_INSUFFICIENT_TEXT, STATUS_OUT_OF_SCOPE
 from core.support_check import UNVERIFIED
-from core.unit_rows import UNIT_REASON_WORDS
+from core.unit_rows import UNIT_REASON_WORDS, page_marker
 
 _STYLE = """
 body{font-family:sans-serif;font-size:13px;margin:1em}
@@ -198,7 +198,7 @@ def _ratio(value: object) -> str:
     return "-" if not isinstance(value, int | float) else f"{float(value):.2f}"
 
 
-def _counts(ts: dict[str, Any]) -> str:
+def _counts(ts: Mapping[str, Any]) -> str:
     """Return `` (scored/applicable)`` for a topic line, or "" when either count is missing.
 
     UNIT-699: a topic whose figures rested on evidence about the group says so instead.
@@ -421,6 +421,7 @@ def render_mosaic(
     hidden: Collection[str] = (),
     flag_action: str | None = None,
     names: Mapping[str, tuple[str, str]] | None = None,
+    unit_digest: str | None = None,
 ) -> str:
     """Return the mosaic page as one HTML string; production caller is ``landscape mosaic``.
 
@@ -438,6 +439,7 @@ def render_mosaic(
     CE-03: a pack with attributes gets a final "Facts" header group, one column per attribute
     (pack order), cells from the export rows' ``facts`` ("not stated" when absent); facts are not
     scored or counted in disclosure.
+    ``unit_digest`` (UNIT-701) marks a page whose lines went through the unit-row rule.
     """
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
     cells: dict[tuple[str, str], Mapping[str, Any]] = {}
@@ -454,7 +456,7 @@ def render_mosaic(
     sectioned = any(name is not None for g in groups.values() for name, _ in g)
     out = [
         "<!DOCTYPE html>",
-        '<html><head><meta charset="utf-8">',
+        f'<html><head><meta charset="utf-8">{page_marker(unit_digest) if unit_digest else ""}',
         f"<title>Mosaic {_e(pack.scope.id)}</title>",
         f"<style>{_STYLE}{_WHY_STYLE}</style></head><body>",
         f"<h1>{_e(pack.scope.id)} {_e(pack.scope.version)}</h1>",
@@ -650,6 +652,7 @@ def render_entity_page(
     hidden: Collection[str] = (),
     flag_action: str | None = None,
     names: Mapping[str, tuple[str, str]] | None = None,
+    unit_digest: str | None = None,
 ) -> str:
     """Return one entity's page (FE-02): topic score/coverage, then every criterion in rubric order.
 
@@ -659,6 +662,7 @@ def render_entity_page(
     list (CE-01) gives each ``not_stated`` criterion's question with its search receipt text.
     ``flag_action``, ``names`` and withheld rows are rendered as in :func:`render_mosaic`.
     CE-03: a pack with attributes adds a Facts table (value, grounded quote) after the criteria.
+    ``unit_digest`` acts as in :func:`render_mosaic`; given only for a declared unit row.
     """
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
     entity = str(scores_line.get("entity_id"))
@@ -666,7 +670,8 @@ def render_entity_page(
     label = names[entity][0] if names and entity in names else entity
     out = [
         "<!DOCTYPE html>",
-        f'<html><head><meta charset="utf-8">{GENERATOR_MARKER}',
+        f'<html><head><meta charset="utf-8">{GENERATOR_MARKER}'
+        + (page_marker(unit_digest) if unit_digest else ""),
         f"<title>Entity {_e(label)}</title>",
         f"<style>{_STYLE}{_WHY_STYLE}</style></head><body>",
         f'<p><a href="{_e(mosaic_href)}">back to mosaic</a></p>',
