@@ -7,8 +7,9 @@ answer names item references per label. A reference to an unknown label or item,
 label to an item of another kind, is dropped and counted.
 
 The output is a taxonomy of the proposed pairs only. They are unchecked: ``capability-judge`` reads
-the file (it wants two ``--taxonomy`` files, so the same one is given twice), and
-``capability-map`` refuses several service labels of an item in a file that no judge wrote.
+the file as its only ``--taxonomy`` and can add the supported pairs to the taxonomy that has the
+gaps (``--add-to``), and ``capability-map`` refuses several service labels of an item in a file that
+no judge wrote.
 
 Production caller: ``landscape capability-taxonomy --fill-gaps``.
 """
