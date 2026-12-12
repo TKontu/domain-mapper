@@ -8043,7 +8043,8 @@ def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: 
 @app.command(
     name="capability-judge",
     help="TAX-701: judge every (item, label) pair of two or more capability-taxonomy outputs twice"
-    " with the judge model and write a taxonomy of the pairs supported both times (paid).",
+    " with the judge model and write a taxonomy of the pairs supported both times (paid)."
+    " --rejudge-sectors does so for the sector pairs of one judged taxonomy (TAX-705).",
 )
 def capability_judge_cmd(
     scope: ScopeOpt,
@@ -8053,16 +8054,6 @@ def capability_judge_cmd(
             "--items", exists=True, dir_okay=False, help="items.jsonl of dossier-extract."
         ),
     ],
-    taxonomy: Annotated[
-        list[Path],
-        typer.Option(
-            "--taxonomy",
-            exists=True,
-            dir_okay=False,
-            help="capability-taxonomy output; give two or more with the same labels. An item can"
-            " keep several service labels; capability-map accepts that from this command only.",
-        ),
-    ],
     out: Annotated[
         Path,
         typer.Option(
@@ -8070,6 +8061,26 @@ def capability_judge_cmd(
             help="Judged taxonomy (private, untracked). Verdicts go to <out>.verdicts.jsonl.",
         ),
     ],
+    taxonomy: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--taxonomy",
+            exists=True,
+            dir_okay=False,
+            help="capability-taxonomy output; give two or more with the same labels. An item can"
+            " keep several service labels; capability-map accepts that from this command only.",
+        ),
+    ] = None,
+    rejudge_sectors: Annotated[
+        Path | None,
+        typer.Option(
+            "--rejudge-sectors",
+            exists=True,
+            dir_okay=False,
+            help="Instead of --taxonomy: one taxonomy with a judge record. Only its sector pairs"
+            " are judged; its service labels and other fields are written unchanged.",
+        ),
+    ] = None,
     budget_usd: Annotated[
         float,
         typer.Option(
@@ -8114,8 +8125,15 @@ def capability_judge_cmd(
     ] = "low",
 ) -> None:
     """Print the cost figures; refuse on the expected one, else judge, store verdicts and write."""
+    if (rejudge_sectors is None) == (not taxonomy):
+        typer.echo("error: give either --taxonomy or --rejudge-sectors", err=True)
+        raise typer.Exit(2)
+    if rejudge_sectors is not None and drop_label:
+        typer.echo("error: --drop-label cannot be combined with --rejudge-sectors", err=True)
+        raise typer.Exit(2)
     run_capability_judge(
-        scope, items, taxonomy, out, budget_usd=budget_usd, dry_run=dry_run, resume=resume,
+        scope, items, [rejudge_sectors] if rejudge_sectors is not None else taxonomy or [], out,
+        rejudge=rejudge_sectors is not None, budget_usd=budget_usd, dry_run=dry_run, resume=resume,
         drop=drop_label or [], batch_size=batch_size, seed=seed, max_tokens=max_tokens,
         effort=None if reasoning_effort == "default" else reasoning_effort,
     )  # fmt: skip
@@ -8156,6 +8174,7 @@ def run_capability_judge(
     taxonomies: Sequence[Path],
     out: Path,
     *,
+    rejudge: bool,
     budget_usd: float,
     dry_run: bool,
     resume: bool,
@@ -8166,6 +8185,9 @@ def run_capability_judge(
     effort: ReasoningEffort | None,
 ) -> None:
     """Judge the pairs of ``taxonomies`` and write the supported ones to ``out``.
+
+    With ``rejudge`` there is one judged taxonomy: only its sector pairs are judged, and ``out`` is
+    that file with the supported ones and a ``judge`` record per group.
 
     Exit 2, before any call, on bad setup or when the expected cost times its margin exceeds
     ``budget_usd``. Each accepted batch is appended to ``<out>.verdicts.jsonl`` at once; a refused
@@ -8193,7 +8215,10 @@ def run_capability_judge(
     verified = capability_map_mod.load_items(items_raw.decode("utf-8").splitlines())
     by_id = {i.id: i for i in verified}
     try:
-        runs = label_judge_mod.load_runs(docs, verified, drop)
+        if rejudge:
+            runs, service_record = label_judge_mod.load_judged(*docs[0], digests[0], verified)
+        else:
+            runs = label_judge_mod.load_runs(docs, verified, drop)
     except label_judge_mod.LabelJudgeError as exc:
         refuse(exc)
     judge = _label_judge_model(settings, runs.models, effort)
@@ -8208,6 +8233,8 @@ def run_capability_judge(
         "batch_size": batch_size,
         "dropped_labels": sorted(set(drop)),
     }
+    if rejudge:
+        params = {"mode": label_judge_mod.REJUDGE_MODE, **params}
     if not resume and log_path.exists():
         refuse(f"{log_path} holds verdicts of an earlier run; use --resume or a new --out")
     try:
@@ -8287,27 +8314,35 @@ def run_capability_judge(
         "rejected": len(result.rejected),
         "unjudged": len(result.unjudged),
     }
-    doc = {
+    record = {
+        "model": f"{judge.provider}/{judge.model}",
+        "family": judge.family,
+        "prompt_version": label_judge_mod.PROMPT_VERSION,
+        "passes": label_judge_mod.PASSES,
+        "reasoning_effort": effort,
+        "seed": seed,
+        "batch_size": batch_size,
+        "dropped_labels": params["dropped_labels"],
+        "inputs": {"items": params["items"], "taxonomies": digests},
+        "pairs": len(runs.found),
+        **counts,
+        "unjudged_pairs": [p.key() for p in result.unjudged],
+    }
+    doc: dict[str, object] = {
         "prompt_version": docs[0][1].get("prompt_version"),  # of the run that made the labels
         "model": ", ".join(runs.models),  # made the labels
         "usd": round(spend.total, 4),  # of this invocation
         "items": len(verified),
-        **label_judge_mod.kept_groups(runs, result),
-        "judge": {
-            "model": f"{judge.provider}/{judge.model}",
-            "family": judge.family,
-            "prompt_version": label_judge_mod.PROMPT_VERSION,
-            "passes": label_judge_mod.PASSES,
-            "reasoning_effort": effort,
-            "seed": seed,
-            "batch_size": batch_size,
-            "dropped_labels": params["dropped_labels"],
-            "inputs": {"items": params["items"], "taxonomies": digests},
-            "pairs": len(runs.found),
-            **counts,
-            "unjudged_pairs": [p.key() for p in result.unjudged],
-        },
     }
+    if rejudge:
+        doc = {
+            **docs[0][1],
+            **doc,
+            "sectors": label_judge_mod.rejudged_sectors(docs[0][1], result),
+            "judge": {"services": service_record, "sectors": record},
+        }
+    else:
+        doc |= {**label_judge_mod.kept_groups(runs, result), "judge": record}
     out.parent.mkdir(parents=True, exist_ok=True)
     _write_lines_atomic(out, [json.dumps(doc, indent=2) + "\n"])
     typer.echo(

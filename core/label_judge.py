@@ -8,6 +8,9 @@ pair counts as supported only if both passes say so; a pair without two verdicts
 Every supported pair is written, so a service item can be under several service labels (TAX-702).
 ``capability-map`` allows that for a file with a ``judge`` record only.
 
+A judged file can be judged again for its sector pairs only (TAX-705): the service groups stay as
+they are, and the ``judge`` record says which prompt version judged which group.
+
 The verdict file has one line with the run parameters, then one line per accepted batch.
 
 Production caller: ``landscape capability-judge``.
@@ -19,7 +22,7 @@ import json
 import math
 import random
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -38,6 +41,8 @@ SUPPORTED: Final = "supported"
 VERDICTS: Final = (SUPPORTED, "not supported", "unclear")
 # Consecutive failed batches after which a run stops: the endpoint or the settings are broken.
 MAX_FAILURES_IN_ROW: Final = 5
+# Run parameter "mode" of a verdict file of the sector-only mode; the normal mode names none.
+REJUDGE_MODE: Final = "rejudge-sectors"
 
 # Basis of the three figures below: the 80 judge calls of TAX-700 (batches of 20, low effort).
 # 69 took 282 to 888 output tokens (mean 574) and 11 were cut off at 900. A log-normal fit that
@@ -99,6 +104,24 @@ class Runs:
     models: Sequence[str]  # the labelling models, each once
 
 
+def _checked(name: str, doc: object, known: Collection[str]) -> tuple[Groups, list[str]]:
+    """Groups and labelling models of one taxonomy; its item ids must be among ``known``."""
+    if not isinstance(doc, Mapping):
+        raise LabelJudgeError(f"{name}: not a taxonomy object")
+    try:
+        groups = _base_groups(doc)
+    except ValueError as exc:
+        raise LabelJudgeError(f"{name}: {exc}") from None
+    unknown = {i for ls in groups.values() for ids in ls.values() for i in ids} - set(known)
+    if unknown:
+        raise LabelJudgeError(f"{name}: {len(unknown)} item ids are not in --items")
+    named = doc.get("model")  # --extend joins the models of a file with ", "
+    models = [m.strip() for m in named.split(",") if m.strip()] if isinstance(named, str) else []
+    if not models:
+        raise LabelJudgeError(f"{name}: names no model, so independence cannot be checked")
+    return groups, models
+
+
 def load_runs(
     docs: Sequence[tuple[str, object]], items: Sequence[Item], drop: Sequence[str] = ()
 ) -> Runs:
@@ -113,21 +136,9 @@ def load_runs(
     runs: list[Groups] = []
     models: list[str] = []
     for name, doc in docs:
-        if not isinstance(doc, Mapping):
-            raise LabelJudgeError(f"{name}: not a taxonomy object")
-        try:
-            groups = _base_groups(doc)
-        except ValueError as exc:
-            raise LabelJudgeError(f"{name}: {exc}") from None
+        groups, found = _checked(name, doc, set(kinds))
         if runs and any(set(groups[g]) != set(runs[0][g]) for g in COUNT_GROUPS):
             raise LabelJudgeError(f"{name}: its label set differs from that of {docs[0][0]}")
-        unknown = {i for ls in groups.values() for ids in ls.values() for i in ids} - set(kinds)
-        if unknown:
-            raise LabelJudgeError(f"{name}: {len(unknown)} item ids are not in --items")
-        named = doc.get("model")  # --extend joins the models of a file with ", "
-        found = [m.strip() for m in named.split(",") if m.strip()] if isinstance(named, str) else []
-        if not found:
-            raise LabelJudgeError(f"{name}: names no model, so independence cannot be checked")
         models += [m for m in found if m not in models]
         runs.append(groups)
     missing = [x for x in drop if not any(x in runs[0][g] for g in COUNT_GROUPS)]
@@ -142,6 +153,44 @@ def load_runs(
                     if g == "sectors" or kinds[iid] == "service":
                         pairs[Pair(g, label, iid)] = None
     return Runs(labels, list(pairs), models)
+
+
+def _prompt_versions(record: object) -> list[str]:
+    """Prompt versions of a ``judge`` record, also a ``merged`` one; a part without one fails."""
+    if isinstance(record, Mapping):
+        if isinstance(merged := record.get("merged"), list) and merged:
+            return list(dict.fromkeys(v for part in merged for v in _prompt_versions(part)))
+        if isinstance(version := record.get("prompt_version"), str) and version:
+            return [version]
+        if isinstance(services := record.get("services"), Mapping):  # a part of this mode
+            return list(services["prompt_versions"])
+    raise LabelJudgeError("its judge record names no prompt version")
+
+
+def load_judged(name: str, doc: object, digest: str, items: Sequence[Item]) -> tuple[Runs, object]:
+    """Sector pairs of one judged taxonomy, and what the output says about its service labels.
+
+    :class:`LabelJudgeError` without a ``judge`` record that names its prompt versions, without
+    sector pairs, or if an item is unknown. A file of this mode hands on its own service record.
+    """
+    groups, models = _checked(name, doc, {i.id for i in items})
+    assert isinstance(doc, Mapping)  # checked above
+    record = doc.get("judge")
+    if not isinstance(record, Mapping):
+        raise LabelJudgeError(f"{name}: has no judge record")
+    services: object = record.get("services")
+    if not isinstance(services, Mapping):
+        try:
+            versions = _prompt_versions(record)
+        except LabelJudgeError as exc:
+            raise LabelJudgeError(f"{name}: {exc}") from None
+        services = {"prompt_versions": versions, "taxonomy": digest, "record": record}
+    pairs = dict.fromkeys(
+        Pair("sectors", label, iid) for label, ids in groups["sectors"].items() for iid in ids
+    )
+    if not pairs:
+        raise LabelJudgeError(f"{name}: has no sector pairs")
+    return Runs({g: list(groups[g]) for g in COUNT_GROUPS}, list(pairs), models), services
 
 
 def plan(pairs: Sequence[Pair], *, seed: int, batch_pairs: int) -> list[Batch]:
@@ -266,7 +315,8 @@ def read_verdicts(
                 stored = row.get("params") if isinstance(row, dict) else None
                 if not isinstance(stored, dict):
                     raise LabelJudgeError(f"{path}: not a verdict file")
-                changed = [k for k in params if stored.get(k) != params[k]]
+                keys = dict.fromkeys([*params, *stored])
+                changed = [k for k in keys if stored.get(k) != params.get(k)]
                 if changed:
                     raise LabelJudgeError(f"--resume with changed {', '.join(changed)}")
             else:
@@ -315,3 +365,12 @@ def kept_groups(runs: Runs, outcome: Outcome) -> Groups:
     for pair in outcome.kept:
         groups[pair.group][pair.label].append(pair.item_id)
     return groups
+
+
+def rejudged_sectors(source: Mapping[str, object], outcome: Outcome) -> dict[str, list[str]]:
+    """Sector labels of ``source`` with the items of their kept pairs, all in the source's order."""
+    kept = set(outcome.kept)
+    return {
+        label: [i for i in dict.fromkeys(ids) if Pair("sectors", label, i) in kept]
+        for label, ids in _base_groups(source)["sectors"].items()
+    }
