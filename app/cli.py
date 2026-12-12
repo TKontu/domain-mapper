@@ -161,6 +161,7 @@ from app.mosaic import (
 from core import assess as assess_mod
 from core import assess_staged, cost_estimate, inventory_verify, model_routing, review_site
 from core import attribute_extract as attribute_extract_mod
+from core import capability_extend as capability_extend_mod
 from core import capability_map as capability_map_mod
 from core import cell_flag as cell_flag_mod
 from core import dossier_extract as dossier_extract_mod
@@ -7153,7 +7154,8 @@ _FAMILIES_MAX_TOKENS = 16_000
     name="capability-taxonomy",
     help="CAPMAP-582: cluster verified dossier items into services and sectors (one paid call);"
     " --families adds service families to an existing taxonomy (CAPMAP-583, one paid call);"
-    " --from-raw re-validates a saved refused answer without a call (TAX-693).",
+    " --from-raw re-validates a saved refused answer without a call (TAX-693);"
+    " --extend keeps the labels of an existing taxonomy and only assigns new items (TAX-696).",
 )
 def capability_taxonomy_cmd(
     scope: ScopeOpt,
@@ -7170,15 +7172,24 @@ def capability_taxonomy_cmd(
             "--from-raw", help="Validate this saved <out>.rejected-*.json; no model call, no spend."
         ),
     ] = None,
+    extend: Annotated[
+        Path | None,
+        typer.Option(
+            "--extend",
+            help="Keep the labels and assignments of this taxonomy; ask only for items it has not"
+            f" considered, {capability_extend_mod.BATCH_ITEMS} per call. Exit 2 if a batch failed:"
+            " run again with --extend on the new file.",
+        ),
+    ] = None,
     max_usd: Annotated[float, typer.Option("--max-usd", help="Run spend cap (USD).")] = 1.0,
     max_tokens: Annotated[
         int | None,
         typer.Option(
             "--max-tokens",
             min=256,
-            help="Output token limit of the call. Default:"
+            help="Output token limit of each call. Default:"
             f" {capability_map_mod.TAXONOMY_BASE_TOKENS} +"
-            f" {capability_map_mod.TAXONOMY_TOKENS_PER_ITEM} per verified item;"
+            f" {capability_map_mod.TAXONOMY_TOKENS_PER_ITEM} per item asked;"
             f" {_FAMILIES_MAX_TOKENS} with --families.",
         ),
     ] = None,
@@ -7187,6 +7198,9 @@ def capability_taxonomy_cmd(
 
     A refused answer is kept beside ``out``; ``--from-raw`` validates it again for free.
     """
+    if extend is not None and (families or from_raw is not None):
+        typer.echo("error: --extend cannot be combined with --families or --from-raw", err=True)
+        raise typer.Exit(2)
     if from_raw is not None and families:
         typer.echo("error: --from-raw cannot be combined with --families", err=True)
         raise typer.Exit(2)
@@ -7218,6 +7232,11 @@ def capability_taxonomy_cmd(
     if not verified:
         typer.echo("error: no verified items", err=True)
         raise typer.Exit(2)
+    if extend is not None:
+        _taxonomy_extend(
+            settings, extractor, extend, verified, out, max_usd=max_usd, max_tokens=max_tokens
+        )
+        return
     fitting = capability_map_mod.taxonomy_max_tokens(len(verified))
     if max_tokens is None:
         max_tokens = fitting
@@ -7286,7 +7305,7 @@ def capability_taxonomy_cmd(
     finally:
         engine.dispose()
     _write_taxonomy(
-        out, taxonomy, dropped=dropped, items=len(verified), model=extractor.model, usd=res.cost
+        out, taxonomy, dropped=dropped, items=verified, model=extractor.model, usd=res.cost
     )
 
 
@@ -7320,7 +7339,7 @@ def _write_taxonomy(
     taxonomy: Mapping[str, Mapping[str, Sequence[str]]],
     *,
     dropped: int,
-    items: int,
+    items: Sequence[capability_map_mod.Item],
     model: str,
     usd: float,
 ) -> None:
@@ -7330,10 +7349,11 @@ def _write_taxonomy(
         "prompt_version": capability_map_mod.PROMPT_VERSION,
         "model": model,
         "usd": round(usd, 4),
-        "items": items,
+        "items": len(items),
         "service_items_assigned": len(assigned),
         "service_refs_dropped": dropped,
         **taxonomy,
+        "considered": [i.id for i in items],  # TAX-696: --extend does not ask these again
     }
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
@@ -7372,7 +7392,144 @@ def _taxonomy_from_raw(path: Path, items: Path, out: Path) -> None:
         taxonomy, dropped = _checked_taxonomy(raw["answer"], verified)
     except capability_map_mod.TaxonomyError as exc:
         refuse(f"taxonomy rejected: {exc}")
-    _write_taxonomy(out, taxonomy, dropped=dropped, items=len(verified), model=model, usd=usd)
+    _write_taxonomy(out, taxonomy, dropped=dropped, items=verified, model=model, usd=usd)
+
+
+def _taxonomy_extend(
+    settings: Settings,
+    extractor: model_routing.NamedModel,
+    path: Path,
+    verified: Sequence[capability_map_mod.Item],
+    out: Path,
+    *,
+    max_usd: float,
+    max_tokens: int | None,
+) -> None:
+    """TAX-696: assign the items taxonomy ``path`` has not considered to its fixed labels.
+
+    ``out`` is written after every accepted batch, so a later failure keeps what was paid for.
+    """
+
+    def refuse(why: str) -> NoReturn:
+        typer.echo(f"error: --extend {path}: {why}", err=True)
+        raise typer.Exit(2)
+
+    if path.resolve() == out.resolve():
+        refuse("--out must be another file")
+    try:
+        base = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        refuse(f"cannot be read: {exc}")
+    try:
+        ext = capability_extend_mod.start_extension(base, verified)
+    except capability_map_mod.TaxonomyError as exc:
+        refuse(f"malformed taxonomy: {exc}")
+    kept = len(ext.considered)
+    batches = capability_extend_mod.batches(ext.ask)
+    prompts = [capability_extend_mod.extend_prompt(ext.groups, b) for b in batches]
+    fitting = [capability_map_mod.taxonomy_max_tokens(len(b)) for b in batches]
+    limits = fitting if max_tokens is None else [max_tokens] * len(batches)
+    if max_tokens is not None and max_tokens < max(fitting, default=0):
+        typer.echo(
+            f"warning: --max-tokens {max_tokens} is below {max(fitting)}, the default for"
+            f" {len(batches[0])} items; a truncated answer is paid for and lost",
+            err=True,
+        )
+    estimate = sum(
+        (estimate_tokens(p) * extractor.rate_in + limit * extractor.rate_out) / 1_000_000
+        for p, limit in zip(prompts, limits, strict=True)
+    )
+    typer.echo(
+        f"estimate: {len(ext.ask)} items in {len(batches)} batches, up to {estimate:.4f} USD;"
+        f" model {extractor.model} on provider {extractor.provider};"
+        f" output limit {max(limits, default=0)} tokens per call; cap {max_usd:.4f} USD"
+    )
+    if estimate > max_usd:
+        typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
+        raise typer.Exit(2)
+    usd, dropped, failed, failed_items, accepted = 0.0, 0, 0, 0, 0
+
+    def write() -> None:
+        models = [m for m in str(base.get("model") or "").split(", ") if m]
+        if accepted and extractor.model not in models:
+            models.append(extractor.model)
+        doc = {
+            "prompt_version": base.get("prompt_version"),  # of the run that made the labels
+            "extend_prompt_version": capability_extend_mod.EXTEND_PROMPT_VERSION,
+            "model": ", ".join(models),
+            "usd": round(usd, 4),  # of this run
+            "items": len(verified),
+            "service_items_assigned": len({i for x in ext.groups["services"].values() for i in x}),
+            "service_refs_dropped": dropped,
+            **ext.groups,
+            "considered": [i.id for i in verified if i.id in ext.considered],
+            **{k: base[k] for k in ("families", "families_prompt_version") if k in base},
+        }
+        out.parent.mkdir(parents=True, exist_ok=True)
+        _write_lines_atomic(out, [json.dumps(doc, indent=2) + "\n"])
+
+    if batches:
+        engine = _open_engine(settings)
+        spend = RunSpend()
+        try:
+            try:  # one client per output limit; the spend counter is shared
+                llms = {
+                    limit: _make_dossier_llm(
+                        settings, engine, extractor, budget_usd=max_usd, spend=spend,
+                        max_tokens=limit,
+                    )
+                    for limit in dict.fromkeys(limits)
+                }  # fmt: skip
+            except (ValueError, LlmError) as exc:
+                typer.echo(f"error: {exc}", err=True)
+                raise typer.Exit(2) from None
+            run_id = _open_run(engine, capability_extend_mod.EXTEND_PURPOSE)
+            try:
+                for n, (batch, prompt, limit) in enumerate(
+                    zip(batches, prompts, limits, strict=True), start=1
+                ):
+                    try:
+                        res = llms[limit].complete(
+                            prompt,
+                            purpose=capability_extend_mod.EXTEND_PURPOSE,
+                            run_id=run_id,
+                            json_schema=capability_map_mod.TAXONOMY_SCHEMA,
+                        )
+                        usd += res.cost
+                        groups, lost = capability_extend_mod.check_batch(
+                            res.parsed, ext.groups, batch
+                        )
+                    except (LlmError, capability_map_mod.TaxonomyError) as exc:
+                        usd += exc.cost if isinstance(exc, LlmError) else 0.0
+                        failed += 1
+                        failed_items += len(batch)
+                        typer.echo(f"error: batch {n} of {len(batches)}: {exc}", err=True)
+                        continue
+                    ext.add(batch, groups)
+                    dropped += lost
+                    accepted += 1
+                    write()
+            except BaseException as exc:
+                _close_run_aborting(engine, run_id, exc)
+                raise
+            _close_run(engine, run_id, FAILED if failed else FINISHED)
+        finally:
+            engine.dispose()
+    write()
+    labelled = {i for g in ext.groups.values() for ids in g.values() for i in ids}
+    assigned = sum(1 for i in ext.ask if i.id in labelled)
+    typer.echo(
+        f"kept={kept} left_out={ext.left_out} asked={len(ext.ask)} assigned={assigned}"
+        f" without_label={len(ext.ask) - failed_items - assigned} dropped={dropped}"
+        f" failed_batches={failed} usd={usd:.4f}"
+    )
+    if failed:
+        typer.echo(
+            f"error: {failed} of {len(batches)} batches failed, {failed_items} items not"
+            f" considered; ask only those with --extend {out} and a new --out",
+            err=True,
+        )
+        raise typer.Exit(2)
 
 
 def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: int) -> None:
