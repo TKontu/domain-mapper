@@ -100,7 +100,7 @@ from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from itertools import chain, islice
 from pathlib import Path
-from typing import Annotated, Any, Literal, NoReturn, cast
+from typing import Annotated, Any, Final, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
 import typer
@@ -169,6 +169,7 @@ from core import attribute_extract as attribute_extract_mod
 from core import capability_extend as capability_extend_mod
 from core import capability_map as capability_map_mod
 from core import cell_flag as cell_flag_mod
+from core import document_owner as document_owner_mod
 from core import dossier_extract as dossier_extract_mod
 from core import entity_merge as entity_merge_mod
 from core import label_judge as label_judge_mod
@@ -8421,6 +8422,51 @@ def _screen_statuses(db: Path) -> dict[int, tuple[str, str]]:
     return {int(i): (str(d or ""), str(s or "")) for i, d, s in rows}
 
 
+def _snapshot_text(con: sqlite3.Connection, snapshot_id: int | None) -> str | None:
+    """Text of one snapshot; overlap of chunks is skipped within one document page.
+
+    A repeated overlap would start inside a line and make that line look unique.
+    """
+    parts: list[str] = []
+    end, last = 0, None
+    for body, start, stop, page in con.execute(
+        "SELECT text, char_start, char_end, page FROM chunk WHERE snapshot_id = ? ORDER BY seq",
+        (snapshot_id,),
+    ):
+        if page != last:
+            end, last = 0, page
+        if parts and start >= end:
+            parts.append("\n")
+        parts.append(str(body)[max(0, end - start) :])
+        end = max(end, stop)
+    return "".join(parts) or None
+
+
+def _cited_text(
+    con: sqlite3.Connection, url: str, sha256: str | None, snapshot_id: int | None
+) -> str | None:
+    """Text of that snapshot of ``url``, else of the first one with the same content digest."""
+    if snapshot_id is not None:
+        cited = con.execute(
+            "SELECT sha256 FROM snapshot WHERE id = :i AND (final_url = :u OR url = :u)",
+            {"i": snapshot_id, "u": url},
+        ).fetchone()
+        if cited is None:  # not a snapshot of this page: another store
+            return None
+        if text := _snapshot_text(con, snapshot_id):
+            return text
+        sha256 = cited[0]
+    if not sha256:
+        return None
+    (same,) = con.execute(
+        "SELECT MIN(s.id) FROM snapshot s"
+        " WHERE (s.final_url = :u OR s.url = :u) AND s.sha256 = :h"
+        " AND EXISTS (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id)",
+        {"u": url, "h": sha256},
+    ).fetchone()
+    return _snapshot_text(con, same)
+
+
 def _with_unit_rows[T](
     declared: Path,
     db: Path | None,
@@ -8453,26 +8499,6 @@ def _with_unit_rows[T](
         con = sqlite3.connect(f"file:{raw}?mode=ro", uri=True)
         try:
 
-            def stored(snapshot_id: int | None) -> str | None:
-                """Text of one snapshot; overlap of chunks is skipped within one document page.
-
-                A repeated overlap would start inside a line and make that line look unique.
-                """
-                parts: list[str] = []
-                end, last = 0, None
-                for body, start, stop, page in con.execute(
-                    "SELECT text, char_start, char_end, page FROM chunk"
-                    " WHERE snapshot_id = ? ORDER BY seq",
-                    (snapshot_id,),
-                ):
-                    if page != last:
-                        end, last = 0, page
-                    if parts and start >= end:
-                        parts.append("\n")
-                    parts.append(str(body)[max(0, end - start) :])
-                    end = max(end, stop)
-                return "".join(parts) or None
-
             def entity_pages(entity_id: int) -> Iterator[Iterator[str]]:
                 """Per stored page of the entity, the texts of its versions."""
                 versions: dict[str, list[int]] = {}
@@ -8482,29 +8508,10 @@ def _with_unit_rows[T](
                 ):
                     versions.setdefault(unit_rows_mod.url_key(url), []).append(sid)
                 for sids in versions.values():
-                    yield (text for sid in sids if (text := stored(sid)))
+                    yield (text for sid in sids if (text := _snapshot_text(con, sid)))
 
             def page_text(url: str, sha256: str | None, snapshot_id: int | None) -> str | None:
-                if snapshot_id is not None:
-                    cited = con.execute(
-                        "SELECT sha256 FROM snapshot"
-                        " WHERE id = :i AND (final_url = :u OR url = :u)",
-                        {"i": snapshot_id, "u": url},
-                    ).fetchone()
-                    if cited is None:  # not a snapshot of this page: another store
-                        return None
-                    if text := stored(snapshot_id):
-                        return text
-                    sha256 = cited[0]
-                if not sha256:
-                    return None
-                (same,) = con.execute(
-                    "SELECT MIN(s.id) FROM snapshot s"
-                    " WHERE (s.final_url = :u OR s.url = :u) AND s.sha256 = :h"
-                    " AND EXISTS (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id)",
-                    {"u": url, "h": sha256},
-                ).fetchone()
-                return stored(same)
+                return _cited_text(con, url, sha256, snapshot_id)
 
             units = {
                 eid: dataclasses.replace(
@@ -8546,6 +8553,134 @@ def _apply_unit_rows(
             err=True,
         )
     return kept, counts, digest
+
+
+_PAGE_COLUMNS: Final = {
+    "snapshot": frozenset({"id", "url", "final_url", "sha256", "content_type"}),
+    "chunk": frozenset({"snapshot_id", "seq", "text", "page", "char_start", "char_end"}),
+}
+
+
+def _hold_unnamed_pdfs(
+    declared: Path | None,
+    db: Path,
+    names: Mapping[str, tuple[str, str]],
+    ids: Collection[int],
+    verified: Sequence[capability_map_mod.Item],
+) -> tuple[
+    list[capability_map_mod.Item], dict[str, object], dict[int, list[capability_map_mod.Item]]
+]:
+    """PDF-702: ``verified`` without items from stored PDFs that do not name the provider.
+
+    Also returns the ``pdf_owner`` report (without its list of documents) and the held items per
+    provider. ``names`` are (name, domain) of the store; ``declared`` the accepted documents; exit
+    2 when they or the store cannot be read. A store without the page tables checks nothing: with
+    a declaration that is an error, else a warning, and every item is counted as not checked.
+    """
+    accepted: dict[int, frozenset[str]] = {}
+    if declared is not None:
+        try:
+            accepted = document_owner_mod.load_accepted(declared.read_text(encoding="utf-8"), ids)
+        except (OSError, UnicodeDecodeError, document_owner_mod.DocumentsError) as exc:
+            typer.echo(f"error: accepted documents: {exc}", err=True)
+            raise typer.Exit(2) from None
+    raw = str(db).removeprefix("sqlite:///")
+    try:
+        con = sqlite3.connect(f"file:{raw}?mode=ro", uri=True)
+        try:
+
+            def columns(table: str) -> set[str]:
+                return {str(row[1]) for row in con.execute(f"PRAGMA table_info({table})")}
+
+            missing = [
+                f"{table}.{column}"
+                for table, needed in _PAGE_COLUMNS.items()
+                for column in sorted(needed - columns(table))
+            ]
+            if missing:
+                reason = f"the store has no {', '.join(missing)}"
+                if declared is not None:
+                    typer.echo(f"error: accepted documents: {reason}", err=True)
+                    raise typer.Exit(2)
+                typer.echo(
+                    f"warning: {reason}: no cited PDF was checked for naming the provider;"
+                    f" {len(verified)} items are not checked",
+                    err=True,
+                )
+                unchecked = Counter(i.entity_id for i in verified)
+                entities = {str(e): {"items_not_checked": n} for e, n in sorted(unchecked.items())}
+                return list(verified), {"not_run": reason, "entities": entities}, {}
+            legal: dict[int, list[str]] = {}
+            if {"entity_id", "legal_name", "confidence"} <= columns("entity_identifier"):
+                for eid, name, confidence in con.execute(
+                    "SELECT entity_id, legal_name, confidence FROM entity_identifier"
+                    " WHERE legal_name IS NOT NULL ORDER BY entity_id, legal_name"
+                ):  # a low-confidence identifier can be another company's
+                    if confidence in capability_map_mod.CHECKABLE_CONFIDENCE:
+                        legal.setdefault(int(eid), []).append(str(name))
+            kept, counts, held = document_owner_mod.filter_items(
+                verified,
+                {
+                    e: document_owner_mod.provider_names(*names[str(e)], legal.get(e, []))
+                    for e in ids
+                    if str(e) in names
+                },
+                accepted,
+                lambda item: {
+                    str(kind)
+                    for (kind,) in con.execute(
+                        "SELECT DISTINCT content_type FROM snapshot"
+                        " WHERE (final_url = :u OR url = :u) AND sha256 = :h",
+                        {"u": item.url, "h": item.sha256},
+                    )
+                },
+                lambda item: _cited_text(con, item.url, item.sha256, None),
+            )
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        typer.echo(f"error: cannot read page text: {exc}", err=True)
+        raise typer.Exit(2) from None
+    for eid, n in counts.items():
+        typer.echo(
+            f"documents of entity {eid}: held back {n['pdfs_held']} of {n['pdfs']} PDFs and"
+            f" {n['items_held']} of {n['items_on_pdfs']} items on PDFs (text does not name the"
+            f" provider); accepted by declaration: {n['items_accepted_by_declaration']} items;"
+            f" not checked: {n['items_not_checked']} items",
+            err=True,
+        )
+    cited = {(i.entity_id, unit_rows_mod.url_key(i.url)) for i in verified}
+    for eid, urls in sorted(accepted.items()):
+        if unused := sum(1 for url in urls if (eid, url) not in cited):
+            typer.echo(
+                f"warning: entity {eid}: {unused} accepted document(s) cited by no item", err=True
+            )
+    by_entity: dict[int, list[capability_map_mod.Item]] = {}
+    for item in held:
+        by_entity.setdefault(item.entity_id, []).append(item)
+    return kept, {"entities": {str(e): n for e, n in counts.items()}}, by_entity
+
+
+def _held_documents(
+    held: Mapping[int, Sequence[capability_map_mod.Item]], lines: Iterable[str]
+) -> list[dict[str, object]]:
+    """Per held-back document: provider, address, statements read from it, accepted ones held."""
+    accepted = Counter(
+        (eid, unit_rows_mod.url_key(i.url)) for eid, items in held.items() for i in items
+    )
+    versions = {(eid, i.url, i.sha256) for eid, items in held.items() for i in items}
+    rows: Counter[tuple[int, str]] = Counter()
+    for line in lines:
+        row = json.loads(line) if line.strip() else {}
+        if not row:
+            continue
+        eid, url = int(row["entity_id"]), str(row.get("url", ""))
+        if (eid, url, str(row.get("sha256") or "")) in versions:
+            rows[eid, unit_rows_mod.url_key(url)] += 1
+    return [
+        {"entity_id": eid, "url": url, "items": rows[eid, url], "items_accepted": n}
+        for (eid, url), n in sorted(accepted.items())
+    ]
 
 
 def _unit_page_warning(page: str, option: str, found: str | None, expected: str | None) -> None:
@@ -8639,8 +8774,20 @@ def capability_map_cmd(
             " listed as checked.",
         ),
     ] = None,
+    accepted_documents: Annotated[
+        Path | None,
+        typer.Option(
+            "--accepted-documents",
+            help='Private JSON {"<entity id>": {"accept": {"<address>": "<reason>"}}}: stored PDFs'
+            " that count although their text does not name the provider. Other such PDFs are held"
+            " back and listed in fill.json whenever --entity-names-db is given.",
+        ),
+    ] = None,
 ) -> None:
     """Grid ``capability-map.html``, profiled entity pages and ``fill.json`` under ``--out``."""
+    if accepted_documents is not None and entity_names_db is None:
+        typer.echo("error: --accepted-documents needs --entity-names-db", err=True)
+        raise typer.Exit(2)
     verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
     tax = json.loads(taxonomy.read_text(encoding="utf-8"))
     try:  # re-validate: the file may be stale against the items
@@ -8687,6 +8834,20 @@ def capability_map_cmd(
         verified, unit_counts, unit_digest = _apply_unit_rows(
             unit_rows, entity_names_db, ids, verified
         )
+    # PDF-702: after the unit rule, so that an item is excluded and counted once
+    held: dict[int, list[capability_map_mod.Item]] = {}
+    pdf_owner: dict[str, object] | None = None
+    if entity_names_db is not None:
+        verified, pdf_owner, held = _hold_unnamed_pdfs(
+            accepted_documents, entity_names_db, names, ids, verified
+        )
+        with items.open(encoding="utf-8") as lines:
+            pdf_owner["held"] = _held_documents(held, lines if held else ())
+    elif verified:
+        typer.echo(
+            "note: cited PDFs were not checked for naming the provider (--entity-names-db)",
+            err=True,
+        )
     out.mkdir(parents=True, exist_ok=True)
     pages_out = out / "pages"
     page_of: dict[int, str] = {}
@@ -8726,16 +8887,17 @@ def capability_map_cmd(
     )
     capability_map_mod.assign_families(columns, dict(tax.get("families") or {}))
     kept = capability_map_mod.select_columns(columns, providers)
-    unit_items: dict[int, list[dict[str, object]]] = {e: [] for e in unit_counts}
-    if unit_counts:  # raw rows of the items that count, for a pre-rendered dossier section
-        counted = {i.id for i in verified if i.entity_id in unit_counts}
+    # providers that lost items to the unit rule or the PDF rule
+    section_items: dict[int, list[dict[str, object]]] = {e: [] for e in {*unit_counts, *held}}
+    if section_items:  # raw rows of the items that count, for a pre-rendered dossier section
+        counted = {i.id for i in verified if i.entity_id in section_items}
         for line in items.read_text(encoding="utf-8").splitlines():
             row = json.loads(line) if line.strip() else {}
             if row and capability_map_mod.is_verified(row):
                 iid = capability_map_mod.item_id(row)
                 if iid in counted:
                     counted.discard(iid)
-                    unit_items[int(row["entity_id"])].append(row)
+                    section_items[int(row["entity_id"])].append(row)
     for eid, page in sources.items():  # STYLE-597: profile, map evidence and the site shell
         profile = capability_map_mod.render_profile(verified, eid)
         source = page.read_text(encoding="utf-8")
@@ -8749,9 +8911,9 @@ def capability_map_cmd(
         text = capability_map_mod.insert_profile(
             strip_marker(source), profile
         )  # CAPMAP-582: a capability-map page is never a mosaic-owned page
-        if eid in unit_items and dossier_extract_mod.SECTION_MARKER in text:
+        if eid in section_items and dossier_extract_mod.SECTION_MARKER in text:
             text = dossier_extract_mod.insert_section(
-                text, dossier_extract_mod.render_section(unit_items[eid])
+                text, dossier_extract_mod.render_section(section_items[eid])
             )  # UNIT-698: `dossier-render` wrote every accepted item, group pages included
         text = review_site.entity_page(capability_map_mod.insert_map_link(text), kept, eid)
         (pages_out / page.name).write_text(text, encoding="utf-8")
@@ -8825,6 +8987,8 @@ def capability_map_cmd(
     }
     if unit_counts:
         report["unit_rows"] = {str(e): n for e, n in sorted(unit_counts.items())}
+    if pdf_owner is not None:
+        report["pdf_owner"] = pdf_owner
     if before_mosaic is not None:
         report["before"] = capability_map_mod.fill_from_mosaic(
             before_mosaic.read_text(encoding="utf-8")

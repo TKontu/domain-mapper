@@ -91,11 +91,7 @@ class UnitRow:
 
     def named_in(self, text: str) -> bool:
         """True when ``text`` has a name or form as whole words; case and spaces folded."""
-        folded = _fold(text)
-        return any(
-            re.search(rf"(?<!\w){re.escape(_fold(n))}(?!\w)", folded)
-            for n in (*self.names, *self.forms)
-        )
+        return names_in((*self.names, *self.forms), text)
 
     def counts(self, url: str, page_text: Callable[[], str | None]) -> bool | None:
         """The page rule: ``url`` is checked, or its text names the unit outside repeated blocks.
@@ -116,6 +112,12 @@ class UnitRow:
 
 def _fold(text: str) -> str:
     return " ".join(text.split()).casefold()
+
+
+def names_in(names: Iterable[str], text: str) -> bool:
+    """True when ``text`` has one of ``names`` as whole words; case and spaces folded."""
+    folded = _fold(text)
+    return any(re.search(rf"(?<!\w){re.escape(_fold(n))}(?!\w)", folded) for n in names)
 
 
 def _block(line: str) -> bytes:
@@ -139,13 +141,6 @@ def url_key(url: str) -> str:
     parts = urlsplit(url.strip())
     query = f"?{parts.query}" if parts.query else ""
     return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path.rstrip('/')}{query}"
-
-
-def _no_repeats(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    out = dict(pairs)
-    if len(out) != len(pairs):
-        raise UnitRowsError("a key is given twice in one object")
-    return out
 
 
 def _strings(raw: object) -> list[str] | None:
@@ -173,32 +168,68 @@ def _is_form(form: str, name: str) -> bool:
     )
 
 
+def declared_entries(
+    raw: str,
+    known: Collection[int],
+    keys: Collection[str],
+    error: type[ValueError],
+    *,
+    empty: str,
+    shape: str,
+) -> dict[int, dict[str, Any]]:
+    """Entity id -> object of a private JSON declaration; raise ``error`` on any unusable entry.
+
+    ``known`` holds the entity ids of the map and ``keys`` the keys an entry may have; ``empty`` is
+    the message for a declaration without entries, ``shape`` says what an entry must be. Shared
+    with :mod:`core.document_owner`.
+    """
+
+    def no_repeats(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out = dict(pairs)
+        if len(out) != len(pairs):
+            raise error("a key is given twice in one object")
+        return out
+
+    try:
+        doc = json.loads(raw, object_pairs_hook=no_repeats)
+    except json.JSONDecodeError as exc:
+        raise error(f"not JSON: {exc}") from None
+    if not isinstance(doc, dict):
+        raise error("expected an object keyed by entity id")
+    if not doc:
+        raise error(empty)
+    out: dict[int, dict[str, Any]] = {}
+    for key, entry in doc.items():
+        if not re.fullmatch(r"[0-9]+", key):
+            raise error(f"{key!r} is not an entity id")
+        eid = int(key)
+        if eid in out:
+            raise error(f"entity {eid} is declared twice")
+        if eid not in known:
+            raise error(f"entity {eid} is not in the map")
+        if not isinstance(entry, dict):
+            raise error(f"entity {eid}: expected {shape}")
+        if set(entry) - set(keys):
+            raise error(f"entity {eid}: unknown key {sorted(set(entry) - set(keys))}")
+        out[eid] = entry
+    return out
+
+
 def load_unit_rows(raw: str, known: Collection[int]) -> dict[int, UnitRow]:
     """Entity id -> :class:`UnitRow`; raise :class:`UnitRowsError` on any unusable entry.
 
     ``known`` holds the entity ids of the map; a declared id outside it is an error.
     """
-    try:
-        doc = json.loads(raw, object_pairs_hook=_no_repeats)
-    except json.JSONDecodeError as exc:
-        raise UnitRowsError(f"not JSON: {exc}") from None
-    if not isinstance(doc, dict):
-        raise UnitRowsError("expected an object keyed by entity id")
-    if not doc:
-        raise UnitRowsError("no unit row declared")
     out: dict[int, UnitRow] = {}
-    for key, entry in doc.items():
-        if not re.fullmatch(r"[0-9]+", key):
-            raise UnitRowsError(f"{key!r} is not an entity id")
-        eid = int(key)
-        if eid in out:
-            raise UnitRowsError(f"entity {eid} is declared twice")
-        if eid not in known:
-            raise UnitRowsError(f"entity {eid} is not in the map")
-        if not isinstance(entry, dict):
-            raise UnitRowsError(f"entity {eid}: expected an object with a name")
-        if set(entry) - _KEYS:
-            raise UnitRowsError(f"entity {eid}: unknown key {sorted(set(entry) - _KEYS)}")
+    entries = declared_entries(
+        raw,
+        known,
+        _KEYS,
+        UnitRowsError,
+        empty="no unit row declared",
+        shape="an object with a name",
+    )
+    for eid, entry in entries.items():
         names = _strings(entry.get("names"))
         if not names:
             raise UnitRowsError(f"entity {eid}: needs at least one name in a list 'names'")
