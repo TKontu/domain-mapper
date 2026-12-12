@@ -122,6 +122,7 @@ from adapters.html_parser import HtmlParser
 from adapters.http_transport import get_capped, get_robots, make_post_transport
 from adapters.llm import (
     LLM,
+    BudgetedLLM,
     DbTarget,
     LlmBudgetExceeded,
     LlmError,
@@ -1431,6 +1432,36 @@ def _close_run_aborting(engine: Engine, run_id: int | None, exc: BaseException) 
         _close_run(engine, run_id, FAILED)
     except SQLAlchemyError as close_exc:
         typer.echo(f"error: database unavailable ({type(close_exc).__name__})", err=True)
+
+
+NOT_DONE_IDS_SHOWN = 20  # a longer list is given as a count only
+
+
+def _not_done(what: str, count: int, ids: Iterable[object], id_kind: str = "") -> str:
+    """``<what> not done: N``, with the distinct ids while they are few (CAP-700)."""
+    distinct = list(dict.fromkeys(ids))
+    if len(distinct) > NOT_DONE_IDS_SHOWN:
+        return f"{what} not done: {count}"
+    return f"{what} not done: {count} ({id_kind}{' ' if id_kind else ''}{_comma(distinct)})"
+
+
+def _comma(ids: Iterable[object]) -> str:
+    return ", ".join(map(str, ids))
+
+
+def _echo_cap_stop(cap: float, spent: float, not_done: str, then: str) -> None:
+    """The one stderr line of a run stopped by its spend cap (CAP-699, CAP-700): what was not
+    done and what to do next. The caller closes the run row ``failed`` and exits 1."""
+    typer.echo(
+        f"error: stopped by the spend cap: cap {cap:.4f} USD, spent {spent:.4f} USD;"
+        f" {not_done}; {then}",
+        err=True,
+    )
+
+
+def _run_spend(llm: LLM, engine: Engine, run_id: int) -> float:
+    """USD counted against the cap of ``llm``; from the call log when it has no counter."""
+    return llm.spent if isinstance(llm, BudgetedLLM) else cost_estimate.run_cost(engine, run_id)
 
 
 class _ScreenBudgetStop(Exception):
@@ -6101,6 +6132,10 @@ def _extract_pair(
     return _PairExtraction(entity_id, attribute.id, extraction, len(chunks), value_id)
 
 
+class _AttributesCapStop(Exception):
+    """Raised by the batch handler so StageRunner leaves the pair undone and stops (CAP-700)."""
+
+
 ATTRIBUTE_EXTRACT_PAGE = 500  # keyset page size; one current-values query per page (AT-09)
 
 
@@ -6114,13 +6149,19 @@ def _run_attributes_extract_batch(
     limit: int | None,
     *,
     skip_existing: bool = False,
-) -> tuple[int, int, int, int, int, int]:
+) -> tuple[int, int, int, int, int, int, list[str]]:
     """AT-08 batch: every ``in_scope`` entity × each attribute, sequentially.
 
     Entities stream in ascending id via :func:`iter_entities` keyset paging (one page in memory,
     at most ``limit`` entities); per-pair ``AttributeExtractError``/``LlmError`` is recorded and
     the batch continues. Prints one line per pair. Returns ``(pairs, stored, null, failed,
-    errors, skipped)``. One committed transaction per pair; earlier pairs are never rolled back.
+    errors, skipped, not_done)``. One committed transaction per pair; earlier pairs are never
+    rolled back.
+
+    CAP-700: ``LlmBudgetExceeded`` stops the batch. ``not_done`` then has the refused pair and every
+    later one this run would have run, as ``"<entity_id>:<attribute_id>"``; they are in ``pairs``
+    only. The refused pair's unit is ``failed`` (retried, like an errored one); the later pairs
+    get no unit.
 
     AT-09 ``skip_existing``: per keyset page (<= ``ATTRIBUTE_EXTRACT_PAGE`` ids) current values
     are loaded once with :func:`core.attribute_store.current_attribute_values_many` (one extra
@@ -6137,6 +6178,7 @@ def _run_attributes_extract_batch(
     pair whose checks fail is still ``done``; an errored pair is a ``failed`` unit, retried later.
     """
     pairs = stored = null = failed = errors = skipped = 0
+    not_done: list[str] = []
     stream = iter_entities(
         engine,
         pack.scope.id,
@@ -6178,6 +6220,9 @@ def _run_attributes_extract_batch(
             result = _extract_pair(
                 engine, llm, run_id, entity_id, attribute, n, pack.scope.formal_documents
             )
+        except LlmBudgetExceeded as exc:
+            not_done.append(key)
+            raise _AttributesCapStop(str(exc)) from exc
         except (AttributeExtractError, LlmError) as exc:
             errors += 1
             typer.echo(
@@ -6209,15 +6254,23 @@ def _run_attributes_extract_batch(
             yield page
 
     # A pair already done for the same input is skipped by the runner (RT-01).
-    summary = StageRunner(engine).run(
-        "attributes_extract",
-        chain.from_iterable(units(page) for page in pages()),
-        handle,
-        run_id=run_id,
-        catch=(AttributeExtractError, LlmError),
-    )
-    skipped += summary.skipped
-    return pairs, stored, null, failed, errors, skipped
+    work = chain.from_iterable(units(page) for page in pages())
+    try:
+        summary = StageRunner(engine).run(
+            "attributes_extract",
+            work,
+            handle,
+            run_id=run_id,
+            catch=(AttributeExtractError, LlmError),
+        )
+        skipped += summary.skipped
+    except _AttributesCapStop:
+        # Read the rest without a call: what is already done is skipped, as in a full run.
+        not_done.extend(
+            key for key, digest in work if not _unit_done(engine, "attributes_extract", key, digest)
+        )
+        skipped = pairs - stored - null - failed - errors - len(not_done)
+    return pairs, stored, null, failed, errors, skipped, not_done
 
 
 def _reopen_reverted_unit(
@@ -6499,7 +6552,10 @@ def run_attributes_extract(
     ``entity E attribute A value V checks pass|fail chunks N attribute_value ID|-`` (or ``entity E
     attribute A error <Class>: msg``) line per pair then ``pairs P stored S null U failed F errors
     X skipped K``. SC-05: undecided entities of the scope are not extracted; one stderr line
-    counts them per status before the batch starts.
+    counts them per status before the batch starts. CAP-700: when ``DM_LLM_BUDGET_USD`` stops the
+    batch with pairs undone, the count line ends with ``not_done D``, one stderr line gives the
+    cap, the spend and the pairs, the run closes ``failed`` and the exit is 1; the same command
+    runs them.
 
     Single mode prints ``value V checks pass|fail chunks N``, ``quote ...``, ``failure ...`` and
     ``attribute_value ID|-``. Exit 0 when checks pass (single) / no pair failed checks or errored
@@ -6578,20 +6634,30 @@ def run_attributes_extract(
             )
             try:
                 _echo_undecided(engine, pack.scope.id, "screen them again or use --entity")
-                pairs, stored, null, failed, errors, skipped = _run_attributes_extract_batch(
-                    engine, llm, run_id, pack, attributes, n, limit, skip_existing=skip_existing
+                pairs, stored, null, failed, errors, skipped, not_done = (
+                    _run_attributes_extract_batch(
+                        engine, llm, run_id, pack, attributes, n, limit, skip_existing=skip_existing
+                    )
                 )
             except SQLAlchemyError:
                 raise  # the outer handler closes the run best-effort and prints one line
             except BaseException as exc:
                 _close_run_aborting(engine, run_id, exc)
                 raise
-            _close_run(engine, run_id, FINISHED)
+            _close_run(engine, run_id, FAILED if not_done else FINISHED)
             typer.echo(
                 f"pairs {pairs} stored {stored} null {null} failed {failed} "
                 f"errors {errors} skipped {skipped}"
+                + (f" not_done {len(not_done)}" if not_done else "")
             )
-            if failed or errors:
+            if not_done:
+                _echo_cap_stop(
+                    settings.llm_budget_usd,
+                    _run_spend(llm, engine, run_id),
+                    _not_done("pairs", len(not_done), not_done),
+                    "the same command skips the pairs already done and runs the rest",
+                )
+            if failed or errors or not_done:
                 raise typer.Exit(1)
             return
 
@@ -7183,12 +7249,12 @@ def run_dossier_extract(
     typer.echo(json.dumps({k: v for k, v in report.items() if k != "per_entity"}, indent=2))
     if cut_off:
         failed = [o.entity_id for o in outcomes if o.entity_id in ran - {*cut_off} and o.error]
-        typer.echo(
-            f"error: stopped by the spend cap: cap {max_usd:.4f} USD, spent {spend.total:.4f} USD;"
-            f" entities not done: {', '.join(map(str, cut_off))};"
-            + (f" in error for other reasons: {', '.join(map(str, failed))};" if failed else "")
-            + " the same command with --resume runs them",
-            err=True,
+        _echo_cap_stop(
+            max_usd,
+            spend.total,
+            f"entities not done: {_comma(cut_off)}"
+            + (f"; in error for other reasons: {_comma(failed)}" if failed else ""),
+            "the same command with --resume runs them",
         )
         raise typer.Exit(1)
 
@@ -10330,9 +10396,13 @@ def run_silent_audit(
     before any call or run row. Then one run row of stage ``silent_audit`` and one call per cell
     (purpose ``silent_audit`` in the LLM call log). Prints ``sampled S yes Y no N ungrounded U
     errors E no_evidence X`` and one ``reason R ...`` line per abstain reason; no assessment row
-    changes and no page text is printed. With ``out``, after the run closes FINISHED and the
+    changes and no page text is printed. With ``out``, after the run closes and the
     lines are printed, writes one JSON record (assess run id, silent-audit run id, sample, seed,
     counts) atomically (``<out>.tmp`` then rename); nothing is written on refusal or abort.
+    CAP-700: when the spend cap stops the run with cells undone, the counts so far are printed and
+    written as usual (the line ends with ``not_done D``, the record has ``cap_stop``), the run
+    closes ``failed``, one stderr line gives the cap, the spend and the cells, and the exit is 1.
+    Answers are not stored, so there is no resume: a rerun audits the sample from its start.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -10371,13 +10441,16 @@ def run_silent_audit(
             _refuse_run_budget(projected, settings.llm_budget_usd, llm.model)
         run_id = _open_run(engine, silent_audit_mod.STAGE)
         try:
-            counts = silent_audit_mod.audit(llm, items, run_id=run_id, catch=(LlmError,))
+            counts = silent_audit_mod.audit(
+                llm, items, run_id=run_id, catch=(LlmError,), stop=(LlmBudgetExceeded,)
+            )
         except SQLAlchemyError:
             raise
         except BaseException as exc:
             _close_run_aborting(engine, run_id, exc)
             raise
-        _close_run(engine, run_id, FINISHED)
+        _close_run(engine, run_id, FAILED if counts.not_done else FINISHED)
+        spent = _run_spend(llm, engine, run_id) if counts.not_done else 0.0
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, run_id, exc)
     finally:
@@ -10394,7 +10467,23 @@ def run_silent_audit(
             "seed": seed,
             "counts": counts.to_dict(),
         }
+        if counts.not_done:
+            record["cap_stop"] = {
+                "cap_usd": settings.llm_budget_usd,
+                "spend_usd": round(spent, 4),
+                "cells_not_done": len(counts.not_done),
+                "assessments_not_done": counts.not_done,
+            }
         _write_atomic(out, json.dumps(record, indent=2) + "\n")
+    if counts.not_done:
+        _echo_cap_stop(
+            settings.llm_budget_usd,
+            spent,
+            _not_done("cells", len(counts.not_done), counts.not_done, "assessments"),
+            "silent-audit has no resume: a rerun audits and pays for the whole sample again;"
+            " raise DM_LLM_BUDGET_USD or lower --sample",
+        )
+        raise typer.Exit(1)
 
 
 @app.command(
@@ -10413,7 +10502,7 @@ def silent_audit(
     seed: Annotated[int, typer.Option("--seed", min=0, help="Sample seed.")] = 0,
     out: Annotated[
         Path | None,
-        typer.Option("--out", help="Also write the counts as JSON here (after FINISHED)."),
+        typer.Option("--out", help="Also write the counts as JSON here (after the run closes)."),
     ] = None,
 ) -> None:
     """``--run ID --sample N --seed S [--out PATH]``; counts only."""
@@ -10541,7 +10630,11 @@ def run_support_check(
     quote already answered by this judge and prompt version is skipped. Prints the answer counts,
     the cell verdict counts and one ``refuted assessment A criterion C`` line per refuted cell for
     review; no assessment changes. With ``out`` writes the counts and the refuted list as JSON
-    atomically after the run closes FINISHED.
+    atomically after the run closes.
+    CAP-700: when the spend cap stops the run with quotes undone, the answers so far are kept and
+    everything is printed and written as usual (the count line ends with ``not_done D``, the record
+    has ``cap_stop``), the run closes ``failed``, one stderr line gives the cap, the spend and the
+    cells, and the exit is 1. The same command judges the rest.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -10694,6 +10787,7 @@ def run_support_check(
                 rubric_version=rubric_version,
                 limit=limit,
                 catch=(LlmError,),
+                stop=(LlmBudgetExceeded,),
                 exclude_family=exclude_family,
                 family=family_fn,
                 cells=cells or None,
@@ -10710,7 +10804,9 @@ def run_support_check(
         except BaseException as exc:
             _close_run_aborting(engine, run_id, exc)
             raise
-        _close_run(engine, run_id, FINISHED)
+        _close_run(engine, run_id, FAILED if counts.not_done else FINISHED)
+        run_cap = cap if (cloud or named is not None) else settings.llm_budget_usd
+        spent = _run_spend(llm, engine, run_id) if counts.not_done else 0.0
         summary = support_check_mod.summarise(engine, llm.model, rubric_version=rubric_version)
         prompt_versions = support_check_mod.run_prompt_versions(engine, run_id)
         if cloud or named is not None:
@@ -10754,7 +10850,22 @@ def run_support_check(
             "verdicts": summary.verdicts,
             "refuted": [{"assessment_id": a, "criterion_id": c} for a, c in summary.refuted],
         }
+        if counts.not_done:
+            record["cap_stop"] = {
+                "cap_usd": run_cap,
+                "spend_usd": round(spent, 4),
+                "quotes_not_done": len(counts.not_done),
+                "assessments_not_done": list(dict.fromkeys(counts.not_done)),
+            }
         _write_atomic(out, json.dumps(record, indent=2) + "\n")
+    if counts.not_done:
+        _echo_cap_stop(
+            run_cap,
+            spent,
+            _not_done("quotes", len(counts.not_done), counts.not_done, "assessments"),
+            "the same command skips the answered quotes and judges the rest",
+        )
+        raise typer.Exit(1)
 
 
 @app.command(
@@ -10778,7 +10889,7 @@ def support_check(
     ] = None,
     out: Annotated[
         Path | None,
-        typer.Option("--out", help="Also write counts and refuted cells as JSON (after FINISHED)."),
+        typer.Option("--out", help="Also write counts and refuted cells as JSON."),
     ] = None,
     judge: Annotated[
         str,
