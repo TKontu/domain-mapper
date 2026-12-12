@@ -63,14 +63,20 @@ HTTP_RETRY_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504, 529})
 
 SchemaMode = Literal["response_format", "guided_json", "json_object"]
 Reasoning = Literal["on", "off"]
-# TAX-699: request fields that switch reasoning, per provider of the provider table. A provider
-# belongs here only once its field is known: deepseek, https://api-docs.deepseek.com/guides/
-# thinking_mode (read 2026-12-12; "disabled" also seen live, docs/runs/TAX-698.md).
-REASONING_FIELDS: Final[Mapping[str, Mapping[Reasoning, Mapping[str, object]]]] = {
+ReasoningEffort = Literal["low"]
+# TAX-699, TAX-701: request fields that set reasoning, per provider of the provider table. A
+# provider belongs here only once its field is known, with only the values it documents: deepseek,
+# https://api-docs.deepseek.com/guides/thinking_mode (read 2026-12-12; "disabled" also seen live,
+# docs/runs/TAX-698.md); minimax, https://platform.minimax.io/docs/api-reference/text-openai-api
+# (read 2026-12-12; "low" also seen live, docs/runs/TAX-700.md; it has no off switch).
+REASONING_FIELDS: Final[
+    Mapping[str, Mapping[Reasoning | ReasoningEffort, Mapping[str, object]]]
+] = {
     "deepseek": {
         "on": {"thinking": {"type": "enabled"}},
         "off": {"thinking": {"type": "disabled"}},
     },
+    "minimax": {"low": {"reasoning_effort": "low"}},
 }
 DbTarget = Session | Engine
 
@@ -251,13 +257,18 @@ def _reasoning_tokens(payload: Mapping[str, Any]) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def reasoning_fields(provider: str, reasoning: Reasoning) -> Mapping[str, object]:
+def reasoning_fields(provider: str, reasoning: Reasoning | ReasoningEffort) -> Mapping[str, object]:
     """Request fields that set ``reasoning`` at ``provider``; ``ValueError`` if not known."""
     known = REASONING_FIELDS.get(provider)
     if known is None:
         raise ValueError(
             f"reasoning cannot be set for provider {provider!r}; known for"
             f" {', '.join(sorted(REASONING_FIELDS))}"
+        )
+    if reasoning not in known:
+        raise ValueError(
+            f"reasoning {reasoning!r} is not known for provider {provider!r}; known:"
+            f" {', '.join(known)}"
         )
     return known[reasoning]
 
@@ -341,7 +352,7 @@ class _BaseHttpLLM:
     """Shared configuration and cost arithmetic for the two HTTP backends."""
 
     model: str
-    _reasoning: Reasoning | None = None  # as requested; part of the call record
+    _reasoning: Reasoning | ReasoningEffort | None = None  # as requested; part of the call record
 
     def __init__(
         self,
@@ -439,7 +450,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         max_tokens: int | None = None,
         temperature: float | None = None,
         provider: str = "",
-        reasoning: Reasoning | None = None,
+        reasoning: Reasoning | ReasoningEffort | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         super().__init__(
@@ -921,7 +932,7 @@ def build_named_llm(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_tokens: int | None = None,
     spend: RunSpend | None = None,
-    reasoning: Reasoning | None = None,
+    reasoning: Reasoning | ReasoningEffort | None = None,
 ) -> BudgetedLLM:
     """RD-00 named model (Op r500): an OpenAI-compatible client at the role's provider endpoint.
 

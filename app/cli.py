@@ -93,13 +93,13 @@ import os
 import sqlite3
 import subprocess
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from itertools import chain, islice
 from pathlib import Path
-from typing import Annotated, Any, NoReturn, cast
+from typing import Annotated, Any, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
 import typer
@@ -126,6 +126,7 @@ from adapters.llm import (
     LlmBudgetExceeded,
     LlmError,
     Reasoning,
+    ReasoningEffort,
     RunSpend,
     Transport,
     build_llm,
@@ -168,6 +169,7 @@ from core import capability_map as capability_map_mod
 from core import cell_flag as cell_flag_mod
 from core import dossier_extract as dossier_extract_mod
 from core import entity_merge as entity_merge_mod
+from core import label_judge as label_judge_mod
 from core import presence_extract as presence_extract_module
 from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
@@ -6873,7 +6875,7 @@ def _make_dossier_llm(
     budget_usd: float,
     spend: RunSpend,
     max_tokens: int,
-    reasoning: Reasoning | None = None,
+    reasoning: Reasoning | ReasoningEffort | None = None,
 ) -> LLM:
     """Named model at its provider endpoint, capped per run; the test seam."""
     return build_named_llm(
@@ -7818,6 +7820,344 @@ def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: 
     doc["families_usd"] = round(res.cost, 4)
     out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     typer.echo(f"families={len(fams)} usd={res.cost:.4f}")
+
+
+@app.command(
+    name="capability-judge",
+    help="TAX-701: judge every (item, label) pair of two or more capability-taxonomy outputs twice"
+    " with the judge model and write a taxonomy of the pairs supported both times (paid).",
+)
+def capability_judge_cmd(
+    scope: ScopeOpt,
+    items: Annotated[
+        Path,
+        typer.Option(
+            "--items", exists=True, dir_okay=False, help="items.jsonl of dossier-extract."
+        ),
+    ],
+    taxonomy: Annotated[
+        list[Path],
+        typer.Option(
+            "--taxonomy",
+            exists=True,
+            dir_okay=False,
+            help="capability-taxonomy output; give two or more with the same labels. If two service"
+            " labels of an item are supported, the one more files gave is kept, then the one of"
+            " the earlier file; capability-map allows one.",
+        ),
+    ],
+    out: Annotated[
+        Path,
+        typer.Option(
+            "--out",
+            help="Judged taxonomy (private, untracked). Verdicts go to <out>.verdicts.jsonl.",
+        ),
+    ],
+    budget_usd: Annotated[
+        float,
+        typer.Option(
+            "--budget-usd",
+            help="Spend cap (USD) of this invocation: no call starts once it is reached. Refused"
+            " if the expected cost with its margin is above it.",
+        ),
+    ] = 6.0,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print calls, upper bound and expected cost only.")
+    ] = False,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume", help="Ask only the batches without verdicts in the verdict file."),
+    ] = False,
+    drop_label: Annotated[
+        list[str] | None,
+        typer.Option("--drop-label", help="Leave this exact label out of judging and output."),
+    ] = None,
+    batch_size: Annotated[
+        int, typer.Option("--batch-size", min=1, help="Pairs per call.")
+    ] = label_judge_mod.BATCH_PAIRS,
+    seed: Annotated[
+        int, typer.Option("--seed", help="Seed of the two shuffles.")
+    ] = label_judge_mod.SEED,
+    max_tokens: Annotated[
+        int,
+        typer.Option(
+            "--max-tokens",
+            min=256,
+            help="Output token limit of each call, reasoning included. The default is about six"
+            " times the expected use of 20 pairs; a cut answer is paid for and lost.",
+        ),
+    ] = label_judge_mod.MAX_TOKENS,
+    reasoning_effort: Annotated[
+        Literal["low", "default"],
+        typer.Option(
+            "--reasoning-effort",
+            help="Effort sent to the judge; 'default' sends nothing, so the model's own applies."
+            " 'low' is refused for a provider whose field is not known.",
+        ),
+    ] = "low",
+) -> None:
+    """Print the cost figures; refuse on the expected one, else judge, store verdicts and write."""
+    run_capability_judge(
+        scope, items, taxonomy, out, budget_usd=budget_usd, dry_run=dry_run, resume=resume,
+        drop=drop_label or [], batch_size=batch_size, seed=seed, max_tokens=max_tokens,
+        effort=None if reasoning_effort == "default" else reasoning_effort,
+    )  # fmt: skip
+
+
+def _label_judge_model(
+    settings: Settings, labellers: Sequence[str], effort: ReasoningEffort | None
+) -> model_routing.NamedModel:
+    """The judge, of another family than the extractor and every labelling model; else exit 2."""
+    try:
+        # a second configured judge is compared, not called
+        judge = model_routing.check_independence(settings, model_routing.JUDGE)[0]
+        model_routing.require_explicit_provider(settings, [judge])
+        for model in labellers:
+            if model_routing.family_of(settings, model.rpartition("/")[2]) == judge.family:
+                raise model_routing.ModelRoutingError(
+                    f"{judge.setting} ({judge.model}) shares family {judge.family!r} with {model},"
+                    " which made the labels; the judge must be another family"
+                )
+        if judge.rate_in <= 0 or judge.rate_out <= 0:
+            raise ValueError(f"{judge.setting} ({judge.model}) needs DM_MODEL_RATES > 0")
+        if effort is not None:
+            try:
+                reasoning_fields(judge.provider, effort)
+            except ValueError as exc:
+                raise ValueError(
+                    f"--reasoning-effort {effort}: {exc}; 'default' sends nothing"
+                ) from None
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    return judge
+
+
+def run_capability_judge(
+    scope: Path,
+    items_path: Path,
+    taxonomies: Sequence[Path],
+    out: Path,
+    *,
+    budget_usd: float,
+    dry_run: bool,
+    resume: bool,
+    drop: Sequence[str],
+    batch_size: int,
+    seed: int,
+    max_tokens: int,
+    effort: ReasoningEffort | None,
+) -> None:
+    """Judge the pairs of ``taxonomies`` and write the supported ones to ``out``.
+
+    Exit 2, before any call, on bad setup or when the expected cost times its margin exceeds
+    ``budget_usd``. Each accepted batch is appended to ``<out>.verdicts.jsonl`` at once; a refused
+    or failed one is asked once more after the others. If pairs stay unjudged (also because the
+    spend cap or a row of failures stopped the run) ``out`` is still written and lists them, the
+    run row closes ``failed`` and one stderr line names ``--resume``; exit 1.
+    """
+
+    def refuse(why: object) -> NoReturn:
+        typer.echo(f"error: {why}", err=True)
+        raise typer.Exit(2)
+
+    settings = _load(scope)
+    log_path = Path(f"{out}.verdicts.jsonl")
+    if any(out.resolve() == p.resolve() for p in (items_path, *taxonomies)):
+        refuse("--out must be another file than the inputs")
+    items_raw, docs, digests = items_path.read_bytes(), [], []
+    for path in taxonomies:
+        raw = path.read_bytes()
+        digests.append(hashlib.sha256(raw).hexdigest())
+        try:
+            docs.append((str(path), json.loads(raw)))
+        except ValueError as exc:
+            refuse(f"{path}: cannot be read: {exc}")
+    verified = capability_map_mod.load_items(items_raw.decode("utf-8").splitlines())
+    by_id = {i.id: i for i in verified}
+    try:
+        runs = label_judge_mod.load_runs(docs, verified, drop)
+    except label_judge_mod.LabelJudgeError as exc:
+        refuse(exc)
+    judge = _label_judge_model(settings, runs.models, effort)
+    batches = label_judge_mod.plan(list(runs.found), seed=seed, batch_pairs=batch_size)
+    params: dict[str, object] = {
+        "items": hashlib.sha256(items_raw).hexdigest(),
+        "taxonomies": digests,
+        "judge": f"{judge.provider}/{judge.model}",
+        "reasoning_effort": effort,
+        "prompt_version": label_judge_mod.PROMPT_VERSION,
+        "seed": seed,
+        "batch_size": batch_size,
+        "dropped_labels": sorted(set(drop)),
+    }
+    if not resume and log_path.exists():
+        refuse(f"{log_path} holds verdicts of an earlier run; use --resume or a new --out")
+    try:
+        accepted, log_end = label_judge_mod.read_verdicts(log_path, params, batches)
+    except label_judge_mod.LabelJudgeError as exc:
+        refuse(exc)
+    todo = [b for b in batches if b.id not in accepted]
+    if resume:
+        typer.echo(f"resume: {len(accepted)} of {len(batches)} batches have verdicts")
+    prompts = {b.id: label_judge_mod.judge_prompt(b.pairs, by_id) for b in todo}
+    cost_of = functools.partial(
+        label_judge_mod.estimate_usd, list(prompts.values()), rates=(judge.rate_in, judge.rate_out)
+    )
+    upper = 2 * cost_of([max_tokens] * len(todo))
+    per_pair = label_judge_mod.EXPECTED_OUT_PER_PAIR
+    expected = cost_of([min(max_tokens, per_pair * len(b.pairs)) for b in todo])
+    margin = label_judge_mod.EXPECTED_COST_MARGIN
+    by_group = Counter(p.group for p in runs.found)
+    typer.echo(
+        f"estimate: {len(runs.found)} pairs ({by_group['services']} service,"
+        f" {by_group['sectors']} sector) in {label_judge_mod.PASSES} passes, {len(todo)} calls, up"
+        f" to {upper:.4f} USD if every call is repeated once and uses its output limit; expected"
+        f" {expected:.4f} USD, with margin {margin:.2f}: {expected * margin:.4f} USD; judge"
+        f" {judge.model} on provider {judge.provider} (family {judge.family}); reasoning effort"
+        f" {effort or 'model default'}; output limit {max_tokens} tokens; cap {budget_usd:.4f} USD"
+    )
+    typer.echo(
+        f"expected cost basis: no repeats, {per_pair} output tokens per pair, from the 80 calls of"
+        " TAX-700 with 20 pairs per call at low effort; another judge, effort or batch size can"
+        " differ"
+    )
+    if expected * margin > budget_usd:
+        refuse(
+            f"expected cost {expected:.4f} USD x margin {margin:.2f} = {expected * margin:.4f} USD"
+            f" exceeds --budget-usd {budget_usd:.4f}"
+        )
+    if dry_run:
+        return
+    spend = RunSpend()
+    stopped = ""
+    if todo:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        engine = _open_engine(settings)
+        try:
+            try:
+                llm = _make_dossier_llm(
+                    settings, engine, judge, budget_usd=budget_usd, spend=spend,
+                    max_tokens=max_tokens, reasoning=effort,
+                )  # fmt: skip
+            except (ValueError, LlmError) as exc:
+                refuse(exc)
+            run_id = _open_run(engine, label_judge_mod.JUDGE_PURPOSE)
+            try:
+                with dossier_extract_mod.open_outcome_log(log_path, log_end) as log:
+
+                    def store(row: Mapping[str, object]) -> None:
+                        log.write(json.dumps(row).encode() + b"\n")
+                        log.flush()
+                        os.fsync(log.fileno())
+
+                    if not log_end:
+                        store({"params": params})
+                    stopped = _judge_batches(
+                        llm, todo, prompts, accepted, store, run_id=run_id, spend=spend,
+                        budget_usd=budget_usd,
+                    )  # fmt: skip
+            except BaseException as exc:
+                _close_run_aborting(engine, run_id, exc)
+                raise
+            done = all(b.id in accepted for b in batches)
+            _close_run(engine, run_id, FINISHED if done else FAILED)
+        finally:
+            engine.dispose()
+    result = label_judge_mod.tally(runs, batches, accepted)
+    counts = {
+        "kept": len(result.kept),
+        "rejected": len(result.rejected),
+        "set_aside": len(result.set_aside),
+        "unjudged": len(result.unjudged),
+    }
+    doc = {
+        "prompt_version": docs[0][1].get("prompt_version"),  # of the run that made the labels
+        "model": ", ".join(runs.models),  # made the labels
+        "usd": round(spend.total, 4),  # of this invocation
+        "items": len(verified),
+        **label_judge_mod.kept_groups(runs, result),
+        "judge": {
+            "model": f"{judge.provider}/{judge.model}",
+            "family": judge.family,
+            "prompt_version": label_judge_mod.PROMPT_VERSION,
+            "passes": label_judge_mod.PASSES,
+            "reasoning_effort": effort,
+            "seed": seed,
+            "batch_size": batch_size,
+            "dropped_labels": params["dropped_labels"],
+            "inputs": {"items": params["items"], "taxonomies": digests},
+            "pairs": len(runs.found),
+            **counts,
+            "set_aside_pairs": [p.key() for p in result.set_aside],
+            "unjudged_pairs": [p.key() for p in result.unjudged],
+        },
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _write_lines_atomic(out, [json.dumps(doc, indent=2) + "\n"])
+    typer.echo(
+        f"pairs={len(runs.found)} "
+        + " ".join(f"{k}={v}" for k, v in counts.items())
+        + f" usd={spend.total:.4f}"
+    )
+    if result.unjudged:
+        typer.echo(
+            f"error: {stopped}{len(result.unjudged)} pairs unjudged"
+            f" ({sum(b.id not in accepted for b in batches)} of {len(batches)} batches), listed in"
+            f" {out}; the same command with --resume asks only those batches",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+
+def _judge_batches(
+    llm: LLM,
+    todo: Sequence[label_judge_mod.Batch],
+    prompts: Mapping[tuple[int, int], str],
+    accepted: label_judge_mod.Accepted,
+    store: Callable[[Mapping[str, object]], None],
+    *,
+    run_id: int,
+    spend: RunSpend,
+    budget_usd: float,
+) -> str:
+    """Ask each batch, the failed ones once more at the end; adds to ``accepted`` and ``store``.
+
+    Returns why the run stopped early, or an empty string.
+    """
+    in_row = 0
+    for attempt in (1, 2):
+        for batch in [b for b in todo if b.id not in accepted]:
+            try:
+                res = llm.complete(
+                    prompts[batch.id],
+                    purpose=label_judge_mod.JUDGE_PURPOSE,
+                    run_id=run_id,
+                    json_schema=label_judge_mod.ANSWER_SCHEMA,
+                )
+                verdicts = label_judge_mod.check_answer(res.text, len(batch.pairs))
+            except LlmBudgetExceeded:
+                return (
+                    f"stopped by the spend cap: cap {budget_usd:.4f} USD, spent"
+                    f" {spend.total:.4f} USD; "
+                )
+            except (LlmError, label_judge_mod.LabelJudgeError) as exc:
+                in_row += 1
+                typer.echo(
+                    f"warning: pass {batch.pass_no} batch {batch.number}, attempt {attempt}: {exc}",
+                    err=True,
+                )
+                if in_row == label_judge_mod.MAX_FAILURES_IN_ROW:
+                    return f"stopped after {in_row} failed calls in a row; "
+                continue
+            in_row = 0
+            store(label_judge_mod.batch_row(batch, verdicts, usd=res.cost))
+            accepted[batch.id] = verdicts
+            typer.echo(
+                f"pass={batch.pass_no} batch={batch.number} pairs={len(batch.pairs)}"
+                f" tokens_out={res.tokens_out} spent={spend.total:.4f}"
+            )
+    return ""
 
 
 def _identifiers(db: Path | None) -> dict[int, dict[str, str]]:

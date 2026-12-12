@@ -8,8 +8,8 @@ prefix (:func:`core.support_check.model_family`). Per-model rates come from ``DM
 A command that calls a role first passes it to :func:`require_explicit_provider` (ROUTE-692).
 
 Production callers (:mod:`app.cli`): ``support-check --judge model|model2``, ``dossier-extract``,
-``capability-taxonomy`` and ``understand --extractor-model``, which build the client with
-:func:`adapters.llm.build_named_llm`.
+``capability-taxonomy``, ``capability-judge`` and ``understand --extractor-model``, which build the
+client with :func:`adapters.llm.build_named_llm`.
 """
 
 from __future__ import annotations
