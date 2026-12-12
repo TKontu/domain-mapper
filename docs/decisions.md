@@ -269,3 +269,27 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
 - **Optional:** group evidence may be kept as a separate note labelled as the group's, never as a cell.
 - **Effect on fill:** the fill figure falls, because the dropped cells did not describe the provider in the row.
 - **Carried in:** `todo.md` UNIT-698 row.
+
+## Op 2026-12-12 Site terms that bar data collection are honoured (operator, relayed by the loop manager; drafted by planner, operator-owned per D-002)
+
+- **Context:** the terms of one provider group's site bar collecting its data. The store held 36 of its
+  pages, and no new crawl was allowed until a ruling (UNIT-700, open item site-terms-r701).
+- **Ruling:** the terms are honoured. The 36 stored pages are deleted with every item and map cell derived
+  from them, and the group's domains go on a crawl exclusion list.
+- **The provider stays on the map** from public registers only: trade register, accreditation register, filings.
+- **Effect on fill:** cells that rested on those pages become empty. That is the intended result.
+- **Carried in:** `todo.md` SITE-707 row.
+
+## Op 2026-12-12 Order of the next coverage work (operator, relayed by the loop manager; drafted by planner, operator-owned per D-002)
+
+- **Ruling, in this order:**
+  1. Parse the accreditation body's public scope documents into capability columns. They are authoritative
+     and exist for every accredited provider.
+  2. Parse the iXBRL financial statements of the open register API for revenue and employees, at 0 USD.
+  3. Draft a grid redesign as a decision PR for the operator: keep the columns that public sources can fill,
+     and show those that no public source can fill (price, turnaround) as 'not disclosed', not as gaps.
+- **Conditions:** public sources only; a paid step is estimated first and stays under 6 USD; local compute
+  only under a `gq` lease.
+- **Known limit of (2):** FINSTMT-683 found digital statements for 0 of 13 company ids, and no personnel
+  count in the API's described content. The item therefore repeats that free check before anything is built.
+- **Carried in:** `todo.md` SCOPE-707, FINSTMT-707 and GRID-707 rows.
