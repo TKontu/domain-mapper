@@ -104,7 +104,7 @@ from typing import Annotated, Any, Final, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
 import typer
-from sqlalchemy import create_engine, func, inspect, or_, select, update
+from sqlalchemy import func, inspect, or_, select, update
 from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
@@ -8749,9 +8749,7 @@ def _stored_facts(db: Path, ids: Sequence[int]) -> dict[int, dict[str, Any]]:
     A store that cannot be read exits 2: its facts would be missing without a sign.
     """
     raw = str(db).removeprefix("sqlite:///")
-    engine = create_engine(
-        "sqlite://", creator=lambda: sqlite3.connect(f"file:{raw}?mode=ro", uri=True)
-    )
+    engine = create_db_engine(f"sqlite:///file:{Path(raw).resolve()}?mode=ro&uri=true")
     try:
         with Session(engine) as session:
             if not inspect(session.connection()).has_table(AttributeValueRow.__tablename__):
