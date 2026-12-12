@@ -3,7 +3,7 @@
 A private declaration names, per entity id, the unit (legal name and accepted short forms) and,
 optionally, own-site pages that someone has checked to describe it::
 
-    {"7": {"names": ["Acme Testing Oy"], "pages": ["https://acme.example/fi/"]}}
+    {"7": {"names": ["Acme Widgets Oy"], "pages": ["https://acme.example/fi/"]}}
 
 For a declared row a verified dossier item counts only when the stored text of the page it cites
 names the unit, or that page is on the checked list. Group-level pages do not count, nor does an

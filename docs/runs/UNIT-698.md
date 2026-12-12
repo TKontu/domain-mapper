@@ -50,7 +50,7 @@ from the IDENT-697 one only in the `register` field of 38 rows (a new check date
 
 IDENT-697 counted 3 stored snapshots that name provider 2. They carry its name only without the
 legal form. That short name is also used by a sister company in another country: one page lists the
-sister's certificates under it, the other describes laboratories across Europe. So it was **not**
+sister's documents under it, the other describes sites in several countries. So it was **not**
 accepted as a name of the unit here. With it, 4 items on 2 pages would count and 1 service cell would
 stay (27 dropped, 259 of 1,035). This was the executor's choice; the private file can change it.
 
@@ -82,10 +82,9 @@ are distinct stored URLs with text.
 
 **No other row shows the same mix in these counts** (named after a unit, nearly all pages on a
 group's site, unit not named). The counts cannot rule it out where a group's unit has its own
-domain. Four rows should be read first: a national branch of an international group, whose name is on
-none of 45 pages; a unit of such a group, named on 14 of 45; a public company, named on 8 of 40; and
-a row whose low-confidence identifier belongs to a company named on none of 39 pages. None of these
-rows was changed.
+domain. Four rows should be read first: two that belong to a group, named on 0 and 14 of 45 pages each;
+one named on 8 of 40; and one whose low-confidence identifier belongs to another name, found on none
+of 39 pages. None of these rows was changed.
 
 ## Residuals
 

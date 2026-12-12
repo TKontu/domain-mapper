@@ -16,7 +16,7 @@ from core.unit_rows import UnitRow, UnitRowsError
 
 GROUP = "https://acme.example/services"
 OWN = "https://acme.example/fi"
-LISTED = "https://acme.example/oulu/"
+LISTED = "https://acme.example/north/"
 GONE = "https://acme.example/gone"
 OTHER = "https://beta.example/"
 
@@ -30,12 +30,12 @@ def _row(eid: int, kind: str, text: str, url: str, sha: str) -> dict[str, object
 
 
 ROWS = [
-    _row(1, "service", "Group testing", GROUP, "a1"),
-    _row(1, "service", "Unit welding", OWN, "a2"),
-    _row(1, "service", "Listed coating", LISTED, "a3"),
+    _row(1, "service", "Group catering", GROUP, "a1"),
+    _row(1, "service", "Unit printing", OWN, "a2"),
+    _row(1, "service", "Listed binding", LISTED, "a3"),
     _row(1, "service", "Lost service", GONE, "a4"),
     _row(1, "business_model", "Group owns many firms", GROUP, "a1"),
-    _row(2, "service", "Beta testing", OTHER, "b1"),
+    _row(2, "service", "Beta catering", OTHER, "b1"),
 ]
 
 
@@ -43,9 +43,9 @@ ROWS = [
 
 
 def test_load_declares_names_and_pages() -> None:
-    doc = {"7": {"names": ["Acme Testing Oy", " Acme  Testing "], "pages": [LISTED]}}
+    doc = {"7": {"names": ["Acme Widgets Oy", " Acme  Widgets "], "pages": [LISTED]}}
     assert unit_rows.load_unit_rows(json.dumps(doc), {7, 8}) == {
-        7: UnitRow(("Acme Testing Oy", "Acme Testing"), frozenset({"https://acme.example/oulu"}))
+        7: UnitRow(("Acme Widgets Oy", "Acme Widgets"), frozenset({"https://acme.example/north"}))
     }
 
 
@@ -79,21 +79,21 @@ def test_load_refuses_bad_declarations(raw: str, message: str) -> None:
 @pytest.mark.parametrize(
     ("text", "named"),
     [
-        ("Contact ACME\n  Testing oy, Oulu", True),
-        ("(Acme Testing Oy)", True),
-        ("Acme Testing Oyj is another company", False),
-        ("MegaAcme Testing Oy", False),
-        ("Acme Testing AB", False),
+        ("Contact ACME\n  Widgets oy, North", True),
+        ("(Acme Widgets Oy)", True),
+        ("Acme Widgets Oyj is another company", False),
+        ("MegaAcme Widgets Oy", False),
+        ("Acme Widgets AB", False),
         ("the Acme group", False),
     ],
 )
 def test_names_match_on_word_boundaries(text: str, named: bool) -> None:
-    assert UnitRow(("Acme Testing Oy",), frozenset()).named_in(text) is named
+    assert UnitRow(("Acme Widgets Oy",), frozenset()).named_in(text) is named
 
 
 def test_name_is_literal_and_may_end_in_punctuation() -> None:
-    unit = UnitRow(("A.C. Labs Ltd.",), frozenset())
-    assert unit.named_in("by A.C. Labs Ltd. in 2020") and not unit.named_in("AxC. Labs Ltd.")
+    unit = UnitRow(("A.C. Goods Ltd.",), frozenset())
+    assert unit.named_in("by A.C. Goods Ltd. in 2020") and not unit.named_in("AxC. Goods Ltd.")
 
 
 # --- filter -----------------------------------------------------------------------------------
@@ -101,7 +101,7 @@ def test_name_is_literal_and_may_end_in_punctuation() -> None:
 
 def test_filter_keeps_only_unit_pages_of_declared_rows() -> None:
     items = cm.load_items(json.dumps(r) for r in ROWS)
-    texts = {GROUP: "The Acme group", OWN: "Acme Oy welds"}
+    texts = {GROUP: "The Acme group", OWN: "Acme Oy prints"}
     asked: list[str] = []
 
     def page_text(item: cm.Item) -> str | None:
@@ -110,7 +110,7 @@ def test_filter_keeps_only_unit_pages_of_declared_rows() -> None:
 
     units = {1: UnitRow(("Acme Oy",), frozenset({unit_rows.url_key(LISTED)}))}
     kept, report = unit_rows.filter_items(items, units, page_text)
-    assert [i.text for i in kept] == ["Unit welding", "Listed coating", "Beta testing"]
+    assert [i.text for i in kept] == ["Unit printing", "Listed binding", "Beta catering"]
     assert report[1] == {
         "items": 5, "items_kept": 2, "items_excluded": 3, "items_without_page_text": 1,
         "pages": 4, "pages_excluded": 2, "pages_without_text": 1,
@@ -151,7 +151,7 @@ def _store(path: Path) -> Path:
     )  # fmt: skip
     con.executemany(  # snapshot 4 is stored without text; 5 is another version of that page
         "INSERT INTO chunk VALUES (?, ?, ?)",
-        [(1, 0, "The Acme group"), (2, 1, "Oy welds"), (2, 0, "About Acme"), (3, 0, "Oulu"),
+        [(1, 0, "The Acme group"), (2, 1, "Oy prints"), (2, 0, "About Acme"), (3, 0, "North"),
          (5, 0, "Acme Oy")],
     )  # fmt: skip
     con.commit()
@@ -165,10 +165,10 @@ def _args(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
     ids = {i.text: i.id for i in cm.load_items(json.dumps(r) for r in ROWS)}
     tax = {
         "services": {
-            "Testing": [ids["Group testing"], ids["Beta testing"]],
-            "Welding": [ids["Unit welding"]],
+            "Catering": [ids["Group catering"], ids["Beta catering"]],
+            "Printing": [ids["Unit printing"]],
         },
-        "sectors": {"Energy": [ids["Group owns many firms"], ids["Beta testing"]]},
+        "sectors": {"Retail": [ids["Group owns many firms"], ids["Beta catering"]]},
     }
     (tmp_path / "tax.json").write_text(json.dumps(tax))
     export = [{"entity_id": 1, "facts": {"founded": {"value": "1990"}}}, {"entity_id": 2}]
@@ -207,13 +207,13 @@ def test_cli_applies_the_rule_to_cells_profile_and_dossier_section(
         " (no stored page text: 1 items, 1 pages)" in res.output
     )
     page = (out / "pages" / "1-aa.html").read_text()
-    for gone in ("Group testing", "Group owns many firms", "Lost service", GROUP):
+    for gone in ("Group catering", "Group owns many firms", "Lost service", GROUP):
         assert gone not in page
-    for kept in ("Unit welding", "Listed coating"):
+    for kept in ("Unit printing", "Listed binding"):
         assert page.count(kept) >= 2  # profile and dossier section
     fill = json.loads((out / "fill.json").read_text())
     assert fill["unit_rows"]["1"]["items_excluded"] == 3
-    # "Testing" and "Energy" lose the unit and fall under the 2-provider rule
+    # "Catering" and "Retail" lose the unit and fall under the 2-provider rule
     assert fill["after"]["groups"]["services"]["columns"] == 0
     assert fill["after"]["groups"]["sectors"]["columns"] == 0
     assert fill["after"]["groups"]["facts"]["filled"] == 1  # facts of the row stay
@@ -229,12 +229,12 @@ def test_cli_unit_row_without_items_left_keeps_its_minimal_page(
     args += ["--out", str(tmp_path / "o"), "--entity-pages", str(tmp_path / "empty")]
     assert CliRunner().invoke(cli.app, args).exit_code == 0
     page = tmp_path / "o" / "pages" / "1-profile.html"
-    assert "Group testing" in page.read_text()
+    assert "Group catering" in page.read_text()
     (tmp_path / "units.json").write_text('{"1": {"names": ["Nobody Oy"]}}')
     res = CliRunner().invoke(cli.app, [*args, "--unit-rows", str(tmp_path / "units.json")])
     assert res.exit_code == 0, res.output
     text = page.read_text()
-    assert "Group testing" not in text and "No verified dossier items" in text
+    assert "Group catering" not in text and "No verified dossier items" in text
 
 
 def test_cli_without_the_option_is_unchanged(
@@ -248,7 +248,7 @@ def test_cli_without_the_option_is_unchanged(
     assert res.exit_code == 0 and "unit row" not in res.output
     assert "unit_rows" not in json.loads((out / "fill.json").read_text())
     assert "legal unit" not in (out / "pages" / "method.html").read_text()
-    assert "Group testing" in (out / "pages" / "1-aa.html").read_text()
+    assert "Group catering" in (out / "pages" / "1-aa.html").read_text()
 
 
 @pytest.mark.parametrize(
