@@ -88,6 +88,20 @@ class Page:
     has_sides: bool
 
 
+type RawCell = tuple[float, float, float, float, list[tuple[float, float, str]]]
+type RawPage = tuple[int, str, list[RawCell], bool]
+"""A page as :mod:`adapters.scope_document` yields it: the fields of :class:`Page` in order."""
+
+
+def _page(raw: RawPage) -> Page:
+    number, text, cells, has_sides = raw
+    made = [
+        Cell(x0, x1, top, bottom, [Line(*ln) for ln in lines])
+        for x0, x1, top, bottom, lines in cells
+    ]
+    return Page(number, text, made, has_sides)
+
+
 # --- layout -----------------------------------------------------------------------------------
 
 
@@ -225,7 +239,7 @@ def _headers(cells: Sequence[Cell], layout: Layout) -> list[_Header]:
     return out
 
 
-def parse_pages(pages: Iterable[Page], layout: Layout, register_id: str) -> Parsed:
+def parse_pages(pages: Iterable[RawPage], layout: Layout, register_id: str) -> Parsed:
     """The accredited lines of one document, read page by page.
 
     A document with language versions is read in the first version of ``layout.versions`` that it
@@ -234,7 +248,7 @@ def parse_pages(pages: Iterable[Page], layout: Layout, register_id: str) -> Pars
     """
     states: dict[int, _State] = {}
     total = 0
-    for page in pages:
+    for page in map(_page, pages):
         total += 1
         text = _fold(page.text)
         version = next((n for n, v in enumerate(layout.versions) if _fold(v) in text), -1)
@@ -442,7 +456,7 @@ def _terms(raw: object, what: str) -> tuple[re.Pattern[str], ...]:
 class ColumnRule:
     """A line supports the column when one of ``any`` stands in one of its ``fields`` as whole
     words (case folded), none of ``without`` does, and each field of ``where`` has one of its
-    terms."""
+    words."""
 
     label: str
     group: str
@@ -455,8 +469,8 @@ class ColumnRule:
         texts = [_fold(str(line.get(f, ""))) for f in self.fields]
         if any(p.search(t) for p in self.without for t in texts):
             return False
-        for name, terms in self.where:
-            if not any(p.search(_fold(str(line.get(name, "")))) for p in terms):
+        for name, words in self.where:
+            if not any(p.search(_fold(str(line.get(name, "")))) for p in words):
                 return False
         return any(p.search(t) for p in self.any for t in texts)
 
@@ -478,7 +492,7 @@ def load_column_rules(text: str) -> list[ColumnRule]:
         wanted = _terms(entry.get("any"), f"{label}: any")
         raw_where = entry.get("where", {})
         if not isinstance(raw_where, dict):
-            raise ScopeLinesError(f"{label}: where must map fields to terms")
+            raise ScopeLinesError(f"{label}: where must map fields to words")
         where = tuple((str(f), _terms(t, f"{label}: where")) for f, t in raw_where.items())
         known = not {*fields, *raw_where} - set(LINKABLE) and all(t for _, t in where)
         if not label or group not in (SERVICES, SCOPE) or not wanted or not known:

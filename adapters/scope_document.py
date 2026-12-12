@@ -1,7 +1,7 @@
 """Pages of a ruled-table PDF as text cells (SCOPE-707); offline, read with ``pypdf``.
 
 :func:`read_pages` yields, page by page, the plain text of the page (the same ``extract_text`` as
-:mod:`adapters.pdf_text`) and its :class:`~core.scope_lines.Cell` list: every text run is put into
+:mod:`adapters.pdf_text`) and its cells: every text run is put into
 the cell formed by the drawn lines around it. A drawn line is a painted rectangle or path at most
 :data:`THIN` points thick; clip paths do not count.
 
@@ -24,8 +24,6 @@ from math import isinf
 from pathlib import Path
 from typing import Any, BinaryIO, Final
 
-from core.scope_lines import Cell, Line, Page, ScopeLinesError
-
 THIN: Final = 1.6
 _MIN_LENGTH: Final = 4.0
 _SAME_LINE: Final = 8.0
@@ -35,19 +33,24 @@ _PAINT: Final = frozenset({b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"S", b"
 
 type _Segment = tuple[float, float, float]  # from, to, position on the other axis
 type _Run = tuple[float, float, str]
+type Line = tuple[float, float, str]  # baseline, left end, text with single spaces
+type Cell = tuple[float, float, float, float, list[Line]]  # left, right, top, bottom, lines
+type Page = tuple[int, str, list[Cell], bool]  # number, plain text, cells, has vertical lines
+
+
+class ScopeDocumentError(ValueError):
+    """The PDF cannot be read."""
 
 
 def read_pages(source: Path | BinaryIO) -> Iterator[Page]:
-    """Yield the pages of one PDF; :class:`~core.scope_lines.ScopeLinesError` if unreadable."""
+    """Yield the pages of one PDF; :class:`ScopeDocumentError` if unreadable."""
     from pypdf import PdfReader  # local: keeps CLI start-up free of the import
 
     try:
         for number, page in enumerate(PdfReader(source).pages, start=1):
             yield _page(number, page)
-    except ScopeLinesError:
-        raise
     except Exception as exc:  # noqa: BLE001 - any reader failure means the document is unusable
-        raise ScopeLinesError(f"PDF unreadable: {type(exc).__name__}") from None
+        raise ScopeDocumentError(f"PDF unreadable: {type(exc).__name__}") from None
 
 
 def _at(cm: Any, x: float, y: float) -> tuple[float, float]:
@@ -86,7 +89,7 @@ def _page(number: int, page: Any) -> Page:
     touched = sum(any(s[0] - _SNAP <= y <= s[1] + _SNAP for s in down) for *_, y in across)
     if 2 * touched < len(across):  # a framed note, not the sides of the tables
         down = []
-    return Page(number, plain, _cells(across, down, runs), bool(down))
+    return number, plain, _cells(across, down, runs), bool(down)
 
 
 def _cells(across: list[_Segment], down: list[_Segment], runs: list[_Run]) -> list[Cell]:
@@ -94,20 +97,15 @@ def _cells(across: list[_Segment], down: list[_Segment], runs: list[_Run]) -> li
     right = max((s[2] for s in down), default=0.0)
     by_column = any(s[0] > left + _SNAP or s[1] < right - _SNAP for s in across)
     last_row = {} if down else _last_rows(across, runs)
-    found: dict[tuple[float, ...], tuple[Cell, list[_Run]]] = {}
+    found: dict[tuple[float, ...], tuple[tuple[float, float, float, float], list[_Run]]] = {}
     for run in runs:
         box = _box(across, down, by_column, run, last_row)
         if box is None:
             continue
         key = tuple(v if isinf(v) else round(v / 3) for v in box)
-        cell, inside = found.setdefault(key, (Cell(*box), []))
+        _, inside = found.setdefault(key, (box, []))
         inside.append(run)
-    cells = []
-    for cell, inside in found.values():
-        cell.lines = _lines(inside)
-        if cell.lines:
-            cells.append(cell)
-    return cells
+    return [(*box, lines) for box, inside in found.values() if (lines := _lines(inside))]
 
 
 def _around(across: list[_Segment], run: _Run) -> tuple[_Segment | None, _Segment | None]:
@@ -193,5 +191,5 @@ def _lines(runs: list[_Run]) -> list[Line]:
         text = " ".join("".join(r[2] for r in row).split())
         if text:
             first = next(r for r in row if r[2].strip())
-            out.append(Line(first[1], first[0], text))
-    return sorted(out, key=lambda ln: -ln.y)
+            out.append((first[1], first[0], text))
+    return sorted(out, key=lambda ln: -ln[0])

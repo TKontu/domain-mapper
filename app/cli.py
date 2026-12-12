@@ -142,7 +142,8 @@ from adapters.parser import ParsedDocument, ParseError
 from adapters.pdf_text import TextLayerParser, TextLayerUnusable
 from adapters.registers import BusinessRecord, RegisterError, TenderAward
 from adapters.scb_api import ScbApiRegister
-from adapters.scope_document import read_pages
+from adapters.scope_document import Page as ScopeDocumentPage
+from adapters.scope_document import ScopeDocumentError, read_pages
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from adapters.ted_api import MAX_BYTES as TED_MAX_BYTES
@@ -9288,7 +9289,7 @@ def scope_lines_cmd(
                         )  # fmt: skip
     except SQLAlchemyError as exc:
         refuse(f"cannot read the store: {getattr(exc, 'orig', None) or exc}")
-    except (OSError, scope_lines_mod.ScopeLinesError) as exc:
+    except (OSError, ScopeDocumentError, scope_lines_mod.ScopeLinesError) as exc:
         refuse(exc)
     finally:
         engine.dispose()
@@ -9311,10 +9312,10 @@ def _scope_document_rows(
         raise scope_lines_mod.ScopeLinesError(f"{path.name}: sha256 differs from its receipt")
     named = False
 
-    def pages() -> Iterator[scope_lines_mod.Page]:
+    def pages() -> Iterator[ScopeDocumentPage]:
         nonlocal named
         for page in read_pages(io.BytesIO(body)):
-            named = named or register_id in page.text
+            named = named or register_id in page[1]
             yield page
 
     found = scope_lines_mod.parse_pages(pages(), layout, register_id)
