@@ -172,6 +172,24 @@ def test_prompt_never_says_which_run_found_the_pair(jc: _Cli) -> None:
         assert "quote: quote Service" in prompt
 
 
+def test_prompt_v2_names_what_is_no_evidence_of_a_served_sector() -> None:
+    # TAX-704 tested exactly this paragraph: another text needs another PROMPT_VERSION.
+    assert lj.PROMPT_VERSION == "v2"
+    paragraphs = lj.judge_prompt([], {}).split("\n\n")
+    assert [p for p in paragraphs if p.startswith("Label type sector:")] == [
+        'Label type sector: "supported" if the statement or quote names that sector, or names'
+        " customers, products or uses that plainly belong to it, as served by the provider."
+        " Guessing the sector only from the type of service is not support."
+        " Teaching or training about a field is not support, unless the text says that customers"
+        " or participants come from that sector. The type of object that the provider examines,"
+        " tests or repairs is support only if such objects are made or used specifically in that"
+        " sector; an object found in many sectors is not support."
+        " An activity, document or property of the provider itself, such as its own policy,"
+        " publication, event or premises, is not support. A partner, member body or funder of the"
+        " provider is not support either, unless the text also says that it is a customer."
+    ]
+
+
 def test_passes_are_independent_fixed_shuffles(jc: _Cli) -> None:
     _many(jc, 45)
     assert jc.run().exit_code == 0
@@ -291,7 +309,7 @@ def _edit(path: Path, old: str, new: str) -> None:
         (lambda jc, mp: _edit(jc.items, "quote Service 1", "other"), [], "items"),
         (lambda jc, mp: _edit(jc.files[1], '"Energy": []', '"Energy": [ ]'), [], "taxonomies"),
         (lambda jc, mp: mp.setenv("DM_JUDGE_MODEL", "minimax/judge-2"), [], "judge"),
-        (lambda jc, mp: mp.setattr(lj, "PROMPT_VERSION", "v0"), [], "prompt_version"),
+        (lambda jc, mp: mp.setattr(lj, "PROMPT_VERSION", "v1"), [], "prompt_version"),
         (lambda jc, mp: None, ["--seed", "1"], "seed"),
         (lambda jc, mp: None, ["--batch-size", "4"], "batch_size"),
         (lambda jc, mp: None, ["--drop-label", "Energy"], "dropped_labels"),
