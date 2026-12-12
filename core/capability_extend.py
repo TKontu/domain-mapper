@@ -41,9 +41,9 @@ from core.capability_map import (
 EXTEND_PURPOSE: Final = "capability_extend"
 EXTEND_PROMPT_VERSION: Final = "v2"  # PV-01: bump on any prompt-template change
 # Items per batch, for both calls. TAX-698 (one call for both kinds, reasoning on): 200 items took
-# 21,135 and 24,311 output tokens when accepted, and 5 of 7 batches were cut off at 28,000. Half the
-# items and one task per call should need well under the 24,000 limit of 100 items. Not smaller,
-# because below 50 assigned service items a single ambiguous one refuses the call.
+# 21,135 and 24,311 output tokens when accepted, and 5 of 7 batches were cut off at 28,000. TAX-699
+# (one batch of 100, reasoning on): 15,578 and 15,209 per call, against a limit of 24,000. Not
+# smaller, because below 50 assigned service items a single ambiguous one refuses the call.
 BATCH_ITEMS: Final = 100
 
 Groups = dict[str, dict[str, list[str]]]
