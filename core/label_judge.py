@@ -5,9 +5,8 @@ agree on little more than half of their pairs (TAX-698), and agreement is not co
 so a second model family judges the union of their pairs in two independently shuffled passes. A
 pair counts as supported only if both passes say so; a pair without two verdicts is unjudged.
 
-``capability-map`` allows a service item one service label. When two labels of an item are both
-supported, the one that more runs gave is written, then the one of the earlier run; the others are
-set aside: listed and counted, but not under a label.
+Every supported pair is written, so a service item can be under several service labels (TAX-702).
+``capability-map`` allows that for a file with a ``judge`` record only.
 
 The verdict file has one line with the run parameters, then one line per accepted batch.
 
@@ -94,7 +93,7 @@ class Runs:
     """Labelling runs over one label set, without the dropped labels."""
 
     labels: Mapping[str, Sequence[str]]  # group -> labels in the order of the first run
-    found: Mapping[Pair, Sequence[int]]  # pair -> indexes of the runs that gave it
+    found: Sequence[Pair]  # every pair that at least one run gave, each once
     models: Sequence[str]  # the labelling models, each once
 
 
@@ -133,14 +132,14 @@ def load_runs(
     if missing:
         raise LabelJudgeError(f"--drop-label: no such label: {', '.join(map(repr, missing))}")
     labels = {g: [x for x in runs[0][g] if x not in drop] for g in COUNT_GROUPS}
-    pairs: dict[Pair, list[int]] = {}
-    for n, groups in enumerate(runs):
+    pairs: dict[Pair, None] = {}
+    for groups in runs:
         for g in COUNT_GROUPS:
             for label in labels[g]:
                 for iid in dict.fromkeys(groups[g][label]):
                     if g == "sectors" or kinds[iid] == "service":
-                        pairs.setdefault(Pair(g, label, iid), []).append(n)
-    return Runs(labels, pairs, models)
+                        pairs[Pair(g, label, iid)] = None
+    return Runs(labels, list(pairs), models)
 
 
 def plan(pairs: Sequence[Pair], *, seed: int, batch_pairs: int) -> list[Batch]:
@@ -277,10 +276,9 @@ def read_verdicts(
 
 @dataclass(frozen=True)
 class Outcome:
-    """Every pair in exactly one of the four lists, each in label order."""
+    """Every pair in exactly one of the three lists, each in label order."""
 
-    kept: Sequence[Pair]
-    set_aside: Sequence[Pair]  # supported twice, but the item keeps another service label
+    kept: Sequence[Pair]  # supported in every pass
     rejected: Sequence[Pair]
     unjudged: Sequence[Pair]  # without a verdict in every pass
 
@@ -295,20 +293,8 @@ def tally(runs: Runs, batches: Sequence[Batch], accepted: Accepted) -> Outcome:
             yes[pair] += verdict == SUPPORTED
     rank = {(g, label): n for g in COUNT_GROUPS for n, label in enumerate(runs.labels[g])}
     ordered = sorted(runs.found, key=lambda p: (p.group, rank[p.group, p.label], p.item_id))
-    supported = [p for p in ordered if yes[p] == PASSES]
-    service: dict[str, Pair] = {}  # the one service label of an item
-
-    def preference(pair: Pair) -> tuple[int, int, int]:
-        found = runs.found[pair]
-        return -len(found), found[0], rank[pair.group, pair.label]
-
-    for pair in supported:
-        if pair.group == "services":
-            service[pair.item_id] = min(service.get(pair.item_id, pair), pair, key=preference)
-    kept = [p for p in supported if p.group != "services" or service[p.item_id] == p]
     return Outcome(
-        kept=kept,
-        set_aside=[p for p in supported if p.group == "services" and service[p.item_id] != p],
+        kept=[p for p in ordered if yes[p] == PASSES],
         rejected=[p for p in ordered if answered[p] == PASSES and yes[p] < PASSES],
         unjudged=[p for p in ordered if answered[p] < PASSES],
     )

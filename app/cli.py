@@ -7941,9 +7941,8 @@ def capability_judge_cmd(
             "--taxonomy",
             exists=True,
             dir_okay=False,
-            help="capability-taxonomy output; give two or more with the same labels. If two service"
-            " labels of an item are supported, the one more files gave is kept, then the one of"
-            " the earlier file; capability-map allows one.",
+            help="capability-taxonomy output; give two or more with the same labels. An item can"
+            " keep several service labels; capability-map accepts that from this command only.",
         ),
     ],
     out: Annotated[
@@ -8080,7 +8079,7 @@ def run_capability_judge(
     except label_judge_mod.LabelJudgeError as exc:
         refuse(exc)
     judge = _label_judge_model(settings, runs.models, effort)
-    batches = label_judge_mod.plan(list(runs.found), seed=seed, batch_pairs=batch_size)
+    batches = label_judge_mod.plan(runs.found, seed=seed, batch_pairs=batch_size)
     params: dict[str, object] = {
         "items": hashlib.sha256(items_raw).hexdigest(),
         "taxonomies": digests,
@@ -8168,7 +8167,6 @@ def run_capability_judge(
     counts = {
         "kept": len(result.kept),
         "rejected": len(result.rejected),
-        "set_aside": len(result.set_aside),
         "unjudged": len(result.unjudged),
     }
     doc = {
@@ -8189,7 +8187,6 @@ def run_capability_judge(
             "inputs": {"items": params["items"], "taxonomies": digests},
             "pairs": len(runs.found),
             **counts,
-            "set_aside_pairs": [p.key() for p in result.set_aside],
             "unjudged_pairs": [p.key() for p in result.unjudged],
         },
     }
@@ -8501,6 +8498,8 @@ def capability_map_cmd(
             {g: [{"label": k, "item_ids": v} for k, v in dict(tax.get(g) or {}).items()]
              for g in ("services", "sectors")},
             verified,
+            # TAX-702: capability-judge checked each label of an item on its own
+            several_services=isinstance(tax.get("judge"), dict),
         )  # fmt: skip
     except capability_map_mod.TaxonomyError as exc:
         typer.echo(f"error: taxonomy does not match items: {exc}", err=True)
