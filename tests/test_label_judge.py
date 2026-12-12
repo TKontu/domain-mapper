@@ -1,0 +1,498 @@
+"""TAX-701: ``capability-judge`` keeps only labels supported in both passes (synthetic fixtures)."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from typer.testing import CliRunner
+
+from adapters.llm import BudgetedLLM, HttpResponse, LlmError, LlmResult, build_named_llm
+from app import cli
+from core import label_judge as lj
+from core import model_routing as mr
+from core.config import load_settings
+from tests.test_capability_map import _items, _row
+from tests.test_dossier_extract import _cli_setup
+from tests.test_named_judges import _env
+from tests.test_support_check import EXAMPLE_SCOPE
+from tests.test_understand import engine  # noqa: F401
+
+Entry = tuple[str, str, str]  # group kind, label, statement
+Judge = Callable[[Entry], str]
+ENTRY = re.compile(r"^\[(\d+)\] (service|sector) label: (.*)\nstatement: (.*)\nquote: ", re.M)
+
+
+def _answer(verdicts: dict[str, str]) -> str:
+    return json.dumps({"verdicts": verdicts})
+
+
+class _Cli:
+    """``capability-judge`` runs with a scripted judge behind the real budget wrapper.
+
+    ``judge`` gives the verdict of one entry; ``scripted`` maps a call number (from 1) to a raw
+    answer text or an exception.
+    """
+
+    def __init__(self, monkeypatch, tmp_path: Path, db) -> None:  # noqa: ANN001
+        _cli_setup(monkeypatch, db)
+        monkeypatch.setenv("DM_JUDGE_MODEL", "minimax/judge-1")
+        monkeypatch.setenv("DM_MINIMAX_BASE_URL", "https://mm.example/v1")
+        monkeypatch.setenv("DM_MINIMAX_API_KEY", "k-mm")
+        monkeypatch.setenv("DM_MODEL_RATES", "judge-1=2/10,deepseek-v4-flash=0.3/1.2")
+        self.db, self.dir = db, tmp_path
+        self.items, self.out = tmp_path / "items.jsonl", tmp_path / "new" / "kept.json"
+        self.files = [tmp_path / "r1.json", tmp_path / "r2.json"]
+        self.judge: Judge = lambda e: "supported"
+        self.scripted: dict[int, str | BaseException] = {}
+        self.calls: list[list[Entry]] = []
+        self.prompts: list[str] = []
+        self.made: list[dict[str, object]] = []
+        self.cost = 0.01
+        monkeypatch.setattr(cli, "_make_dossier_llm", self._make)
+
+    def _make(self, s, db, named, *, budget_usd, spend, **kw):  # noqa: ANN001, ANN003, ANN202
+        outer = self
+        outer.made.append({"model": named.model, **kw})
+
+        class Scripted:
+            model = named.model
+
+            def complete(self, prompt: str, *, purpose: str, run_id: int, json_schema=None):  # noqa: ANN001, ANN202
+                found = ENTRY.findall(prompt)
+                outer.prompts.append(prompt)
+                outer.calls.append([(g, label, text) for _, g, label, text in found])
+                text = outer.scripted.get(len(outer.calls))
+                if isinstance(text, BaseException):
+                    raise text
+                if text is None:
+                    text = _answer({n: outer.judge((g, lb, t)) for n, g, lb, t in found})
+                return LlmResult(text, json.loads(text), 100, 10, outer.cost, False)
+
+        return BudgetedLLM(Scripted(), budget_usd, spend=spend)
+
+    def write(self, rows: list[dict[str, object]], *runs: dict[str, Any], **doc: object) -> None:
+        self.items.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        for path, groups in zip(self.files, runs, strict=True):
+            full = {"prompt_version": "v1", "model": "deepseek-v4-flash", **groups, **doc}
+            path.write_text(json.dumps(full))
+
+    def run(self, *extra: str):  # noqa: ANN201
+        args = ["capability-judge", "--scope", str(EXAMPLE_SCOPE), "--items", str(self.items)]
+        for path in self.files:
+            args += ["--taxonomy", str(path)]
+        return CliRunner().invoke(cli.app, [*args, "--out", str(self.out), *extra])
+
+    def doc(self) -> dict[str, Any]:
+        return json.loads(self.out.read_text())
+
+    @property
+    def log(self) -> Path:
+        return Path(f"{self.out}.verdicts.jsonl")
+
+    def statuses(self) -> list[str]:
+        with self.db.connect() as conn:
+            return [str(x) for x in conn.execute(sa.text("SELECT status FROM run ORDER BY id")).scalars()]
+
+
+@pytest.fixture
+def jc(monkeypatch, tmp_path: Path, engine) -> _Cli:  # noqa: F811
+    return _Cli(monkeypatch, tmp_path, engine)
+
+
+def _many(jc: _Cli, n: int = 10) -> list[str]:
+    """``n`` service items, all under one label in both files: ``n`` pairs."""
+    rows = [_row(k, "service", f"Service {k}") for k in range(1, n + 1)]
+    ids = [i.id for i in _items(*rows)]
+    run = {"services": {"Testing": ids, "Other": []}, "sectors": {"Energy": []}}
+    jc.write(rows, run, run)
+    return ids
+
+
+# --- pairs, prompt and passes --------------------------------------------------------------------
+
+
+def test_union_is_judged_twice_and_only_double_support_is_kept(jc: _Cli) -> None:
+    rows = [
+        _row(1, "service", "alpha"),
+        _row(2, "service", "beta"),
+        _row(3, "business_model", "gamma"),
+    ]
+    a, b, g = (i.id for i in _items(*rows))
+    jc.write(
+        rows,
+        {"services": {"Testing": [a], "Repair": []}, "sectors": {"Energy": [a, g], "Marine": []}},
+        {"services": {"Testing": [a, b, g], "Repair": []}, "sectors": {"Energy": [], "Marine": [b]}},
+    )
+    seen: dict[Entry, int] = {}
+
+    def judge(e: Entry) -> str:
+        seen[e] = seen.get(e, 0) + 1
+        if e == ("sector", "Marine", "beta"):
+            return "supported" if seen[e] == 1 else "not supported"
+        return "unclear" if e == ("sector", "Energy", "gamma") else "supported"
+
+    jc.judge = judge
+    res = jc.run()
+    assert res.exit_code == 0, res.output
+    # g is no service item, so its service pair is neither judged nor kept
+    assert seen == dict.fromkeys(
+        [("service", "Testing", "alpha"), ("service", "Testing", "beta"),
+         ("sector", "Energy", "alpha"), ("sector", "Energy", "gamma"),
+         ("sector", "Marine", "beta")], 2,
+    )  # fmt: skip
+    doc = jc.doc()
+    assert doc["services"] == {"Testing": [a, b], "Repair": []}
+    assert doc["sectors"] == {"Energy": [a], "Marine": []}
+    judged = doc["judge"]
+    assert (judged["kept"], judged["rejected"], judged["unjudged"]) == (3, 2, 0)
+    assert (judged["model"], judged["family"]) == ("minimax/judge-1", "judge")
+    assert judged["prompt_version"] == lj.PROMPT_VERSION and judged["passes"] == 2
+    assert judged["dropped_labels"] == [] and jc.statuses() == ["finished"]
+
+
+def test_prompt_never_says_which_run_found_the_pair(jc: _Cli) -> None:
+    _many(jc, 3)
+    assert jc.run().exit_code == 0
+    for prompt in jc.prompts:
+        assert "r1.json" not in prompt and "deepseek" not in prompt
+        assert "quote: quote Service" in prompt
+
+
+def test_passes_are_independent_fixed_shuffles(jc: _Cli) -> None:
+    _many(jc, 45)
+    assert jc.run().exit_code == 0
+    assert [len(c) for c in jc.calls] == [20, 20, 5] * 2
+    first, second = ([e for c in jc.calls[k : k + 3] for e in c] for k in (0, 3))
+    assert sorted(first) == sorted(second) and first != second != sorted(second)
+    before, jc.calls, jc.out = jc.calls, [], jc.dir / "again.json"
+    assert jc.run().exit_code == 0 and jc.calls == before
+    jc.calls, jc.out = [], jc.dir / "seed.json"
+    assert jc.run("--seed", "8").exit_code == 0 and jc.calls != before
+
+
+# --- answers, repeats and unjudged pairs ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _answer({"1": "supported"}),
+        _answer({"1": "supported", "2": "supported", "3": "supported"}),
+        _answer({"1": "supported", "2": "Supported"}),
+        _answer({"1": "supported", "2": "maybe"}),
+        '{"verdicts": {"1": "supported", "2": "supported", "2": "not supported"}}',
+        '{"verdicts": {"1": "supported", "2": ["supported"]}}',
+        '{"verdicts": ["supported", "supported"]}',
+        "{}",
+        "[]",
+        "no json",
+    ],
+)
+def test_check_answer_refuses(text: str) -> None:
+    with pytest.raises(lj.LabelJudgeError):
+        lj.check_answer(text, 2)
+
+
+def test_check_answer_orders_by_entry_number() -> None:
+    text = _answer({"2": "unclear", "1": "supported"})
+    assert lj.check_answer(text, 2) == ["supported", "unclear"]
+
+
+def test_failed_batch_is_repeated_once(jc: _Cli) -> None:
+    _many(jc)
+    jc.scripted = {1: _answer({"1": "supported"})}
+    res = jc.run("--batch-size", "5")
+    assert res.exit_code == 0, res.output
+    assert len(jc.calls) == 5 and jc.calls[4] == jc.calls[0]
+    assert jc.doc()["judge"]["kept"] == 10
+
+
+def test_batch_failing_twice_leaves_pairs_unjudged_then_resume(jc: _Cli) -> None:
+    ids = _many(jc)
+    jc.scripted = {1: _answer({}), 5: LlmError("truncated")}
+    res = jc.run("--batch-size", "5")
+    assert res.exit_code == 1 and len(jc.calls) == 5
+    assert "5 pairs unjudged" in res.stderr and "--resume" in res.stderr
+    judged = jc.doc()["judge"]
+    assert (judged["kept"], judged["rejected"], judged["unjudged"]) == (5, 0, 5)
+    left = {i for _, _, i in judged["unjudged_pairs"]}
+    assert len(left) == 5 and left | set(jc.doc()["services"]["Testing"]) == set(ids)
+    assert jc.statuses() == ["failed"]
+    first, jc.calls, jc.scripted = jc.calls[0], [], {}
+    res = jc.run("--batch-size", "5", "--resume")
+    assert res.exit_code == 0, res.output
+    assert jc.calls == [first]
+    assert jc.doc()["judge"]["kept"] == 10 and jc.doc()["judge"]["unjudged_pairs"] == []
+    assert jc.statuses() == ["failed", "finished"]
+    jc.calls = []
+    assert jc.run("--batch-size", "5", "--resume").exit_code == 0
+    assert jc.calls == [] and len(jc.statuses()) == 2  # nothing left: only the output is rebuilt
+
+
+def test_run_stops_when_every_batch_fails(jc: _Cli) -> None:
+    _many(jc, 40)
+    jc.scripted = {n: LlmError("HTTP 401") for n in range(1, 200)}
+    res = jc.run("--batch-size", "2")
+    assert res.exit_code == 1 and len(jc.calls) == lj.MAX_FAILURES_IN_ROW
+    assert "in a row" in res.stderr and jc.statuses() == ["failed"]
+
+
+# --- verdict file and resume ---------------------------------------------------------------------
+
+
+def test_verdicts_are_on_disk_when_the_run_is_interrupted(jc: _Cli) -> None:
+    _many(jc)
+    jc.scripted = {3: KeyboardInterrupt()}
+    assert jc.run("--batch-size", "5").exit_code != 0
+    assert len(jc.log.read_text().splitlines()) == 3  # parameters and two batches
+    assert not jc.out.exists() and jc.statuses() == ["failed"]
+    with jc.log.open("a") as fh:
+        fh.write('{"pass": 2, "ba')  # torn write
+    jc.calls, jc.scripted = [], {}
+    res = jc.run("--batch-size", "5", "--resume")
+    assert res.exit_code == 0, res.output
+    assert len(jc.calls) == 2 and jc.doc()["judge"]["kept"] == 10
+    for line in jc.log.read_text().splitlines():
+        json.loads(line)
+
+
+def test_existing_verdicts_are_never_overwritten(jc: _Cli) -> None:
+    _many(jc)
+    assert jc.run().exit_code == 0
+    before, jc.calls = jc.log.read_bytes(), []
+    res = jc.run()
+    assert res.exit_code == 2 and "--resume" in res.stderr
+    assert jc.calls == [] and jc.log.read_bytes() == before
+
+
+def _edit(path: Path, old: str, new: str) -> None:
+    text = path.read_text()
+    assert old in text
+    path.write_text(text.replace(old, new))
+
+
+@pytest.mark.parametrize(
+    ("change", "extra", "named"),
+    [
+        (lambda jc, mp: _edit(jc.items, "quote Service 1", "other"), [], "items"),
+        (lambda jc, mp: _edit(jc.files[1], '"Energy": []', '"Energy": [ ]'), [], "taxonomies"),
+        (lambda jc, mp: mp.setenv("DM_JUDGE_MODEL", "minimax/judge-2"), [], "judge"),
+        (lambda jc, mp: mp.setattr(lj, "PROMPT_VERSION", "v0"), [], "prompt_version"),
+        (lambda jc, mp: None, ["--seed", "1"], "seed"),
+        (lambda jc, mp: None, ["--batch-size", "4"], "batch_size"),
+        (lambda jc, mp: None, ["--drop-label", "Energy"], "dropped_labels"),
+        (lambda jc, mp: None, ["--reasoning-effort", "default"], "reasoning_effort"),
+    ],
+)
+def test_resume_refuses_changed_parameters(
+    jc: _Cli, monkeypatch, change: Callable[..., None], extra: list[str], named: str
+) -> None:
+    _many(jc)
+    monkeypatch.setenv("DM_MODEL_RATES", "judge-1=2/10,judge-2=2/10")
+    assert jc.run().exit_code == 0
+    jc.calls = []
+    change(jc, monkeypatch)
+    res = jc.run("--resume", *extra)
+    assert res.exit_code == 2 and f"changed {named}" in res.stderr
+    assert jc.calls == []
+
+
+def test_resume_allows_another_output_limit(jc: _Cli) -> None:
+    _many(jc)
+    jc.scripted = {1: LlmError("cut"), 3: LlmError("cut")}
+    assert jc.run().exit_code == 1
+    assert jc.run("--resume", "--max-tokens", "8000").exit_code == 0
+    assert [m["max_tokens"] for m in jc.made] == [lj.MAX_TOKENS, 8000]
+
+
+# --- labels and inputs ---------------------------------------------------------------------------
+
+
+def test_dropped_label_is_neither_judged_nor_written(jc: _Cli) -> None:
+    rows = [_row(1, "service", "alpha")]
+    a = _items(*rows)[0].id
+    run = {"services": {"Testing": [a]}, "sectors": {"Industry": [a], "Energy": [a]}}
+    jc.write(rows, run, run)
+    assert jc.run("--drop-label", "Industry").exit_code == 0
+    assert all("Industry" not in p for p in jc.prompts)
+    doc = jc.doc()
+    assert doc["sectors"] == {"Energy": [a]} and doc["judge"]["dropped_labels"] == ["Industry"]
+    jc.out = jc.dir / "x.json"
+    res = jc.run("--drop-label", "industry")
+    assert res.exit_code == 2 and "industry" in res.stderr
+
+
+def test_bad_inputs_are_refused(jc: _Cli) -> None:
+    ids = _many(jc, 2)
+    good = jc.files[1].read_text()
+
+    def refused(text: str, why: str) -> None:
+        jc.files[1].write_text(text)
+        res = jc.run()
+        assert res.exit_code == 2 and why in res.stderr, res.output
+        jc.files[1].write_text(good)
+
+    refused(good.replace("Other", "Another"), "label")
+    refused(good.replace(ids[0], "e9-00000000"), "not in --items")
+    refused(good.replace('"model"', '"m"'), "model")
+    refused("[]", "r2.json")
+    refused("{", "r2.json")
+    files, jc.files = jc.files, jc.files[:1]
+    assert jc.run().exit_code == 2
+    jc.files, jc.out = files, files[0]
+    assert jc.run().exit_code == 2 and jc.calls == [] and jc.statuses() == []
+
+
+def test_service_item_with_two_supported_labels_keeps_one(jc: _Cli) -> None:
+    """capability-map refuses a service item under two labels, so one pair is set aside."""
+    rows = [_row(1, "service", "alpha"), _row(2, "service", "beta")]
+    a, b = (i.id for i in _items(*rows))
+    jc.write(
+        rows,
+        {"services": {"Repair": [b], "Testing": [a]}, "sectors": {}},
+        {"services": {"Repair": [a], "Testing": [b]}, "sectors": {}},
+    )
+    jc.judge = lambda e: "not supported" if e == ("service", "Repair", "beta") else "supported"
+    res = jc.run()
+    assert res.exit_code == 0, res.output
+    doc = jc.doc()
+    assert doc["services"] == {"Repair": [], "Testing": [a, b]}  # a: label of the first file
+    judged = doc["judge"]
+    assert judged["set_aside_pairs"] == [["services", "Repair", a]]
+    assert (judged["kept"], judged["rejected"], judged["set_aside"]) == (2, 1, 1)
+
+
+def test_capability_map_accepts_the_output(jc: _Cli) -> None:
+    rows = [_row(k, "service", f"Service {k}") for k in (1, 2)]
+    a, b = (i.id for i in _items(*rows))
+    jc.write(
+        rows,
+        {"services": {"Testing": [a, b], "Repair": []}, "sectors": {"Energy": [a, b]}},
+        {"services": {"Testing": [b], "Repair": [a]}, "sectors": {"Energy": [a]}},
+    )
+    assert jc.run().exit_code == 0
+    export = jc.dir / "export.jsonl"
+    export.write_text("")
+    out = jc.dir / "map"
+    args = ["capability-map", "--items", str(jc.items), "--taxonomy", str(jc.out)]
+    args += ["--export", str(export), "--out", str(out)]
+    res = CliRunner().invoke(cli.app, args)
+    assert res.exit_code == 0, res.output
+    page = (out / "capability-map.html").read_text()
+    assert "Testing" in page and "Energy" in page and "Repair" not in page
+
+
+# --- cost ----------------------------------------------------------------------------------------
+
+
+def test_dry_run_prints_both_figures_and_writes_nothing(jc: _Cli) -> None:
+    _many(jc, 45)
+    res = jc.run("--dry-run")
+    assert res.exit_code == 0, res.output
+    for part in ("45 pairs", "6 calls", "up to", "expected", "TAX-700", "32 output tokens"):
+        assert part in res.stdout
+    assert jc.calls == [] and jc.statuses() == [] and not jc.out.parent.exists()
+
+
+def test_refused_on_expected_cost_not_on_upper_bound(jc: _Cli) -> None:
+    _many(jc, 45)
+    # expected about 6 calls x (input + 15 x 32 output tokens) = 0.03 USD, upper bound 0.5 USD
+    res = jc.run("--budget-usd", "0.02")
+    assert res.exit_code == 2 and "exceeds --budget-usd" in res.stderr
+    assert jc.calls == [] and not jc.out.parent.exists()
+    jc.cost = 0.001
+    assert jc.run("--budget-usd", "0.1").exit_code == 0
+
+
+def test_cap_stop_is_visible(jc: _Cli) -> None:
+    _many(jc, 45)
+    jc.cost = 0.05
+    res = jc.run("--budget-usd", "0.1")
+    assert res.exit_code == 1 and len(jc.calls) == 2  # no call after the cap
+    assert len(res.stderr.strip().splitlines()) == 1
+    for part in ("stopped by the spend cap", "cap 0.1000", "spent 0.1000", "45 pairs", "--resume"):
+        assert part in res.stderr
+    assert jc.statuses() == ["failed"]
+    judged = jc.doc()["judge"]
+    assert (judged["kept"], judged["rejected"], judged["unjudged"]) == (0, 0, 45)
+    jc.cost = 0.001
+    assert jc.run("--budget-usd", "0.1", "--resume").exit_code == 0
+    assert len(jc.calls) == 6 and jc.doc()["judge"]["kept"] == 45
+
+
+def test_rates_are_required(jc: _Cli, monkeypatch) -> None:
+    _many(jc)
+    monkeypatch.setenv("DM_MODEL_RATES", "other=1/1")
+    res = jc.run("--dry-run")
+    assert res.exit_code == 2 and "DM_MODEL_RATES" in res.stderr
+
+
+# --- judge model ---------------------------------------------------------------------------------
+
+
+def test_judge_of_the_labelling_family_is_refused(jc: _Cli, monkeypatch) -> None:
+    _many(jc)
+    for model in ("judge-9", "deepseek-v4-flash, judge-9"):
+        doc = json.loads(jc.files[1].read_text())
+        jc.files[1].write_text(json.dumps({**doc, "model": model}))
+        res = jc.run("--dry-run")
+        assert res.exit_code == 2 and "judge-9" in res.stderr and "family" in res.stderr
+    monkeypatch.setenv("DM_EXTRACTOR_MODEL", "minimax/judge-1")
+    res = jc.run("--dry-run")
+    assert res.exit_code == 2 and "family" in res.stderr
+
+
+def test_effort_is_refused_for_a_provider_without_a_field(jc: _Cli, monkeypatch) -> None:
+    _many(jc)
+    monkeypatch.setenv("DM_JUDGE_MODEL", "kimi/kimi-k2")
+    monkeypatch.setenv("DM_MODEL_RATES", "kimi-k2=1/2")
+    res = jc.run("--dry-run")
+    assert res.exit_code == 2 and "'kimi'" in res.stderr and "default" in res.stderr
+    assert jc.run("--reasoning-effort", "default").exit_code == 0
+    assert [m["reasoning"] for m in jc.made] == [None]
+    monkeypatch.setenv("DM_JUDGE_MODEL", "minimax/judge-1")
+    monkeypatch.setenv("DM_MODEL_RATES", "judge-1=1/2")
+    jc.out = jc.dir / "low.json"
+    assert jc.run().exit_code == 0 and jc.made[-1]["reasoning"] == "low"
+
+
+def test_low_effort_is_sent_and_recorded(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _env(
+        monkeypatch, DM_CLOUD_SPEND_LEDGER=str(tmp_path / "l.jsonl"),
+        DM_MINIMAX_BASE_URL="https://mm.example/v1", DM_MINIMAX_API_KEY="k",
+        DM_JUDGE_MODEL="minimax/judge-1",
+    )  # fmt: skip
+    bodies: list[dict[str, Any]] = []
+
+    def post(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        bodies.append(json.loads(body))
+        reply = {
+            "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        }
+        return HttpResponse(200, json.dumps(reply).encode())
+
+    s = load_settings(tmp_path / "none.env")
+    run_id = cli._open_run(engine, "t")
+
+    def build(role: str, reasoning: Any) -> Any:
+        return build_named_llm(
+            s, mr.resolve(s, role), db=engine, budget_usd=1, transport=post, reasoning=reasoning
+        )
+
+    build(mr.JUDGE, "low").complete("p", purpose="t", run_id=run_id)
+    assert bodies[0]["reasoning_effort"] == "low"
+    with engine.connect() as conn:
+        assert conn.execute(sa.text("SELECT reasoning FROM llm_call")).scalar_one() == "low"
+    with pytest.raises(ValueError, match="'off'"):  # thinking cannot be switched off there
+        build(mr.JUDGE, "off")
+    monkeypatch.setenv("DM_EXTRACTOR_MODEL", "deepseek/deepseek-v4-flash")
+    s = load_settings(tmp_path / "none.env")
+    with pytest.raises(ValueError, match="'low'"):
+        build(mr.EXTRACTOR, "low")
