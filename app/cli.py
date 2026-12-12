@@ -6784,6 +6784,10 @@ def run_dossier_sources(
     typer.echo(json.dumps(summary, indent=2))
 
 
+DOSSIER_EXTRACT_MAX_TOKENS = 16_000
+DOSSIER_PAGES_PER_CALL = 8  # more filled service cells than one call (docs/runs/SPLIT-693.md)
+
+
 @app.command(
     name="dossier-extract",
     help="DOSSIER-2: business model & services per entity bundle; grounded, judged (paid).",
@@ -6806,9 +6810,11 @@ def dossier_extract_cmd(
     pages_per_call: Annotated[
         int,
         typer.Option(
-            "--pages-per-call", min=0, help="Pages per extractor call (0 = all in one call)."
+            "--pages-per-call",
+            min=0,
+            help="Pages per extractor call (0 = all pages of an entity in one call).",
         ),
-    ] = 0,
+    ] = DOSSIER_PAGES_PER_CALL,
     resume: Annotated[
         bool,
         typer.Option(
@@ -6823,10 +6829,6 @@ def dossier_extract_cmd(
         dry_run=dry_run, judge_max_tokens=judge_max_tokens, pages_per_call=pages_per_call,
         resume=resume,
     )  # fmt: skip
-
-
-DOSSIER_EXTRACT_MAX_TOKENS = 16_000
-DOSSIER_JUDGE_CALLS = 2  # estimate basis: up to 16 grounded items in batches of 8
 
 
 def _make_dossier_llm(
@@ -6897,6 +6899,9 @@ def _dossier_keep(
     }  # fmt: skip
     if differing:
         which = ", ".join(k for k in params if any(k in v for v in differing.values()))
+        if which == "pages_per_call":  # its default changed from 0 to 8 (PPC-697)
+            old = sorted({str(carried[i].params.get(which)) for i in differing})
+            which += f" (stored: {', '.join(old)})"
         typer.echo(
             f"error: --resume with changed {which}; stored entities: "
             + ", ".join(map(str, differing)),
@@ -6934,7 +6939,7 @@ def run_dossier_extract(
     entities: list[int] | None = None,
     dry_run: bool = False,
     judge_max_tokens: int = 4_000,
-    pages_per_call: int = 0,
+    pages_per_call: int = DOSSIER_PAGES_PER_CALL,
     resume: bool = False,
 ) -> None:
     """Write ``items.jsonl`` and ``report.json`` under ``out``; exit 2 on bad setup or estimate.
@@ -6991,8 +6996,8 @@ def run_dossier_extract(
     estimate = dossier_extract_mod.estimate_usd(
         tokens, input_cap=input_cap, extract_rates=(extractor.rate_in, extractor.rate_out),
         judge_rates=(judge.rate_in, judge.rate_out), judge_out=judge_max_tokens,
-        extract_out=DOSSIER_EXTRACT_MAX_TOKENS, judge_calls=DOSSIER_JUDGE_CALLS,
-        extract_calls=calls,
+        extract_out=DOSSIER_EXTRACT_MAX_TOKENS,
+        judge_calls=dossier_extract_mod.JUDGE_CALLS_PER_EXTRACT, extract_calls=calls,
     )  # fmt: skip
     typer.echo(
         f"estimate: {len(loaded)} entities, up to {estimate:.4f} USD; extractor {extractor.model}"

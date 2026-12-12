@@ -458,7 +458,21 @@ def test_estimate_usd_counts_extract_calls() -> None:
     one = dx.estimate_usd([50_000], **kw)  # type: ignore[arg-type]
     three = dx.estimate_usd([50_000], extract_calls=[3], **kw)  # type: ignore[arg-type]
     assert one == dx.estimate_usd([50_000], extract_calls=[1], **kw)  # type: ignore[arg-type]
-    assert three == pytest.approx(one + 2 * (2_000 * 0.5 + 8_000 * 2.0) / 1e6)
+    # each extra extractor call adds its own output and its own judge call(s)
+    extra = (2_000 * 0.5 + 8_000 * 2.0) / 1e6 + (2_000 * 2.0 + 3_000 * 10.0) / 1e6
+    assert three == pytest.approx(one + 2 * extra)
+
+
+def test_estimate_covers_the_split_693_run() -> None:
+    """22 entities in 86 extractor calls cost 4.6001 USD (docs/runs/SPLIT-693.md)."""
+    assert dx.JUDGE_CALLS_PER_EXTRACT == 4  # 2 lists of 15 items in batches of 8
+    usd = dx.estimate_usd(
+        [0] * 22, input_cap=100_000, extract_rates=(0.5, 2.0), judge_rates=(2.0, 10.0),
+        extract_out=16_000, judge_out=4_000, judge_calls=dx.JUDGE_CALLS_PER_EXTRACT,
+        extract_calls=[4] * 20 + [3] * 2,
+    )  # fmt: skip
+    # 86 x 0.033 extractor + 344 x 0.044 judge, page input left out
+    assert usd == pytest.approx(86 * 0.033 + 344 * 0.044) and usd > 4.6001
 
 
 def test_cli_pages_per_call_estimate_and_min(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
@@ -473,6 +487,15 @@ def test_cli_pages_per_call_estimate_and_min(monkeypatch, tmp_path: Path, engine
         return float(res.output.split("up to ")[1].split(" USD")[0])
 
     assert usd(["--pages-per-call", "1"]) > usd([]) == usd(["--pages-per-call", "2"])
+    many = [{"url": f"https://a.example/{n}", "retrieved_utc": "t", "sha256": "s", "text": "x"}
+            for n in range(17)]  # fmt: skip
+    (next((tmp_path / "b").iterdir()) / "pages.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in many)
+    )
+    # 17 pages: three calls by default, one with 0
+    assert usd([]) == usd(["--pages-per-call", "8"]) > usd(["--pages-per-call", "0"])
+    one, three = usd(["--pages-per-call", "0"]), usd([])
+    assert three == pytest.approx(3 * one, rel=0.01)  # judge calls scale with extractor calls
     res = CliRunner().invoke(cli.app, base + ["--pages-per-call", "-1"])
     assert res.exit_code == 2
 
@@ -659,6 +682,35 @@ def test_resume_changed_params_refused(
     res = rs.run("--resume", *extra)
     assert res.exit_code == 2 and name in res.output, res.output
     assert rs.built == 0 and rs.files() == before
+
+
+def test_default_is_eight_pages_per_call(rs: _Resume) -> None:
+    path = rs.bundles / "1" / "pages.jsonl"
+    row = json.loads(path.read_text())
+    path.write_text(
+        "".join(json.dumps({**row, "url": f"https://a.example/{n}"}) + "\n" for n in range(9))
+    )
+    assert rs.run("--entity", "1").exit_code == 0
+    assert rs.ext.calls == [1, 1]
+    stored, _ = dx.read_outcomes(rs.out / "outcomes.jsonl")
+    assert stored[1].params["pages_per_call"] == 8
+    assert rs.run("--entity", "1", "--pages-per-call", "0").exit_code == 0
+    assert rs.ext.calls == [1]
+
+
+def test_resume_of_one_call_run_needs_explicit_zero(rs: _Resume) -> None:
+    """A run stored under the old default (0) is not mixed with the new one."""
+    rs.ext.fail = {2}
+    rs.run("--pages-per-call", "0")
+    rs.ext.fail = set()
+    before = rs.files()
+    res = rs.run("--resume")
+    assert res.exit_code == 2, res.output
+    assert "--resume with changed pages_per_call (stored: 0)" in res.output
+    assert rs.built == 0 and rs.files() == before
+    res = rs.run("--resume", "--pages-per-call", "0")
+    assert res.exit_code == 0, res.output
+    assert rs.ext.calls == [2] and rs.report()["resume"]["kept_entities"] == 2
 
 
 def test_resume_changed_bundle_reruns_that_entity(rs: _Resume) -> None:
@@ -868,7 +920,7 @@ def test_stored_run_resumes_and_provider_is_shown(
             for i, digest in digests.items()
         )
     )  # fmt: skip
-    res = rs.run("--resume")
+    res = rs.run("--resume", "--pages-per-call", "0")
     assert res.exit_code == 0, res.output
     assert rs.ext.calls == [2] and "resume: keeping 2 stored entities" in res.output
     estimate = next(x for x in res.output.splitlines() if x.startswith("estimate:"))
