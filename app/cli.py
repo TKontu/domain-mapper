@@ -7052,6 +7052,11 @@ def run_dossier_extract(
                         f" grounded={outcome.grounded} accepted={outcome.accepted}"
                         f" pages={outcome.pages_used}"
                         f" dropped_pages={outcome.pages_dropped}"
+                        + (
+                            f" judge_failures={outcome.judge_failures}"
+                            if outcome.judge_failures
+                            else ""
+                        )
                         + (f" error={outcome.error}" if outcome.error else "")
                     )
             _close_run(engine, run_id, FINISHED)
@@ -7078,6 +7083,7 @@ def run_dossier_extract(
         "accepted": sum(o.accepted for o in outcomes),
         "entities_with_accepted": sum(o.accepted > 0 for o in outcomes),
         "errors": sum(o.error is not None for o in outcomes),
+        "judge_failures": sum(o.judge_failures for o in outcomes),
         "pages_dropped_by_cap": sum(o.pages_dropped for o in outcomes),
         "tokens_in": sum(o.tokens_in for o in outcomes),
         "tokens_out": sum(o.tokens_out for o in outcomes),
@@ -7086,6 +7092,7 @@ def run_dossier_extract(
             {"entity_id": o.entity_id, "proposed": o.proposed, "grounded": o.grounded,
              "accepted": o.accepted, "tokens_in": o.tokens_in, "tokens_out": o.tokens_out,
              "usd": round(o.cost_usd, 4), "error": o.error,
+             "judge_failures": o.judge_failures,
              **({"kept": o.entity_id not in ran} if stored else {})}
             for o in outcomes
         ],
