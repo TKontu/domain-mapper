@@ -44,6 +44,11 @@ JUDGE_PURPOSE: Final = "dossier_judge"
 PROMPT_VERSION: Final = "v1"  # PV-01: bump on any prompt-template change
 KINDS: Final = ("business_model", "service")
 MAX_ITEMS: Final = 15
+JUDGE_BATCH: Final = 8
+# Estimate basis: one extractor call may return MAX_ITEMS items in each list of KINDS, all of them
+# grounded, so 30 items in batches of 8 = 4 judge calls. SPLIT-693 made about 3 (259 judge calls for
+# 86 extractor calls, failed ones and their split retries included).
+JUDGE_CALLS_PER_EXTRACT: Final = -(-len(KINDS) * MAX_ITEMS // JUDGE_BATCH)
 SECTION_TITLE: Final = "Business model & services"
 SECTION_MARKER: Final = "<!-- dossier-business-model -->"
 
@@ -362,7 +367,7 @@ def run_entity(
     run_id: int,
     link_terms: tuple[str, ...],
     input_cap: int,
-    judge_batch: int = 8,
+    judge_batch: int = JUDGE_BATCH,
     catch: tuple[type[Exception], ...] = (),
     pages_per_call: int = 0,
 ) -> EntityOutcome:
@@ -370,7 +375,8 @@ def run_entity(
 
     ``pages_per_call`` > 0 splits the packed pages into consecutive groups of at most that
     many pages, one extractor call each; items are parsed and grounded against their own
-    group's pages. A caught failure of one group is recorded and the other groups are kept.
+    group's pages; 0 (the default here, not the CLI's) is one call. A caught failure of one
+    group is recorded and the other groups are kept.
     Exceptions in ``catch`` (the caller's LLM errors) are recorded on the outcome, not raised.
     ``error`` is set when a group failed or a grounded item ended without a verdict; failed
     judge calls are counted in ``judge_failures`` either way.
@@ -462,16 +468,15 @@ def estimate_usd(
     judge_calls: int = 1,
     extract_calls: Sequence[int] | None = None,
 ) -> float:
-    """Estimate (USD) of the extraction plus ``judge_calls`` judge calls per entity.
+    """Estimate (USD) of the extraction plus ``judge_calls`` judge calls per extractor call.
 
     ``extract_calls`` gives the extractor calls per entity (default one each); every call
-    adds the prompt overhead and the full output bound.
+    adds the prompt overhead, the full output bound and its own judge calls.
     """
-    n = len(entity_tokens)
-    calls = sum(extract_calls) if extract_calls is not None else n
+    calls = sum(extract_calls) if extract_calls is not None else len(entity_tokens)
     ext_in = sum(min(t, input_cap) for t in entity_tokens) + calls * prompt_overhead
     ext = (ext_in * extract_rates[0] + calls * extract_out * extract_rates[1]) / 1e6
-    jud = n * judge_calls * (judge_in * judge_rates[0] + judge_out * judge_rates[1]) / 1e6
+    jud = calls * judge_calls * (judge_in * judge_rates[0] + judge_out * judge_rates[1]) / 1e6
     return ext + jud
 
 

@@ -12,7 +12,8 @@ entity names or domains.
    `--input-cap` estimated tokens (default 100k). A page that does not fit is skipped.
 2. One extractor call per entity (`DM_EXTRACTOR_MODEL`) returns business model items and service
    items. Each item has a statement, a verbatim quote and the number of the page it quotes. At most
-   15 items per list.
+   15 items per list. (Since PPC-697 the default is one call per 8 pages; `--pages-per-call 0` gives
+   the single call described here, and the estimate counts 4 judge calls per extractor call.)
 3. Grounding is mechanical: the quote must match the cited page text at tier 1 or 2 of
    `core.grounding.ground_and_locate` (exact or punctuation-normalised). Otherwise the item is
    dropped and counted.
