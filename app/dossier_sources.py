@@ -97,8 +97,10 @@ class EntityReport:
 def stored_pages(engine: Engine, entity_id: int) -> Iterator[Page]:
     """Latest snapshot per URL of ``entity_id`` with chunks, homepage-like (shortest URL) first.
 
-    Text is rebuilt from the chunks in ``seq`` order, skipping any overlap by ``char_start``.
-    One snapshot's chunks are read at a time.
+    Text is rebuilt from the chunks in ``seq`` order, skipping any overlap by ``char_start``
+    within one ``page``: the offsets restart on each page of a PDF. Pages are joined with a block
+    break; chunks without a page number (HTML) count as one page. One snapshot's chunks are read
+    at a time.
     """
     with engine.connect() as conn:
         rows = conn.execute(
@@ -114,14 +116,17 @@ def stored_pages(engine: Engine, entity_id: int) -> Iterator[Page]:
     for sid, url, sha, fetched, ctype in rows:
         parts: list[str] = []
         end = 0
+        last: int | None = None
         with engine.connect() as conn:
-            for body, start, stop in conn.execute(
+            for body, start, stop, number in conn.execute(
                 text(
-                    "SELECT text, char_start, char_end FROM chunk "
+                    "SELECT text, char_start, char_end, page FROM chunk "
                     "WHERE snapshot_id = :s ORDER BY seq"
                 ),
                 {"s": sid},
             ):
+                if number != last:
+                    end, last = 0, number
                 skip = max(0, end - start)
                 if skip < len(body):
                     if parts:  # overlap: join directly; a gap keeps a block break

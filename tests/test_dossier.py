@@ -184,6 +184,42 @@ class CliTest(unittest.TestCase):
         self.assertEqual(line["sha256"], "a" * 64)
         self.assertTrue(line["retrieved_utc"].startswith("2026-11-01T10:00:00"))
 
+    def rebuilt(self, *chunks: tuple[str, int, int | None]) -> str:
+        """Text of the stored page when it holds ``chunks`` of (text, char_start, page)."""
+        engine = sa.create_engine(os.environ["DM_DATABASE_URL"])
+        self.addCleanup(engine.dispose)
+        with engine.begin() as c:
+            c.execute(sa.text("DELETE FROM chunk"))
+            for seq, (body, start, page) in enumerate(chunks):
+                c.execute(
+                    sa.text(
+                        "INSERT INTO chunk (snapshot_id, seq, text, page, heading_path, "
+                        "char_start, char_end) VALUES (1, :q, :t, :p, '[]', :s, :e)"
+                    ),
+                    {"q": seq, "t": body, "p": page, "s": start, "e": start + len(body)},
+                )
+        (page_read,) = dossier_sources.stored_pages(engine, 1)
+        return page_read.markdown
+
+    def test_stored_pdf_keeps_every_page(self) -> None:
+        # Offsets restart on each page; the short pages lie inside the first page's range.
+        text = self.rebuilt(("first page, long", 0, 1), ("second", 0, 2), ("third one", 3, 3))
+        self.assertEqual(text, "first page, long\n\nsecond\n\nthird one")
+
+    def test_stored_pdf_skips_overlap_inside_a_page_only(self) -> None:
+        text = self.rebuilt(
+            ("abcdef", 0, 1), ("efgh", 4, 1), ("ABCDEF", 0, 2), ("EFGH", 4, 2), ("FG", 5, 2)
+        )
+        self.assertEqual(text, "abcdefgh\n\nABCDEFGH")
+
+    def test_stored_pdf_gap_inside_a_page_is_a_block_break(self) -> None:
+        text = self.rebuilt(("a long first page", 0, 1), ("abc", 0, 2), ("xyz", 9, 2))
+        self.assertEqual(text, "a long first page\n\nabc\n\nxyz")
+
+    def test_stored_chunks_without_page_number_are_one_page(self) -> None:
+        text = self.rebuilt(("abcdef", 0, None), ("efgh", 4, None), ("xyz", 20, None))
+        self.assertEqual(text, "abcdefgh\n\nxyz")
+
     def test_sitemap_pages_ranked_capped_and_written(self) -> None:
         sitemap = (
             b"<urlset><url><loc>https://e1.test/</loc></url>"
