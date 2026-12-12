@@ -79,7 +79,6 @@ ABSTAIN_WORDS: Final[Mapping[str, str]] = {
     NOT_ADDRESSED: "the text read does not address the question",
     VERIFIER_DOWNGRADE: "a claim was found, but the check did not confirm it",
     SUBJECT_NOT_DIRECT: "the best quote is about another subject",
-    **UNIT_REASON_WORDS,  # UNIT-699: rows named after a legal unit
 }
 """Plain words per stored ``abstain_reason`` (XP-307); a reason absent here is shown as its id."""
 
@@ -108,7 +107,8 @@ class _Why:
     def text(self) -> str:
         """Words shown in the cell; empty when it has a status."""
         if self.reason is not None:
-            return ABSTAIN_WORDS.get(self.reason, self.reason)
+            # UNIT-699: reasons of unit rows are given at render time, never stored
+            return {**ABSTAIN_WORDS, **UNIT_REASON_WORDS}.get(self.reason, self.reason)
         if self.kind == "withheld":
             return "unverified: reason not recorded"
         if self.kind == "silent_not_recorded":
