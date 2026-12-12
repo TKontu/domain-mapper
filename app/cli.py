@@ -91,6 +91,7 @@ import io
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import time
@@ -98,7 +99,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
-from itertools import chain, islice
+from itertools import batched, chain, islice
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, NoReturn, cast
 from urllib.parse import urlsplit
@@ -141,6 +142,8 @@ from adapters.parser import ParsedDocument, ParseError
 from adapters.pdf_text import TextLayerParser, TextLayerUnusable
 from adapters.registers import BusinessRecord, RegisterError, TenderAward
 from adapters.scb_api import ScbApiRegister
+from adapters.scope_document import Page as ScopeDocumentPage
+from adapters.scope_document import ScopeDocumentError, read_pages
 from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from adapters.ted_api import MAX_BYTES as TED_MAX_BYTES
@@ -175,6 +178,7 @@ from core import dossier_extract as dossier_extract_mod
 from core import entity_merge as entity_merge_mod
 from core import label_judge as label_judge_mod
 from core import presence_extract as presence_extract_module
+from core import scope_lines as scope_lines_mod
 from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
 from core import support_check as support_check_mod
@@ -222,8 +226,10 @@ from core.cell_state import cell_state, row_cell_state
 from core.chunk_store import ChunkRow
 from core.chunking import Chunk
 from core.claim_check import (
+    CONFIRMED,
     OUTCOMES,
     RegisterCheck,
+    check_entity,
     find_source,
     latest_checks,
     normalise_name,
@@ -9176,6 +9182,165 @@ def _facts_outside_export(
     return added
 
 
+def _load_scope_lines(
+    lines: Path | None, rules: Path | None
+) -> tuple[scope_lines_mod.ScopeFile, list[scope_lines_mod.ColumnRule]] | None:
+    """SCOPE-707: both files of the register's scope documents, or neither; exit 2 otherwise."""
+    if lines is None and rules is None:
+        return None
+    if lines is None or rules is None:
+        typer.echo("error: --scope-lines and --scope-columns need each other", err=True)
+        raise typer.Exit(2)
+    try:
+        with lines.open(encoding="utf-8") as rows:
+            found = scope_lines_mod.load_scope_file(rows)
+        return found, scope_lines_mod.load_column_rules(rules.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, scope_lines_mod.ScopeLinesError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+
+
+@app.command(
+    name="scope-lines",
+    help="SCOPE-707: read the stored scope documents of every active accreditation into lines.",
+)
+def scope_lines_cmd(
+    scope: Annotated[Path, typer.Option("--scope", help="Scope pack with the register source.")],
+    source: Annotated[str, typer.Option("--source", help="Register source id (sources.yaml).")],
+    entity_names_db: Annotated[
+        Path,
+        typer.Option("--entity-names-db", help="sqlite store (names, identifiers), read-only."),
+    ],
+    documents: Annotated[Path, typer.Option("--documents", help="Folder with the stored PDFs.")],
+    receipts: Annotated[
+        Path, typer.Option("--receipts", help="CSV file,url,retrieved_utc,sha256 of the PDFs.")
+    ],
+    layout: Annotated[
+        Path, typer.Option("--layout", help="Private JSON: the words of the register's tables.")
+    ],
+    check_date: Annotated[str, typer.Option("--check-date", help="YYYY-MM-DD of the check.")],
+    out: Annotated[Path, typer.Option("--out", help="Output JSON Lines (private).")],
+) -> None:
+    """One ``provider`` row per entity (register outcome) and one ``line`` row per scope line.
+
+    Entities are matched by :func:`core.claim_check.check_entity`, the rule of ``verify-claims``,
+    for every standard: an entry of another legal entity is not a match. A document belongs to a
+    matched entry when its file name starts with the entry's id (the part before ``/``). It must
+    have its recorded sha256 and name the id in its text; else exit 2, and nothing is written. One
+    document is in memory at a time.
+    """
+
+    def refuse(why: object) -> NoReturn:
+        typer.echo(f"error: {why}", err=True)
+        raise typer.Exit(2)
+
+    pack = _load_pack_or_exit(scope)
+    try:
+        day = date.fromisoformat(check_date)
+        check = _open_claim_register(pack, source)
+        rules = scope_lines_mod.load_layout(layout.read_text(encoding="utf-8"))
+        with receipts.open(encoding="utf-8", newline="") as file:
+            stored = [(Path(r["file"]).name, r) for r in csv.DictReader(file)]
+    except (RegisterError, ScopePackError, OSError, KeyError, ValueError) as exc:
+        refuse(exc)
+    if check.register is None:
+        refuse(f"register {source}: {check.refused}")
+    raw = str(entity_names_db).removeprefix("sqlite:///")
+    engine = create_db_engine(f"sqlite:///file:{Path(raw).resolve()}?mode=ro&uri=true")
+    rows: list[dict[str, object]] = []
+    totals: Counter[str] = Counter()
+    try:
+        for page in batched(iter_entities(engine, pack.scope.id), 500):
+            ids = [e.id for e in page]
+            presences, identifiers = presences_many(engine, ids), identifiers_many(engine, ids)
+            for entity in page:
+                outcome, details = check_entity(
+                    check,
+                    entity.name,
+                    presences.get(entity.id, ()),
+                    identifiers.get(entity.id, ()),
+                    day,
+                )
+                rows.append({
+                    "kind": scope_lines_mod.PROVIDER, "entity_id": entity.id, "outcome": outcome,
+                    "reason": details["reason"], "check_date": check_date,
+                    "register_sha256": check.sha256,
+                })  # fmt: skip
+                totals[outcome] += 1
+                if outcome != CONFIRMED:
+                    continue
+                active = {
+                    str(m["register_id"]).split("/")[0]: m for m in details["matches"]
+                    if m["status"] == "active"
+                    and day.isoformat() <= (m["valid_until"] or day.isoformat())
+                    and (m["valid_from"] or "") <= day.isoformat()
+                }  # fmt: skip
+                for register_id, match in sorted(active.items()):
+                    own = [
+                        (n, r) for n, r in stored if re.split(r"[^0-9A-Za-z-]", n)[0] == register_id
+                    ]
+                    if not own:
+                        totals["accreditations_without_document"] += 1
+                    for name, receipt in own:
+                        rows += _scope_document_rows(
+                            documents / name, receipt, rules, register_id, totals,
+                            {"entity_id": entity.id, "register": match["register"],
+                             "standard": match["scope"]},
+                        )  # fmt: skip
+    except SQLAlchemyError as exc:
+        refuse(f"cannot read the store: {getattr(exc, 'orig', None) or exc}")
+    except (OSError, ScopeDocumentError, scope_lines_mod.ScopeLinesError) as exc:
+        refuse(exc)
+    finally:
+        engine.dispose()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _write_lines_atomic(out, [json.dumps(r, ensure_ascii=False) + "\n" for r in rows])
+    typer.echo(" ".join(f"{k}={v}" for k, v in totals.items()))
+
+
+def _scope_document_rows(
+    path: Path,
+    receipt: Mapping[str, str],
+    layout: scope_lines_mod.Layout,
+    register_id: str,
+    totals: Counter[str],
+    common: Mapping[str, object],
+) -> list[dict[str, object]]:
+    """The ``line`` rows of one stored document; one stderr line with its counts."""
+    body = path.read_bytes()
+    if hashlib.sha256(body).hexdigest() != receipt["sha256"]:
+        raise scope_lines_mod.ScopeLinesError(f"{path.name}: sha256 differs from its receipt")
+    named = False
+
+    def pages() -> Iterator[ScopeDocumentPage]:
+        nonlocal named
+        for page in read_pages(io.BytesIO(body)):
+            named = named or register_id in page[1]
+            yield page
+
+    found = scope_lines_mod.parse_pages(pages(), layout, register_id)
+    if not named:
+        raise scope_lines_mod.ScopeLinesError(f"{path.name}: does not name {register_id}")
+    typer.echo(
+        f"{path.name}: entity {common['entity_id']}, {found.pages} pages, {found.pages_used} of the"
+        f" language read, {found.pages_with_table} with a table, {len(found.lines)} lines,"
+        f" {found.ungrounded} not verbatim and dropped",
+        err=True,
+    )
+    totals["documents"] += 1
+    totals["documents_without_lines"] += not found.lines
+    totals["lines"] += len(found.lines)
+    totals["ungrounded"] += found.ungrounded
+    return [
+        {
+            "kind": scope_lines_mod.LINE, **common, "register_id": register_id,
+            "url": receipt["url"], "sha256": receipt["sha256"],
+            "retrieved_utc": receipt["retrieved_utc"], **dataclasses.asdict(line),
+        }
+        for line in found.lines
+    ]  # fmt: skip
+
+
 @app.command(
     name="capability-map",
     help="CAPMAP-582: write the buyer capability map grid and entity-page profiles.",
@@ -9223,9 +9388,27 @@ def capability_map_cmd(
             " back and listed in fill.json whenever --entity-names-db is given.",
         ),
     ] = None,
+    scope_lines: Annotated[
+        Path | None,
+        typer.Option(
+            "--scope-lines",
+            help="scope-lines output: fills service cells and the accredited-capability group from"
+            " the register's scope documents (needs --scope-columns).",
+        ),
+    ] = None,
+    scope_columns: Annotated[
+        Path | None,
+        typer.Option(
+            "--scope-columns",
+            help='Private JSON {"columns": [{"label", "group": "services"|"scope", "any": [terms],'
+            ' "not": [terms], "in": [fields], "where": {field: [terms]}}]}: which words of a line'
+            " support which column.",
+        ),
+    ] = None,
 ) -> None:
     """Grid ``capability-map.html``, profiled entity pages and ``fill.json`` under ``--out``."""
     _need_store_for_documents(accepted_documents, entity_names_db)
+    register_scope = _load_scope_lines(scope_lines, scope_columns)
     verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
     tax = json.loads(taxonomy.read_text(encoding="utf-8"))
     try:  # re-validate: the file may be stale against the items
@@ -9331,6 +9514,20 @@ def capability_map_cmd(
         + capability_map_mod.fact_columns([*rows, *stored_facts], identifiers)
         + capability_map_mod.accreditation_columns(rows, identifiers)
     )
+    scope_report: dict[str, object] | None = None
+    if register_scope is not None:
+        scope_file, rules = register_scope
+        shown = set(ids)
+        on_map = scope_lines_mod.ScopeFile(
+            {e: p for e, p in scope_file.providers.items() if e in shown},
+            [x for x in scope_file.lines if int(x["entity_id"]) in shown],
+        )
+        try:
+            new_columns, scope_report = scope_lines_mod.apply_scope(columns, on_map, rules)
+        except scope_lines_mod.ScopeLinesError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        columns += new_columns
     capability_map_mod.assign_families(columns, dict(tax.get("families") or {}))
     kept = capability_map_mod.select_columns(columns, providers)
     # providers that lost items to the unit rule or the PDF rule
@@ -9394,6 +9591,8 @@ def capability_map_cmd(
         f"services/sectors >= {capability_map_mod.MIN_PROVIDERS} providers;"
         f" facts/accreditation min_share {capability_map_mod.MIN_SHARE}"
     )
+    if scope_report is not None:
+        rule += f"; accredited capabilities >= {capability_map_mod.MIN_PROVIDERS} accredited"
     site_pages = {
         capability_map_mod.MAP_PAGE_ID: review_site.render_cards(kept, served),
         review_site.MATRIX_ID: review_site.matrix_page(
@@ -9433,6 +9632,12 @@ def capability_map_cmd(
         "after": capability_map_mod.fill(kept, providers),
         "entity_pages": len(page_of),
     }
+    if scope_report is not None:  # SCOPE-707: comparable with a map without the new group
+        group = [c for c in kept if c.group == capability_map_mod.SCOPE_GROUP]
+        states = Counter(c.cells[e].state for c in group for e in ids if e in c.cells)
+        report["scope_lines"] = {**scope_report, "scope_group_cells": dict(states)}
+        without = [c for c in kept if c.group != capability_map_mod.SCOPE_GROUP]
+        report["after_without_scope_group"] = capability_map_mod.fill(without, providers)["overall"]
     if unit_counts:
         report["unit_rows"] = {str(e): n for e, n in sorted(unit_counts.items())}
     if pdf_owner is not None:

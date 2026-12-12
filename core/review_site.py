@@ -39,6 +39,7 @@ from core.capability_map import (
     MAX_QUOTES,
     OTHER_FAMILY,
     PROFILE_MARKER,
+    SCOPE_GROUP,
     Column,
     Provider,
     provider_facets,
@@ -438,6 +439,7 @@ def render_method(
         + "".join(
             f"<li><b>{_e(GROUP_LABELS[g])}</b> ({groups.get(g, 0)}): {_e(_GROUP_SOURCE[g])}</li>"
             for g in GROUPS
+            if g != SCOPE_GROUP or groups.get(g)  # only a map made with --scope-lines has it
         )
         + f"</ul><p>Selection rule: {_e(report.get('rule', ''))}.</p>"
         + f"<p>{_e(STATEMENTS_NOTE)}</p>"
@@ -574,6 +576,9 @@ _GROUP_SOURCE: Final[Mapping[str, str]] = {
     "sectors": "the same items, grouped into sectors served",
     "facts": "country from a high/medium-confidence identifier; stored attribute facts",
     "accreditation": "public register checks with check date and register digest",
+    SCOPE_GROUP: "lines of the public scope documents of active accreditations, read by rule and"
+    " linked to a column by their words; the same lines fill service cells marked 'accredited'."
+    " A blank cell of an accredited provider means that no line was linked",
 }
 
 

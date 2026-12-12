@@ -54,12 +54,14 @@ COUNT_GROUPS: Final = ("services", "sectors")
 OTHER_FAMILY: Final = "Other"
 FAMILIES_PURPOSE: Final = "capability_families"
 FAMILIES_PROMPT_VERSION: Final = "v1"  # PV-01
-GROUPS: Final = ("services", "sectors", "facts", "accreditation")
+SCOPE_GROUP: Final = "scope"  # SCOPE-707: capabilities in the register's scope documents
+GROUPS: Final = ("services", "sectors", "facts", "accreditation", SCOPE_GROUP)
 GROUP_LABELS: Final = {
     "services": "Services",
     "sectors": "Sectors served",
     "facts": "Company facts",
     "accreditation": "Accreditation",
+    SCOPE_GROUP: "Accredited capabilities",
 }
 CHECKABLE_CONFIDENCE: Final = frozenset({"high", "medium"})
 PROFILE_MARKER: Final = "<!-- capability-profile -->"
@@ -561,6 +563,13 @@ def fact_columns(
     return [country, *cols.values()]
 
 
+def register_absent_cell(detail: Mapping[str, object]) -> Cell:
+    """The cell of a provider that a complete register, checked on ``check_date``, has not."""
+    why = "checked against the complete register; the provider is not listed"
+    title = f"register checked {detail.get('check_date', '')}; not in the complete register"
+    return Cell("checked, not listed", title, "", "not_listed", {**detail, "why": why})
+
+
 def accreditation_cell(
     register: Mapping[str, object] | None,
     identifier_confidence: str | None,
@@ -590,14 +599,7 @@ def accreditation_cell(
         detail["matches"] = [dict(m) for m in matches]
         return Cell("listed: " + (", ".join(regs) or "register"), title, href, "listed", detail)
     if outcome == "not_found" and identifier_confidence in CHECKABLE_CONFIDENCE:
-        detail["why"] = "checked against the complete register; the provider is not listed"
-        return Cell(
-            "checked, not listed",
-            f"register checked {register.get('check_date', '')}; not in the complete register",
-            "",
-            "not_listed",
-            detail,
-        )
+        return register_absent_cell(detail)
     return None
 
 
@@ -626,17 +628,21 @@ def keep_by_count(column: Column, providers: Sequence[Provider]) -> bool:
     return sum(1 for e in column.cells if e in ids) >= MIN_PROVIDERS
 
 
+def _keep(column: Column, providers: Sequence[Provider]) -> bool:
+    if column.group == SCOPE_GROUP:  # "checked, not listed" is no capability
+        listed = {e: c for e, c in column.cells.items() if c.state == "listed"}
+        return keep_by_count(Column(column.group, column.key, column.label, listed), providers)
+    return (keep_by_count if column.group in COUNT_GROUPS else keep_column)(column, providers)
+
+
 def select_columns(columns: Sequence[Column], providers: Sequence[Provider]) -> list[Column]:
     """Columns on the grid, in group order.
 
     Services and sectors: >= ``MIN_PROVIDERS`` providers, by provider count descending, ties by
-    label. Other groups: the >= 30% rule, in input order.
+    label. Accredited capabilities: >= ``MIN_PROVIDERS`` providers whose scope document has it, in
+    input order. Other groups: the >= 30% rule, in input order.
     """
-    kept = [
-        c
-        for c in columns
-        if (keep_by_count(c, providers) if c.group in COUNT_GROUPS else keep_column(c, providers))
-    ]
+    kept = [c for c in columns if _keep(c, providers)]
     ids = {p.entity_id for p in providers}
 
     def order(c: Column) -> tuple[int, int, str]:
