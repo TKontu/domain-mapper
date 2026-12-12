@@ -278,3 +278,95 @@ def test_cli_named_judge_all_same_family_no_call(monkeypatch, tmp_path: Path, en
     record = json.loads(out.read_text())
     assert record["quotes"] == 0 and record["skipped_same_family"] == 2
     assert record["judge_model"] == "deepseek-v4-flash"
+
+
+# --- ROUTE-692: an unprefixed name of a configured provider's family is refused -------------------
+
+
+def _runs(engine) -> int:  # noqa: F811
+    with engine.connect() as conn:
+        return int(conn.execute(sa.text("SELECT count(*) FROM run")).scalar_one())
+
+
+def test_require_explicit_provider_rules(monkeypatch, tmp_path: Path) -> None:
+    def check(value: str, **extra: str) -> mr.NamedModel:
+        _env(monkeypatch, DM_JUDGE_MODEL=value, **extra)
+        s = load_settings(tmp_path / "none.env")
+        named = mr.resolve(s, mr.JUDGE)  # resolve itself never refuses
+        mr.require_explicit_provider(s, [named])
+        return named
+
+    assert check("deepseek/deepseek-v4-flash").prefixed
+    assert check("DeepSeek/deepseek-v4-flash").prefixed
+    assert check("gateway/deepseek-v4-flash").prefixed
+    assert not check("other-model").prefixed
+    assert check("minimax-m1").provider == "gateway"  # default provider without a base URL
+    for bare in ("deepseek-v4-flash", "DeepSeek-V4", "vendor/deepseek-v4"):
+        with pytest.raises(mr.ModelRoutingError) as err:
+            check(bare)
+        assert "DM_JUDGE_MODEL" in str(err.value)
+        assert f"deepseek/{bare}" in str(err.value) and f"gateway/{bare}" in str(err.value)
+        assert "://" not in str(err.value) and "k-ds" not in str(err.value)
+    # DM_MODEL_FAMILIES decides the family, both ways
+    with pytest.raises(mr.ModelRoutingError, match="deepseek/dsv4"):
+        check("dsv4", DM_MODEL_FAMILIES="dsv4=deepseek")
+    assert check("deepseek-local", DM_MODEL_FAMILIES="deepseek-local=homemade").prefixed is False
+
+
+@pytest.mark.parametrize(
+    ("judge", "env", "setting", "model", "provider"),
+    [
+        ("model", {"DM_JUDGE_MODEL": "deepseek-v4-flash"},
+         "DM_JUDGE_MODEL", "deepseek-v4-flash", "deepseek"),
+        ("model2", {"DM_JUDGE2_MODEL": "kimi-k2"}, "DM_JUDGE2_MODEL", "kimi-k2", "kimi"),
+        # the other configured judge is preflighted, so it is called too
+        ("model", {"DM_JUDGE2_MODEL": "kimi-k2"}, "DM_JUDGE2_MODEL", "kimi-k2", "kimi"),
+        ("model", {"DM_JUDGE_MODEL": "dsv4", "DM_MODEL_FAMILIES": "dsv4=deepseek"},
+         "DM_JUDGE_MODEL", "dsv4", "deepseek"),
+    ],
+)  # fmt: skip
+def test_cli_named_judge_refuses_unprefixed_provider_family(
+    monkeypatch, tmp_path: Path, engine, judge, env, setting, model, provider  # noqa: F811
+) -> None:  # fmt: skip
+    _fixture(engine, cells=1)
+    _named_env(monkeypatch, tmp_path, engine, **env)
+    before = _runs(engine)
+    out = tmp_path / "o.json"
+    with mock.patch.object(cli, "_make_support_check_named_llm") as make:
+        res = _invoke("--judge", judge, "--out", str(out))
+    assert res.exit_code == 2, res.output
+    for text in (setting, f"{provider}/{model}", f"gateway/{model}"):
+        assert text in res.output
+    make.assert_not_called()
+    assert _runs(engine) == before and not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("value", "provider", "model"),
+    [
+        ("deepseek/deepseek-v4-flash", "deepseek", "deepseek-v4-flash"),
+        ("gateway/deepseek-v4-flash", "gateway", "deepseek-v4-flash"),
+        ("other-model", "gateway", "other-model"),
+    ],
+)
+def test_cli_named_judge_shows_providers_before_preflight(
+    monkeypatch, tmp_path: Path, engine, value, provider, model  # noqa: F811
+) -> None:  # fmt: skip
+    # The extractor is only compared, not called: its unprefixed provider-family name is fine.
+    _fixture(engine, cells=1)
+    _named_env(
+        monkeypatch, tmp_path, engine, DM_JUDGE_MODEL=value, DM_JUDGE2_MODEL="kimi/kimi-k2",
+        DM_MINIMAX_BASE_URL="https://mm.example/v1", DM_EXTRACTOR_MODEL="minimax-m1",
+        DM_MODEL_RATES="deepseek-v4-flash=0.3/1.2,kimi-k2=0.6/2.5,other-model=1/1",
+    )  # fmt: skip
+    fakes = [SeqLLM([{}]), SeqLLM([{}]), SeqLLM([YES])]
+    for fake, name in zip(fakes, (model, "kimi-k2", model), strict=True):
+        fake.model = name
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=fakes):
+        res = _invoke()
+    assert res.exit_code == 0, res.output
+    estimate = next(x for x in res.output.splitlines() if x.startswith("estimate:"))
+    assert f"DM_JUDGE_MODEL {model} on provider {provider}" in estimate
+    assert "DM_JUDGE2_MODEL kimi-k2 on provider kimi" in estimate
+    assert res.output.index("estimate:") < res.output.index("preflight ok")
+    assert not any(s in res.output for s in ("k-ds", "k-kimi", "://"))

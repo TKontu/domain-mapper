@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
 from typer.testing import CliRunner
 
 from adapters.llm import LlmResult
@@ -305,7 +306,8 @@ def test_judge_split_halves_until_success_and_sums_costs() -> None:
     assert out.grounded == 8 and out.accepted == 8
     assert len(judge.prompts) == 7 and judge.failed == 3
     assert out.tokens_in == 100 + 4 * 100 and out.cost_usd == pytest.approx(0.05)
-    assert out.error and out.error.startswith("3 judge call(s) failed; judge: truncated 8")
+    assert all(i.verdict == "accept" for i in out.items if i.grounded)
+    assert out.error is None and out.judge_failures == 3
 
 
 def test_judge_split_isolates_single_bad_item() -> None:
@@ -314,7 +316,8 @@ def test_judge_split_isolates_single_bad_item() -> None:
     unjudged = [i for i in out.items if i.grounded and i.verdict is None]
     assert [i.text for i in unjudged] == ["S3"]
     assert out.accepted == 7 and judge.failed == 4  # 8, 4, 2, 1
-    assert out.error and out.error.startswith("4 judge call(s) failed")
+    assert out.error == "1 of 8 grounded item(s) unjudged; judge: truncated 8"
+    assert out.judge_failures == 4
 
 
 def test_judge_split_always_failing_leaves_all_unjudged() -> None:
@@ -322,7 +325,8 @@ def test_judge_split_always_failing_leaves_all_unjudged() -> None:
     out = _run_split(judge)
     assert out.accepted == 0 and all(i.verdict is None for i in out.items)
     assert judge.failed == 15 and len(judge.prompts) == 15  # 1 + 2 + 4 + 8
-    assert out.error and out.error.startswith("15 judge call(s) failed")
+    assert out.error == "8 of 8 grounded item(s) unjudged; judge: truncated 8"
+    assert out.judge_failures == 15
     assert out.tokens_in == 100
 
 
@@ -330,7 +334,35 @@ def test_judge_split_success_keeps_call_count() -> None:
     judge = _SplitJudge()
     out = _run_split(judge, n_items=8, batch=3)
     assert len(judge.prompts) == 3 and judge.failed == 0
-    assert out.accepted == 8 and out.error is None
+    assert out.accepted == 8 and out.error is None and out.judge_failures == 0
+
+
+def test_silently_skipped_grounded_item_is_an_error() -> None:
+    ext = FakeLLM("m", [_extract_reply()])
+    judge = FakeLLM("j", [{"verdicts": [{"id": 1, "verdict": "accept", "reason": ""}]}])
+    out = dx.run_entity(
+        1, PAGES, extractor=ext, judge=judge, run_id=1, link_terms=(), input_cap=10**5
+    )
+    assert out.error == "1 of 2 grounded item(s) unjudged" and out.judge_failures == 0
+
+
+def test_extract_group_failure_with_recovered_judge_is_an_extract_error() -> None:
+    from adapters.llm import LlmError
+
+    class Flaky(FakeLLM):
+        def complete(self, prompt: str, **kw: object) -> LlmResult:  # type: ignore[override]
+            if not self.prompts:
+                self.prompts.append(prompt)
+                raise LlmError("timeout")
+            return super().complete(prompt, **kw)  # type: ignore[arg-type]
+
+    out = dx.run_entity(
+        1, _five_pages(), extractor=Flaky("m", [_group_reply(1, 3), _group_reply(1, 5)]),
+        judge=_SplitJudge(max_items=1), run_id=1, link_terms=(), input_cap=10**5,
+        pages_per_call=2, catch=(LlmError,),
+    )  # fmt: skip
+    assert out.accepted == 2 and out.judge_failures == 1
+    assert out.error == "extract group 1/3: timeout"
 
 
 def test_cli_render_entity_filter(tmp_path: Path) -> None:
@@ -443,3 +475,411 @@ def test_cli_pages_per_call_estimate_and_min(monkeypatch, tmp_path: Path, engine
     assert usd(["--pages-per-call", "1"]) > usd([]) == usd(["--pages-per-call", "2"])
     res = CliRunner().invoke(cli.app, base + ["--pages-per-call", "-1"])
     assert res.exit_code == 2
+
+
+# --- DX-691: --resume ---------------------------------------------------------------------------
+
+
+class _ResumeLLM:
+    """Extractor or judge that fails (or aborts the process) for entities named in its sets."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+        self.calls: list[int] = []
+        self.fail: set[int] = set()
+        self.abort: set[int] = set()
+        self.split: set[int] = set()  # two items; the judge fails on both in one call
+        self.tag = "first"
+
+    def complete(self, prompt: str, *, purpose: str, **kw: object) -> LlmResult:
+        from adapters.llm import LlmError
+
+        eid = next(n for n in range(1, 10) if f"service{n}" in prompt)
+        self.calls.append(eid)
+        if eid in self.abort:
+            raise KeyboardInterrupt
+        if eid in self.fail or (eid in self.split and prompt.count("[item ") > 1):
+            raise LlmError("timeout")
+        if purpose == dx.JUDGE_PURPOSE:
+            reply: dict[str, object] = {"verdicts": [{"id": 1, "verdict": "accept", "reason": ""}]}
+        else:
+            item = {"text": f"{self.tag} {eid}", "quote": f"offers service{eid}", "page": 1}
+            reply = {"business_model": [], "service": [item] * (2 if eid in self.split else 1)}
+        return LlmResult("", reply, 100, 10, 0.01, False)
+
+
+class _Resume:
+    """Three one-page entity bundles and an invoker of ``dossier-extract``."""
+
+    def __init__(self, monkeypatch, root: Path, engine) -> None:  # noqa: F811
+        _cli_setup(monkeypatch, engine)
+        self.ext, self.judge = _ResumeLLM("deepseek-v4-flash"), _ResumeLLM("kimi-k2")
+        self.bundles, self.out, self.built = root / "b", root / "o", 0
+        for n in (1, 2, 3):
+            self.bundle(n, f"Entity offers service{n}.")
+
+        def make(s: object, db: object, named, **kw: object) -> _ResumeLLM:
+            self.built += 1
+            return self.ext if named.model == self.ext.model else self.judge
+
+        monkeypatch.setattr(cli, "_make_dossier_llm", make)
+
+    def bundle(self, n: int, text: str) -> None:
+        (self.bundles / str(n)).mkdir(parents=True, exist_ok=True)
+        row = {"url": f"https://a.example/{n}", "retrieved_utc": "t", "sha256": "s", "text": text}
+        (self.bundles / str(n) / "pages.jsonl").write_text(json.dumps(row) + "\n")
+
+    def run(self, *extra: str):
+        self.ext.calls.clear()
+        self.judge.calls.clear()
+        self.built = 0
+        return CliRunner().invoke(
+            cli.app,
+            ["dossier-extract", "--scope", str(EXAMPLE_SCOPE), "--bundles", str(self.bundles),
+             "--out", str(self.out), *extra],
+        )  # fmt: skip
+
+    def items(self) -> list[tuple[int, str]]:
+        rows = [json.loads(x) for x in (self.out / "items.jsonl").read_text().splitlines()]
+        return [(r["entity_id"], r["text"]) for r in rows]
+
+    def report(self) -> dict:
+        return json.loads((self.out / "report.json").read_text())
+
+    def files(self) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in self.out.iterdir()}
+
+
+@pytest.fixture
+def rs(monkeypatch, tmp_path: Path, engine) -> _Resume:  # noqa: F811
+    return _Resume(monkeypatch, tmp_path, engine)
+
+
+def _usd(output: str) -> float:
+    return float(output.split("up to ")[1].split(" USD")[0])
+
+
+def test_resume_reruns_only_errors_and_reports_all(rs: _Resume) -> None:
+    rs.ext.fail = {2}
+    first = rs.run()
+    assert first.exit_code == 0, first.output
+    assert "resume" not in rs.report() and rs.items() == [(1, "first 1"), (3, "first 3")]
+    rs.ext.fail, rs.ext.tag = set(), "second"
+    res = rs.run("--resume", "--max-usd", str(_usd(first.output) / 2))
+    assert res.exit_code == 0, res.output
+    assert rs.ext.calls == [2] and rs.judge.calls == [2]
+    assert _usd(res.output) == pytest.approx(_usd(first.output) / 3, abs=1e-3)
+    assert rs.items() == [(1, "first 1"), (2, "second 2"), (3, "first 3")]
+    report = rs.report()
+    assert (report["entities"], report["accepted"], report["errors"]) == (3, 3, 0)
+    assert [r["entity_id"] for r in report["per_entity"]] == [1, 2, 3]
+    assert [r["kept"] for r in report["per_entity"]] == [True, False, True]
+    assert report["resume"] == {
+        "kept_entities": 2, "run_entities": 1, "kept_usd": 0.04, "run_usd": 0.02,
+    }  # fmt: skip
+
+
+def test_resume_replaces_partial_items_of_errored_entity(rs: _Resume) -> None:
+    rs.judge.fail = {2}  # item stored, unjudged, entity in error
+    rs.run()
+    assert (2, "first 2") in rs.items()
+    rs.judge.fail, rs.ext.tag = set(), "second"
+    assert rs.run("--resume").exit_code == 0
+    assert rs.items() == [(1, "first 1"), (2, "second 2"), (3, "first 3")]
+
+
+@pytest.mark.parametrize("torn", [b"", b'{"entity_id": 2, "par', b"\xff\x00"])
+def test_resume_after_abort_and_torn_line(rs: _Resume, torn: bytes) -> None:
+    rs.ext.abort = {2}
+    rs.run()
+    assert not (rs.out / "report.json").exists()
+    with (rs.out / "outcomes.jsonl").open("ab") as log:
+        log.write(torn)
+    # a second interruption, now during the resumed run, loses nothing either
+    rs.ext.abort = {3}
+    rs.run("--resume")
+    assert rs.ext.calls == [2, 3] and (1, "first 1") in rs.items()
+    rs.ext.abort = set()
+    res = rs.run("--resume")
+    assert res.exit_code == 0, res.output
+    assert rs.ext.calls == [3]
+    assert rs.items() == [(1, "first 1"), (2, "first 2"), (3, "first 3")]
+    assert rs.report()["accepted"] == 3
+
+
+def test_resume_last_line_without_newline_is_kept(rs: _Resume) -> None:
+    rs.ext.abort = {2}
+    rs.run()
+    log = rs.out / "outcomes.jsonl"
+    log.write_bytes(log.read_bytes().rstrip(b"\n"))
+    rs.ext.abort = set()
+    assert rs.run("--resume").exit_code == 0
+    assert rs.ext.calls == [2, 3] and len(rs.items()) == 3
+    assert len(log.read_text().splitlines()) == 3
+
+
+def test_resume_corrupt_middle_line_is_refused(rs: _Resume) -> None:
+    rs.run()
+    log = rs.out / "outcomes.jsonl"
+    log.write_bytes(b"{broken\n" + log.read_bytes())
+    before = rs.files()
+    res = rs.run("--resume")
+    assert res.exit_code == 2 and "outcomes.jsonl:1" in res.output
+    assert rs.files() == before and rs.built == 0
+
+
+def test_resume_nothing_left_rebuilds_files_without_llm(rs: _Resume) -> None:
+    rs.run()
+    items = (rs.out / "items.jsonl").read_bytes()
+    (rs.out / "items.jsonl").unlink()
+    (rs.out / "report.json").unlink()
+    res = rs.run("--resume", "--max-usd", "0")
+    assert res.exit_code == 0, res.output
+    assert rs.built == 0 and rs.ext.calls == []
+    assert (rs.out / "items.jsonl").read_bytes() == items
+    assert rs.report()["spend_usd"] == 0 and rs.report()["resume"]["kept_usd"] == 0.06
+
+
+@pytest.mark.parametrize(
+    ("extra", "env", "name"),
+    [
+        (["--input-cap", "5000"], {}, "input_cap"),
+        (["--pages-per-call", "1"], {}, "pages_per_call"),
+        ([], {"DM_EXTRACTOR_MODEL": "kimi/kimi-k2", "DM_JUDGE_MODEL": "deepseek/deepseek-v4-flash"},
+         "extractor, judge"),
+    ],
+)  # fmt: skip
+def test_resume_changed_params_refused(
+    rs: _Resume, monkeypatch, extra: list[str], env: dict[str, str], name: str
+) -> None:
+    rs.run()
+    before = rs.files()
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    res = rs.run("--resume", *extra)
+    assert res.exit_code == 2 and name in res.output, res.output
+    assert rs.built == 0 and rs.files() == before
+
+
+def test_resume_changed_bundle_reruns_that_entity(rs: _Resume) -> None:
+    rs.run()
+    rs.bundle(3, "Entity now offers service3.")
+    rs.ext.tag = "second"
+    res = rs.run("--resume")
+    assert res.exit_code == 0, res.output
+    assert "bundle changed, re-running: 3" in res.output and rs.ext.calls == [3]
+    assert rs.items() == [(1, "first 1"), (2, "first 2"), (3, "second 3")]
+
+
+def test_resume_entity_filter_keeps_the_others(rs: _Resume) -> None:
+    rs.ext.fail = {2, 3}
+    rs.run()
+    rs.ext.fail = set()
+    assert rs.run("--resume", "--entity", "2").exit_code == 0
+    assert rs.ext.calls == [2] and rs.items() == [(1, "first 1"), (2, "first 2")]
+    assert rs.report()["entities"] == 3 and rs.report()["errors"] == 1
+    # an unselected entity whose bundle changed cannot be kept silently
+    rs.bundle(1, "Entity now offers service1.")
+    res = rs.run("--resume", "--entity", "3")
+    assert res.exit_code == 2 and "not selected: 1" in res.output and rs.ext.calls == []
+
+
+def test_resume_missing_or_empty_out_is_fresh(rs: _Resume) -> None:
+    assert rs.run("--resume").exit_code == 0
+    report = rs.report()
+    assert "resume" not in report and rs.ext.calls == [1, 2, 3] and len(rs.items()) == 3
+    for path in rs.out.iterdir():
+        path.unlink()
+    assert rs.run("--resume").exit_code == 0
+    assert rs.report() == report
+
+
+def test_resume_refuses_run_without_outcome_log(rs: _Resume) -> None:
+    rs.run()
+    (rs.out / "outcomes.jsonl").unlink()
+    before = rs.files()
+    res = rs.run("--resume")
+    assert res.exit_code == 2 and "outcomes.jsonl" in res.output
+    assert rs.files() == before
+
+
+def test_resume_dry_run_writes_nothing(rs: _Resume) -> None:
+    assert rs.run("--resume", "--dry-run").exit_code == 0 and not rs.out.exists()
+    rs.ext.fail = {2}
+    rs.run()
+    with (rs.out / "outcomes.jsonl").open("ab") as log:
+        log.write(b'{"torn')
+    before = rs.files()
+    res = rs.run("--resume", "--dry-run")
+    assert res.exit_code == 0 and "estimate: 1 entities" in res.output
+    assert rs.files() == before and rs.built == 0
+
+
+def test_fresh_run_discards_earlier_outcomes(rs: _Resume) -> None:
+    rs.run()
+    rs.ext.tag = "second"
+    rs.run()
+    assert rs.ext.calls == [1, 2, 3] and rs.items() == [(n, f"second {n}") for n in (1, 2, 3)]
+    assert len((rs.out / "outcomes.jsonl").read_text().splitlines()) == 3
+
+
+# --- DX-693: recovered judge failures are counted, not errors --------------------------------------
+
+
+def _as_old_line(rs: _Resume, eid: int, error: str | None, *, unjudge: bool = False) -> None:
+    """Rewrite the stored line of ``eid`` as written before DX-693 (no ``judge_failures``)."""
+    log = rs.out / "outcomes.jsonl"
+    rows = [json.loads(x) for x in log.read_text().splitlines()]
+    for row in rows:
+        row["summary"].pop("judge_failures", None)
+        if row["summary"]["entity_id"] == eid:
+            row["summary"]["error"] = error
+            if unjudge:
+                row["items"][-1].update(verdict=None, judge_model=None, accepted=False)
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def _split_run(rs: _Resume) -> str:
+    """First run in which entity 2 has two items and one recovered judge failure."""
+    rs.ext.split = rs.judge.split = {2}
+    res = rs.run()
+    assert res.exit_code == 0, res.output
+    assert rs.judge.calls == [1, 2, 2, 2, 3]
+    return res.output
+
+
+def test_resume_keeps_recovered_entity_unpaid(rs: _Resume) -> None:
+    output = _split_run(rs)
+    lines = [x for x in output.splitlines() if x.startswith("entity=")]
+    assert [x.endswith(" judge_failures=1") for x in lines] == [False, True, False]
+    assert "error=" not in output
+    for extra in ((), ("--resume", "--max-usd", "0")):
+        if extra:
+            res = rs.run(*extra)
+            assert res.exit_code == 0, res.output
+            assert rs.built == 0 and rs.ext.calls == [] and rs.judge.calls == []
+        report = rs.report()
+        assert report["errors"] == 0 and report["judge_failures"] == 1
+        assert [r["judge_failures"] for r in report["per_entity"]] == [0, 1, 0]
+
+
+OLD_JUDGE_ERROR = "1 judge call(s) failed; judge: truncated\nreply"
+
+
+def test_resume_keeps_old_line_with_recovered_judge_failures(rs: _Resume) -> None:
+    _split_run(rs)
+    _as_old_line(rs, 2, OLD_JUDGE_ERROR.replace("1", "12"))
+    res = rs.run("--resume", "--max-usd", "0")
+    assert res.exit_code == 0, res.output
+    assert rs.built == 0 and rs.ext.calls == []
+    report = rs.report()
+    assert report["errors"] == 0 and report["judge_failures"] == 12
+
+
+@pytest.mark.parametrize(
+    ("error", "unjudge"),
+    [
+        (OLD_JUDGE_ERROR, True),
+        (f"extract group 1/2: timeout; {OLD_JUDGE_ERROR}", False),
+        ("extract: timeout", False),
+    ],
+)
+def test_resume_reruns_old_line_with_real_error(rs: _Resume, error: str, unjudge: bool) -> None:
+    _split_run(rs)
+    _as_old_line(rs, 2, error, unjudge=unjudge)
+    stored, _ = dx.read_outcomes(rs.out / "outcomes.jsonl")
+    assert stored[2].summary.error == error and stored[2].summary.judge_failures == 0
+    assert rs.run("--resume").exit_code == 0
+    assert rs.ext.calls == [2]
+
+
+def test_resume_keeps_old_error_free_line_with_unjudged_item(rs: _Resume) -> None:
+    _split_run(rs)
+    _as_old_line(rs, 2, None, unjudge=True)
+    assert rs.run("--resume").exit_code == 0
+    assert rs.built == 0 and rs.report()["errors"] == 0
+
+
+# --- ROUTE-692: an unprefixed name of a configured provider's family is refused -------------------
+
+RATES = "deepseek-v4-flash=0.3/1.2,kimi-k2=0.6/2.5,claude-x-1=1/1,alias1=1/1"
+
+
+def _runs(engine) -> int:  # noqa: F811
+    with engine.connect() as conn:
+        return int(conn.execute(sa.text("SELECT count(*) FROM run")).scalar_one())
+
+
+@pytest.mark.parametrize("flag", [[], ["--dry-run"], ["--resume"]], ids=["run", "dry", "resume"])
+@pytest.mark.parametrize(
+    ("setting", "model", "provider"),
+    [
+        ("DM_EXTRACTOR_MODEL", "deepseek-v4-flash", "deepseek"),
+        ("DM_JUDGE_MODEL", "kimi-k2", "kimi"),
+        ("DM_EXTRACTOR_MODEL", "alias1", "deepseek"),  # family from DM_MODEL_FAMILIES
+    ],
+)
+def test_unprefixed_provider_family_refused(
+    rs: _Resume, monkeypatch, engine, setting: str, model: str, provider: str, flag: list[str]  # noqa: F811
+) -> None:  # fmt: skip
+    monkeypatch.setenv("DM_MODEL_RATES", RATES)
+    monkeypatch.setenv("DM_MODEL_FAMILIES", "alias1=deepseek")
+    monkeypatch.setenv(setting, model)
+    res = rs.run(*flag)
+    assert res.exit_code == 2, res.output
+    for text in (setting, model, f"{provider}/{model}", f"gateway/{model}"):
+        assert text in res.output
+    assert "estimate:" not in res.output
+    assert rs.built == 0 and not rs.out.exists() and _runs(engine) == 0
+
+
+@pytest.mark.parametrize(
+    ("extractor", "provider", "model"),
+    [
+        ("deepseek/deepseek-v4-flash", "deepseek", "deepseek-v4-flash"),
+        ("gateway/deepseek-v4-flash", "gateway", "deepseek-v4-flash"),
+        ("claude-x-1", "gateway", "claude-x-1"),  # no provider of this family: gateway as before
+    ],
+)
+def test_stored_run_resumes_and_provider_is_shown(
+    rs: _Resume, monkeypatch, extractor: str, provider: str, model: str
+) -> None:
+    """Params and bundle digests below were written by the code before ROUTE-692."""
+    monkeypatch.setenv("DM_MODEL_RATES", RATES)
+    monkeypatch.setenv("DM_EXTRACTOR_MODEL", extractor)
+    rs.ext.model = model
+    params = {
+        "extractor": f"{provider}/{model}", "judge": "kimi/kimi-k2", "input_cap": 100000,
+        "pages_per_call": 0, "link_terms": [" price list ", " certif"], "prompt_version": "v1",
+    }  # fmt: skip
+    digests = {
+        1: "3421022c2b62e6f7335afeced3be9fcfc4bfa33c9cd148a7991c69db89d338c0",
+        3: "6e674ea43ad39136e7c48b157d5a73db063a3e8cc92f0be2c3e7fad146b03d03",
+    }
+    rs.out.mkdir()
+    summary = {
+        "proposed": 0, "invalid": 0, "grounded": 0, "ungrounded": 0, "accepted": 0,
+        "pages_dropped": 0, "tokens_in": 200, "tokens_out": 20, "cost_usd": 0.02, "error": None,
+    }  # fmt: skip
+    (rs.out / "outcomes.jsonl").write_text(
+        "".join(
+            json.dumps({"params": params, "bundle": digest,
+                        "summary": {"entity_id": i, **summary}, "items": []}) + "\n"
+            for i, digest in digests.items()
+        )
+    )  # fmt: skip
+    res = rs.run("--resume")
+    assert res.exit_code == 0, res.output
+    assert rs.ext.calls == [2] and "resume: keeping 2 stored entities" in res.output
+    estimate = next(x for x in res.output.splitlines() if x.startswith("estimate:"))
+    assert f"extractor {model} on provider {provider} " in estimate
+    assert "judge kimi-k2 on provider kimi " in estimate
+    assert not any(secret in res.output for secret in ("k-ds", "k-kimi", "://"))
+
+
+def test_uncalled_second_judge_may_be_unprefixed(rs: _Resume, monkeypatch) -> None:
+    monkeypatch.setenv("DM_EXTRACTOR_MODEL", "claude-x-1")
+    monkeypatch.setenv("DM_MODEL_RATES", RATES)
+    monkeypatch.setenv("DM_JUDGE2_MODEL", "deepseek-v4-flash")
+    res = rs.run("--dry-run")
+    assert res.exit_code == 0, res.output

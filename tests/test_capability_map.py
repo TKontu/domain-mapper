@@ -192,7 +192,7 @@ from pathlib import Path  # noqa: E402
 from typer.testing import CliRunner  # noqa: E402
 
 from app import cli  # noqa: E402
-from tests.test_dossier_extract import FakeLLM, _cli_setup  # noqa: E402
+from tests.test_dossier_extract import FakeLLM, _cli_setup, _runs  # noqa: E402
 from tests.test_support_check import EXAMPLE_SCOPE  # noqa: E402
 from tests.test_understand import engine  # noqa: E402, F401
 
@@ -598,3 +598,66 @@ def test_cli_map_screen_db_missing_exits(tmp_path: Path) -> None:
         cli.app, [*args, "--out", str(tmp_path / "o"), "--screen-db", str(tmp_path / "no.db")]
     )
     assert res.exit_code == 2 and "screen db" in res.output
+
+
+# --- ROUTE-692: an unprefixed name of a configured provider's family is refused -------------------
+
+
+def _taxonomy_run(monkeypatch, tmp_path: Path, engine, families: bool, model: str):  # noqa: F811
+    _cli_setup(monkeypatch, engine)
+    monkeypatch.setenv("DM_EXTRACTOR_MODEL", model)
+    monkeypatch.setenv("DM_MODEL_FAMILIES", "alias1=deepseek")
+    out = tmp_path / "tax.json"
+    if families:
+        out.write_text(json.dumps(TAX))
+        reply: dict[str, object] = {"families": [{"label": "Lab", "ids": ["s1", "s2", "c1"]}]}
+        args = ["--families"]
+    else:
+        _write_items(tmp_path / "items.jsonl")
+        reply = {"services": [{"label": "X", "item_ids": ["n1"]}], "sectors": []}
+        args = ["--items", str(tmp_path / "items.jsonl")]
+    built: list[str] = []
+
+    def make(s: object, db: object, named, **kw: object) -> FakeLLM:
+        built.append(named.provider)
+        return FakeLLM(named.model, [reply])
+
+    monkeypatch.setattr(cli, "_make_dossier_llm", make)
+    res = CliRunner().invoke(
+        cli.app,
+        ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(out), *args],
+    )
+    return res, built, out
+
+
+@pytest.mark.parametrize("families", [False, True], ids=["taxonomy", "families"])
+@pytest.mark.parametrize("model", ["deepseek-v4-flash", "alias1"])
+def test_cli_taxonomy_refuses_unprefixed_provider_family(
+    monkeypatch, tmp_path: Path, engine, families: bool, model: str  # noqa: F811
+) -> None:  # fmt: skip
+    res, built, out = _taxonomy_run(monkeypatch, tmp_path, engine, families, model)
+    assert res.exit_code == 2, res.output
+    for text in ("DM_EXTRACTOR_MODEL", f"deepseek/{model}", f"gateway/{model}"):
+        assert text in res.output
+    assert built == [] and "estimate:" not in res.output and _runs(engine) == 0
+    assert json.loads(out.read_text()) == TAX if families else not out.exists()
+
+
+@pytest.mark.parametrize("families", [False, True], ids=["taxonomy", "families"])
+@pytest.mark.parametrize(
+    ("value", "provider", "model"),
+    [
+        ("deepseek/deepseek-v4-flash", "deepseek", "deepseek-v4-flash"),
+        ("gateway/deepseek-v4-flash", "gateway", "deepseek-v4-flash"),
+        ("local-model-1", "gateway", "local-model-1"),
+    ],
+)
+def test_cli_taxonomy_shows_provider(
+    monkeypatch, tmp_path: Path, engine, families, value: str, provider: str, model: str  # noqa: F811
+) -> None:  # fmt: skip
+    res, built, _ = _taxonomy_run(monkeypatch, tmp_path, engine, families, value)
+    assert res.exit_code == 0, res.output
+    assert built == [provider]
+    estimate = next(x for x in res.output.splitlines() if x.startswith("estimate:"))
+    assert f"model {model} on provider {provider};" in estimate
+    assert "k-ds" not in res.output and "://" not in res.output

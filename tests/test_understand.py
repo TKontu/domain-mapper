@@ -954,6 +954,72 @@ def test_cli_extractor_model_local_verifier_runs_without_cloud_rates(engine, mon
     assert "preflight ok: DM_EXTRACTOR_MODEL" in result.output
 
 
+# --- ROUTE-692: an unprefixed name of a configured provider's family is refused ---------------
+
+
+@pytest.mark.parametrize("model", ["deepseek-v4-flash", "alias1"])
+def test_cli_extractor_model_refuses_unprefixed_provider_family(engine, monkeypatch, model) -> None:
+    eid, _ = standard_site(engine)
+    _named_env(
+        monkeypatch, DM_EXTRACTOR_MODEL=model, DM_MODEL_FAMILIES="alias1=deepseek",
+        DM_MODEL_RATES=f"{model}=0.3/1.2",
+    )  # fmt: skip
+    with (
+        mock.patch.object(cli, "build_named_llm") as named,
+        mock.patch.object(cli, "_make_verify_llm") as verify_llm,
+    ):
+        result = _understand_one(eid, "--extractor-model")
+    assert result.exit_code == 2, result.output
+    for text in ("DM_EXTRACTOR_MODEL", f"deepseek/{model}", f"gateway/{model}"):
+        assert text in result.output
+    _no_call_or_run(engine, [], named, verify_llm)
+
+
+@pytest.mark.parametrize(
+    ("value", "provider", "host"),
+    [
+        ("deepseek/deepseek-v4-flash", "deepseek", "https://ds.example/v1"),
+        ("gateway/deepseek-v4-flash", "gateway", "http://gw.example/v1"),
+        ("other-model", "gateway", "http://gw.example/v1"),
+    ],
+)
+def test_cli_extractor_model_shows_provider_before_first_call(
+    engine, monkeypatch, value, provider, host
+) -> None:
+    eid, _ = standard_site(engine)
+    model = value.rsplit("/", 1)[-1]
+    _named_env(
+        monkeypatch, DM_EXTRACTOR_MODEL=value, DM_LLM_GATEWAY_URL="http://gw.example/v1",
+        DM_MODEL_RATES=f"{model}=0.3/1.2",
+    )  # fmt: skip
+    events: list[str] = []
+    real_echo = cli.typer.echo
+
+    def echo(message: object = None, **kw: Any) -> None:
+        events.append(str(message))
+        real_echo(message, **kw)
+
+    def transport(url, *, headers, body, timeout) -> HttpResponse:
+        events.append(f"POST {url}")
+        reply = {
+            "choices": [
+                {"message": {"content": json.dumps(response([]))}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        }
+        return HttpResponse(status=200, body=json.dumps(reply).encode())
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    monkeypatch.setattr(cli.typer, "echo", echo)
+    result = _understand_one(eid, "--extractor-model", "--no-verify")
+    assert result.exit_code == 0, result.output
+    posts = [i for i, e in enumerate(events) if e.startswith("POST")]
+    assert posts and all(events[i] == f"POST {host}/chat/completions" for i in posts)
+    shown = f"DM_EXTRACTOR_MODEL {model} on provider {provider}"
+    assert any(shown in e for e in events[: posts[0]])
+    assert "k-ds" not in result.output and "://" not in result.output
+
+
 @pytest.mark.parametrize(("local", "code"), [("1000", 2), ("0.000001", 0)])
 def test_cli_local_verifier_preflight_uses_local_rates(engine, monkeypatch, local, code) -> None:
     """The extractor is priced ~0 at the cloud rates; only the verifier's local rates decide."""

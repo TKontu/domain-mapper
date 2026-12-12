@@ -80,6 +80,7 @@ directory exits 2 and leaves no ``PATH``.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import csv
 import dataclasses
 import functools
@@ -6807,11 +6808,19 @@ def dossier_extract_cmd(
             "--pages-per-call", min=0, help="Pages per extractor call (0 = all in one call)."
         ),
     ] = 0,
+    resume: Annotated[
+        bool,
+        typer.Option(
+            "--resume",
+            help="Continue the run in --out: keep its error-free entities unpaid, run the rest.",
+        ),
+    ] = False,
 ) -> None:
     """Print the estimate, stop above ``--max-usd``; else extract, ground and judge."""
     run_dossier_extract(
         scope, bundles, out, max_usd=max_usd, input_cap=input_cap, entities=entity,
         dry_run=dry_run, judge_max_tokens=judge_max_tokens, pages_per_call=pages_per_call,
+        resume=resume,
     )  # fmt: skip
 
 
@@ -6835,6 +6844,85 @@ def _make_dossier_llm(
     )  # fmt: skip
 
 
+def _write_lines_atomic(path: Path, lines: Iterable[str]) -> None:
+    """Stream ``lines`` to ``<path>.tmp``, sync it, then rename it over ``path``."""
+    tmp = Path(f"{path}.tmp")
+    with tmp.open("w", encoding="utf-8") as handle:
+        handle.writelines(lines)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def _dossier_stored(out: Path) -> tuple[dict[int, dossier_extract_mod.StoredOutcome], int]:
+    """Stored outcomes of ``out`` and the intact log length; exit 2 if they cannot be resumed."""
+    log = out / "outcomes.jsonl"
+    items = out / "items.jsonl"
+    if not log.exists() and (
+        (out / "report.json").exists() or (items.exists() and items.stat().st_size > 0)
+    ):
+        typer.echo(
+            f"error: {out} holds an earlier run without outcomes.jsonl, so its parameters and"
+            " bundles cannot be checked; use a new --out (or omit --resume to overwrite)",
+            err=True,
+        )
+        raise typer.Exit(2)
+    try:
+        return dossier_extract_mod.read_outcomes(log)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+
+
+def _dossier_keep(
+    stored: Mapping[int, dossier_extract_mod.StoredOutcome],
+    bundles: Path,
+    digests: Mapping[int, str],
+    params: Mapping[str, object],
+) -> set[int]:
+    """Selected entities (``digests``) whose stored outcome is reused; exit 2 on a mismatch.
+
+    Stored entities outside the selection stay in the output, so they must match as well.
+    """
+    changed = [
+        i for i, s in stored.items()
+        if i in digests and s.summary.error is None and s.bundle != digests[i]
+    ]  # fmt: skip
+    rerun = {i for i in digests if i in stored and stored[i].summary.error is not None}
+    carried = {i: s for i, s in stored.items() if i not in rerun and i not in changed}
+    differing = {
+        i: names for i, s in carried.items()
+        if (names := [k for k in params if s.params.get(k) != params[k]])
+    }  # fmt: skip
+    if differing:
+        which = ", ".join(k for k in params if any(k in v for v in differing.values()))
+        typer.echo(
+            f"error: --resume with changed {which}; stored entities: "
+            + ", ".join(map(str, differing)),
+            err=True,
+        )
+        raise typer.Exit(2)
+    stale = [
+        i for i, s in carried.items()
+        if i not in digests and (
+            not (bundles / str(i) / "pages.jsonl").exists()
+            or dossier_extract_mod.bundle_digest(
+                dossier_extract_mod.load_bundle(bundles / str(i))
+            ) != s.bundle
+        )
+    ]  # fmt: skip
+    if stale:
+        typer.echo(
+            "error: --resume with a changed or missing bundle of stored entities not selected: "
+            + ", ".join(map(str, stale)),
+            err=True,
+        )
+        raise typer.Exit(2)
+    if changed:
+        typer.echo("resume: bundle changed, re-running: " + ", ".join(map(str, changed)))
+    return set(carried) & set(digests)
+
+
 def run_dossier_extract(
     scope: Path,
     bundles: Path,
@@ -6846,8 +6934,14 @@ def run_dossier_extract(
     dry_run: bool = False,
     judge_max_tokens: int = 4_000,
     pages_per_call: int = 0,
+    resume: bool = False,
 ) -> None:
-    """Write ``items.jsonl`` and ``report.json`` under ``out``; exit 2 on bad setup or estimate."""
+    """Write ``items.jsonl`` and ``report.json`` under ``out``; exit 2 on bad setup or estimate.
+
+    Each finished entity is also appended to ``outcomes.jsonl``. With ``resume`` the stored
+    error-free entities are kept and only the others run; ``items.jsonl`` and ``report.json`` are
+    then replaced at the end from that log, so an interruption loses no finished entity.
+    """
     try:
         pack = load_scope_pack(scope)
     except ScopePackError as exc:
@@ -6857,10 +6951,11 @@ def run_dossier_extract(
     try:
         judges = model_routing.check_independence(settings, model_routing.JUDGE)
         extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+        judge = judges[0]  # a second configured judge is compared, not called
+        model_routing.require_explicit_provider(settings, [extractor, judge])
     except model_routing.ModelRoutingError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
-    judge = judges[0]
     for m in (extractor, judge):
         if m.rate_in <= 0 or m.rate_out <= 0:
             typer.echo(f"error: {m.setting} ({m.model}) needs DM_MODEL_RATES > 0", err=True)
@@ -6869,8 +6964,22 @@ def run_dossier_extract(
     if entities:
         ids = [i for i in ids if i in set(entities)]
     loaded = {i: dossier_extract_mod.load_bundle(bundles / str(i)) for i in ids}
-    tokens = [sum(estimate_tokens(p.text) for p in pages) for pages in loaded.values()]
     terms = tuple(filter(None, map(fold_link_term, pack.scope.crawl.priority_links)))
+    digests = {i: dossier_extract_mod.bundle_digest(pages) for i, pages in loaded.items()}
+    params: dict[str, object] = {
+        "extractor": f"{extractor.provider}/{extractor.model}",
+        "judge": f"{judge.provider}/{judge.model}",
+        "input_cap": input_cap,
+        "pages_per_call": pages_per_call,
+        "link_terms": list(terms),
+        "prompt_version": dossier_extract_mod.PROMPT_VERSION,
+    }
+    stored, log_end = _dossier_stored(out) if resume else ({}, 0)
+    if stored:
+        keep = _dossier_keep(stored, bundles, digests, params)
+        loaded = {i: pages for i, pages in loaded.items() if i not in keep}
+        typer.echo(f"resume: keeping {len(stored.keys() - loaded.keys())} stored entities")
+    tokens = [sum(estimate_tokens(p.text) for p in pages) for pages in loaded.values()]
     calls = [
         max(1, -(-len(packed.pages) // pages_per_call)) if pages_per_call > 0 else 1
         for packed in (
@@ -6885,8 +6994,9 @@ def run_dossier_extract(
         extract_calls=calls,
     )  # fmt: skip
     typer.echo(
-        f"estimate: {len(ids)} entities, up to {estimate:.4f} USD; extractor {extractor.model}"
-        f" (family {extractor.family}), judge {judge.model} (family {judge.family});"
+        f"estimate: {len(loaded)} entities, up to {estimate:.4f} USD; extractor {extractor.model}"
+        f" on provider {extractor.provider} (family {extractor.family}), judge {judge.model}"
+        f" on provider {judge.provider} (family {judge.family});"
         f" input cap {input_cap}; cap {max_usd:.4f} USD"
     )
     if estimate > max_usd:
@@ -6894,47 +7004,73 @@ def run_dossier_extract(
         raise typer.Exit(2)
     if dry_run:
         return
-    engine = _open_engine(settings)
     spend = RunSpend()
     out.mkdir(parents=True, exist_ok=True)
-    outcomes: list[dossier_extract_mod.EntityOutcome] = []
-    try:
+    log_path = out / "outcomes.jsonl"
+    outcomes: list[dossier_extract_mod.OutcomeSummary] = []
+    if loaded or not stored:  # a resumed run with nothing left only rebuilds the two files
+        engine = _open_engine(settings)
         try:
-            ext_llm = _make_dossier_llm(
-                settings, engine, extractor, budget_usd=max_usd, spend=spend,
-                max_tokens=DOSSIER_EXTRACT_MAX_TOKENS,
-            )  # fmt: skip
-            judge_llm = _make_dossier_llm(
-                settings, engine, judge, budget_usd=max_usd, spend=spend,
-                max_tokens=judge_max_tokens,
-            )  # fmt: skip
-        except (ValueError, LlmError) as exc:
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(2) from None
-        run_id = _open_run(engine, dossier_extract_mod.EXTRACT_PURPOSE)
-        with (out / "items.jsonl").open("w", encoding="utf-8") as lines:
-            for entity_id, pages in loaded.items():
-                try:
-                    outcome = dossier_extract_mod.run_entity(
-                        entity_id, pages, extractor=ext_llm, judge=judge_llm, run_id=run_id,
-                        link_terms=terms, input_cap=input_cap, catch=(LlmError,),
-                        pages_per_call=pages_per_call,
-                    )  # fmt: skip
-                except LlmError as exc:
-                    outcome = dossier_extract_mod.EntityOutcome(entity_id, error=str(exc)[:200])
-                outcomes.append(outcome)
-                for item in outcome.items:
-                    lines.write(json.dumps(dossier_extract_mod.item_row(item)) + "\n")
-                typer.echo(
-                    f"entity={entity_id} proposed={outcome.proposed} grounded={outcome.grounded}"
-                    f" accepted={outcome.accepted} pages={outcome.pages_used}"
-                    f" dropped_pages={outcome.pages_dropped}"
-                    + (f" error={outcome.error}" if outcome.error else "")
-                )
-        _close_run(engine, run_id, FINISHED)
-    finally:
-        engine.dispose()
-    report = {
+            try:
+                ext_llm = _make_dossier_llm(
+                    settings, engine, extractor, budget_usd=max_usd, spend=spend,
+                    max_tokens=DOSSIER_EXTRACT_MAX_TOKENS,
+                )  # fmt: skip
+                judge_llm = _make_dossier_llm(
+                    settings, engine, judge, budget_usd=max_usd, spend=spend,
+                    max_tokens=judge_max_tokens,
+                )  # fmt: skip
+            except (ValueError, LlmError) as exc:
+                typer.echo(f"error: {exc}", err=True)
+                raise typer.Exit(2) from None
+            run_id = _open_run(engine, dossier_extract_mod.EXTRACT_PURPOSE)
+            with (
+                dossier_extract_mod.open_outcome_log(log_path, log_end) as log,
+                contextlib.nullcontext()
+                if stored
+                else (out / "items.jsonl").open("w", encoding="utf-8") as lines,
+            ):
+                for entity_id, pages in loaded.items():
+                    try:
+                        outcome = dossier_extract_mod.run_entity(
+                            entity_id, pages, extractor=ext_llm, judge=judge_llm, run_id=run_id,
+                            link_terms=terms, input_cap=input_cap, catch=(LlmError,),
+                            pages_per_call=pages_per_call,
+                        )  # fmt: skip
+                    except LlmError as exc:
+                        outcome = dossier_extract_mod.EntityOutcome(entity_id, error=str(exc)[:200])
+                    dossier_extract_mod.append_outcome(
+                        log, outcome, params=params, bundle=digests[entity_id]
+                    )
+                    outcomes.append(dossier_extract_mod.summarise_outcome(outcome))
+                    if lines is not None:
+                        for item in outcome.items:
+                            lines.write(json.dumps(dossier_extract_mod.item_row(item)) + "\n")
+                        lines.flush()
+                    typer.echo(
+                        f"entity={entity_id} proposed={outcome.proposed}"
+                        f" grounded={outcome.grounded} accepted={outcome.accepted}"
+                        f" pages={outcome.pages_used}"
+                        f" dropped_pages={outcome.pages_dropped}"
+                        + (
+                            f" judge_failures={outcome.judge_failures}"
+                            if outcome.judge_failures
+                            else ""
+                        )
+                        + (f" error={outcome.error}" if outcome.error else "")
+                    )
+            _close_run(engine, run_id, FINISHED)
+        finally:
+            engine.dispose()
+    ran = {o.entity_id for o in outcomes}
+    if stored:
+        final, _ = dossier_extract_mod.read_outcomes(log_path)
+        outcomes = [s.summary for s in final.values()]
+        _write_lines_atomic(
+            out / "items.jsonl",
+            (json.dumps(r) + "\n" for r in dossier_extract_mod.stored_item_rows(log_path, final)),
+        )
+    report: dict[str, object] = {
         "entities": len(outcomes),
         "extractor": extractor.model,
         "judge": judge.model,
@@ -6943,10 +7079,11 @@ def run_dossier_extract(
         "proposed": sum(o.proposed for o in outcomes),
         "invalid": sum(o.invalid for o in outcomes),
         "grounded": sum(o.grounded for o in outcomes),
-        "ungrounded_dropped": sum(len(o.items) - o.grounded for o in outcomes),
+        "ungrounded_dropped": sum(o.ungrounded for o in outcomes),
         "accepted": sum(o.accepted for o in outcomes),
         "entities_with_accepted": sum(o.accepted > 0 for o in outcomes),
         "errors": sum(o.error is not None for o in outcomes),
+        "judge_failures": sum(o.judge_failures for o in outcomes),
         "pages_dropped_by_cap": sum(o.pages_dropped for o in outcomes),
         "tokens_in": sum(o.tokens_in for o in outcomes),
         "tokens_out": sum(o.tokens_out for o in outcomes),
@@ -6954,11 +7091,21 @@ def run_dossier_extract(
         "per_entity": [
             {"entity_id": o.entity_id, "proposed": o.proposed, "grounded": o.grounded,
              "accepted": o.accepted, "tokens_in": o.tokens_in, "tokens_out": o.tokens_out,
-             "usd": round(o.cost_usd, 4), "error": o.error}
+             "usd": round(o.cost_usd, 4), "error": o.error,
+             "judge_failures": o.judge_failures,
+             **({"kept": o.entity_id not in ran} if stored else {})}
             for o in outcomes
         ],
     }  # fmt: skip
-    (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if stored:
+        # spend_usd and estimate_usd are this invocation's; kept_usd was paid by earlier ones
+        report["resume"] = {
+            "kept_entities": len(outcomes) - len(ran),
+            "run_entities": len(ran),
+            "kept_usd": round(sum(o.cost_usd for o in outcomes if o.entity_id not in ran), 4),
+            "run_usd": round(sum(o.cost_usd for o in outcomes if o.entity_id in ran), 4),
+        }
+    _write_atomic(out / "report.json", json.dumps(report, indent=2) + "\n")
     typer.echo(json.dumps({k: v for k, v in report.items() if k != "per_entity"}, indent=2))
 
 
@@ -7026,6 +7173,7 @@ def capability_taxonomy_cmd(
     settings = _load(scope)
     try:
         extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+        model_routing.require_explicit_provider(settings, [extractor])
     except model_routing.ModelRoutingError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
@@ -7041,8 +7189,8 @@ def capability_taxonomy_cmd(
         estimate_tokens(prompt) * extractor.rate_in + max_tokens * extractor.rate_out
     ) / 1_000_000
     typer.echo(
-        f"estimate: {len(verified)} items, up to {estimate:.4f} USD; model {extractor.model};"
-        f" cap {max_usd:.4f} USD"
+        f"estimate: {len(verified)} items, up to {estimate:.4f} USD; model {extractor.model}"
+        f" on provider {extractor.provider}; cap {max_usd:.4f} USD"
     )
     if estimate > max_usd:
         typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
@@ -7103,6 +7251,7 @@ def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: 
     settings = _load(scope)
     try:
         extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+        model_routing.require_explicit_provider(settings, [extractor])
     except model_routing.ModelRoutingError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
@@ -7118,7 +7267,10 @@ def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: 
     estimate = (
         estimate_tokens(prompt) * extractor.rate_in + max_tokens * extractor.rate_out
     ) / 1_000_000
-    typer.echo(f"estimate: up to {estimate:.4f} USD; model {extractor.model}; cap {max_usd:.4f}")
+    typer.echo(
+        f"estimate: up to {estimate:.4f} USD; model {extractor.model}"
+        f" on provider {extractor.provider}; cap {max_usd:.4f}"
+    )
     if estimate > max_usd:
         typer.echo(f"error: estimate {estimate:.4f} USD exceeds cap {max_usd:.4f}", err=True)
         raise typer.Exit(2)
@@ -9096,11 +9248,12 @@ def run_understand(
     ``extractor_model`` (``--extractor-model``, RD-00 follow-up, off by default) runs the
     extractor on the named ``DM_EXTRACTOR_MODEL`` (:func:`core.model_routing.resolve`, else
     ``DM_CLOUD_LLM_MODEL``) at its provider endpoint instead of the Anthropic cloud backend; its
-    ``DM_MODEL_RATES`` price the extractor's pre-flight and must be above zero. A resolve error
-    or missing rates exit 2 before any call or run row; the verifier's own rates (above) are then
-    still required whenever a verifier is built; ``--no-verify`` runs without. After the budget
-    pre-flight one tiny call checks the endpoint (``preflight`` run, as ``support-check``);
-    failure exits 2.
+    ``DM_MODEL_RATES`` price the extractor's pre-flight and must be above zero. A resolve error,
+    an unprefixed name of a configured provider's family (ROUTE-692) or missing rates exit 2
+    before any call or run row; the verifier's own rates (above) are then still required whenever
+    a verifier is built; ``--no-verify`` runs without. After the budget pre-flight the model and
+    its provider are printed and one tiny call checks the endpoint (``preflight`` run, as
+    ``support-check``); failure exits 2.
     """
     if (entity_id is None) == (not all_entities):
         typer.echo("error: give --entity ID or --all", err=True)
@@ -9117,6 +9270,7 @@ def run_understand(
     if extractor_model:
         try:
             named = model_routing.resolve(settings, model_routing.EXTRACTOR)
+            model_routing.require_explicit_provider(settings, [named])
         except model_routing.ModelRoutingError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -9277,6 +9431,10 @@ def run_understand(
                 projected, settings.llm_budget_usd, model, basis=basis, measured=measured
             )
         if named is not None:  # endpoint check, as support-check (one tiny logged call)
+            typer.echo(
+                f"preflight: {named.setting} {named.model} on provider {named.provider};"
+                f" planned up to {projected:.4f} USD"
+            )
             _preflight_named(
                 settings, engine, [named], budget_usd=settings.llm_budget_usd, spend=spend
             )
@@ -9735,6 +9893,7 @@ def run_support_check(
         role = model_routing.JUDGE if judge == "model" else model_routing.JUDGE2
         try:
             judges = model_routing.check_independence(settings, role)
+            model_routing.require_explicit_provider(settings, judges)  # all are preflighted
         except model_routing.ModelRoutingError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -9825,6 +9984,7 @@ def run_support_check(
                     if exclude_family is not None
                     else ""
                 )
+                + "".join(f"; {j.setting} {j.model} on provider {j.provider}" for j in judges)
             )
             if estimate > max_usd:  # type: ignore[operator]
                 typer.echo(
