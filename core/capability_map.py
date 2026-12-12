@@ -42,6 +42,10 @@ MIN_PROVIDERS: Final = 2  # LM r583: services/sectors shown when >= 2 providers 
 # TAX-693: largest share of service references that may name an item of another kind and be
 # dropped (observed: 3 of 972); above it the whole answer is refused.
 MAX_WRONG_KIND_SHARE: Final = 0.02
+# TAX-695: output limit of the taxonomy call. Observed need: about 30,000 output tokens for 375
+# items, 38,000 and 57,000 for 1,563 (two calls). A truncated answer is paid for and lost.
+TAXONOMY_BASE_TOKENS: Final = 20_000
+TAXONOMY_TOKENS_PER_ITEM: Final = 40
 COUNT_GROUPS: Final = ("services", "sectors")
 OTHER_FAMILY: Final = "Other"
 FAMILIES_PURPOSE: Final = "capability_families"
@@ -203,6 +207,11 @@ def resolve_refs(parsed: object, items: Sequence[Item]) -> object:
             for e in entries
         ]
     return out
+
+
+def taxonomy_max_tokens(items: int) -> int:
+    """Default output limit of the taxonomy call for ``items`` verified items (TAX-695)."""
+    return TAXONOMY_BASE_TOKENS + TAXONOMY_TOKENS_PER_ITEM * items
 
 
 def items_digest(items: Sequence[Item]) -> str:

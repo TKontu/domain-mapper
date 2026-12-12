@@ -732,6 +732,7 @@ class _Tax:
         _cli_setup(monkeypatch, db)
         self.db = db
         self.built = 0
+        self.max_tokens: list[object] = []
         self.reply: dict[str, object] = {}
         self.items = tmp_path / "items.jsonl"
         self.write(rows)
@@ -743,6 +744,7 @@ class _Tax:
 
     def _make(self, s: object, db: object, named, **kw: object) -> FakeLLM:  # noqa: ANN001
         self.built += 1
+        self.max_tokens.append(kw["max_tokens"])
         return FakeLLM(named.model, [self.reply])
 
     def run(self, *extra: str):  # noqa: ANN201
@@ -904,3 +906,68 @@ def test_cli_map_still_refuses_wrong_kind_service_ref(tmp_path: Path) -> None:
         args += [f"--{name}", str(tmp_path / file)]
     res = CliRunner().invoke(cli.app, [*args, "--export", str(tmp_path / "export.jsonl")])
     assert res.exit_code == 2 and "taxonomy does not match items" in res.output
+
+
+# --- TAX-695: the output limit fits the number of items ------------------------------------------
+
+
+@pytest.mark.parametrize(("items", "limit"), [(0, 20_000), (375, 35_000), (1_563, 82_520)])
+def test_taxonomy_max_tokens_grows_with_items(items: int, limit: int) -> None:
+    assert cm.taxonomy_max_tokens(items) == limit
+
+
+def _estimate(res) -> tuple[float, str]:  # noqa: ANN001
+    """USD figure and whole text of the printed estimate line."""
+    line = next(x for x in res.stdout.splitlines() if x.startswith("estimate:"))
+    return float(line.split("up to ")[1].split(" USD")[0]), line
+
+
+def test_cli_taxonomy_default_limit_reaches_client_and_estimate(tax_cli: _Tax) -> None:
+    tax_cli.reply = _answer(60, 0)
+    res = tax_cli.run()
+    assert res.exit_code == 0, res.output
+    assert tax_cli.max_tokens == [20_000 + 40 * 62]
+    usd, line = _estimate(res)
+    assert "output limit 22480 tokens" in line
+    assert "warning" not in res.stderr
+    same_usd, same_line = _estimate(tax_cli.run("--max-tokens", "22480"))
+    assert (usd, line) == (same_usd, same_line)
+    assert usd > _estimate(tax_cli.run("--max-tokens", "16000"))[0]
+
+
+@pytest.mark.parametrize(
+    ("value", "low"), [(256, True), (22_479, True), (22_480, False), (90_000, False)]
+)
+def test_cli_taxonomy_explicit_limit_is_used_unchanged(
+    tax_cli: _Tax, value: int, low: bool
+) -> None:
+    tax_cli.reply = _answer(60, 0)
+    res = tax_cli.run("--max-tokens", str(value))
+    assert res.exit_code == 0, res.output
+    assert tax_cli.max_tokens == [value]
+    assert f"output limit {value} tokens" in _estimate(res)[1]
+    warnings = [x for x in res.stderr.splitlines() if x.startswith("warning:")]
+    assert len(warnings) == (1 if low else 0)
+    if low:
+        assert str(value) in warnings[0] and "22480" in warnings[0]
+
+
+def test_cli_taxonomy_default_limit_above_cap_is_refused(tax_cli: _Tax) -> None:
+    tax_cli.reply = _answer(60, 0)
+    low = _estimate(tax_cli.run("--max-tokens", "16000"))[0]
+    high = _estimate(tax_cli.run())[0]
+    built, runs = tax_cli.built, _runs(tax_cli.db)
+    assert low < high
+    res = tax_cli.run("--max-usd", str((low + high) / 2))  # the old fixed limit would pass
+    assert res.exit_code == 2 and "exceeds --max-usd" in res.stderr
+    assert tax_cli.built == built and _runs(tax_cli.db) == runs
+
+
+@pytest.mark.parametrize(("extra", "limit"), [([], 16_000), (["--max-tokens", "9000"], 9_000)])
+def test_cli_taxonomy_families_limit(tax_cli: _Tax, extra: list[str], limit: int) -> None:
+    tax_cli.out.parent.mkdir()
+    tax_cli.out.write_text(json.dumps(TAX))
+    tax_cli.reply = {"families": [{"label": "Lab", "ids": ["s1", "s2", "c1"]}]}
+    res = tax_cli.run("--families", *extra)
+    assert res.exit_code == 0, res.output
+    assert tax_cli.max_tokens == [limit] and "warning" not in res.stderr
