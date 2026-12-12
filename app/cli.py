@@ -7146,6 +7146,9 @@ def dossier_render_cmd(
     typer.echo(f"pages updated: {written}")
 
 
+_FAMILIES_MAX_TOKENS = 16_000
+
+
 @app.command(
     name="capability-taxonomy",
     help="CAPMAP-582: cluster verified dossier items into services and sectors (one paid call);"
@@ -7168,7 +7171,17 @@ def capability_taxonomy_cmd(
         ),
     ] = None,
     max_usd: Annotated[float, typer.Option("--max-usd", help="Run spend cap (USD).")] = 1.0,
-    max_tokens: Annotated[int, typer.Option("--max-tokens", min=256)] = 16_000,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--max-tokens",
+            min=256,
+            help="Output token limit of the call. Default:"
+            f" {capability_map_mod.TAXONOMY_BASE_TOKENS} +"
+            f" {capability_map_mod.TAXONOMY_TOKENS_PER_ITEM} per verified item;"
+            f" {_FAMILIES_MAX_TOKENS} with --families.",
+        ),
+    ] = None,
 ) -> None:
     """One extractor-model call proposes labels; assignments are validated mechanically.
 
@@ -7178,7 +7191,12 @@ def capability_taxonomy_cmd(
         typer.echo("error: --from-raw cannot be combined with --families", err=True)
         raise typer.Exit(2)
     if families:
-        _capability_families(scope, out, max_usd=min(max_usd, 0.5), max_tokens=max_tokens)
+        _capability_families(
+            scope,
+            out,
+            max_usd=min(max_usd, 0.5),
+            max_tokens=_FAMILIES_MAX_TOKENS if max_tokens is None else max_tokens,
+        )
         return
     if items is None:
         typer.echo("error: --items is required without --families", err=True)
@@ -7200,13 +7218,23 @@ def capability_taxonomy_cmd(
     if not verified:
         typer.echo("error: no verified items", err=True)
         raise typer.Exit(2)
+    fitting = capability_map_mod.taxonomy_max_tokens(len(verified))
+    if max_tokens is None:
+        max_tokens = fitting
+    elif max_tokens < fitting:
+        typer.echo(
+            f"warning: --max-tokens {max_tokens} is below {fitting}, the default for"
+            f" {len(verified)} items; a truncated answer is paid for and lost",
+            err=True,
+        )
     prompt = capability_map_mod.taxonomy_prompt(verified)
     estimate = (
         estimate_tokens(prompt) * extractor.rate_in + max_tokens * extractor.rate_out
     ) / 1_000_000
     typer.echo(
         f"estimate: {len(verified)} items, up to {estimate:.4f} USD; model {extractor.model}"
-        f" on provider {extractor.provider}; cap {max_usd:.4f} USD"
+        f" on provider {extractor.provider}; output limit {max_tokens} tokens;"
+        f" cap {max_usd:.4f} USD"
     )
     if estimate > max_usd:
         typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
