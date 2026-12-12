@@ -1,9 +1,10 @@
 # SPLIT-693: call splitting against pages (rounds 695 / A1 and 696 / A4)
 
 Follow-up of RECRAWL-691. Base 48fba29. Aggregates only (D-003); every item, verdict and label is
-LLM-built. **Result: call splitting raises service and sector fill by about 5 points (+55 and +53
-cells under two separate labellings); the re-crawled pages have no clear effect (+15 and -20).** On
-the same baseline pages, 8 pages per call gave 1,399 verified items against 375 in one call per
+LLM-built. **Result: call splitting adds 22 and 34 filled service cells (+5.0 and +7.8 points) under
+two separate labellings; the re-crawled pages add 11 and 8. Sector gains from splitting (+33 and +19)
+are indicative only, because sector labelling was unreliable. One run per provider, so run variance
+is not excluded.** On the same baseline pages, 8 pages per call gave 1,399 verified items against 375 in one call per
 provider (+1,024); the re-crawled pages added 164 more. Spend 4.8805 USD (cap 6); the fill was added
 in round 696 / A4 for 0 USD.
 
@@ -109,13 +110,16 @@ Service items left without a service label: 5.8%, 6.1% and 8.4% (T1) and 3.6%, 5
 
 ## Recommendation
 
-**Should `--pages-per-call 8` become the default? Yes.** On identical pages both labellings show
-about the same gain (+55 and +53 cells, +22 and +34 of them services), with far more providers
-gaining than losing. It costs 2.8379 USD more per run of 22 providers (2.6 times), or 0.05 USD per
-extra filled cell and 0.0028 USD per extra verified item. No default was changed here.
+**Should `--pages-per-call 8` become the default? Yes, with one caveat.** The basis is the service
+cells: +22 and +34 on identical pages. Sectors point the same way (+33 and +19) but are indicative
+only. It costs 2.8379 USD more per run of 22 providers (2.6 times): 0.08 to 0.13 USD per extra
+service cell, 0.05 USD per extra cell with sectors, 0.0028 USD per extra verified item. Caveat: each
+provider was extracted once per set, so the gain is not shown to exceed run variance; that 21 of 22
+providers gained verified items makes variance alone an unlikely cause. No default was changed here.
 
-**Crawling more pages is not supported by this run:** +11 and +8 service cells with one run per
-provider, for 0.6696 USD more in extraction.
+**Crawling more pages is not supported as the next fill step.** Service cells rose by 11 and 8, less
+than the split effect, for 0.6696 USD more in extraction, and one run cannot
+separate that from variance. The combined +15 and -20 is driven by the unreliable sector labels.
 
 Next steps:
 
