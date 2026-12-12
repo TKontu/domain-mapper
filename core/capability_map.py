@@ -42,6 +42,9 @@ MIN_PROVIDERS: Final = 2  # LM r583: services/sectors shown when >= 2 providers 
 # TAX-693: largest share of service references that may name an item of another kind and be
 # dropped (observed: 3 of 972); above it the whole answer is refused.
 MAX_WRONG_KIND_SHARE: Final = 0.02
+# TAX-697: largest share of the distinct assigned service items that may be under several service
+# labels and lose them all (observed: 1 of 1,928 and 2 of 1,944); above it the answer is refused.
+MAX_AMBIGUOUS_SHARE: Final = 0.02
 # TAX-695: output limit of the taxonomy call. Observed need: about 30,000 output tokens for 375
 # items, 38,000 and 57,000 for 1,563 (two calls). A truncated answer is paid for and lost.
 TAXONOMY_BASE_TOKENS: Final = 20_000
@@ -248,6 +251,41 @@ def drop_wrong_kind_services(parsed: object, items: Sequence[Item]) -> tuple[obj
 
 def _fold(label: str) -> str:
     return re.sub(r"\s+", " ", label).strip().casefold()
+
+
+def drop_ambiguous_services(parsed: object, items: Sequence[Item]) -> tuple[object, int]:
+    """``parsed`` (refs resolved) without the service items that are under several service labels.
+
+    Such an item is removed from all of them, since no label can be picked for it; its sectors
+    stay. Returns the cleaned answer and the number of items removed; raises
+    :class:`TaxonomyError` when they are more than :data:`MAX_AMBIGUOUS_SHARE` of the distinct
+    assigned service items. Every other defect is left for :func:`validate_taxonomy`.
+    """
+    if not isinstance(parsed, Mapping) or not isinstance(parsed.get("services"), list):
+        return parsed, 0
+    known = {i.id for i in items if i.kind == "service"}
+    labels: dict[str, set[str]] = {}  # item id -> folded labels
+    for entry in parsed["services"]:
+        if isinstance(entry, Mapping) and isinstance(entry.get("item_ids"), list):
+            label = _fold(str(entry.get("label", "")))
+            for iid in map(str, entry["item_ids"]):
+                if iid in known:
+                    labels.setdefault(iid, set()).add(label)
+    ambiguous = {iid for iid, under in labels.items() if len(under) > 1}
+    if not ambiguous:
+        return parsed, 0
+    if len(ambiguous) / len(labels) > MAX_AMBIGUOUS_SHARE:
+        raise TaxonomyError(
+            f"services: {len(ambiguous)} of {len(labels)} assigned items are under more than one"
+            f" label (limit {MAX_AMBIGUOUS_SHARE:.0%})"
+        )
+    services = [
+        {**entry, "item_ids": [i for i in entry["item_ids"] if str(i) not in ambiguous]}
+        if isinstance(entry, Mapping) and isinstance(entry.get("item_ids"), list)
+        else entry
+        for entry in parsed["services"]
+    ]
+    return {**parsed, "services": services}, len(ambiguous)
 
 
 def _groups(raw: object, known: set[str], *, exclusive: bool, name: str) -> dict[str, list[str]]:

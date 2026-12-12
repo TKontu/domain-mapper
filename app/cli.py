@@ -7282,7 +7282,7 @@ def capability_taxonomy_cmd(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
         try:
-            taxonomy, dropped = _checked_taxonomy(res.parsed, verified)
+            taxonomy, dropped, ambiguous = _checked_taxonomy(res.parsed, verified)
         except capability_map_mod.TaxonomyError as exc:
             typer.echo(f"error: taxonomy rejected: {exc} (usd {res.cost:.4f})", err=True)
             raw = {
@@ -7305,18 +7305,21 @@ def capability_taxonomy_cmd(
     finally:
         engine.dispose()
     _write_taxonomy(
-        out, taxonomy, dropped=dropped, items=verified, model=extractor.model, usd=res.cost
-    )
+        out, taxonomy, dropped=dropped, ambiguous=ambiguous, items=verified,
+        model=extractor.model, usd=res.cost,
+    )  # fmt: skip
 
 
 def _checked_taxonomy(
     answer: object, verified: Sequence[capability_map_mod.Item]
-) -> tuple[dict[str, dict[str, list[str]]], int]:
-    """Validated groups of a raw model answer and its dropped wrong-kind service references."""
+) -> tuple[dict[str, dict[str, list[str]]], int, int]:
+    """Validated groups of a raw model answer, its dropped wrong-kind service references and its
+    ambiguous service items (left without a service label)."""
     cleaned, dropped = capability_map_mod.drop_wrong_kind_services(
         capability_map_mod.resolve_refs(answer, verified), verified
     )
-    return capability_map_mod.validate_taxonomy(cleaned, verified), dropped
+    cleaned, ambiguous = capability_map_mod.drop_ambiguous_services(cleaned, verified)
+    return capability_map_mod.validate_taxonomy(cleaned, verified), dropped, ambiguous
 
 
 def _save_rejected(out: Path, run_id: int, raw: Mapping[str, object]) -> Path:
@@ -7339,6 +7342,7 @@ def _write_taxonomy(
     taxonomy: Mapping[str, Mapping[str, Sequence[str]]],
     *,
     dropped: int,
+    ambiguous: int,
     items: Sequence[capability_map_mod.Item],
     model: str,
     usd: float,
@@ -7352,6 +7356,7 @@ def _write_taxonomy(
         "items": len(items),
         "service_items_assigned": len(assigned),
         "service_refs_dropped": dropped,
+        "service_items_ambiguous": ambiguous,  # TAX-697: left without a service label
         **taxonomy,
         "considered": [i.id for i in items],  # TAX-696: --extend does not ask these again
     }
@@ -7359,7 +7364,7 @@ def _write_taxonomy(
     out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     typer.echo(
         f"services={len(taxonomy['services'])} sectors={len(taxonomy['sectors'])}"
-        f" assigned={len(assigned)} dropped={dropped} usd={usd:.4f}"
+        f" assigned={len(assigned)} dropped={dropped} ambiguous={ambiguous} usd={usd:.4f}"
     )
 
 
@@ -7389,10 +7394,12 @@ def _taxonomy_from_raw(path: Path, items: Path, out: Path) -> None:
     if raw.get("items_sha256") != capability_map_mod.items_digest(verified):
         refuse(f"answer was given for other items or another item order than {items}")
     try:
-        taxonomy, dropped = _checked_taxonomy(raw["answer"], verified)
+        taxonomy, dropped, ambiguous = _checked_taxonomy(raw["answer"], verified)
     except capability_map_mod.TaxonomyError as exc:
         refuse(f"taxonomy rejected: {exc}")
-    _write_taxonomy(out, taxonomy, dropped=dropped, items=verified, model=model, usd=usd)
+    _write_taxonomy(
+        out, taxonomy, dropped=dropped, ambiguous=ambiguous, items=verified, model=model, usd=usd
+    )
 
 
 def _taxonomy_extend(
@@ -7447,7 +7454,7 @@ def _taxonomy_extend(
     if estimate > max_usd:
         typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
         raise typer.Exit(2)
-    usd, dropped, failed, failed_items, accepted = 0.0, 0, 0, 0, 0
+    usd, dropped, ambiguous, failed, failed_items, accepted = 0.0, 0, 0, 0, 0, 0
 
     def write() -> None:
         models = [m for m in str(base.get("model") or "").split(", ") if m]
@@ -7461,6 +7468,7 @@ def _taxonomy_extend(
             "items": len(verified),
             "service_items_assigned": len({i for x in ext.groups["services"].values() for i in x}),
             "service_refs_dropped": dropped,
+            "service_items_ambiguous": ambiguous,  # of this run, like the dropped references
             **ext.groups,
             "considered": [i.id for i in verified if i.id in ext.considered],
             **{k: base[k] for k in ("families", "families_prompt_version") if k in base},
@@ -7496,7 +7504,7 @@ def _taxonomy_extend(
                             json_schema=capability_map_mod.TAXONOMY_SCHEMA,
                         )
                         usd += res.cost
-                        groups, lost = capability_extend_mod.check_batch(
+                        groups, lost, unclear = capability_extend_mod.check_batch(
                             res.parsed, ext.groups, batch
                         )
                     except (LlmError, capability_map_mod.TaxonomyError) as exc:
@@ -7507,6 +7515,7 @@ def _taxonomy_extend(
                         continue
                     ext.add(batch, groups)
                     dropped += lost
+                    ambiguous += unclear
                     accepted += 1
                     write()
             except BaseException as exc:
@@ -7521,7 +7530,7 @@ def _taxonomy_extend(
     typer.echo(
         f"kept={kept} left_out={ext.left_out} asked={len(ext.ask)} assigned={assigned}"
         f" without_label={len(ext.ask) - failed_items - assigned} dropped={dropped}"
-        f" failed_batches={failed} usd={usd:.4f}"
+        f" ambiguous={ambiguous} failed_batches={failed} usd={usd:.4f}"
     )
     if failed:
         typer.echo(

@@ -908,6 +908,138 @@ def test_cli_map_still_refuses_wrong_kind_service_ref(tmp_path: Path) -> None:
     assert res.exit_code == 2 and "taxonomy does not match items" in res.output
 
 
+# --- TAX-697: a service item under several service labels gets none of them ---------------------
+
+
+def _two_labels(services: int, twice: int) -> dict[str, object]:
+    """All ``services`` refs under one label, the first ``twice`` of them under another too."""
+    doc = _answer(services, 0)
+    doc["services"][1] = {"label": "Audit", "item_ids": [f"n{k}" for k in range(1, twice + 1)]}  # type: ignore[index]
+    return doc
+
+
+def _entries(*labels: tuple[str, list[str]]) -> dict[str, object]:
+    return {"services": [{"label": k, "item_ids": v} for k, v in labels], "sectors": []}
+
+
+@pytest.mark.parametrize(("services", "twice"), [(100, 1), (50, 1), (100, 2)])
+def test_ambiguous_service_items_lose_every_label_up_to_limit(services: int, twice: int) -> None:
+    items = _items(*_many_items(services))
+    answer = _two_labels(services, twice)
+    answer["sectors"] = [{"label": "Energy", "item_ids": ["n1"]}]
+    cleaned, ambiguous = cm.drop_ambiguous_services(cm.resolve_refs(answer, items), items)
+    assert ambiguous == twice
+    tax = cm.validate_taxonomy(cleaned, items)
+    assert tax["services"] == {"Testing": [i.id for i in items[twice:services]]}
+    assert tax["sectors"] == {"Energy": [items[0].id]}  # the sector assignment is kept
+
+
+@pytest.mark.parametrize(("services", "twice"), [(49, 1), (99, 2), (1, 1)])
+def test_ambiguous_service_items_refused_above_limit(services: int, twice: int) -> None:
+    items = _items(*_many_items(services))
+    resolved = cm.resolve_refs(_two_labels(services, twice), items)
+    with pytest.raises(cm.TaxonomyError, match=rf"{twice} of {services} .*2%"):
+        cm.drop_ambiguous_services(resolved, items)
+
+
+def test_item_under_three_labels_counts_once() -> None:
+    items = _items(*_many_items(50))
+    refs = [f"n{k}" for k in range(1, 51)]
+    parsed = cm.resolve_refs(_entries(("A", refs), ("B", ["n7"]), ("C", ["n7"])), items)
+    cleaned, ambiguous = cm.drop_ambiguous_services(parsed, items)
+    assert ambiguous == 1
+    want = [i.id for i in items[:50] if i.id != items[6].id]
+    assert cm.validate_taxonomy(cleaned, items)["services"] == {"A": want}
+
+
+def test_repeat_inside_one_label_is_not_ambiguous() -> None:
+    items = _items(*_many_items(2))
+    parsed = cm.resolve_refs(_entries(("Lab work", ["n1", "n1"]), (" lab  WORK", ["n1"])), items)
+    cleaned, ambiguous = cm.drop_ambiguous_services(parsed, items)
+    assert ambiguous == 0
+    assert cm.validate_taxonomy(cleaned, items)["services"] == {"Lab work": [items[0].id]}
+
+
+@pytest.mark.parametrize(
+    ("parsed", "message"),
+    [
+        ([], "not an object"),
+        ({"services": "x", "sectors": []}, "not a list"),
+        ({"services": ["x"], "sectors": []}, "not an object"),
+        ({"services": [{"label": "A"}], "sectors": []}, "needs a label"),
+        (_entries(("A", ["n99"]), ("B", ["n99"])), "unknown"),
+    ],
+)
+def test_other_defects_pass_the_ambiguity_rule_and_are_refused(
+    parsed: object, message: str
+) -> None:
+    cleaned, ambiguous = cm.drop_ambiguous_services(cm.resolve_refs(parsed, ITEMS), ITEMS)
+    assert ambiguous == 0
+    with pytest.raises(cm.TaxonomyError, match=message):
+        cm.validate_taxonomy(cleaned, ITEMS)
+
+
+def test_cli_taxonomy_counts_ambiguous_items(tax_cli: _Tax) -> None:
+    tax_cli.reply = _two_labels(60, 1)
+    res = tax_cli.run()
+    assert res.exit_code == 0, res.output
+    doc = json.loads(tax_cli.out.read_text())
+    ids = [i.id for i in _items(*_many_items(60))]
+    assert doc["service_items_ambiguous"] == 1 and doc["service_items_assigned"] == 59
+    assert doc["services"] == {"Testing": ids[1:60]}
+    assert doc["considered"] == ids  # --extend does not ask the ambiguous item again
+    assert "dropped=0 ambiguous=1 " in res.output.splitlines()[-1]
+    assert tax_cli.rejected() == []
+
+
+def test_cli_taxonomy_wrong_kind_and_ambiguous_have_separate_limits(tax_cli: _Tax) -> None:
+    answer = _two_labels(60, 1)
+    answer["services"].append({"label": "Model", "item_ids": ["n61"]})  # type: ignore[attr-defined]
+    answer["services"][0]["item_ids"].append("n61")  # type: ignore[index]
+    tax_cli.reply = answer
+    res = tax_cli.run()  # 2 of 63 references are of the wrong kind
+    assert res.exit_code == 2 and "2 of 63 references" in res.output
+    answer["services"].pop()  # type: ignore[attr-defined]
+    res = tax_cli.run()  # 1 of 62 references and 1 of 60 items: each within its own limit
+    assert res.exit_code == 0, res.output
+    doc = json.loads(tax_cli.out.read_text())
+    assert (doc["service_refs_dropped"], doc["service_items_ambiguous"]) == (1, 1)
+    assert "dropped=1 ambiguous=1 " in res.output.splitlines()[-1]
+
+
+def test_wrong_kind_item_under_two_labels_is_dropped_not_ambiguous() -> None:
+    items = _items(*_many_items(100))
+    refs = [f"n{k}" for k in range(1, 102)]
+    parsed = cm.resolve_refs(_entries(("A", refs), ("B", ["n101"])), items)
+    cleaned, dropped = cm.drop_wrong_kind_services(parsed, items)
+    assert dropped == 2 and cm.drop_ambiguous_services(cleaned, items) == (cleaned, 0)
+
+
+def test_cli_taxonomy_ambiguous_above_limit_is_refused_and_kept(tax_cli: _Tax) -> None:
+    tax_cli.reply = _two_labels(60, 2)
+    res = tax_cli.run()
+    assert res.exit_code == 2 and "2 of 60" in res.output
+    (path,) = tax_cli.rejected()
+    assert json.loads(path.read_text())["answer"] == tax_cli.reply and not tax_cli.out.exists()
+
+
+def test_cli_taxonomy_from_raw_accepts_ambiguous_and_map_loads_it(
+    tax_cli: _Tax, tmp_path: Path
+) -> None:
+    path = tax_cli.refuse()
+    saved = json.loads(path.read_text())
+    path.write_text(json.dumps({**saved, "answer": _two_labels(60, 1)}))
+    res = tax_cli.run("--from-raw", str(path))
+    assert res.exit_code == 0, res.output
+    assert "ambiguous=1 " in res.output.splitlines()[-1] and tax_cli.built == 1
+    doc = json.loads(tax_cli.out.read_text())
+    assert doc["service_items_ambiguous"] == 1
+    groups = {
+        g: [{"label": k, "item_ids": v} for k, v in doc[g].items()] for g in ("services", "sectors")
+    }
+    assert cm.validate_taxonomy(groups, _items(*_many_items(60)))["services"] == doc["services"]
+
+
 # --- TAX-695: the output limit fits the number of items ------------------------------------------
 
 

@@ -20,6 +20,7 @@ from core.capability_map import (
     _family_refs,
     _fold,
     _prompt_field,
+    drop_ambiguous_services,
     drop_wrong_kind_services,
     item_refs,
     resolve_refs,
@@ -141,13 +142,15 @@ def extend_prompt(labels: Mapping[str, Mapping[str, object]], items: Sequence[It
 
 def check_batch(
     answer: object, labels: Mapping[str, Mapping[str, object]], batch: Sequence[Item]
-) -> tuple[Groups, int]:
-    """Assignments of one batch answer by base label, and its dropped wrong-kind references.
+) -> tuple[Groups, int, int]:
+    """Assignments of one batch answer by base label, its dropped wrong-kind references and its
+    ambiguous service items (left without a service label).
 
-    Raises :class:`TaxonomyError` for an unknown item or label ref, a service item under two
-    services, or too many service references to items of another kind.
+    Raises :class:`TaxonomyError` for an unknown item or label ref, too many service items under
+    several services, or too many service references to items of another kind.
     """
     cleaned, dropped = drop_wrong_kind_services(resolve_refs(answer, batch), batch)
+    cleaned, ambiguous = drop_ambiguous_services(cleaned, batch)
     by_ref = validate_taxonomy(cleaned, batch)
     refs = _family_refs(labels)
     assert isinstance(cleaned, Mapping)  # validate_taxonomy refused anything else
@@ -156,4 +159,5 @@ def check_batch(
             ref = str(entry["label"]).strip()
             if refs.get(ref, ("", ""))[0] != group:
                 raise TaxonomyError(f"{group}: unknown label id {ref[:40]!r}")
-    return {g: {refs[r][1]: ids for r, ids in by_ref[g].items()} for g in COUNT_GROUPS}, dropped
+    groups = {g: {refs[r][1]: ids for r, ids in by_ref[g].items()} for g in COUNT_GROUPS}
+    return groups, dropped, ambiguous
