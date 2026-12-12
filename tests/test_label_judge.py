@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -581,3 +582,184 @@ def test_low_effort_is_sent_and_recorded(monkeypatch, tmp_path: Path, engine) ->
     s = load_settings(tmp_path / "none.env")
     with pytest.raises(ValueError, match="'low'"):
         build(mr.EXTRACTOR, "low")
+
+
+# --- sector-only mode (TAX-705) ------------------------------------------------------------------
+
+
+class _Sectors:
+    """A judged taxonomy as the only input of ``--rejudge-sectors``."""
+
+    def __init__(self, jc: _Cli) -> None:
+        self.jc, self.source = jc, jc.dir / "judged.json"
+        rows = [_row(1, "service", "alpha"), _row(1, "service", "beta"), _row(2, "method", "gamma")]
+        self.a, self.b, self.g = a, b, g = [i.id for i in _items(*rows)]
+        jc.items.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        record = {"model": "minimax/judge-1", "prompt_version": "v1", "kept": 8}
+        self.full: dict[str, Any] = {
+            "prompt_version": "v1",
+            "model": "deepseek-v4-flash",
+            "merged_from": ["x", "y"],
+            "services": {"Testing": [b, a], "Repair": [a], "Other": []},
+            "sectors": {"Marine": [], "Energy": [g, a, b], "Food": [a]},
+            "families": {"All": {"services": ["Testing", "Repair"], "sectors": ["Energy"]}},
+            "families_prompt_version": "v1",
+            "judge": {"merged": [record, {**record, "kept": 1}]},
+        }
+        self.write()
+
+    def write(self, **change: object) -> None:
+        doc = {k: v for k, v in {**self.full, **change}.items() if v is not None}
+        self.source.write_text(json.dumps(doc))
+
+    def run(self, *extra: str):  # noqa: ANN201
+        args = ["capability-judge", "--scope", str(EXAMPLE_SCOPE), "--items", str(self.jc.items)]
+        args += ["--rejudge-sectors", str(self.source), "--out", str(self.jc.out)]
+        return CliRunner().invoke(cli.app, [*args, *extra])
+
+
+@pytest.fixture
+def sc(jc: _Cli) -> _Sectors:
+    return _Sectors(jc)
+
+
+def test_rejudge_judges_sector_pairs_only_and_keeps_the_rest(sc: _Sectors) -> None:
+    jc, seen = sc.jc, dict[Entry, int]()
+
+    def judge(e: Entry) -> str:
+        seen[e] = seen.get(e, 0) + 1
+        if e == ("sector", "Energy", "alpha"):
+            return "supported" if seen[e] == 1 else "unclear"
+        return "not supported" if e[1] == "Food" else "supported"
+
+    jc.judge = judge
+    res = sc.run()
+    assert res.exit_code == 0, res.output
+    assert "4 pairs (0 service, 4 sector)" in res.stdout
+    energy = [("sector", "Energy", t) for t in ("alpha", "beta", "gamma")]
+    assert seen == dict.fromkeys([*energy, ("sector", "Food", "alpha")], 2)
+    doc, full = jc.doc(), sc.full
+    # the order of the source stays, so a cell that keeps its items keeps its quotes
+    assert doc["sectors"] == {"Marine": [], "Energy": [sc.g, sc.b], "Food": []}
+    assert list(doc["sectors"]) == list(full["sectors"])
+    assert {k: v for k, v in doc.items() if k not in ("sectors", "judge", "usd", "items")} == {
+        k: v for k, v in full.items() if k not in ("sectors", "judge")
+    }
+    services, sectors = doc["judge"]["services"], doc["judge"]["sectors"]
+    digest = hashlib.sha256(sc.source.read_bytes()).hexdigest()
+    assert services == {"prompt_versions": ["v1"], "taxonomy": digest, "record": full["judge"]}
+    assert sectors["prompt_version"] == lj.PROMPT_VERSION
+    assert sectors["inputs"]["taxonomies"] == [digest]
+    assert (sectors["pairs"], sectors["kept"], sectors["rejected"]) == (4, 2, 2)
+    assert (sectors["unjudged"], sectors["unjudged_pairs"]) == (0, [])
+
+
+def test_rejudged_file_is_accepted_by_the_map_and_by_another_rejudge(sc: _Sectors) -> None:
+    jc = sc.jc
+    assert sc.run().exit_code == 0
+    res = _map(jc, jc.out)  # item a has two service labels: needs the judge object
+    assert res.exit_code == 0, res.output
+    first, sc.source, jc.out = jc.doc(), jc.out, jc.dir / "second.json"
+    assert sc.run().exit_code == 0
+    assert jc.doc()["judge"]["services"] == first["judge"]["services"]
+    other = {"prompt_version": "v0"}
+    sc.source, jc.out = jc.dir / "merged.json", jc.dir / "third.json"
+    sc.write(judge={"merged": [first["judge"], other]})
+    assert sc.run().exit_code == 0
+    assert jc.doc()["judge"]["services"]["prompt_versions"] == ["v1", "v0"]
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"judge": None}, "judge record"),
+        ({"judge": []}, "judge record"),
+        ({"judge": {"merged": [{"prompt_version": "v1"}, {}]}}, "prompt version"),
+        ({"sectors": {"Energy": []}}, "no sector pairs"),
+        ({"sectors": {"Energy": ["e9-00000000"]}}, "not in --items"),
+        ({"services": {"Testing": ["e9-00000000"]}}, "not in --items"),
+        ({"services": None}, "services"),
+        ({"model": None}, "model"),
+        ({"model": "judge-9"}, "family"),
+    ],
+)
+def test_rejudge_refuses_before_any_call(
+    sc: _Sectors, change: dict[str, object], why: str
+) -> None:
+    sc.write(**change)
+    res = sc.run()
+    assert res.exit_code == 2 and why in res.stderr, res.output
+    assert sc.jc.calls == [] and sc.jc.statuses() == [] and not sc.jc.out.parent.exists()
+
+
+def test_rejudge_and_taxonomy_exclude_each_other_and_one_is_needed(sc: _Sectors) -> None:
+    both = sc.run("--taxonomy", str(sc.source), "--taxonomy", str(sc.source))
+    assert both.exit_code == 2 and "--rejudge-sectors" in both.stderr
+    sc.jc.files = []
+    neither = sc.jc.run()
+    assert neither.exit_code == 2 and "--rejudge-sectors" in neither.stderr
+    dropped = sc.run("--drop-label", "Food")
+    assert dropped.exit_code == 2 and "--drop-label" in dropped.stderr
+    sc.jc.out = sc.source
+    assert sc.run().exit_code == 2 and sc.jc.calls == []
+
+
+def test_rejudge_dry_run_and_budget_refusal_write_nothing(sc: _Sectors) -> None:
+    res = sc.run("--dry-run")
+    assert res.exit_code == 0 and "4 pairs" in res.stdout and "2 calls" in res.stdout
+    res = sc.run("--budget-usd", "0.0001")
+    assert res.exit_code == 2 and "exceeds --budget-usd" in res.stderr
+    assert sc.jc.calls == [] and not sc.jc.out.parent.exists()
+
+
+def test_rejudge_leaves_unjudged_pairs_out_then_resumes(sc: _Sectors) -> None:
+    jc = sc.jc
+    jc.scripted = {1: LlmError("cut"), 5: LlmError("cut")}
+    res = sc.run("--batch-size", "2")
+    assert res.exit_code == 1 and "2 pairs unjudged" in res.stderr and "--resume" in res.stderr
+    left = {(s, i) for _, s, i in jc.doc()["judge"]["sectors"]["unjudged_pairs"]}
+    written = {(s, i) for s, ids in jc.doc()["sectors"].items() for i in ids}
+    assert len(left) == len(written) == 2 and not left & written
+    assert jc.doc()["services"] == sc.full["services"] and jc.statuses() == ["failed"]
+    jc.calls, jc.scripted = [], {}
+    assert sc.run("--batch-size", "2", "--resume").exit_code == 0
+    assert len(jc.calls) == 1 and jc.doc()["sectors"] == sc.full["sectors"]
+
+
+def test_resume_of_the_other_mode_is_refused(sc: _Sectors) -> None:
+    jc = sc.jc
+    assert sc.run().exit_code == 0
+    assert json.loads(jc.log.read_text().splitlines()[0])["params"]["mode"] == "rejudge-sectors"
+    jc.files = [sc.source, sc.source]
+    jc.calls = []
+    res = jc.run("--resume")
+    assert res.exit_code == 2 and "mode" in res.stderr
+    jc.out = jc.dir / "normal.json"
+    assert jc.run().exit_code == 0
+    jc.calls = []
+    res = sc.run("--resume")
+    assert res.exit_code == 2 and "changed mode" in res.stderr and jc.calls == []
+
+
+def test_normal_mode_output_and_verdict_file_are_pinned(jc: _Cli) -> None:
+    """The sector-only mode must not change what the normal mode writes."""
+    ids = _many(jc, 2)
+    assert jc.run().exit_code == 0
+    digests = [hashlib.sha256(p.read_bytes()).hexdigest() for p in jc.files]
+    items = hashlib.sha256(jc.items.read_bytes()).hexdigest()
+    common = {"reasoning_effort": "low", "prompt_version": "v2", "seed": 701, "batch_size": 20}
+    expected = {
+        "prompt_version": "v1", "model": "deepseek-v4-flash", "usd": 0.02, "items": 2,
+        "services": {"Testing": ids, "Other": []}, "sectors": {"Energy": []},
+        "judge": {
+            "model": "minimax/judge-1", "family": "judge", "prompt_version": "v2", "passes": 2,
+            "reasoning_effort": "low", "seed": 701, "batch_size": 20, "dropped_labels": [],
+            "inputs": {"items": items, "taxonomies": digests},
+            "pairs": 2, "kept": 2, "rejected": 0, "unjudged": 0, "unjudged_pairs": [],
+        },
+    }  # fmt: skip
+    assert jc.out.read_text() == json.dumps(expected, indent=2) + "\n"
+    params = {"items": items, "taxonomies": digests, "judge": "minimax/judge-1", **common}
+    lines = jc.log.read_text().splitlines()
+    assert lines[0] == json.dumps({"params": {**params, "dropped_labels": []}})
+    assert [sorted(json.loads(x)) for x in lines[1:]] == [["batch", "pass", "usd", "verdicts"]] * 2
