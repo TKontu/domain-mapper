@@ -11,6 +11,9 @@ Every supported pair is written, so a service item can be under several service 
 A judged file can be judged again for its sector pairs only (TAX-705): the service groups stay as
 they are, and the ``judge`` record says which prompt version judged which group.
 
+Pairs that earlier verdict files rejected can be left out, and the supported pairs can be added to
+another judged taxonomy; its ``judge`` record then names both sources (GAP-707).
+
 The verdict file has one line with the run parameters, then one line per accepted batch.
 
 Production caller: ``landscape capability-judge``.
@@ -32,8 +35,26 @@ from core.capability_map import COUNT_GROUPS, Item, _prompt_field
 
 JUDGE_PURPOSE: Final = "label_judge"
 # PV-01: bump on any prompt-template change. v1 = TAX-700's wording; v2 = the sector paragraph says
-# what is no evidence of a served sector (TAX-704).
+# what is no evidence of a served sector (TAX-704); v3 = v2 with a strict service paragraph
+# (GAP-707). PROMPT_VERSION is the default; a stored v2 verdict file resumes with v2 only.
 PROMPT_VERSION: Final = "v2"
+SERVICE_RULE: Final[Mapping[str, str]] = {
+    "v2": 'Label type service: "supported" if the statement or quote says the provider offers'
+    " something that belongs under that service label.",
+    "v3": 'Label type service: "supported" only if the statement or quote says that the provider'
+    " offers its customers a service of the kind the label names: the label itself, a plain"
+    " synonym, or a narrower service that plainly is one of that kind. First name to yourself"
+    " the kind of service the text offers, then compare it with the label read as a whole. A"
+    " label that joins several kinds needs only one of them, with the words that qualify it. A"
+    " general word that the text and the label share and that also fits services of quite"
+    " other kinds is not enough. If a specialist would file the service under another kind"
+    " than the label, or the label is merely the closest one at hand or has something to do"
+    " with the service, that is not support. If the label names an object, material or field,"
+    " the text must show it too. A step, tool or side effect of a service of another kind is"
+    " not support, unless the text offers it as a service of its own. An activity that the"
+    " provider carries out for itself, a method or equipment it only uses, and a general claim"
+    " of competence or experience are not support.",
+}
 PASSES: Final = 2
 BATCH_PAIRS: Final = 20
 SEED: Final = 701
@@ -104,15 +125,17 @@ class Runs:
     models: Sequence[str]  # the labelling models, each once
 
 
-def _checked(name: str, doc: object, known: Collection[str]) -> tuple[Groups, list[str]]:
-    """Groups and labelling models of one taxonomy; its item ids must be among ``known``."""
+def _checked(name: str, doc: object, known: Collection[str] | None) -> tuple[Groups, list[str]]:
+    """Groups and labelling models of one taxonomy; its item ids must be among ``known``, if
+    given."""
     if not isinstance(doc, Mapping):
         raise LabelJudgeError(f"{name}: not a taxonomy object")
     try:
         groups = _base_groups(doc)
     except ValueError as exc:
         raise LabelJudgeError(f"{name}: {exc}") from None
-    unknown = {i for ls in groups.values() for ids in ls.values() for i in ids} - set(known)
+    named_ids = {i for ls in groups.values() for ids in ls.values() for i in ids}
+    unknown = named_ids - set(known) if known is not None else set()
     if unknown:
         raise LabelJudgeError(f"{name}: {len(unknown)} item ids are not in --items")
     named = doc.get("model")  # --extend joins the models of a file with ", "
@@ -128,10 +151,11 @@ def load_runs(
     """Pairs of the named ``capability-taxonomy`` documents; :class:`LabelJudgeError` if the
     label sets differ, an item or a dropped label is unknown, or a document names no model.
 
-    A service pair of an item of another kind is left out.
+    A service pair of an item of another kind is left out. One document is enough if
+    ``capability-taxonomy --fill-gaps`` wrote it: there is no second run to compare with.
     """
-    if len(docs) < 2:
-        raise LabelJudgeError("at least two taxonomy files are needed")
+    if len(docs) < 2 and not any(isinstance(d, Mapping) and "gaps" in d for _, d in docs):
+        raise LabelJudgeError("at least two taxonomy files are needed, or one of --fill-gaps")
     kinds = {i.id: i.kind for i in items}
     runs: list[Groups] = []
     models: list[str] = []
@@ -193,6 +217,59 @@ def load_judged(name: str, doc: object, digest: str, items: Sequence[Item]) -> t
     return Runs({g: list(groups[g]) for g in COUNT_GROUPS}, list(pairs), models), services
 
 
+def rejected_pairs(path: Path) -> set[Pair]:
+    """Pairs of a verdict file with a verdict other than supported in any pass.
+
+    :class:`LabelJudgeError` if it is not one. A last line cut short is ignored.
+    """
+    found: set[Pair] = set()
+    rows = 0
+    with path.open("rb") as lines:
+        for number, line in enumerate(lines, start=1):
+            try:
+                row = json.loads(line)
+                if "params" not in row:
+                    for group, label, iid, verdict in row["verdicts"]:
+                        if verdict != SUPPORTED:
+                            found.add(Pair(group, label, iid))
+            except (KeyError, TypeError, ValueError):
+                if not line.endswith(b"\n"):
+                    break
+                raise LabelJudgeError(f"{path}:{number}: not a line of a verdict file") from None
+            rows += 1
+    if not rows:
+        raise LabelJudgeError(f"{path}: holds no verdicts")
+    return found
+
+
+def check_target(name: str, doc: object, runs: Runs) -> None:
+    """:class:`LabelJudgeError` unless the pairs of ``runs`` can be added to the taxonomy ``doc``:
+    it is judged, has the same labels and has none of the pairs yet.
+
+    It can name items that the run did not get: ``--fill-gaps`` reads the counted items only."""
+    groups, _ = _checked(name, doc, None)
+    assert isinstance(doc, Mapping)  # checked above
+    if not isinstance(doc.get("judge"), Mapping):
+        raise LabelJudgeError(f"{name}: has no judge record")
+    try:
+        _prompt_versions(doc["judge"])
+    except LabelJudgeError as exc:
+        raise LabelJudgeError(f"{name}: {exc}") from None
+    if any(set(groups[g]) != set(runs.labels[g]) for g in COUNT_GROUPS):
+        raise LabelJudgeError(f"{name}: its label set differs from that of the judged pairs")
+    present = sum(p.item_id in groups[p.group][p.label] for p in runs.found)
+    if present:
+        raise LabelJudgeError(f"{name}: {present} of the pairs are already in it")
+
+
+def added_to(target: Mapping[str, object], new: Groups) -> Groups:
+    """Groups of ``target``, each label with its items and then those of ``new``."""
+    return {
+        g: {label: [*ids, *new[g][label]] for label, ids in labels.items()}
+        for g, labels in _base_groups(target).items()
+    }
+
+
 def plan(pairs: Sequence[Pair], *, seed: int, batch_pairs: int) -> list[Batch]:
     """Every pass over all ``pairs``, each in its own fixed shuffle."""
     out: list[Batch] = []
@@ -206,14 +283,15 @@ def plan(pairs: Sequence[Pair], *, seed: int, batch_pairs: int) -> list[Batch]:
     return out
 
 
-def judge_prompt(pairs: Sequence[Pair], items: Mapping[str, Item]) -> str:
+def judge_prompt(
+    pairs: Sequence[Pair], items: Mapping[str, Item], version: str = PROMPT_VERSION
+) -> str:
     """One prompt for ``pairs``, numbered from 1; it never says which run gave a label."""
     parts = [
         "You check whether a label fits a statement about a service provider. Each entry has a"
         " label type, a label, a statement and the verbatim quote from the provider's web page"
         " behind the statement.",
-        'Label type service: "supported" if the statement or quote says the provider offers'
-        " something that belongs under that service label.",
+        SERVICE_RULE[version],
         'Label type sector: "supported" if the statement or quote names that sector, or names'
         " customers, products or uses that plainly belong to it, as served by the provider."
         " Guessing the sector only from the type of service is not support."

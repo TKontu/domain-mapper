@@ -7600,8 +7600,8 @@ def capability_taxonomy_cmd(
             help="Taxonomy with a judge record. Asks, per provider (at most"
             f" {capability_gaps_mod.CALL_ITEMS} items a call), which of its --items support the"
             " labels it has no item for. --out gets the proposed pairs only, unchecked: give it"
-            " twice as --taxonomy to capability-judge. Exit 2 if a call failed, 1 if the spend cap"
-            " stopped the run; --resume asks the rest.",
+            " as the only --taxonomy to capability-judge. Exit 2 if a call failed, 1 if the"
+            " spend cap stopped the run; --resume asks the rest.",
         ),
     ] = None,
     dry_run: Annotated[
@@ -8370,7 +8370,8 @@ def capability_judge_cmd(
             "--taxonomy",
             exists=True,
             dir_okay=False,
-            help="capability-taxonomy output; give two or more with the same labels. An item can"
+            help="capability-taxonomy output; give two or more with the same labels, or one that"
+            " --fill-gaps wrote. An item can"
             " keep several service labels; capability-map accepts that from this command only.",
         ),
     ] = None,
@@ -8382,6 +8383,35 @@ def capability_judge_cmd(
             dir_okay=False,
             help="Instead of --taxonomy: one taxonomy with a judge record. Only its sector pairs"
             " are judged; its service labels and other fields are written unchanged.",
+        ),
+    ] = None,
+    skip_rejected: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--skip-rejected",
+            exists=True,
+            dir_okay=False,
+            help="Verdict file of an earlier run, repeatable: a pair that it did not support in"
+            " every pass is neither judged nor written.",
+        ),
+    ] = None,
+    add_to: Annotated[
+        Path | None,
+        typer.Option(
+            "--add-to",
+            exists=True,
+            dir_okay=False,
+            help="Judged taxonomy with the same labels: --out is this file with the supported"
+            " pairs added and both sources in its judge record. With --resume on a complete"
+            " verdict file there is no call.",
+        ),
+    ] = None,
+    prompt_version: Annotated[
+        Literal["v2", "v3"] | None,
+        typer.Option(
+            "--prompt-version",
+            help="Judge prompt; v3 is v2 with a strict rule for service labels. Default"
+            f" {label_judge_mod.PROMPT_VERSION}.",
         ),
     ] = None,
     budget_usd: Annotated[
@@ -8434,11 +8464,19 @@ def capability_judge_cmd(
     if rejudge_sectors is not None and drop_label:
         typer.echo("error: --drop-label cannot be combined with --rejudge-sectors", err=True)
         raise typer.Exit(2)
+    if rejudge_sectors is not None and (skip_rejected or add_to is not None):
+        typer.echo(
+            "error: --skip-rejected and --add-to cannot be combined with --rejudge-sectors",
+            err=True,
+        )
+        raise typer.Exit(2)
     run_capability_judge(
         scope, items, [rejudge_sectors] if rejudge_sectors is not None else taxonomy or [], out,
         rejudge=rejudge_sectors is not None, budget_usd=budget_usd, dry_run=dry_run, resume=resume,
         drop=drop_label or [], batch_size=batch_size, seed=seed, max_tokens=max_tokens,
         effort=None if reasoning_effort == "default" else reasoning_effort,
+        skip=skip_rejected or [], add_to=add_to,
+        prompt_version=prompt_version or label_judge_mod.PROMPT_VERSION,
     )  # fmt: skip
 
 
@@ -8486,11 +8524,16 @@ def run_capability_judge(
     seed: int,
     max_tokens: int,
     effort: ReasoningEffort | None,
+    skip: Sequence[Path],
+    add_to: Path | None,
+    prompt_version: str,
 ) -> None:
     """Judge the pairs of ``taxonomies`` and write the supported ones to ``out``.
 
     With ``rejudge`` there is one judged taxonomy: only its sector pairs are judged, and ``out`` is
-    that file with the supported ones and a ``judge`` record per group.
+    that file with the supported ones and a ``judge`` record per group. Pairs that a verdict file
+    of ``skip`` rejected are left out. With ``add_to``, ``out`` is that judged taxonomy with the
+    supported pairs added.
 
     Exit 2, before any call, on bad setup or when the expected cost times its margin exceeds
     ``budget_usd``. Each accepted batch is appended to ``<out>.verdicts.jsonl`` at once; a refused
@@ -8505,8 +8548,9 @@ def run_capability_judge(
 
     settings = _load(scope)
     log_path = Path(f"{out}.verdicts.jsonl")
-    if any(out.resolve() == p.resolve() for p in (items_path, *taxonomies)):
-        refuse("--out must be another file than the inputs")
+    inputs = [items_path, *taxonomies, *skip, *([add_to] if add_to is not None else [])]
+    if {out.resolve(), log_path.resolve()} & {p.resolve() for p in inputs}:
+        refuse("--out and its verdict file must be other files than the inputs")
     items_raw, docs, digests = items_path.read_bytes(), [], []
     for path in taxonomies:
         raw = path.read_bytes()
@@ -8522,6 +8566,16 @@ def run_capability_judge(
             runs, service_record = label_judge_mod.load_judged(*docs[0], digests[0], verified)
         else:
             runs = label_judge_mod.load_runs(docs, verified, drop)
+        rejected = {p for path in skip for p in label_judge_mod.rejected_pairs(path)}
+        skipped = rejected.intersection(runs.found)
+        runs = dataclasses.replace(runs, found=[p for p in runs.found if p not in skipped])
+        if add_to is not None:
+            target_raw = add_to.read_bytes()
+            try:
+                target = json.loads(target_raw)
+            except ValueError as exc:
+                refuse(f"{add_to}: cannot be read: {exc}")
+            label_judge_mod.check_target(str(add_to), target, runs)
     except label_judge_mod.LabelJudgeError as exc:
         refuse(exc)
     judge = _label_judge_model(settings, runs.models, effort)
@@ -8531,11 +8585,14 @@ def run_capability_judge(
         "taxonomies": digests,
         "judge": f"{judge.provider}/{judge.model}",
         "reasoning_effort": effort,
-        "prompt_version": label_judge_mod.PROMPT_VERSION,
+        "prompt_version": prompt_version,
         "seed": seed,
         "batch_size": batch_size,
         "dropped_labels": sorted(set(drop)),
     }
+    if skip:  # absent otherwise, so verdict files of runs without it stay as they were
+        params["skipped_rejected"] = [hashlib.sha256(p.read_bytes()).hexdigest() for p in skip]
+        typer.echo(f"skipped: {len(skipped)} pairs that an earlier run rejected")
     if rejudge:
         params = {"mode": label_judge_mod.REJUDGE_MODE, **params}
     if not resume and log_path.exists():
@@ -8547,7 +8604,7 @@ def run_capability_judge(
     todo = [b for b in batches if b.id not in accepted]
     if resume:
         typer.echo(f"resume: {len(accepted)} of {len(batches)} batches have verdicts")
-    prompts = {b.id: label_judge_mod.judge_prompt(b.pairs, by_id) for b in todo}
+    prompts = {b.id: label_judge_mod.judge_prompt(b.pairs, by_id, prompt_version) for b in todo}
     cost_of = functools.partial(
         label_judge_mod.estimate_usd, list(prompts.values()), rates=(judge.rate_in, judge.rate_out)
     )
@@ -8620,7 +8677,7 @@ def run_capability_judge(
     record = {
         "model": f"{judge.provider}/{judge.model}",
         "family": judge.family,
-        "prompt_version": label_judge_mod.PROMPT_VERSION,
+        "prompt_version": prompt_version,
         "passes": label_judge_mod.PASSES,
         "reasoning_effort": effort,
         "seed": seed,
@@ -8631,6 +8688,8 @@ def run_capability_judge(
         **counts,
         "unjudged_pairs": [p.key() for p in result.unjudged],
     }
+    if skip:
+        record["skipped_rejected"] = {"files": params["skipped_rejected"], "pairs": len(skipped)}
     doc: dict[str, object] = {
         "prompt_version": docs[0][1].get("prompt_version"),  # of the run that made the labels
         "model": ", ".join(runs.models),  # made the labels
@@ -8645,7 +8704,24 @@ def run_capability_judge(
             "judge": {"services": service_record, "sectors": record},
         }
     else:
-        doc |= {**label_judge_mod.kept_groups(runs, result), "judge": record}
+        kept = label_judge_mod.kept_groups(runs, result)
+        if add_to is None:
+            doc |= {**kept, "judge": record}
+        else:
+            models = [m.strip() for m in target["model"].split(",")]
+            doc = {
+                **target,
+                "model": ", ".join(dict.fromkeys([*models, *runs.models])),
+                "usd": doc["usd"],
+                **label_judge_mod.added_to(target, kept),
+                "judge": {
+                    "merged": [target["judge"], record],
+                    "sources": [
+                        {"taxonomy": hashlib.sha256(target_raw).hexdigest()},
+                        {"taxonomies": digests},
+                    ],
+                },
+            }
     out.parent.mkdir(parents=True, exist_ok=True)
     _write_lines_atomic(out, [json.dumps(doc, indent=2) + "\n"])
     typer.echo(
