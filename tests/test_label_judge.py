@@ -683,9 +683,7 @@ def test_rejudged_file_is_accepted_by_the_map_and_by_another_rejudge(sc: _Sector
         ({"model": "judge-9"}, "family"),
     ],
 )
-def test_rejudge_refuses_before_any_call(
-    sc: _Sectors, change: dict[str, object], why: str
-) -> None:
+def test_rejudge_refuses_before_any_call(sc: _Sectors, change: dict[str, object], why: str) -> None:
     sc.write(**change)
     res = sc.run()
     assert res.exit_code == 2 and why in res.stderr, res.output
@@ -763,3 +761,197 @@ def test_normal_mode_output_and_verdict_file_are_pinned(jc: _Cli) -> None:
     lines = jc.log.read_text().splitlines()
     assert lines[0] == json.dumps({"params": {**params, "dropped_labels": []}})
     assert [sorted(json.loads(x)) for x in lines[1:]] == [["batch", "pass", "usd", "verdicts"]] * 2
+
+
+# --- prompt v3 (GAP-707) -------------------------------------------------------------------------
+
+# sha256 of judge_prompt for the two pairs below, taken on the code before v3 existed
+V2_SHA256 = "652cdb3e4a9e85f1f900cac6f1e35686da6ae9b74b165aae6c6e1f69977cc60f"
+
+
+def _two_pairs() -> tuple[list[lj.Pair], dict[str, Any]]:
+    service, method = _items(_row(1, "service", "alpha"), _row(2, "method", "beta"))
+    pairs = [lj.Pair("services", "Testing", service.id), lj.Pair("sectors", "Energy", method.id)]
+    return pairs, {i.id: i for i in (service, method)}
+
+
+def test_prompt_v2_is_the_default_and_stays_byte_for_byte() -> None:
+    pairs, items = _two_pairs()
+    prompt = lj.judge_prompt(pairs, items)
+    assert hashlib.sha256(prompt.encode()).hexdigest() == V2_SHA256
+    assert lj.judge_prompt(pairs, items, "v2") == prompt
+
+
+def test_prompt_v3_differs_from_v2_in_the_service_paragraph_only() -> None:
+    # GAP-707 tested exactly this paragraph: another text needs another version.
+    pairs, items = _two_pairs()
+    v2, v3 = (lj.judge_prompt(pairs, items, v).split("\n\n") for v in ("v2", "v3"))
+    changed = [(a, b) for a, b in zip(v2, v3, strict=True) if a != b]
+    assert len(changed) == 1 and changed[0][0].startswith("Label type service:")
+    assert changed[0][1] == (
+        'Label type service: "supported" only if the statement or quote says that the provider'
+        " offers its customers a service of the kind the label names: the label itself, a plain"
+        " synonym, or a narrower service that plainly is one of that kind. If the label joins"
+        " several things, one of them is enough. That a label is the closest one at hand, or has"
+        " something to do with the service, is not support: the text must show the activity that"
+        " the label names and, if the label names an object, material or field, that object,"
+        " material or field too. A step, tool or side effect of a service of another kind is not"
+        " support, unless the text offers it as a service of its own. An activity that the"
+        " provider carries out for itself, a method or equipment it only uses, and a general claim"
+        " of competence or experience are not support."
+    )
+
+
+def test_prompt_version_option_is_sent_recorded_and_bound_to_the_verdict_file(jc: _Cli) -> None:
+    _many(jc, 3)
+    assert jc.run("--prompt-version", "v3").exit_code == 0
+    assert all("closest one at hand" in p for p in jc.prompts)
+    assert jc.doc()["judge"]["prompt_version"] == "v3"
+    assert json.loads(jc.log.read_text().splitlines()[0])["params"]["prompt_version"] == "v3"
+    res = jc.run("--resume")
+    assert res.exit_code == 2 and "changed prompt_version" in res.stderr
+    assert jc.run("--prompt-version", "v1").exit_code == 2
+
+
+# --- one --fill-gaps file, earlier rejections, adding to a judged taxonomy (GAP-707) -------------
+
+
+class _Add:
+    """A proposals file of ``--fill-gaps`` and the judged taxonomy that has the gaps."""
+
+    def __init__(self, jc: _Cli) -> None:
+        self.jc, self.base = jc, jc.dir / "base.json"
+        rows = [_row(1, "service", "alpha"), _row(1, "service", "beta"), _row(2, "method", "gamma")]
+        self.a, self.b, self.g = a, b, g = [i.id for i in _items(*rows)]
+        jc.files = jc.files[:1]
+        jc.write(rows, {"services": {"Testing": [b], "Repair": [a]}, "sectors": {"Energy": [g]}},
+                 gaps={})  # fmt: skip
+        self.full: dict[str, Any] = {
+            "prompt_version": "v1",
+            "model": "labeller-0",
+            "usd": 9.0,
+            "items": 3,
+            "services": {"Testing": [a], "Repair": []},
+            "sectors": {"Energy": [a]},
+            "families": {"All": {"services": ["Testing"], "sectors": ["Energy"]}},
+            "judge": {"services": {"prompt_versions": ["v1"]}, "sectors": {"prompt_version": "v2"}},
+        }
+        self.write()
+
+    def write(self, **change: object) -> None:
+        doc = {k: v for k, v in {**self.full, **change}.items() if v is not None}
+        self.base.write_text(json.dumps(doc))
+
+    def run(self, *extra: str):  # noqa: ANN201
+        return self.jc.run("--add-to", str(self.base), *extra)
+
+
+@pytest.fixture
+def add(jc: _Cli) -> _Add:
+    return _Add(jc)
+
+
+def _verdict_file(path: Path, *rows: list[list[str]], tail: str = "") -> Path:
+    lines = [{"params": {}}, *({"pass": 1, "batch": 1, "verdicts": r} for r in rows)]
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines) + tail)
+    return path
+
+
+def test_one_taxonomy_is_enough_if_fill_gaps_wrote_it(add: _Add) -> None:
+    jc = add.jc
+    assert jc.run().exit_code == 0 and jc.doc()["judge"]["kept"] == 3
+    _edit(jc.files[0], '"gaps"', '"other"')
+    jc.out = jc.dir / "second.json"
+    res = jc.run()
+    assert res.exit_code == 2 and "at least two" in res.stderr
+
+
+def test_pairs_an_earlier_verdict_file_rejected_are_not_judged(add: _Add) -> None:
+    jc = add.jc
+    one = _verdict_file(
+        jc.dir / "one.jsonl",
+        [["services", "Testing", add.b, "supported"], ["sectors", "Energy", add.g, "supported"]],
+        [["services", "Testing", add.b, "unclear"], ["sectors", "Energy", add.g, "supported"]],
+        tail='{"pass": 2, "ba',  # torn write
+    )
+    two = _verdict_file(jc.dir / "two.jsonl", [["services", "Gone", add.a, "not supported"]])
+    skip = ["--skip-rejected", str(one), "--skip-rejected", str(two)]
+    res = jc.run(*skip, "--dry-run")
+    assert res.exit_code == 0 and "2 pairs (1 service, 1 sector)" in res.stdout
+    assert "skipped: 1 pairs" in res.stdout
+    assert jc.run(*skip).exit_code == 0
+    assert {e[2] for c in jc.calls for e in c} == {"alpha", "gamma"}
+    record = jc.doc()["judge"]
+    digests = [hashlib.sha256(p.read_bytes()).hexdigest() for p in (one, two)]
+    assert record["skipped_rejected"] == {"files": digests, "pairs": 1}
+    assert (record["pairs"], record["kept"]) == (2, 2)
+    res = jc.run("--resume")
+    assert res.exit_code == 2 and "changed skipped_rejected" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "text", ["", "[1]\n", "no json\n", '{"a": 1}\n', '{"verdicts": [["x"]]}\n']
+)
+def test_skip_rejected_refuses_a_file_without_verdicts(add: _Add, text: str) -> None:
+    path = add.jc.dir / "bad.jsonl"
+    path.write_text(text)
+    res = add.jc.run("--skip-rejected", str(path))
+    assert res.exit_code == 2 and "bad.jsonl" in res.stderr and add.jc.calls == []
+
+
+def test_supported_pairs_are_added_to_the_judged_taxonomy(add: _Add) -> None:
+    jc, full = add.jc, add.full
+    jc.judge = lambda e: "not supported" if e[1] == "Repair" else "supported"
+    res = add.run()
+    assert res.exit_code == 0, res.output
+    doc = jc.doc()
+    assert doc["services"] == {"Testing": [add.a, add.b], "Repair": []}
+    assert doc["sectors"] == {"Energy": [add.a, add.g]}
+    assert doc["model"] == "labeller-0, deepseek-v4-flash" and doc["families"] == full["families"]
+    old, new = doc["judge"]["merged"]
+    assert old == full["judge"] and (new["pairs"], new["kept"], new["rejected"]) == (3, 2, 1)
+    digest = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (add.base, jc.files[0])}
+    assert doc["judge"]["sources"] == [
+        {"taxonomy": digest[add.base]},
+        {"taxonomies": [digest[jc.files[0]]]},
+    ]
+    assert _map(jc, jc.out).exit_code == 0
+
+
+def test_stored_verdicts_are_added_later_without_a_call(add: _Add) -> None:
+    jc = add.jc
+    assert jc.run().exit_code == 0
+    jc.calls = []
+    assert add.run("--resume").exit_code == 0 and jc.calls == []
+    assert jc.doc()["services"] == {"Testing": [add.a, add.b], "Repair": [add.a]}
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"judge": None}, "judge record"),
+        ({"judge": {"kept": 1}}, "prompt version"),
+        ({"services": {"Testing": []}}, "label set"),
+        ({"services": {"Testing": ["e9-00000000"], "Repair": []}}, "not in --items"),
+        ({"sectors": {"Energy": ["@g"]}}, "already"),
+    ],
+)
+def test_add_to_refuses_before_any_call(add: _Add, change: dict[str, Any], why: str) -> None:
+    if why == "already":
+        change = {"sectors": {"Energy": [add.g]}}
+    add.write(**change)
+    res = add.run()
+    assert res.exit_code == 2 and why in res.stderr, res.output
+    assert add.jc.calls == [] and not add.jc.out.parent.exists()
+
+
+def test_new_options_do_not_go_with_rejudge_sectors(sc: _Sectors) -> None:
+    for option in ("--add-to", "--skip-rejected"):
+        res = sc.run(option, str(sc.source))
+        assert res.exit_code == 2 and option in res.stderr and sc.jc.calls == []
+
+
+def test_out_is_never_one_of_the_new_inputs(add: _Add) -> None:
+    add.jc.out = add.base
+    before = add.base.read_bytes()
+    assert add.run().exit_code == 2 and add.base.read_bytes() == before
