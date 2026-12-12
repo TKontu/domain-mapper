@@ -171,6 +171,8 @@ class Counts:
     extractor_unknown: int = 0
     """Quotes sent although the cell's extractor is not recorded (``exclude_family`` set)."""
     family_checked: bool = False
+    not_done: list[int] = field(default_factory=list)
+    """CAP-700: assessment id of each quote left unjudged by a ``stop`` (one entry per quote)."""
     answers: dict[str, dict[str, int]] = field(
         default_factory=lambda: {q: dict.fromkeys(ANSWERS, 0) for q in QUESTIONS}
     )
@@ -183,6 +185,8 @@ class Counts:
             parts.append(
                 f"skipped same_family {self.same_family} extractor_unknown {self.extractor_unknown}"
             )
+        if self.not_done:
+            parts.append(f"not_done {len(self.not_done)}")
         return " ".join(parts)
 
 
@@ -290,6 +294,11 @@ def _entity_names(engine: Engine, ids: Sequence[int]) -> dict[int, str]:
     return {int(i): str(n) for i, n in rows}
 
 
+def _extractor_family(item: Item, family: Callable[[str], str]) -> str:
+    """Family of the model that extracted the item's cell; ``""`` when unknown."""
+    return family(item.extractor_model) if item.extractor_model else ""
+
+
 def _pending(
     engine: Engine,
     rubric: Rubric,
@@ -334,7 +343,7 @@ def _pending(
             if limit is not None and calls >= limit:
                 break
             if exclude_family is not None:
-                fam = family_fn(item.extractor_model) if item.extractor_model else ""
+                fam = _extractor_family(item, family_fn)
                 if fam == exclude_family:
                     counts.same_family += 1
                     continue
@@ -386,6 +395,7 @@ def check(
     batch_size: int = BATCH,
     on_item: Callable[[Item], None] | None = None,
     catch: tuple[type[Exception], ...] = (),
+    stop: tuple[type[Exception], ...] = (),
     decided_by: str = DECIDED_BY_JUDGE,
     exclude_family: str | None = None,
     family: Callable[[str], str] | None = None,
@@ -394,16 +404,20 @@ def check(
     """Judge every unanswered grounded quote of the current evidenced cells; append answers.
 
     ``limit`` caps the number of model calls. Exceptions in ``catch`` (the caller passes
-    ``LlmError``) and unparseable replies count as errors and store nothing. Answers of one
-    batch are committed together. ``decided_by`` labels every stored answer (:data:`CLOUD_INTERIM`
-    for the RD-02 cloud judge). ``exclude_family`` (the named judge's family) withholds quotes
-    of cells whose stored extractor shares it (counted ``same_family``); cells with no recorded
+    ``LlmError``) and unparseable replies count as errors and store nothing. After an exception in
+    ``stop`` (CAP-700: the caller passes ``LlmBudgetExceeded``; checked before ``catch``) no call
+    is made: that quote and the later ones this run would have judged go to ``not_done``, not to
+    ``quotes`` or ``errors``. Answers of one batch are committed together. ``decided_by`` labels
+    every stored answer (:data:`CLOUD_INTERIM` for the RD-02 cloud judge).
+    ``exclude_family`` (the named judge's family) withholds quotes of cells whose stored extractor
+    shares it (counted ``same_family``); cells with no recorded
     extractor are judged and counted ``extractor_unknown``. ``family`` (default
     :func:`model_family`) resolves each cell extractor's family; it must match how
     ``exclude_family`` was resolved. ``cells`` (optional assessment ids) restricts judging to
     quotes of those cells; :func:`pending_prompts` filters identically.
     """
     counts = Counts()
+    stopped = False
     for batch in _pending(
         engine, rubric, llm.model, rubric_version=rubric_version, limit=limit,
         batch_size=batch_size, counts=counts, exclude_family=exclude_family,
@@ -411,16 +425,27 @@ def check(
     ):  # fmt: skip
         rows: list[SupportCheckRow] = []
         for item, prompt in batch:
-            if on_item is not None:
-                on_item(item)
-            counts.quotes += 1
-            try:
-                result = llm.complete(
-                    prompt, purpose=PURPOSE, run_id=run_id, json_schema=response_schema()
-                )
-            except catch:
-                counts.errors += 1
+            if not stopped:
+                if on_item is not None:
+                    on_item(item)
+                try:
+                    result = llm.complete(
+                        prompt, purpose=PURPOSE, run_id=run_id, json_schema=response_schema()
+                    )
+                except stop:
+                    stopped = True
+                except catch:
+                    counts.quotes += 1
+                    counts.errors += 1
+                    continue
+            if stopped:
+                counts.not_done.append(item.assessment_id)
+                if exclude_family is not None and not _extractor_family(
+                    item, family if family is not None else model_family
+                ):
+                    counts.extractor_unknown -= 1  # _pending counted it as sent
                 continue
+            counts.quotes += 1
             answers = parse(result.parsed)
             if answers is None:
                 counts.errors += 1

@@ -15,7 +15,8 @@ assessments: no assessment row, status, route or unit hash changes.
   grounded by the assess rule (``core.grounding`` verbatim tiers) against the cited chunk
   counts as ``ungrounded``, not ``yes``. A bad answer or an ``LlmError`` counts as an error.
   A cell with no retrievable chunk makes no call and counts as ``no_evidence``. Only counts are
-  returned (total and per abstain reason); no private text.
+  returned (total and per abstain reason) and, after a spend-cap stop (CAP-700), the ids of the
+  cells not done; no private text.
 
 Production caller: ``landscape silent-audit`` (:func:`app.cli.run_silent_audit`).
 """
@@ -85,6 +86,8 @@ class Counts:
     errors: int = 0
     no_evidence: int = 0
     by_reason: dict[str, dict[str, int]] = field(default_factory=dict)
+    not_done: list[int] = field(default_factory=list)
+    """CAP-700: assessment ids a ``stop`` left unaudited; not in ``sampled`` or any other count."""
 
     def add(self, reason: str, outcome: str) -> None:
         self.sampled += 1
@@ -109,6 +112,7 @@ class Counts:
         return (
             f"sampled {self.sampled} yes {self.yes} no {self.no} ungrounded {self.ungrounded}"
             f" errors {self.errors} no_evidence {self.no_evidence}"
+            + (f" not_done {len(self.not_done)}" if self.not_done else "")
         )
 
 
@@ -226,13 +230,16 @@ def audit(
     run_id: int,
     on_cell: Callable[[Cell], None] | None = None,
     catch: tuple[type[Exception], ...] = (),
+    stop: tuple[type[Exception], ...] = (),
 ) -> Counts:
     """One call per prepared cell; returns counts only.
 
     Exceptions in ``catch`` (the caller passes ``LlmError``; core does not import adapters)
-    count as errors.
+    count as errors. After an exception in ``stop`` (CAP-700: ``LlmBudgetExceeded``; checked before
+    ``catch``) no call is made: that cell and the later ones that need a call go to ``not_done``.
     """
     counts = Counts()
+    stopped = False
     for cell, crit, chunks in items:
         if on_cell is not None:
             on_cell(cell)
@@ -242,6 +249,9 @@ def audit(
         if not chunks:
             counts.add(cell.abstain_reason, "no_evidence")
             continue
+        if stopped:
+            counts.not_done.append(cell.assessment_id)
+            continue
         try:
             result = llm.complete(
                 build_prompt(crit, chunks),
@@ -249,6 +259,10 @@ def audit(
                 run_id=run_id,
                 json_schema=response_schema([cid for cid, _ in chunks]),
             )
+        except stop:
+            stopped = True
+            counts.not_done.append(cell.assessment_id)
+            continue
         except catch:
             counts.add(cell.abstain_reason, "error")
             continue
