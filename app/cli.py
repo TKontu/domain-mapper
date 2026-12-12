@@ -174,6 +174,7 @@ from core import silent_audit as silent_audit_mod
 from core import support_check as support_check_mod
 from core import understand as understand_mod
 from core import understand_mapreduce as mapreduce_mod
+from core import unit_rows as unit_rows_mod
 from core import verify as verify_mod
 from core.aggregate import TopicScore, score_topics
 from core.assess import SILENT, AssessError, extract_criterion
@@ -7823,6 +7824,58 @@ def _screen_statuses(db: Path) -> dict[int, tuple[str, str]]:
     return {int(i): (str(d or ""), str(s or "")) for i, d, s in rows}
 
 
+def _apply_unit_rows(
+    declared: Path,
+    db: Path | None,
+    ids: Sequence[int],
+    verified: Sequence[capability_map_mod.Item],
+) -> tuple[list[capability_map_mod.Item], dict[int, dict[str, int]]]:
+    """UNIT-698: ``verified`` under the unit-row rule of ``declared``, and its counts per row.
+
+    Page text is read from sqlite ``db`` by URL and content digest, so an item is judged on the
+    page version it cites, also when that version's text is stored under an identical snapshot.
+    """
+    if db is None:
+        typer.echo("error: --unit-rows reads page text and needs --entity-names-db", err=True)
+        raise typer.Exit(2)
+    try:
+        units = unit_rows_mod.load_unit_rows(declared.read_text(encoding="utf-8"), ids)
+    except (OSError, UnicodeDecodeError, unit_rows_mod.UnitRowsError) as exc:
+        typer.echo(f"error: unit rows: {exc}", err=True)
+        raise typer.Exit(2) from None
+    raw = str(db).removeprefix("sqlite:///")
+    try:
+        con = sqlite3.connect(f"file:{raw}?mode=ro", uri=True)
+        try:
+
+            def page_text(item: capability_map_mod.Item) -> str | None:
+                if not item.sha256:
+                    return None
+                rows = con.execute(
+                    "SELECT text FROM chunk WHERE snapshot_id = (SELECT MIN(s.id) FROM snapshot s"
+                    " WHERE (s.final_url = :u OR s.url = :u) AND s.sha256 = :h"
+                    " AND EXISTS (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id))"
+                    " ORDER BY seq",
+                    {"u": item.url, "h": item.sha256},
+                )
+                return "\n".join(str(t) for (t,) in rows) or None
+
+            kept, counts = unit_rows_mod.filter_items(verified, units, page_text)
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        typer.echo(f"error: cannot read page text: {exc}", err=True)
+        raise typer.Exit(2) from None
+    for eid, n in sorted(counts.items()):
+        typer.echo(
+            f"unit row {eid}: excluded {n['items_excluded']} of {n['items']} items and"
+            f" {n['pages_excluded']} of {n['pages']} pages (no stored page text:"
+            f" {n['items_without_page_text']} items, {n['pages_without_text']} pages)",
+            err=True,
+        )
+    return kept, counts
+
+
 @app.command(
     name="capability-map",
     help="CAPMAP-582: write the buyer capability map grid and entity-page profiles.",
@@ -7846,6 +7899,15 @@ def capability_map_cmd(
         Path | None,
         typer.Option(
             "--screen-db", help="sqlite store: keep only providers whose screen status is in_scope."
+        ),
+    ] = None,
+    unit_rows: Annotated[
+        Path | None,
+        typer.Option(
+            "--unit-rows",
+            help='Private JSON {"<entity id>": {"names": [..], "pages": [..]}}: these rows count'
+            " only dossier items whose stored page (--entity-names-db) names the unit or is"
+            " listed as checked.",
         ),
     ] = None,
 ) -> None:
@@ -7887,6 +7949,10 @@ def capability_map_cmd(
         ids = keep
         verified = [i for i in verified if i.entity_id in kept_ids]
         rows = [r for r in rows if int(r["entity_id"]) in kept_ids]
+    with_items = {i.entity_id for i in verified}
+    unit_counts: dict[int, dict[str, int]] = {}
+    if unit_rows is not None:  # UNIT-698: a unit's row counts only the unit's own pages
+        verified, unit_counts = _apply_unit_rows(unit_rows, entity_names_db, ids, verified)
     out.mkdir(parents=True, exist_ok=True)
     pages_out = out / "pages"
     page_of: dict[int, str] = {}
@@ -7900,7 +7966,8 @@ def capability_map_cmd(
                 page_of[int(head)] = f"pages/{page.name}"
     minimal: dict[int, str] = {}  # CAPMAP-PAGE-603: verified items, no rubric page
     if entity_pages is not None:
-        for e in sorted({i.entity_id for i in verified} - set(sources)):
+        # also a unit row that lost every item: its page of an earlier render must be replaced
+        for e in sorted(with_items - set(sources)):
             minimal[e] = f"{e}-profile.html"
             page_of[e] = f"pages/{minimal[e]}"
     providers = [
@@ -7925,11 +7992,25 @@ def capability_map_cmd(
     )
     capability_map_mod.assign_families(columns, dict(tax.get("families") or {}))
     kept = capability_map_mod.select_columns(columns, providers)
+    unit_items: dict[int, list[dict[str, object]]] = {e: [] for e in unit_counts}
+    if unit_counts:  # raw rows of the items that count, for a pre-rendered dossier section
+        counted = {i.id for i in verified if i.entity_id in unit_counts}
+        for line in items.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line) if line.strip() else {}
+            if row and capability_map_mod.is_verified(row):
+                iid = capability_map_mod.item_id(row)
+                if iid in counted:
+                    counted.discard(iid)
+                    unit_items[int(row["entity_id"])].append(row)
     for eid, page in sources.items():  # STYLE-597: profile, map evidence and the site shell
         profile = capability_map_mod.render_profile(verified, eid)
         text = capability_map_mod.insert_profile(
             strip_marker(page.read_text(encoding="utf-8")), profile
         )  # CAPMAP-582: a capability-map page is never a mosaic-owned page
+        if eid in unit_items and dossier_extract_mod.SECTION_MARKER in text:
+            text = dossier_extract_mod.insert_section(
+                text, dossier_extract_mod.render_section(unit_items[eid])
+            )  # UNIT-698: `dossier-render` wrote every accepted item, group pages included
         text = review_site.entity_page(capability_map_mod.insert_map_link(text), kept, eid)
         (pages_out / page.name).write_text(text, encoding="utf-8")
     for p in providers:
@@ -7964,7 +8045,9 @@ def capability_map_cmd(
             capability_map_mod.render_map(kept, served, title="Matrix"), kept, served
         ),
         review_site.COMPARE_ID: review_site.render_compare(kept, served),
-        review_site.METHOD_ID: review_site.render_method(kept, served, {**tax, "rule": rule}),
+        review_site.METHOD_ID: review_site.render_method(
+            kept, served, {**tax, "rule": rule, "unit_rows": len(unit_counts)}
+        ),
     }
     for page_id, text in site_pages.items():
         (pages_out / f"{page_id}.html").write_text(text, encoding="utf-8")
@@ -7993,6 +8076,8 @@ def capability_map_cmd(
         "after": capability_map_mod.fill(kept, providers),
         "entity_pages": len(page_of),
     }
+    if unit_counts:
+        report["unit_rows"] = {str(e): n for e, n in sorted(unit_counts.items())}
     if before_mosaic is not None:
         report["before"] = capability_map_mod.fill_from_mosaic(
             before_mosaic.read_text(encoding="utf-8")
