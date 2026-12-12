@@ -136,21 +136,23 @@ def _store(path: Path) -> Path:
     con = sqlite3.connect(path)
     con.executescript(
         "CREATE TABLE entity (id INTEGER, name TEXT, primary_domain TEXT);"
-        "CREATE TABLE snapshot (id INTEGER, url TEXT, final_url TEXT, sha256 TEXT);"
-        "CREATE TABLE chunk (snapshot_id INTEGER, seq INTEGER, text TEXT);"
+        "CREATE TABLE snapshot (id INTEGER, url TEXT, final_url TEXT, sha256 TEXT,"
+        " entity_id INTEGER DEFAULT 1);"
+        "CREATE TABLE chunk (snapshot_id INTEGER, seq INTEGER, text TEXT, page INTEGER,"
+        " char_start INTEGER DEFAULT 0, char_end INTEGER DEFAULT 0);"
     )
     con.executemany(
         "INSERT INTO entity VALUES (?, ?, ?)",
         [(1, "Acme Oy", "acme.example"), (2, "Beta Oy", "beta.example")],
     )
     con.executemany(
-        "INSERT INTO snapshot VALUES (?, ?, ?, ?)",
+        "INSERT INTO snapshot (id, url, final_url, sha256) VALUES (?, ?, ?, ?)",
         [(1, GROUP, GROUP, "a1"), (2, "https://acme.example/old", OWN, "a2"),
          (3, LISTED, LISTED, "a3"), (4, GONE, GONE, "a4"), (5, GONE, GONE, "other"),
          (6, OWN, OWN, "a2")],
     )  # fmt: skip
     con.executemany(  # snapshot 4 is stored without text; 5 is another version of that page
-        "INSERT INTO chunk VALUES (?, ?, ?)",
+        "INSERT INTO chunk (snapshot_id, seq, text) VALUES (?, ?, ?)",
         [(1, 0, "The Acme group"), (2, 1, "Oy prints"), (2, 0, "About Acme"), (3, 0, "North"),
          (5, 0, "Acme Oy")],
     )  # fmt: skip

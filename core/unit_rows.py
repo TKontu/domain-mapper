@@ -17,6 +17,13 @@ rows and the export file are not changed.
 UNIT-701: ``mosaic`` marks the pages it renders under the rule with a digest of the declaration
 (:func:`page_marker`), so that ``capability-map`` can tell when it is given other pages.
 
+UNIT-702: a name counts only outside text that repeats across the entity's stored pages
+(:func:`repeated_blocks`), so a news teaser or footer on many pages does not make each of them a
+page of the unit. A contact block that repeats is dropped too; such a page counts only when it is
+on the checked list. Inflected names are declared, not guessed: ``"forms": ["Acme Widgetsin"]``
+lists accepted names whose last word carries an ending (:func:`_is_form`). The rule's version is
+part of the digest.
+
 Pure helpers; the caller reads the page text. Production callers: ``landscape capability-map``,
 ``landscape mosaic`` and ``landscape compare``, each with ``--unit-rows``.
 """
@@ -25,7 +32,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os.path
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -36,7 +45,16 @@ from core.aggregate import NA, SILENT
 from core.capability_map import Item, safe_url
 from core.scope_pack import PRESENCE_NOT_STATED
 
-_KEYS: Final = frozenset({"names", "pages"})
+_KEYS: Final = frozenset({"names", "forms", "pages"})
+
+_RULE: Final = "UNIT-702"
+"""Version of the page rule, part of :func:`declaration_digest`: change it with the rule."""
+REPEAT_PAGES: Final = 3
+"""A line on this many stored pages of the entity is repeated text. Two is not enough: an article
+and the listing that shows its first sentence share a line, and so do two addresses of one page."""
+_FORM_STEM: Final = 4  # letters the last word of a name needs before it can have forms
+_FORM_DROPPED: Final = 2  # letters at its end that a form may replace
+_FORM_ADDED: Final = 4  # letters of the longest ending
 
 GROUP_EVIDENCE: Final = "unit_group_evidence"
 NO_PAGE_TEXT: Final = "unit_no_page_text"
@@ -60,26 +78,60 @@ class UnitRowsError(ValueError):
 
 @dataclass(frozen=True)
 class UnitRow:
-    """One declared row: the unit's names and the :func:`url_key` of its checked pages."""
+    """One declared row: the unit's names and the :func:`url_key` of its checked pages.
+
+    ``forms`` are declared inflected names. ``repeated`` comes from the store, not from the
+    declaration: the :func:`repeated_blocks` of the entity's stored pages.
+    """
 
     names: tuple[str, ...]
     pages: frozenset[str]
+    forms: tuple[str, ...] = ()
+    repeated: frozenset[bytes] = frozenset()
 
     def named_in(self, text: str) -> bool:
-        """True when ``text`` has one of the names as whole words; case and spaces folded."""
+        """True when ``text`` has a name or form as whole words; case and spaces folded."""
         folded = _fold(text)
-        return any(re.search(rf"(?<!\w){re.escape(_fold(n))}(?!\w)", folded) for n in self.names)
+        return any(
+            re.search(rf"(?<!\w){re.escape(_fold(n))}(?!\w)", folded)
+            for n in (*self.names, *self.forms)
+        )
 
     def counts(self, url: str, page_text: Callable[[], str | None]) -> bool | None:
-        """The page rule: ``url`` is checked, or its text names the unit; ``None`` without text."""
+        """The page rule: ``url`` is checked, or its text names the unit outside repeated blocks.
+
+        ``None`` when the page is not checked and has no text.
+        """
         if url_key(url) in self.pages:
             return True
         text = page_text()
-        return self.named_in(text) if text else None
+        if not text:
+            return None
+        lines = text.splitlines()
+        # a removed line leaves a mark, so that its neighbours do not join into a name
+        return self.named_in(
+            "\n".join("\0" if _block(line) in self.repeated else line for line in lines)
+        )
 
 
 def _fold(text: str) -> str:
     return " ".join(text.split()).casefold()
+
+
+def _block(line: str) -> bytes:
+    return hashlib.blake2b(_fold(line).encode("utf-8"), digest_size=16).digest()
+
+
+def repeated_blocks(pages: Iterable[Iterable[str]]) -> frozenset[bytes]:
+    """Digests of the lines that stand on at least :data:`REPEAT_PAGES` of one entity's pages.
+
+    ``pages`` yields, per page, the texts of its stored versions; a line counts once per page. One
+    text is held at a time, besides a 16-byte digest per distinct line of the entity.
+    """
+    seen: Counter[bytes] = Counter()
+    for versions in pages:
+        seen.update({_block(x) for text in versions for x in text.splitlines() if x.strip()})
+    return frozenset(block for block, n in seen.items() if n >= REPEAT_PAGES)
 
 
 def url_key(url: str) -> str:
@@ -101,6 +153,24 @@ def _strings(raw: object) -> list[str] | None:
     if not isinstance(raw, list) or not all(isinstance(x, str) and x.strip() for x in raw):
         return None
     return [" ".join(x.split()) for x in raw]
+
+
+def _is_form(form: str, name: str) -> bool:
+    """True when ``form`` is ``name`` with another ending on its last word, in letters only.
+
+    The last word must be long enough to carry one: a legal form or abbreviation takes its ending
+    after a colon, which :meth:`UnitRow.named_in` already reads as a word of its own.
+    """
+    *form_head, form_last = _fold(form).split()
+    *name_head, name_last = _fold(name).split()
+    if form_head != name_head or not (form_last.isalpha() and name_last.isalpha()):
+        return False
+    kept = len(os.path.commonprefix([form_last, name_last]))
+    return (
+        len(name_last) >= _FORM_STEM
+        and len(name_last) - kept <= _FORM_DROPPED
+        and 1 <= len(form_last) - kept <= _FORM_ADDED
+    )
 
 
 def load_unit_rows(raw: str, known: Collection[int]) -> dict[int, UnitRow]:
@@ -132,19 +202,35 @@ def load_unit_rows(raw: str, known: Collection[int]) -> dict[int, UnitRow]:
         names = _strings(entry.get("names"))
         if not names:
             raise UnitRowsError(f"entity {eid}: needs at least one name in a list 'names'")
+        forms = _strings(entry.get("forms", []))
+        if forms is None:
+            raise UnitRowsError(f"entity {eid}: 'forms' must be a list of names")
+        for form in forms:
+            if not any(_is_form(form, name) for name in names):
+                raise UnitRowsError(
+                    f"entity {eid}: form {form!r} is not a declared name with another ending"
+                )
         pages = _strings(entry.get("pages", []))
         if pages is None or not all(safe_url(p) for p in pages):
             raise UnitRowsError(f"entity {eid}: 'pages' must be a list of http(s) URLs")
-        out[eid] = UnitRow(tuple(names), frozenset(map(url_key, pages)))
+        out[eid] = UnitRow(tuple(names), frozenset(map(url_key, pages)), tuple(forms))
     return out
 
 
 def declaration_digest(units: Mapping[int, UnitRow]) -> str:
-    """Digest of what ``units`` declares, blind to the order, case and spacing the rule ignores."""
-    doc = {
-        str(eid): [sorted({_fold(n) for n in unit.names}), sorted(unit.pages)]
+    """Digest of the rule and what ``units`` declares, blind to order, case and spacing.
+
+    It does not cover the stored pages, as it never covered their text.
+    """
+    rows = {
+        str(eid): [
+            sorted({_fold(n) for n in unit.names}),
+            sorted({_fold(n) for n in unit.forms}),
+            sorted(unit.pages),
+        ]
         for eid, unit in units.items()
     }
+    doc = {"rule": _RULE, "rows": rows}
     raw = json.dumps(doc, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
