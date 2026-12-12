@@ -7,11 +7,14 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
 from app import cli
 from core import capability_map as cm
 from core import dossier_extract, unit_rows
+from core.attribute_store import AttributeValueRow
+from core.runs import Base, create_db_engine
 from core.unit_rows import UnitRow, UnitRowsError
 
 GROUP = "https://acme.example/services"
@@ -278,3 +281,130 @@ def test_cli_needs_a_store_and_a_readable_file(
     assert res.exit_code == 2 and "--entity-names-db" in res.output
     res = CliRunner().invoke(cli.app, [*args, "--unit-rows", str(tmp_path / "no.json")])
     assert res.exit_code == 2 and "unit rows" in res.output
+
+
+# --- EXPORT-705: stored facts of an entity without assessments ----------------------------------
+
+SOURCE = "https://register.example/acme"
+
+
+def _fact(attribute: str, value: str, tier: str | None = "registry") -> dict[str, object]:
+    if tier is None:
+        return {"attribute_id": attribute, "value_json": value, "basis": "asserted"}
+    return {
+        "attribute_id": attribute, "value_json": value, "basis": "stated", "source_tier": tier,
+        "register_source": SOURCE, "register_sha256": "5beaac5d",
+    }  # fmt: skip
+
+
+def _add_facts(db: Path, facts: dict[int, list[dict[str, object]]]) -> None:
+    """The fact tables of the real schema in ``db``, with ``facts`` per entity id."""
+    engine = create_db_engine(f"sqlite:///{db}")
+    Base.metadata.create_all(engine)  # keeps the small tables of _store
+    with Session(engine) as session:
+        session.add_all(
+            AttributeValueRow(entity_id=eid, **fact) for eid, rows in facts.items() for fact in rows
+        )
+        session.commit()
+    engine.dispose()
+
+
+def _files(out: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(out)): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+
+def _render(tmp_path: Path, args: list[str], name: str) -> tuple[dict[str, bytes], str, int]:
+    """Files, output and the number of filled fact cells of one render."""
+    res = CliRunner().invoke(cli.app, [*args, "--out", str(tmp_path / name)])
+    assert res.exit_code == 0, res.output
+    files = _files(tmp_path / name)
+    filled = json.loads(files["fill.json"])["after"]["groups"]["facts"]["filled"]
+    return files, res.output, filled
+
+
+def test_cli_map_shows_stored_facts_of_an_entity_without_export_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _args(tmp_path, monkeypatch)
+    # entity 2 has items only
+    (tmp_path / "export.jsonl").write_text(
+        json.dumps({"entity_id": 1, "facts": {"founded": {"value": "1990"}}})
+    )
+    _, _, before = _render(tmp_path, args, "before")
+    _add_facts(
+        tmp_path / "s.db", {2: [_fact("founded", "2012-03-12"), _fact("sites", "NORTHTOWN")]}
+    )
+    files, output, after = _render(tmp_path, args, "after")
+    assert (before, after) == (1, 3)
+    grid = files["capability-map.html"].decode()
+    assert "2012-03-12" in grid and "NORTHTOWN" in grid and "1990" in grid
+    assert SOURCE in grid and "register sha256: 5beaac5d" in grid  # source and receipt
+    assert "stored facts: 2 added for 1 provider(s) without facts in the export" in output
+
+
+def test_cli_map_keeps_export_facts_when_the_store_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _args(tmp_path, monkeypatch)
+    before, _, _ = _render(tmp_path, args, "before")
+    _add_facts(tmp_path / "s.db", {1: [_fact("founded", "1991"), _fact("sites", "NORTHTOWN")]})
+    files, output, _ = _render(tmp_path, args, "after")
+    assert files == before  # neither the other value nor the fact only the store has
+    assert "warning: stored facts of 1 provider(s) differ from the export" in output
+
+
+def test_cli_map_does_not_warn_when_export_and_store_agree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _args(tmp_path, monkeypatch)
+    _add_facts(tmp_path / "s.db", {1: [_fact("founded", "1990")]})
+    assert "stored facts" not in _render(tmp_path, args, "o")[1]
+
+
+def test_cli_map_stored_facts_make_no_new_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rows are the entities of the export and the items; facts alone add none."""
+    args = _args(tmp_path, monkeypatch)
+    before, _, _ = _render(tmp_path, args, "before")
+    _add_facts(tmp_path / "s.db", {3: [_fact("founded", "2012-03-12")]})
+    files, output, _ = _render(tmp_path, args, "after")
+    assert files == before and "stored facts" not in output
+
+
+def test_cli_map_store_without_facts_changes_no_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _args(tmp_path, monkeypatch)
+    before, _, _ = _render(tmp_path, args, "no_table")
+    _add_facts(tmp_path / "s.db", {})
+    files, output, _ = _render(tmp_path, args, "empty_table")
+    assert files == before and "stored facts" not in output
+
+
+def test_cli_map_adds_only_register_facts_to_a_unit_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _args(tmp_path, monkeypatch)
+    (tmp_path / "export.jsonl").write_text(json.dumps({"entity_id": 2}))
+    facts = [_fact("founded", "2012-03-12"), _fact("sites", "SITETOWN", tier=None)]
+    _add_facts(tmp_path / "s.db", {1: facts})
+    assert _render(tmp_path, args, "plain")[2] == 2
+    files, output, filled = _render(
+        tmp_path, [*args, "--unit-rows", str(tmp_path / "units.json")], "units"
+    )
+    grid = files["capability-map.html"].decode()
+    assert filled == 1 and "2012-03-12" in grid and "SITETOWN" not in grid
+    assert "stored facts: 1 added for 1 provider(s)" in output
+    assert "1 left out of unit rows (not from a register)" in output
+
+
+def test_cli_map_unreadable_stored_facts_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _args(tmp_path, monkeypatch)
+    con = sqlite3.connect(tmp_path / "s.db")
+    con.execute("CREATE TABLE attribute_value (id INTEGER)")
+    con.close()
+    res = CliRunner().invoke(cli.app, [*args, "--out", str(tmp_path / "o")])
+    assert res.exit_code == 2 and "cannot read stored facts" in res.output

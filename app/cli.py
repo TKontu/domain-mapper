@@ -104,7 +104,7 @@ from typing import Annotated, Any, Final, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
 import typer
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, inspect, or_, select, update
 from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
@@ -202,15 +202,16 @@ from core.attribute_extract import (
     store_attribute_extraction,
 )
 from core.attribute_store import (
-    _checked_value as _checked_attribute_value,
-)
-from core.attribute_store import (
+    AttributeValueRow,
     attribute_evidence_many,
     attribute_value_receipts_many,
     current_attribute_value_rows_many,
     current_attribute_values,
     current_attribute_values_many,
     record_attribute_value,
+)
+from core.attribute_store import (
+    _checked_value as _checked_attribute_value,
 )
 from core.boilerplate import strip_entity_boilerplate
 from core.brief_store import CurrentBrief, EntityBriefRow, current_briefs
@@ -8741,6 +8742,75 @@ def _apply_unit_assessments(
     return scores, rows, {str(eid) for eid in counts}, digest
 
 
+def _stored_facts(db: Path, ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """EXPORT-705: current facts of ``ids`` from sqlite ``db``, as ``export`` writes them.
+
+    Read-only, one query batch (:func:`_entity_facts`); a store without the fact table has none.
+    A store that cannot be read exits 2: its facts would be missing without a sign.
+    """
+    raw = str(db).removeprefix("sqlite:///")
+    engine = create_db_engine(f"sqlite:///file:{Path(raw).resolve()}?mode=ro&uri=true")
+    try:
+        with Session(engine) as session:
+            if not inspect(session.connection()).has_table(AttributeValueRow.__tablename__):
+                return {}
+            return _entity_facts(session, ids)
+    except SQLAlchemyError as exc:
+        typer.echo(
+            f"error: cannot read stored facts: {getattr(exc, 'orig', None) or exc}", err=True
+        )
+        raise typer.Exit(2) from None
+    finally:
+        engine.dispose()
+
+
+def _facts_outside_export(
+    db: Path, ids: Sequence[int], rows: Iterable[Mapping[str, Any]], units: Collection[int]
+) -> list[Mapping[str, Any]]:
+    """EXPORT-705: ``{entity_id, facts}`` rows for the entities of ``ids`` without export facts.
+
+    ``export`` writes facts only on assessment rows, so an entity without any has its stored facts
+    nowhere else. An entity with facts in the export keeps exactly those; when the store has other
+    values for it, a warning says so and nothing is merged. Entities in ``units`` (declared unit
+    rows) get only what :func:`core.unit_rows.filter_assessments` keeps: register facts.
+    """
+
+    def shown(facts: Mapping[str, Any]) -> dict[str, tuple[object, object, object]]:
+        return {
+            k: (f.get("value"), f.get("unit"), f.get("basis") or "stated") for k, f in facts.items()
+        }
+
+    exported: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        if isinstance(row.get("facts"), Mapping):
+            for key, fact in row["facts"].items():  # the first one is shown, as in fact_columns
+                if isinstance(fact, Mapping):
+                    exported.setdefault(int(row["entity_id"]), {}).setdefault(key, fact)
+    stored = _stored_facts(db, ids)
+    differ = sum(1 for e, f in stored.items() if e in exported and shown(f) != shown(exported[e]))
+    if differ:
+        typer.echo(
+            f"warning: stored facts of {differ} provider(s) differ from the export;"
+            " the map shows those of the export",
+            err=True,
+        )
+    missing = [{"entity_id": e, "facts": f} for e, f in sorted(stored.items()) if e not in exported]
+    rule = {e: unit_rows_mod.UnitRow((), frozenset()) for e in units}
+    kept, counts, _ = unit_rows_mod.filter_assessments(missing, rule, lambda url, sid: None, ())
+    added: list[Mapping[str, Any]] = [
+        {"entity_id": r["entity_id"], "facts": r["facts"]} for r in kept if r["facts"]
+    ]
+    left_out = sum(n["facts_excluded"] for n in counts.values())
+    if missing:
+        typer.echo(
+            f"stored facts: {sum(len(r['facts']) for r in added)} added for {len(added)}"
+            f" provider(s) without facts in the export; {left_out} left out of unit rows"
+            " (not from a register)",
+            err=True,
+        )
+    return added
+
+
 @app.command(
     name="capability-map",
     help="CAPMAP-582: write the buyer capability map grid and entity-page profiles.",
@@ -8755,7 +8825,11 @@ def capability_map_cmd(
     ] = None,
     entity_names_db: Annotated[
         Path | None,
-        typer.Option("--entity-names-db", help="sqlite store: names and identifiers (private)."),
+        typer.Option(
+            "--entity-names-db",
+            help="sqlite store (private): names, identifiers and the stored facts of providers"
+            " without facts in the export.",
+        ),
     ] = None,
     before_mosaic: Annotated[
         Path | None, typer.Option("--before-mosaic", help="Old mosaic page for fill before.")
@@ -8880,10 +8954,13 @@ def capability_map_cmd(
             "'checked, not listed' and country cells stay blank",
             err=True,
         )
+    stored_facts: list[Mapping[str, Any]] = []
+    if entity_names_db is not None:  # EXPORT-705: `export` has no row without an assessment
+        stored_facts = _facts_outside_export(entity_names_db, ids, rows, unit_counts)
     columns = (
         capability_map_mod.service_columns(groups, verified, "services")
         + capability_map_mod.service_columns(groups, verified, "sectors")
-        + capability_map_mod.fact_columns(rows, identifiers)
+        + capability_map_mod.fact_columns([*rows, *stored_facts], identifiers)
         + capability_map_mod.accreditation_columns(rows, identifiers)
     )
     capability_map_mod.assign_families(columns, dict(tax.get("families") or {}))
