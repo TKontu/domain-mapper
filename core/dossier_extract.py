@@ -14,7 +14,9 @@ delimited and neutralised as in :mod:`core.assess`.
 
 Each finished entity is appended to an outcome log (``outcomes.jsonl``, DX-691), synced per line,
 with the run parameters and a digest of its bundle, so ``dossier-extract --resume`` can keep the
-error-free entities unpaid. The last line of an entity is the current one.
+error-free entities unpaid. The last line of an entity is the current one. An entity is in error
+when an extractor group failed or a grounded item got no verdict; failed judge calls that the split
+retry recovered are only counted (``judge_failures``, DX-693).
 
 Production callers: ``landscape dossier-extract`` and ``landscape dossier-render``
 (:mod:`app.cli`).
@@ -26,10 +28,11 @@ import hashlib
 import html
 import json
 import os
+import re
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import BinaryIO, Final, Protocol
+from typing import Any, BinaryIO, Final, Protocol
 
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.dossier import estimate_tokens
@@ -128,6 +131,7 @@ class EntityOutcome:
     pages_used: int = 0
     pages_dropped: int = 0
     error: str | None = None
+    judge_failures: int = 0  # failed judge calls, recovered by the split retry or not
 
     @property
     def proposed(self) -> int:
@@ -368,6 +372,8 @@ def run_entity(
     many pages, one extractor call each; items are parsed and grounded against their own
     group's pages. A caught failure of one group is recorded and the other groups are kept.
     Exceptions in ``catch`` (the caller's LLM errors) are recorded on the outcome, not raised.
+    ``error`` is set when a group failed or a grounded item ended without a verdict; failed
+    judge calls are counted in ``judge_failures`` either way.
     """
     out = EntityOutcome(entity_id)
     packed = pack_pages(pages, link_terms=link_terms, input_cap=input_cap)
@@ -400,11 +406,14 @@ def run_entity(
         out.error = extract_errors[0]
         return out
     grounded = [i for i in out.items if i.grounded]
-    errors: list[str] = []
+    judge_errors: list[str] = []
     for start in range(0, len(grounded), judge_batch):
-        _judge_split(grounded[start : start + judge_batch], out, errors, judge, run_id, catch)
-    if errors:
-        extract_errors.append(f"{len(errors)} judge call(s) failed; {errors[0]}")
+        _judge_split(grounded[start : start + judge_batch], out, judge_errors, judge, run_id, catch)
+    out.judge_failures = len(judge_errors)
+    unjudged = sum(i.verdict is None for i in grounded)
+    if unjudged:
+        extract_errors.append(f"{unjudged} of {len(grounded)} grounded item(s) unjudged")
+        extract_errors.extend(judge_errors[:1])
     if extract_errors:
         out.error = "; ".join(extract_errors)
     return out
@@ -488,6 +497,7 @@ class OutcomeSummary:
     tokens_out: int
     cost_usd: float
     error: str | None
+    judge_failures: int = 0  # absent from lines written before DX-693
 
 
 @dataclass(frozen=True)
@@ -513,6 +523,7 @@ def summarise_outcome(out: EntityOutcome) -> OutcomeSummary:
         tokens_out=out.tokens_out,
         cost_usd=out.cost_usd,
         error=out.error,
+        judge_failures=out.judge_failures,
     )
 
 
@@ -553,11 +564,34 @@ def append_outcome(
     os.fsync(log.fileno())
 
 
+_OLD_JUDGE_ERROR: Final = re.compile(r"(\d+) judge call\(s\) failed; judge: ")
+
+
+def _stored_summary(row: Mapping[str, Any]) -> OutcomeSummary:
+    """Summary of one log line; clears a pre-DX-693 error that its items prove recovered.
+
+    Such a line has no ``judge_failures`` and reports every failed judge call as an error, also
+    when the split retry judged all items. An extractor error stands in front of the judge one,
+    so an error that starts with the judge count holds only judge failures.
+    """
+    summary = OutcomeSummary(**row["summary"])
+    if "judge_failures" in row["summary"] or summary.error is None:
+        return summary
+    old = _OLD_JUDGE_ERROR.match(summary.error)
+    if old is None:
+        return summary
+    judged = [i["verdict"] in ("accept", "reject") for i in row["items"] if i["grounded"]]
+    if len(judged) != summary.grounded or not all(judged):
+        return summary
+    return replace(summary, error=None, judge_failures=int(old[1]))
+
+
 def read_outcomes(path: Path) -> tuple[dict[int, StoredOutcome], int]:
     """Latest outcome per entity in id order, and the byte length of the intact lines.
 
     Reads line by line. An unreadable last line without a newline (an interrupted write) is
     ignored; any other unreadable line raises ``ValueError``. A missing file holds nothing.
+    An old line with only recovered judge failures reads as error-free (DX-693).
     """
     stored: dict[int, StoredOutcome] = {}
     end = 0
@@ -567,7 +601,7 @@ def read_outcomes(path: Path) -> tuple[dict[int, StoredOutcome], int]:
         for number, line in enumerate(lines, start=1):
             try:
                 row = json.loads(line)
-                summary = OutcomeSummary(**row["summary"])
+                summary = _stored_summary(row)
                 entry = StoredOutcome(end, dict(row["params"]), str(row["bundle"]), summary)
             except (ValueError, KeyError, TypeError) as exc:
                 if not line.endswith(b"\n"):

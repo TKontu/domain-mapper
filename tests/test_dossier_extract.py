@@ -306,7 +306,8 @@ def test_judge_split_halves_until_success_and_sums_costs() -> None:
     assert out.grounded == 8 and out.accepted == 8
     assert len(judge.prompts) == 7 and judge.failed == 3
     assert out.tokens_in == 100 + 4 * 100 and out.cost_usd == pytest.approx(0.05)
-    assert out.error and out.error.startswith("3 judge call(s) failed; judge: truncated 8")
+    assert all(i.verdict == "accept" for i in out.items if i.grounded)
+    assert out.error is None and out.judge_failures == 3
 
 
 def test_judge_split_isolates_single_bad_item() -> None:
@@ -315,7 +316,8 @@ def test_judge_split_isolates_single_bad_item() -> None:
     unjudged = [i for i in out.items if i.grounded and i.verdict is None]
     assert [i.text for i in unjudged] == ["S3"]
     assert out.accepted == 7 and judge.failed == 4  # 8, 4, 2, 1
-    assert out.error and out.error.startswith("4 judge call(s) failed")
+    assert out.error == "1 of 8 grounded item(s) unjudged; judge: truncated 8"
+    assert out.judge_failures == 4
 
 
 def test_judge_split_always_failing_leaves_all_unjudged() -> None:
@@ -323,7 +325,8 @@ def test_judge_split_always_failing_leaves_all_unjudged() -> None:
     out = _run_split(judge)
     assert out.accepted == 0 and all(i.verdict is None for i in out.items)
     assert judge.failed == 15 and len(judge.prompts) == 15  # 1 + 2 + 4 + 8
-    assert out.error and out.error.startswith("15 judge call(s) failed")
+    assert out.error == "8 of 8 grounded item(s) unjudged; judge: truncated 8"
+    assert out.judge_failures == 15
     assert out.tokens_in == 100
 
 
@@ -331,7 +334,35 @@ def test_judge_split_success_keeps_call_count() -> None:
     judge = _SplitJudge()
     out = _run_split(judge, n_items=8, batch=3)
     assert len(judge.prompts) == 3 and judge.failed == 0
-    assert out.accepted == 8 and out.error is None
+    assert out.accepted == 8 and out.error is None and out.judge_failures == 0
+
+
+def test_silently_skipped_grounded_item_is_an_error() -> None:
+    ext = FakeLLM("m", [_extract_reply()])
+    judge = FakeLLM("j", [{"verdicts": [{"id": 1, "verdict": "accept", "reason": ""}]}])
+    out = dx.run_entity(
+        1, PAGES, extractor=ext, judge=judge, run_id=1, link_terms=(), input_cap=10**5
+    )
+    assert out.error == "1 of 2 grounded item(s) unjudged" and out.judge_failures == 0
+
+
+def test_extract_group_failure_with_recovered_judge_is_an_extract_error() -> None:
+    from adapters.llm import LlmError
+
+    class Flaky(FakeLLM):
+        def complete(self, prompt: str, **kw: object) -> LlmResult:  # type: ignore[override]
+            if not self.prompts:
+                self.prompts.append(prompt)
+                raise LlmError("timeout")
+            return super().complete(prompt, **kw)  # type: ignore[arg-type]
+
+    out = dx.run_entity(
+        1, _five_pages(), extractor=Flaky("m", [_group_reply(1, 3), _group_reply(1, 5)]),
+        judge=_SplitJudge(max_items=1), run_id=1, link_terms=(), input_cap=10**5,
+        pages_per_call=2, catch=(LlmError,),
+    )  # fmt: skip
+    assert out.accepted == 2 and out.judge_failures == 1
+    assert out.error == "extract group 1/3: timeout"
 
 
 def test_cli_render_entity_filter(tmp_path: Path) -> None:
@@ -457,6 +488,7 @@ class _ResumeLLM:
         self.calls: list[int] = []
         self.fail: set[int] = set()
         self.abort: set[int] = set()
+        self.split: set[int] = set()  # two items; the judge fails on both in one call
         self.tag = "first"
 
     def complete(self, prompt: str, *, purpose: str, **kw: object) -> LlmResult:
@@ -466,13 +498,13 @@ class _ResumeLLM:
         self.calls.append(eid)
         if eid in self.abort:
             raise KeyboardInterrupt
-        if eid in self.fail:
+        if eid in self.fail or (eid in self.split and prompt.count("[item ") > 1):
             raise LlmError("timeout")
         if purpose == dx.JUDGE_PURPOSE:
             reply: dict[str, object] = {"verdicts": [{"id": 1, "verdict": "accept", "reason": ""}]}
         else:
             item = {"text": f"{self.tag} {eid}", "quote": f"offers service{eid}", "page": 1}
-            reply = {"business_model": [], "service": [item]}
+            reply = {"business_model": [], "service": [item] * (2 if eid in self.split else 1)}
         return LlmResult("", reply, 100, 10, 0.01, False)
 
 
@@ -689,6 +721,83 @@ def test_fresh_run_discards_earlier_outcomes(rs: _Resume) -> None:
     rs.run()
     assert rs.ext.calls == [1, 2, 3] and rs.items() == [(n, f"second {n}") for n in (1, 2, 3)]
     assert len((rs.out / "outcomes.jsonl").read_text().splitlines()) == 3
+
+
+# --- DX-693: recovered judge failures are counted, not errors --------------------------------------
+
+
+def _as_old_line(rs: _Resume, eid: int, error: str | None, *, unjudge: bool = False) -> None:
+    """Rewrite the stored line of ``eid`` as written before DX-693 (no ``judge_failures``)."""
+    log = rs.out / "outcomes.jsonl"
+    rows = [json.loads(x) for x in log.read_text().splitlines()]
+    for row in rows:
+        row["summary"].pop("judge_failures", None)
+        if row["summary"]["entity_id"] == eid:
+            row["summary"]["error"] = error
+            if unjudge:
+                row["items"][-1].update(verdict=None, judge_model=None, accepted=False)
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def _split_run(rs: _Resume) -> str:
+    """First run in which entity 2 has two items and one recovered judge failure."""
+    rs.ext.split = rs.judge.split = {2}
+    res = rs.run()
+    assert res.exit_code == 0, res.output
+    assert rs.judge.calls == [1, 2, 2, 2, 3]
+    return res.output
+
+
+def test_resume_keeps_recovered_entity_unpaid(rs: _Resume) -> None:
+    output = _split_run(rs)
+    lines = [x for x in output.splitlines() if x.startswith("entity=")]
+    assert [x.endswith(" judge_failures=1") for x in lines] == [False, True, False]
+    assert "error=" not in output
+    for extra in ((), ("--resume", "--max-usd", "0")):
+        if extra:
+            res = rs.run(*extra)
+            assert res.exit_code == 0, res.output
+            assert rs.built == 0 and rs.ext.calls == [] and rs.judge.calls == []
+        report = rs.report()
+        assert report["errors"] == 0 and report["judge_failures"] == 1
+        assert [r["judge_failures"] for r in report["per_entity"]] == [0, 1, 0]
+
+
+OLD_JUDGE_ERROR = "1 judge call(s) failed; judge: truncated\nreply"
+
+
+def test_resume_keeps_old_line_with_recovered_judge_failures(rs: _Resume) -> None:
+    _split_run(rs)
+    _as_old_line(rs, 2, OLD_JUDGE_ERROR.replace("1", "12"))
+    res = rs.run("--resume", "--max-usd", "0")
+    assert res.exit_code == 0, res.output
+    assert rs.built == 0 and rs.ext.calls == []
+    report = rs.report()
+    assert report["errors"] == 0 and report["judge_failures"] == 12
+
+
+@pytest.mark.parametrize(
+    ("error", "unjudge"),
+    [
+        (OLD_JUDGE_ERROR, True),
+        (f"extract group 1/2: timeout; {OLD_JUDGE_ERROR}", False),
+        ("extract: timeout", False),
+    ],
+)
+def test_resume_reruns_old_line_with_real_error(rs: _Resume, error: str, unjudge: bool) -> None:
+    _split_run(rs)
+    _as_old_line(rs, 2, error, unjudge=unjudge)
+    stored, _ = dx.read_outcomes(rs.out / "outcomes.jsonl")
+    assert stored[2].summary.error == error and stored[2].summary.judge_failures == 0
+    assert rs.run("--resume").exit_code == 0
+    assert rs.ext.calls == [2]
+
+
+def test_resume_keeps_old_error_free_line_with_unjudged_item(rs: _Resume) -> None:
+    _split_run(rs)
+    _as_old_line(rs, 2, None, unjudge=True)
+    assert rs.run("--resume").exit_code == 0
+    assert rs.built == 0 and rs.report()["errors"] == 0
 
 
 # --- ROUTE-692: an unprefixed name of a configured provider's family is refused -------------------
