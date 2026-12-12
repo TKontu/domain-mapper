@@ -32,7 +32,7 @@ Facts, 63 of 115 cells:
 | 2 | 10 | named after a Finnish legal unit, but no identifier stored (web domain belongs to a group) |
 | 1 | 5 | group with several Finnish units, no single operator |
 | 1 | 4 | Finnish identifier, but the open register returns no entry for it |
-| 1 | 4 | Swedish identifier; the Swedish register is parked |
+| 1 | 4 | Swedish identifier; the Swedish register waits for the operator's key |
 | 3 | 15 | Swedish web domain, no identifier |
 | 1 | 5 | British identifier known but not loaded; the British register is parked |
 | 3 | 15 | no identifier found |
@@ -49,7 +49,7 @@ not close the gap either.
 
 - No split run for facts or accreditation.
 - The two providers in the first row can be looked up in the open register at no cost: IDENT-697.
-- The rest needs the parked Swedish and British registers or a page-read attribute without
+- The rest needs the Swedish register (waits for the operator's key), the British one (parked) or a page-read attribute without
   `register_field`, which would be a new column source and is not decided here.
 
 ## Residuals
