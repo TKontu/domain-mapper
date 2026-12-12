@@ -22,8 +22,9 @@ entity names or domains.
 5. Stored per item (`items.jsonl`, private): kind, statement, quote, page URL, retrieval UTC,
    page sha256, extractor model, grounding method, judge verdict, judge model and reason.
 6. The estimate prints before any model call. The command exits 2 if the estimate is above
-   `--max-usd` (default 6). Both clients share one `RunSpend` and are hard-capped by
-   `BudgetedLLM` at `--max-usd`.
+   `--max-usd` (default 6). (Since EST-698 it prints an expected cost next to this upper bound and
+   exits 2 only if the expected cost times a margin of 1.12 is above `--max-usd`.) Both
+   clients share one `RunSpend` and are hard-capped by `BudgetedLLM` at `--max-usd`.
 7. `dossier-render` puts a "Business model & services" section into each `<id>-*.html` entity
    page. It renders only accepted, grounded items. A re-run replaces the section.
 

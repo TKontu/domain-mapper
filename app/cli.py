@@ -6796,14 +6796,23 @@ def dossier_extract_cmd(
     scope: ScopeOpt,
     bundles: Annotated[Path, typer.Option("--bundles", help="Stage-1 bundle directory.")],
     out: Annotated[Path, typer.Option("--out", help="Output directory (private data).")],
-    max_usd: Annotated[float, typer.Option("--max-usd", help="Run spend cap (USD).")] = 6.0,
+    max_usd: Annotated[
+        float,
+        typer.Option(
+            "--max-usd",
+            help="Run spend cap (USD): no call starts once it is reached. The run is refused if"
+            " the expected cost with its margin is above it.",
+        ),
+    ] = 6.0,
     input_cap: Annotated[int, typer.Option("--input-cap", help="Input tokens per entity.")] = (
         100_000
     ),
     entity: Annotated[
         list[int] | None, typer.Option("--entity", help="Only these entity ids.")
     ] = None,
-    dry_run: Annotated[bool, typer.Option("--dry-run", help="Print the estimate only.")] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print the upper bound and expected cost only.")
+    ] = False,
     judge_max_tokens: Annotated[
         int, typer.Option("--judge-max-tokens", min=256, help="Judge output token limit.")
     ] = 4_000,
@@ -6823,7 +6832,7 @@ def dossier_extract_cmd(
         ),
     ] = False,
 ) -> None:
-    """Print the estimate, stop above ``--max-usd``; else extract, ground and judge."""
+    """Print both cost figures; refuse on the expected one, else extract, ground and judge."""
     run_dossier_extract(
         scope, bundles, out, max_usd=max_usd, input_cap=input_cap, entities=entity,
         dry_run=dry_run, judge_max_tokens=judge_max_tokens, pages_per_call=pages_per_call,
@@ -6942,8 +6951,12 @@ def run_dossier_extract(
     pages_per_call: int = DOSSIER_PAGES_PER_CALL,
     resume: bool = False,
 ) -> None:
-    """Write ``items.jsonl`` and ``report.json`` under ``out``; exit 2 on bad setup or estimate.
+    """Write ``items.jsonl`` and ``report.json`` under ``out``; exit 2 on bad setup or cost.
 
+    The run is refused when the expected cost times ``EXPECTED_COST_MARGIN`` exceeds ``max_usd``;
+    the upper bound is only reported. A started run makes no call once its spend reaches
+    ``max_usd`` (extractor and judge together), so it can exceed it by one call. The entities cut
+    off are stored with an error, which ``resume`` runs again.
     Each finished entity is also appended to ``outcomes.jsonl``. With ``resume`` the stored
     error-free entities are kept and only the others run; ``items.jsonl`` and ``report.json`` are
     then replaced at the end from that log, so an interruption loses no finished entity.
@@ -6993,20 +7006,35 @@ def run_dossier_extract(
             for pages in loaded.values()
         )
     ]
-    estimate = dossier_extract_mod.estimate_usd(
-        tokens, input_cap=input_cap, extract_rates=(extractor.rate_in, extractor.rate_out),
-        judge_rates=(judge.rate_in, judge.rate_out), judge_out=judge_max_tokens,
-        extract_out=DOSSIER_EXTRACT_MAX_TOKENS,
-        judge_calls=dossier_extract_mod.JUDGE_CALLS_PER_EXTRACT, extract_calls=calls,
+    cost_of = functools.partial(
+        dossier_extract_mod.estimate_usd, tokens, input_cap=input_cap, extract_calls=calls,
+        extract_rates=(extractor.rate_in, extractor.rate_out),
+        judge_rates=(judge.rate_in, judge.rate_out),
     )  # fmt: skip
+    estimate = cost_of(
+        extract_out=DOSSIER_EXTRACT_MAX_TOKENS, judge_out=judge_max_tokens,
+        judge_calls=dossier_extract_mod.JUDGE_CALLS_PER_EXTRACT,
+    )  # fmt: skip
+    expected = cost_of(
+        extract_out=dossier_extract_mod.EXPECTED_EXTRACT_OUT,
+        judge_out=min(dossier_extract_mod.EXPECTED_JUDGE_OUT, judge_max_tokens),
+        judge_calls=dossier_extract_mod.EXPECTED_JUDGE_CALLS_PER_EXTRACT,
+    )
+    margin = dossier_extract_mod.EXPECTED_COST_MARGIN
+    needed = expected * margin
     typer.echo(
-        f"estimate: {len(loaded)} entities, up to {estimate:.4f} USD; extractor {extractor.model}"
+        f"estimate: {len(loaded)} entities, up to {estimate:.4f} USD; expected {expected:.4f} USD,"
+        f" with margin {margin:.2f}: {needed:.4f} USD; extractor {extractor.model}"
         f" on provider {extractor.provider} (family {extractor.family}), judge {judge.model}"
         f" on provider {judge.provider} (family {judge.family});"
         f" input cap {input_cap}; cap {max_usd:.4f} USD"
     )
-    if estimate > max_usd:
-        typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
+    if needed > max_usd:
+        typer.echo(
+            f"error: expected cost {expected:.4f} USD x margin {margin:.2f} = {needed:.4f} USD"
+            f" exceeds --max-usd {max_usd:.4f}",
+            err=True,
+        )
         raise typer.Exit(2)
     if dry_run:
         return
@@ -7081,7 +7109,8 @@ def run_dossier_extract(
         "extractor": extractor.model,
         "judge": judge.model,
         "input_cap": input_cap,
-        "estimate_usd": round(estimate, 4),
+        "estimate_usd": round(estimate, 4),  # upper bound
+        "expected_usd": round(expected, 4),
         "proposed": sum(o.proposed for o in outcomes),
         "invalid": sum(o.invalid for o in outcomes),
         "grounded": sum(o.grounded for o in outcomes),
@@ -7104,7 +7133,8 @@ def run_dossier_extract(
         ],
     }  # fmt: skip
     if stored:
-        # spend_usd and estimate_usd are this invocation's; kept_usd was paid by earlier ones
+        # spend_usd, estimate_usd and expected_usd are this invocation's;
+        # kept_usd was paid by earlier ones
         report["resume"] = {
             "kept_entities": len(outcomes) - len(ran),
             "run_entities": len(ran),

@@ -935,3 +935,127 @@ def test_uncalled_second_judge_may_be_unprefixed(rs: _Resume, monkeypatch) -> No
     monkeypatch.setenv("DM_JUDGE2_MODEL", "deepseek-v4-flash")
     res = rs.run("--dry-run")
     assert res.exit_code == 0, res.output
+
+
+# --- EST-698: refusal on the expected cost, the run spend cap as the hard stop ---------------------
+
+# Recorded runs at rates 0.5/2 and 2/10 USD per Mtok: page input tokens (derived from the recorded
+# dry-run estimates), extractor calls, judge output limit and actual USD.
+RECORDED = {
+    "SPLIT-693, 22 entities": (619_800, 86, 4_000, 4.6001),
+    "RECRAWL-691 main, 21 entities": (676_000, 88, 4_000, 5.0218),
+    "RECRAWL-691 one entity, 8 pages per call": (38_000, 5, 4_000, 0.2479),
+    "RECRAWL-691 one entity, one call": (38_000, 1, 4_000, 0.0840),
+    "DOSSIER-571, 22 entities, one call each": (619_800, 22, 8_000, 1.7656),
+    "DOSSIER-635, one entity, one call": (36_000, 1, 8_000, 0.0723),
+}
+
+
+@pytest.mark.parametrize("run", RECORDED)
+def test_expected_cost_with_margin_covers_recorded_runs(run: str) -> None:
+    page_tokens, calls, judge_limit, actual = RECORDED[run]
+
+    def usd(extract_out: int, judge_out: int, judge_calls: int) -> float:
+        return dx.estimate_usd(
+            [page_tokens], input_cap=page_tokens, extract_rates=(0.5, 2.0),
+            judge_rates=(2.0, 10.0), extract_out=extract_out, judge_out=judge_out,
+            judge_calls=judge_calls, extract_calls=[calls],
+        )  # fmt: skip
+
+    expected = usd(
+        dx.EXPECTED_EXTRACT_OUT, dx.EXPECTED_JUDGE_OUT, dx.EXPECTED_JUDGE_CALLS_PER_EXTRACT
+    )
+    upper = usd(cli.DOSSIER_EXTRACT_MAX_TOKENS, judge_limit, dx.JUDGE_CALLS_PER_EXTRACT)
+    assert actual <= expected * dx.EXPECTED_COST_MARGIN < upper
+
+
+def _split_693_bundles(root: Path) -> None:
+    """22 entities, 688 pages in 86 calls of 8, about 619,800 page tokens."""
+    for n in range(22):
+        (root / str(n + 1)).mkdir(parents=True)
+        row = {"retrieved_utc": "t", "sha256": "s", "text": "x" * 3_604}
+        (root / str(n + 1) / "pages.jsonl").write_text(
+            "".join(
+                json.dumps({**row, "url": f"https://a.example/{p}"}) + "\n"
+                for p in range(32 if n < 20 else 24)
+            )
+        )
+
+
+def test_split_693_shape_starts_at_the_default_cap(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _cli_setup(monkeypatch, engine)
+    monkeypatch.setenv("DM_MODEL_RATES", "deepseek-v4-flash=0.5/2,kimi-k2=2/10")
+    _split_693_bundles(tmp_path / "b")
+    out = tmp_path / "o"
+    args = ["dossier-extract", "--scope", str(EXAMPLE_SCOPE), "--bundles", str(tmp_path / "b"),
+            "--out", str(out)]  # fmt: skip
+    res = CliRunner().invoke(cli.app, [*args, "--dry-run"])
+    assert res.exit_code == 0, res.output
+    assert "up to 18.2839 USD" in res.output
+    assert "expected 5.2642 USD, with margin 1.12: 5.8959 USD" in res.output
+    assert "cap 6.0000 USD" in res.output
+    # a cap above the expected cost but below expected x margin is refused before anything exists
+    res = CliRunner().invoke(cli.app, [*args, "--max-usd", "5.5"])
+    assert res.exit_code == 2, res.output
+    error = next(x for x in res.output.splitlines() if x.startswith("error:"))
+    assert "expected cost 5.2642 USD x margin 1.12 = 5.8959 USD exceeds --max-usd 5.5" in error
+    assert not out.exists() and _runs(engine) == 0
+
+
+def test_expected_judge_output_stays_within_the_limit(rs: _Resume) -> None:
+    def expected(*extra: str) -> float:
+        res = rs.run("--dry-run", *extra)
+        assert res.exit_code == 0, res.output
+        return float(res.output.split("expected ")[1].split(" USD")[0])
+
+    assert expected("--judge-max-tokens", "256") < expected() == expected(
+        "--judge-max-tokens", "8000"
+    )
+
+
+@pytest.mark.parametrize("pages", [1, 9], ids=["cut before the judge", "cut between groups"])
+def test_cap_stop_then_resume(rs: _Resume, monkeypatch, pages: int) -> None:
+    """The shared counter stops entity 2 midway; it is stored in error and resumed."""
+    from adapters.llm import BudgetedLLM
+
+    path = rs.bundles / "2" / "pages.jsonl"
+    row = json.loads(path.read_text())
+    path.write_text(
+        "".join(json.dumps({**row, "url": f"https://a.example/{n}"}) + "\n" for n in range(pages))
+    )
+    cost = 0.03
+
+    class Priced:
+        def __init__(self, inner: _ResumeLLM) -> None:
+            self.inner, self.model = inner, inner.model
+
+        def complete(self, prompt: str, **kw: object) -> LlmResult:
+            res = self.inner.complete(prompt, **kw)  # type: ignore[arg-type]
+            return LlmResult("", res.parsed, 100, 10, cost, False)
+
+    def make(s: object, db: object, named, *, budget_usd, spend, max_tokens):  # noqa: ANN001, ANN202
+        inner = rs.ext if named.model == rs.ext.model else rs.judge
+        return BudgetedLLM(Priced(inner), budget_usd, spend=spend)
+
+    monkeypatch.setattr(cli, "_make_dossier_llm", make)
+    cap = 0.085
+    res = rs.run("--max-usd", str(cap))
+    assert res.exit_code == 0, res.output
+    assert _usd(res.output) > cap  # started although the upper bound is above the cap
+    # entity 1 costs 0.06, the first call of entity 2 reaches the cap, then no call is made
+    assert rs.ext.calls == [1, 2] and rs.judge.calls == [1]
+    report = rs.report()
+    assert report["estimate_usd"] > cap > report["expected_usd"] > 0
+    assert cap < report["spend_usd"] == 0.09 < cap + cost  # over by less than one call
+    stored, _ = dx.read_outcomes(rs.out / "outcomes.jsonl")
+    assert stored[1].summary.error is None
+    assert all("run spent 0.0900 USD" in str(stored[n].summary.error) for n in (2, 3))
+
+    rs.ext.tag = "second"
+    res = rs.run("--resume")
+    assert res.exit_code == 0, res.output
+    groups = 1 if pages == 1 else 2
+    assert rs.ext.calls == [2] * groups + [3] and 1 not in rs.judge.calls
+    assert rs.items() == [(1, "first 1")] + [(2, "second 2")] * groups + [(3, "second 3")]

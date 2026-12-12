@@ -45,10 +45,20 @@ PROMPT_VERSION: Final = "v1"  # PV-01: bump on any prompt-template change
 KINDS: Final = ("business_model", "service")
 MAX_ITEMS: Final = 15
 JUDGE_BATCH: Final = 8
-# Estimate basis: one extractor call may return MAX_ITEMS items in each list of KINDS, all of them
+# Upper bound basis: one extractor call may return MAX_ITEMS items in each list of KINDS, all
 # grounded, so 30 items in batches of 8 = 4 judge calls. SPLIT-693 made about 3 (259 judge calls for
 # 86 extractor calls, failed ones and their split retries included).
 JUDGE_CALLS_PER_EXTRACT: Final = -(-len(KINDS) * MAX_ITEMS // JUDGE_BATCH)
+# Expected cost basis: token means of SPLIT-693 (86 extractor and 259 judge calls, so 3 judge calls
+# per extractor call; the means are recorded in the EST-698 row of todo.md). No mean judge input is
+# recorded, so the ``judge_in`` default of estimate_usd applies to both figures.
+EXPECTED_EXTRACT_OUT: Final = 4_724
+EXPECTED_JUDGE_OUT: Final = 1_172
+EXPECTED_JUDGE_CALLS_PER_EXTRACT: Final = 3
+# Largest actual / expected ratio of the recorded runs, rounded up: 1.1194 for DOSSIER-571 (one call
+# per entity, 1.7656 / 1.5773 USD). With 8 pages per call it was lower: 0.87 for SPLIT-693
+# (4.6001 / 5.2642 USD), 0.93 for the RECRAWL-691 main run.
+EXPECTED_COST_MARGIN: Final = 1.12
 SECTION_TITLE: Final = "Business model & services"
 SECTION_MARKER: Final = "<!-- dossier-business-model -->"
 
@@ -471,7 +481,9 @@ def estimate_usd(
     """Estimate (USD) of the extraction plus ``judge_calls`` judge calls per extractor call.
 
     ``extract_calls`` gives the extractor calls per entity (default one each); every call
-    adds the prompt overhead, the full output bound and its own judge calls.
+    adds the prompt overhead, ``extract_out`` output tokens and its own judge calls. With the
+    output limits and ``JUDGE_CALLS_PER_EXTRACT`` this is the upper bound; with the
+    ``EXPECTED_*`` constants it is the expected cost.
     """
     calls = sum(extract_calls) if extract_calls is not None else len(entity_tokens)
     ext_in = sum(min(t, input_cap) for t in entity_tokens) + calls * prompt_overhead
