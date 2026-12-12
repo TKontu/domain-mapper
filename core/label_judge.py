@@ -125,15 +125,17 @@ class Runs:
     models: Sequence[str]  # the labelling models, each once
 
 
-def _checked(name: str, doc: object, known: Collection[str]) -> tuple[Groups, list[str]]:
-    """Groups and labelling models of one taxonomy; its item ids must be among ``known``."""
+def _checked(name: str, doc: object, known: Collection[str] | None) -> tuple[Groups, list[str]]:
+    """Groups and labelling models of one taxonomy; its item ids must be among ``known``, if
+    given."""
     if not isinstance(doc, Mapping):
         raise LabelJudgeError(f"{name}: not a taxonomy object")
     try:
         groups = _base_groups(doc)
     except ValueError as exc:
         raise LabelJudgeError(f"{name}: {exc}") from None
-    unknown = {i for ls in groups.values() for ids in ls.values() for i in ids} - set(known)
+    named_ids = {i for ls in groups.values() for ids in ls.values() for i in ids}
+    unknown = named_ids - set(known) if known is not None else set()
     if unknown:
         raise LabelJudgeError(f"{name}: {len(unknown)} item ids are not in --items")
     named = doc.get("model")  # --extend joins the models of a file with ", "
@@ -240,10 +242,12 @@ def rejected_pairs(path: Path) -> set[Pair]:
     return found
 
 
-def check_target(name: str, doc: object, runs: Runs, items: Sequence[Item]) -> None:
+def check_target(name: str, doc: object, runs: Runs) -> None:
     """:class:`LabelJudgeError` unless the pairs of ``runs`` can be added to the taxonomy ``doc``:
-    it is judged, has the same labels and has none of the pairs yet."""
-    groups, _ = _checked(name, doc, {i.id for i in items})
+    it is judged, has the same labels and has none of the pairs yet.
+
+    It can name items that the run did not get: ``--fill-gaps`` reads the counted items only."""
+    groups, _ = _checked(name, doc, None)
     assert isinstance(doc, Mapping)  # checked above
     if not isinstance(doc.get("judge"), Mapping):
         raise LabelJudgeError(f"{name}: has no judge record")

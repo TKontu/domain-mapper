@@ -8575,7 +8575,7 @@ def run_capability_judge(
                 target = json.loads(target_raw)
             except ValueError as exc:
                 refuse(f"{add_to}: cannot be read: {exc}")
-            label_judge_mod.check_target(str(add_to), target, runs, verified)
+            label_judge_mod.check_target(str(add_to), target, runs)
     except label_judge_mod.LabelJudgeError as exc:
         refuse(exc)
     judge = _label_judge_model(settings, runs.models, effort)

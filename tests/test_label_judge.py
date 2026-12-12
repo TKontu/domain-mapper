@@ -921,6 +921,14 @@ def test_supported_pairs_are_added_to_the_judged_taxonomy(add: _Add) -> None:
     assert _map(jc, jc.out).exit_code == 0
 
 
+def test_items_of_the_target_that_are_not_judged_stay(add: _Add) -> None:
+    # --fill-gaps gets the counted items only; the taxonomy also names items the unit rule hides
+    add.write(services={"Testing": ["e9-00000000", add.a], "Repair": []})
+    res = add.run()
+    assert res.exit_code == 0, res.output
+    assert add.jc.doc()["services"]["Testing"] == ["e9-00000000", add.a, add.b]
+
+
 def test_stored_verdicts_are_added_later_without_a_call(add: _Add) -> None:
     jc = add.jc
     assert jc.run().exit_code == 0
@@ -935,7 +943,7 @@ def test_stored_verdicts_are_added_later_without_a_call(add: _Add) -> None:
         ({"judge": None}, "judge record"),
         ({"judge": {"kept": 1}}, "prompt version"),
         ({"services": {"Testing": []}}, "label set"),
-        ({"services": {"Testing": ["e9-00000000"], "Repair": []}}, "not in --items"),
+        ({"model": None}, "model"),
         ({"sectors": {"Energy": ["@g"]}}, "already"),
     ],
 )
