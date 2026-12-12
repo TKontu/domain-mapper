@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
@@ -661,3 +662,245 @@ def test_cli_taxonomy_shows_provider(
     estimate = next(x for x in res.output.splitlines() if x.startswith("estimate:"))
     assert f"model {model} on provider {provider};" in estimate
     assert "k-ds" not in res.output and "://" not in res.output
+
+
+# --- TAX-693: wrong-kind service references are dropped, refused answers are kept ----------------
+
+
+def _many_items(services: int) -> list[dict[str, object]]:
+    """``services`` service rows (refs n1..) followed by two business-model rows."""
+    return [_row(k, "service", f"Service {k}") for k in range(1, services + 1)] + [
+        _row(1, "business_model", "Model A"),
+        _row(2, "business_model", "Model B"),
+    ]
+
+
+def _answer(services: int, wrong: int) -> dict[str, object]:
+    """All service refs under one label, ``wrong`` business-model refs under another."""
+    return {
+        "services": [
+            {"label": "Testing", "item_ids": [f"n{k}" for k in range(1, services + 1)]},
+            {"label": "Model", "item_ids": [f"n{services + 1 + k}" for k in range(wrong)]},
+        ],
+        "sectors": [{"label": "Energy", "item_ids": [f"n{services + 1}"]}],
+    }
+
+
+@pytest.mark.parametrize(("services", "wrong"), [(100, 1), (49, 1), (98, 2)])
+def test_wrong_kind_service_refs_dropped_up_to_limit(services: int, wrong: int) -> None:
+    items = _items(*_many_items(services))
+    resolved = cm.resolve_refs(_answer(services, wrong), items)
+    cleaned, dropped = cm.drop_wrong_kind_services(resolved, items)
+    assert dropped == wrong
+    tax = cm.validate_taxonomy(cleaned, items)
+    assert tax["services"] == {"Testing": [i.id for i in items[:services]]}
+    assert tax["sectors"] == {"Energy": [items[services].id]}  # any kind may name a sector
+
+
+@pytest.mark.parametrize(("services", "wrong"), [(48, 1), (97, 2), (0, 1)])
+def test_wrong_kind_service_refs_refused_above_limit(services: int, wrong: int) -> None:
+    items = _items(*_many_items(services))
+    with pytest.raises(cm.TaxonomyError, match=rf"{wrong} of {services + wrong} .*2%"):
+        cm.drop_wrong_kind_services(cm.resolve_refs(_answer(services, wrong), items), items)
+
+
+@pytest.mark.parametrize(
+    ("parsed", "message"),
+    [
+        ([], "not an object"),
+        ({"services": "x", "sectors": []}, "not a list"),
+        ({"services": ["x"], "sectors": []}, "not an object"),
+        ({"services": [{"label": "A"}], "sectors": []}, "needs a label"),
+        ({"services": [{"label": "A", "item_ids": ["n99"]}], "sectors": []}, "unknown"),
+        (
+            {"services": [{"label": k, "item_ids": ["n1"]} for k in "AB"], "sectors": []},
+            "more than one",
+        ),
+    ],
+)
+def test_other_defects_pass_the_drop_and_are_refused(parsed: object, message: str) -> None:
+    cleaned, dropped = cm.drop_wrong_kind_services(cm.resolve_refs(parsed, ITEMS), ITEMS)
+    assert dropped == 0
+    with pytest.raises(cm.TaxonomyError, match=message):
+        cm.validate_taxonomy(cleaned, ITEMS)
+
+
+class _Tax:
+    """``capability-taxonomy`` on synthetic items with counted LLM clients."""
+
+    def __init__(self, monkeypatch, tmp_path: Path, db, rows: list[dict[str, object]]) -> None:  # noqa: ANN001
+        _cli_setup(monkeypatch, db)
+        self.db = db
+        self.built = 0
+        self.reply: dict[str, object] = {}
+        self.items = tmp_path / "items.jsonl"
+        self.write(rows)
+        self.out = tmp_path / "new" / "tax.json"
+        monkeypatch.setattr(cli, "_make_dossier_llm", self._make)
+
+    def write(self, rows: list[dict[str, object]]) -> None:
+        self.items.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    def _make(self, s: object, db: object, named, **kw: object) -> FakeLLM:  # noqa: ANN001
+        self.built += 1
+        return FakeLLM(named.model, [self.reply])
+
+    def run(self, *extra: str):  # noqa: ANN201
+        args = ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(self.out)]
+        return CliRunner().invoke(cli.app, [*args, "--items", str(self.items), *extra])
+
+    def rejected(self) -> list[Path]:
+        return sorted(self.out.parent.glob("tax.rejected-*.json"))
+
+    def refuse(self) -> Path:
+        """One paid call refused for an unknown reference; returns the saved answer."""
+        self.reply = {"services": [{"label": "X", "item_ids": ["n1", "n99"]}], "sectors": []}
+        res = self.run()
+        assert res.exit_code == 2 and "unknown" in res.output, res.output
+        (path,) = self.rejected()
+        assert str(path) in res.output.replace("\n", "")
+        return path
+
+
+@pytest.fixture
+def tax_cli(monkeypatch, tmp_path: Path, engine) -> _Tax:  # noqa: F811
+    return _Tax(monkeypatch, tmp_path, engine, _many_items(60))
+
+
+def test_cli_taxonomy_counts_dropped_refs(tax_cli: _Tax) -> None:
+    tax_cli.reply = _answer(60, 1)
+    res = tax_cli.run()
+    assert res.exit_code == 0, res.output
+    doc = json.loads(tax_cli.out.read_text())
+    assert doc["service_refs_dropped"] == 1 and doc["service_items_assigned"] == 60
+    assert list(doc["services"]) == ["Testing"] and list(doc["sectors"]) == ["Energy"]
+    assert "dropped=1" in res.output.splitlines()[-1]
+    assert tax_cli.rejected() == []
+
+
+def test_cli_taxonomy_zero_dropped_is_stated(tax_cli: _Tax) -> None:
+    tax_cli.reply = _answer(60, 0)
+    res = tax_cli.run()
+    assert json.loads(tax_cli.out.read_text())["service_refs_dropped"] == 0
+    assert "dropped=0" in res.output.splitlines()[-1]
+
+
+def test_cli_taxonomy_refused_answer_is_kept(tax_cli: _Tax) -> None:
+    path = tax_cli.refuse()
+    assert not tax_cli.out.exists()
+    doc = json.loads(path.read_text())
+    ids = [i.id for i in cm.load_items(tax_cli.items.read_text().splitlines())]
+    assert doc == {
+        "prompt_version": cm.PROMPT_VERSION,
+        "model": "deepseek-v4-flash",
+        "usd": 0.01,
+        "items": 62,
+        "items_sha256": hashlib.sha256("\n".join(ids).encode()).hexdigest(),
+        "answer": tax_cli.reply,
+    }
+
+
+def test_cli_taxonomy_refusal_overwrites_nothing(tax_cli: _Tax) -> None:
+    tax_cli.out.parent.mkdir()
+    tax_cli.out.write_text("old")
+    taken = tax_cli.out.with_name("tax.rejected-1.json")  # run ids restart in another store
+    taken.write_text("earlier answer")
+    tax_cli.reply = _answer(60, 2)  # 2 of 62 is above the limit
+    res = tax_cli.run()
+    assert res.exit_code == 2 and "2 of 62" in res.output
+    assert tax_cli.out.read_text() == "old" and taken.read_text() == "earlier answer"
+    (new,) = [p for p in tax_cli.rejected() if p != taken]
+    assert json.loads(new.read_text())["answer"] == tax_cli.reply
+
+
+def test_cli_taxonomy_from_raw_costs_nothing(tax_cli: _Tax) -> None:
+    path = tax_cli.refuse()
+    saved = json.loads(path.read_text())
+    path.write_text(json.dumps({**saved, "answer": _answer(60, 1), "usd": 0.25, "model": "m-x"}))
+    res = tax_cli.run("--from-raw", str(path))
+    assert res.exit_code == 0, res.output
+    doc = json.loads(tax_cli.out.read_text())
+    assert (doc["model"], doc["usd"], doc["items"]) == ("m-x", 0.25, 62)
+    assert doc["service_refs_dropped"] == 1 and doc["service_items_assigned"] == 60
+    assert "dropped=1" in res.output.splitlines()[-1]
+    assert tax_cli.built == 1 and _runs(tax_cli.db) == 1  # only the refused paid call
+
+
+def test_cli_taxonomy_from_raw_refused_again_writes_nothing(tax_cli: _Tax) -> None:
+    path = tax_cli.refuse()
+    before = path.read_bytes()
+    res = tax_cli.run("--from-raw", str(path))
+    assert res.exit_code == 2 and "unknown" in res.output
+    assert tax_cli.rejected() == [path] and path.read_bytes() == before
+    assert not tax_cli.out.exists() and tax_cli.built == 1 and _runs(tax_cli.db) == 1
+
+
+def test_cli_taxonomy_from_raw_refuses_other_items(tax_cli: _Tax) -> None:
+    path = tax_cli.refuse()
+    tax_cli.write(list(reversed(_many_items(60))))  # same items, other refs
+    res = tax_cli.run("--from-raw", str(path))
+    assert res.exit_code == 2 and "items" in res.output and "unknown" not in res.output
+    assert not tax_cli.out.exists()
+
+
+def test_cli_taxonomy_from_raw_refuses_other_prompt_version(tax_cli: _Tax) -> None:
+    path = tax_cli.refuse()
+    path.write_text(json.dumps({**json.loads(path.read_text()), "prompt_version": "v0"}))
+    res = tax_cli.run("--from-raw", str(path))
+    assert res.exit_code == 2 and "prompt version" in res.output
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        b"{not json",
+        b"\xff\xfe",
+        b"[]",
+        {"answer": ...},
+        {"model": 3},
+        {"usd": "0.1"},
+        {"usd": True},
+        {"usd": float("nan")},
+        {"items_sha256": ...},
+    ],
+)
+def test_cli_taxonomy_from_raw_refuses_malformed_file(tax_cli: _Tax, change: object) -> None:
+    path = tax_cli.refuse()
+    if change is None:
+        path.unlink()
+    elif isinstance(change, bytes):
+        path.write_bytes(change)
+    else:
+        assert isinstance(change, dict)
+        doc = {**json.loads(path.read_text()), **change}
+        path.write_text(json.dumps({k: v for k, v in doc.items() if v is not ...}))
+    res = tax_cli.run("--from-raw", str(path))
+    assert res.exit_code == 2 and "error: --from-raw" in res.output, res.output
+    assert isinstance(res.exception, SystemExit) and not tax_cli.out.exists()
+
+
+def test_cli_taxonomy_from_raw_refuses_families_and_own_output(tax_cli: _Tax) -> None:
+    path = tax_cli.refuse()
+    before = path.read_bytes()
+    res = tax_cli.run("--from-raw", str(path), "--families")
+    assert res.exit_code == 2 and "--families" in res.output
+    tax_cli.out = path
+    res = tax_cli.run("--from-raw", str(path))
+    assert res.exit_code == 2 and "--out" in res.output
+    assert path.read_bytes() == before and tax_cli.built == 1
+
+
+def test_cli_map_still_refuses_wrong_kind_service_ref(tmp_path: Path) -> None:
+    rows = _many_items(60)
+    items = _items(*rows)
+    (tmp_path / "items.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+    (tmp_path / "tax.json").write_text(
+        json.dumps({"services": {"Testing": [i.id for i in items[:61]]}, "sectors": {}})
+    )
+    (tmp_path / "export.jsonl").write_text("")
+    args = ["capability-map", "--out", str(tmp_path / "o")]
+    for name, file in (("items", "items.jsonl"), ("taxonomy", "tax.json")):
+        args += [f"--{name}", str(tmp_path / file)]
+    res = CliRunner().invoke(cli.app, [*args, "--export", str(tmp_path / "export.jsonl")])
+    assert res.exit_code == 2 and "taxonomy does not match items" in res.output
