@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
 from typer.testing import CliRunner
 
 from adapters.llm import LlmResult
@@ -688,3 +689,88 @@ def test_fresh_run_discards_earlier_outcomes(rs: _Resume) -> None:
     rs.run()
     assert rs.ext.calls == [1, 2, 3] and rs.items() == [(n, f"second {n}") for n in (1, 2, 3)]
     assert len((rs.out / "outcomes.jsonl").read_text().splitlines()) == 3
+
+
+# --- ROUTE-692: an unprefixed name of a configured provider's family is refused -------------------
+
+RATES = "deepseek-v4-flash=0.3/1.2,kimi-k2=0.6/2.5,claude-x-1=1/1,alias1=1/1"
+
+
+def _runs(engine) -> int:  # noqa: F811
+    with engine.connect() as conn:
+        return int(conn.execute(sa.text("SELECT count(*) FROM run")).scalar_one())
+
+
+@pytest.mark.parametrize("flag", [[], ["--dry-run"], ["--resume"]], ids=["run", "dry", "resume"])
+@pytest.mark.parametrize(
+    ("setting", "model", "provider"),
+    [
+        ("DM_EXTRACTOR_MODEL", "deepseek-v4-flash", "deepseek"),
+        ("DM_JUDGE_MODEL", "kimi-k2", "kimi"),
+        ("DM_EXTRACTOR_MODEL", "alias1", "deepseek"),  # family from DM_MODEL_FAMILIES
+    ],
+)
+def test_unprefixed_provider_family_refused(
+    rs: _Resume, monkeypatch, engine, setting: str, model: str, provider: str, flag: list[str]  # noqa: F811
+) -> None:  # fmt: skip
+    monkeypatch.setenv("DM_MODEL_RATES", RATES)
+    monkeypatch.setenv("DM_MODEL_FAMILIES", "alias1=deepseek")
+    monkeypatch.setenv(setting, model)
+    res = rs.run(*flag)
+    assert res.exit_code == 2, res.output
+    for text in (setting, model, f"{provider}/{model}", f"gateway/{model}"):
+        assert text in res.output
+    assert "estimate:" not in res.output
+    assert rs.built == 0 and not rs.out.exists() and _runs(engine) == 0
+
+
+@pytest.mark.parametrize(
+    ("extractor", "provider", "model"),
+    [
+        ("deepseek/deepseek-v4-flash", "deepseek", "deepseek-v4-flash"),
+        ("gateway/deepseek-v4-flash", "gateway", "deepseek-v4-flash"),
+        ("claude-x-1", "gateway", "claude-x-1"),  # no provider of this family: gateway as before
+    ],
+)
+def test_stored_run_resumes_and_provider_is_shown(
+    rs: _Resume, monkeypatch, extractor: str, provider: str, model: str
+) -> None:
+    """Params and bundle digests below were written by the code before ROUTE-692."""
+    monkeypatch.setenv("DM_MODEL_RATES", RATES)
+    monkeypatch.setenv("DM_EXTRACTOR_MODEL", extractor)
+    rs.ext.model = model
+    params = {
+        "extractor": f"{provider}/{model}", "judge": "kimi/kimi-k2", "input_cap": 100000,
+        "pages_per_call": 0, "link_terms": [" price list ", " certif"], "prompt_version": "v1",
+    }  # fmt: skip
+    digests = {
+        1: "3421022c2b62e6f7335afeced3be9fcfc4bfa33c9cd148a7991c69db89d338c0",
+        3: "6e674ea43ad39136e7c48b157d5a73db063a3e8cc92f0be2c3e7fad146b03d03",
+    }
+    rs.out.mkdir()
+    summary = {
+        "proposed": 0, "invalid": 0, "grounded": 0, "ungrounded": 0, "accepted": 0,
+        "pages_dropped": 0, "tokens_in": 200, "tokens_out": 20, "cost_usd": 0.02, "error": None,
+    }  # fmt: skip
+    (rs.out / "outcomes.jsonl").write_text(
+        "".join(
+            json.dumps({"params": params, "bundle": digest,
+                        "summary": {"entity_id": i, **summary}, "items": []}) + "\n"
+            for i, digest in digests.items()
+        )
+    )  # fmt: skip
+    res = rs.run("--resume")
+    assert res.exit_code == 0, res.output
+    assert rs.ext.calls == [2] and "resume: keeping 2 stored entities" in res.output
+    estimate = next(x for x in res.output.splitlines() if x.startswith("estimate:"))
+    assert f"extractor {model} on provider {provider} " in estimate
+    assert "judge kimi-k2 on provider kimi " in estimate
+    assert not any(secret in res.output for secret in ("k-ds", "k-kimi", "://"))
+
+
+def test_uncalled_second_judge_may_be_unprefixed(rs: _Resume, monkeypatch) -> None:
+    monkeypatch.setenv("DM_EXTRACTOR_MODEL", "claude-x-1")
+    monkeypatch.setenv("DM_MODEL_RATES", RATES)
+    monkeypatch.setenv("DM_JUDGE2_MODEL", "deepseek-v4-flash")
+    res = rs.run("--dry-run")
+    assert res.exit_code == 0, res.output

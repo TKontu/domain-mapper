@@ -5,13 +5,16 @@ without a known provider prefix runs on the gateway (``DM_LLM_GATEWAY_URL``). Pr
 from the settings' provider table (:class:`core.config.Provider`), so no model family or vendor is
 hard-coded here. The family of a model is its ``DM_MODEL_FAMILIES`` override, else the name
 prefix (:func:`core.support_check.model_family`). Per-model rates come from ``DM_MODEL_RATES``.
+A command that calls a role first passes it to :func:`require_explicit_provider` (ROUTE-692).
 
-Production caller: ``landscape support-check --judge model|model2`` (:mod:`app.cli`), which
-builds the client with :func:`adapters.llm.build_named_llm`.
+Production callers (:mod:`app.cli`): ``support-check --judge model|model2``, ``dossier-extract``,
+``capability-taxonomy`` and ``understand --extractor-model``, which build the client with
+:func:`adapters.llm.build_named_llm`.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -35,7 +38,10 @@ class ModelRoutingError(ValueError):
 
 @dataclass(frozen=True)
 class NamedModel:
-    """One resolved role: model name sent to the endpoint, its family, endpoint and rates."""
+    """One resolved role: model name sent to the endpoint, its family, endpoint and rates.
+
+    ``prefixed``: the setting named the provider (or ``gateway``) itself, so the route is chosen.
+    """
 
     role: str
     setting: str
@@ -47,6 +53,7 @@ class NamedModel:
     schema_mode: str = "response_format"
     rate_in: float = 0.0
     rate_out: float = 0.0
+    prefixed: bool = False
 
 
 def family_of(settings: Settings, model: str) -> str:
@@ -82,6 +89,7 @@ def resolve(settings: Settings, role: str) -> NamedModel:
     value = value.strip()
     prefix, sep, rest = value.partition("/")
     table = {p.name: p for p in settings.providers}
+    prefixed = True
     if sep and prefix.lower() in table:
         provider = table[prefix.lower()]
         name, base_url, key, mode, model = (
@@ -97,6 +105,7 @@ def resolve(settings: Settings, role: str) -> NamedModel:
             GATEWAY_PROVIDER, settings.llm_gateway_url, settings.llm_gateway_api_key,
             "response_format", value,
         )  # fmt: skip
+        prefixed = False
     if not model:
         raise ModelRoutingError(f"{setting} names no model after the provider prefix")
     rate_in = rate_out = 0.0
@@ -115,7 +124,25 @@ def resolve(settings: Settings, role: str) -> NamedModel:
         schema_mode=mode,
         rate_in=rate_in,
         rate_out=rate_out,
+        prefixed=prefixed,
     )
+
+
+def require_explicit_provider(settings: Settings, called: Iterable[NamedModel]) -> None:
+    """Refuse a role about to be called that reaches the gateway only for lack of a prefix.
+
+    Raises :class:`ModelRoutingError` when its name has no provider prefix while its family is a
+    configured provider (ROUTE-692). Pass only the roles the command calls: :func:`resolve` stays
+    silent, since a role resolved just to compare families may be unprefixed.
+    """
+    providers = {p.name for p in settings.providers}
+    for m in called:
+        if not m.prefixed and m.family in providers:
+            raise ModelRoutingError(
+                f"{m.setting} ({m.model}) has no provider prefix but {m.family!r} is a configured"
+                f" provider; set {m.setting} to {m.family}/{m.model} or, to use the gateway,"
+                f" {GATEWAY_PROVIDER}/{m.model}"
+            )
 
 
 def check_independence(settings: Settings, judge_role: str) -> list[NamedModel]:
