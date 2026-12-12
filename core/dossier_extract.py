@@ -19,6 +19,9 @@ when an extractor group failed or a grounded item got no verdict; failed judge c
 retry recovered are only counted (``judge_failures``, DX-693). An entity cut off by the run's spend
 cap is in error and ``stopped`` (CAP-699); the caller then starts no further entity.
 
+Malformed extractor entries are kept out of the items; each log line holds them under ``rejected``
+with their reasons, bounded in length and number (PDF-702).
+
 Production callers: ``landscape dossier-extract`` and ``landscape dossier-render``
 (:mod:`app.cli`).
 """
@@ -60,6 +63,11 @@ EXPECTED_JUDGE_CALLS_PER_EXTRACT: Final = 3
 # per entity, 1.7656 / 1.5773 USD). With 8 pages per call it was lower: 0.87 for SPLIT-693
 # (4.6001 / 5.2642 USD), 0.93 for the RECRAWL-691 main run.
 EXPECTED_COST_MARGIN: Final = 1.12
+# Bounds of the rejected entries on one outcome-log line (PDF-702). A well-formed entry (one short
+# statement, a quote of at most 300 characters, a page) fits REJECTED_ENTRY_CHARS.
+MAX_REJECTED_STORED: Final = 50
+REJECTED_ENTRY_CHARS: Final = 1_000
+REJECTED_PAGE_CHARS: Final = 100
 SECTION_TITLE: Final = "Business model & services"
 SECTION_MARKER: Final = "<!-- dossier-business-model -->"
 
@@ -134,13 +142,23 @@ class DossierItem:
         return self.grounded and self.verdict == "accept"
 
 
+@dataclass(frozen=True)
+class RejectedEntry:
+    """One extractor entry that :func:`parse_items` did not accept, as received."""
+
+    kind: str
+    reasons: tuple[str, ...]  # every reason that applies, in the order of ``_reject_reasons``
+    entry: object
+    pages_in_call: int  # valid page numbers were 1 to this
+
+
 @dataclass
 class EntityOutcome:
     """Counts and items of one entity."""
 
     entity_id: int
     items: list[DossierItem] = field(default_factory=list)
-    invalid: int = 0
+    invalid: int = 0  # all rejected entries, also those beyond the bound of ``rejected``
     tokens_in: int = 0
     tokens_out: int = 0
     cost_usd: float = 0.0
@@ -149,6 +167,7 @@ class EntityOutcome:
     error: str | None = None
     judge_failures: int = 0  # failed judge calls, recovered by the split retry or not
     stopped: bool = False  # cut off by the run's spend cap (CAP-699); not stored in the log
+    rejected: list[RejectedEntry] = field(default_factory=list)  # first MAX_REJECTED_STORED
 
     @property
     def proposed(self) -> int:
@@ -277,48 +296,54 @@ def extract_prompt(pages: Sequence[BundlePage]) -> str:
     return "\n\n".join(parts)
 
 
+def _reject_reasons(entry: object, n_pages: int) -> tuple[str, ...]:
+    """Every reason to reject ``entry`` in a call of ``n_pages`` pages; empty if it is accepted.
+
+    ``not_object`` stands alone; otherwise ``no_text``, ``no_quote`` and one of
+    ``page_not_integer`` (also a missing page) and ``page_outside_call``, in this order.
+    """
+    if not isinstance(entry, Mapping):
+        return ("not_object",)
+    reasons = [f"no_{key}" for key in ("text", "quote") if not str(entry.get(key) or "").strip()]
+    page_no = entry.get("page")
+    if not isinstance(page_no, int) or isinstance(page_no, bool):
+        reasons.append("page_not_integer")
+    elif not 1 <= page_no <= n_pages:
+        reasons.append("page_outside_call")
+    return tuple(reasons)
+
+
 def parse_items(
     parsed: Mapping[str, object] | None,
     pages: Sequence[BundlePage],
     *,
     entity_id: int,
     model: str,
-) -> tuple[list[DossierItem], int]:
-    """Items of the extractor output, and the count of malformed ones (bad page or no quote)."""
+) -> tuple[list[DossierItem], list[RejectedEntry]]:
+    """Items of the extractor output, and the rejected (malformed) entries with their reasons."""
     items: list[DossierItem] = []
-    invalid = 0
+    rejected: list[RejectedEntry] = []
     for kind in KINDS:
         raw = (parsed or {}).get(kind)
         for entry in raw if isinstance(raw, list) else []:
-            if not isinstance(entry, Mapping):
-                invalid += 1
+            reasons = _reject_reasons(entry, len(pages))
+            if reasons:
+                rejected.append(RejectedEntry(kind, reasons, entry, len(pages)))
                 continue
-            text = str(entry.get("text") or "").strip()
-            quote = str(entry.get("quote") or "").strip()
-            page_no = entry.get("page")
-            if (
-                not text
-                or not quote
-                or not isinstance(page_no, int)
-                or isinstance(page_no, bool)
-                or not 1 <= page_no <= len(pages)
-            ):
-                invalid += 1
-                continue
-            page = pages[page_no - 1]
+            page = pages[entry["page"] - 1]
             items.append(
                 DossierItem(
                     entity_id=entity_id,
                     kind=kind,
-                    text=text,
-                    quote=quote,
+                    text=str(entry["text"]).strip(),
+                    quote=str(entry["quote"]).strip(),
                     url=page.url,
                     retrieved_utc=page.retrieved_utc,
                     sha256=page.sha256,
                     model=model,
                 )
             )
-    return items, invalid
+    return items, rejected
 
 
 def ground_items(items: Sequence[DossierItem], pages: Sequence[BundlePage]) -> None:
@@ -423,10 +448,11 @@ def run_entity(
         out.tokens_in += res.tokens_in
         out.tokens_out += res.tokens_out
         out.cost_usd += res.cost
-        items, invalid = parse_items(res.parsed, group, entity_id=entity_id, model=extractor.model)
+        items, rejected = parse_items(res.parsed, group, entity_id=entity_id, model=extractor.model)
         ground_items(items, group)
         out.items.extend(items)
-        out.invalid += invalid
+        out.invalid += len(rejected)
+        out.rejected.extend(rejected[: MAX_REJECTED_STORED - len(out.rejected)])
     if len(extract_errors) == len(groups):
         out.error = extract_errors[0]
         return out
@@ -519,6 +545,39 @@ def item_row(item: DossierItem) -> dict[str, object]:
     return row
 
 
+def _as_text(value: object) -> str:
+    """``value`` as JSON text, else its ``repr``, else its type name; never raises."""
+    try:
+        return json.dumps(value, ensure_ascii=False, default=repr)
+    except Exception:  # bad key, cycle, nesting too deep, number too long, failing repr
+        try:
+            return repr(value)
+        except Exception:
+            return f"<{type(value).__name__}>"
+
+
+def rejected_row(rejected: RejectedEntry) -> dict[str, object]:
+    """Bounded log row of one rejected entry.
+
+    ``entry`` is JSON text cut to REJECTED_ENTRY_CHARS, so it need not parse; ``entry_chars`` is
+    its full length. ``page`` repeats the received page, also as JSON text (so a string page keeps
+    its quotes), because the cut can remove it from ``entry``; it is null if there was none.
+    """
+    entry = rejected.entry
+    text = _as_text(entry)
+    page = None
+    if isinstance(entry, Mapping) and "page" in entry:
+        page = _as_text(entry["page"])[:REJECTED_PAGE_CHARS]
+    return {
+        "kind": rejected.kind,
+        "reasons": list(rejected.reasons),
+        "pages_in_call": rejected.pages_in_call,
+        "page": page,
+        "entry": text[:REJECTED_ENTRY_CHARS],
+        "entry_chars": len(text),
+    }
+
+
 @dataclass(frozen=True)
 class OutcomeSummary:
     """Counts of one finished entity, without its items."""
@@ -589,12 +648,19 @@ def open_outcome_log(path: Path, keep: int) -> BinaryIO:
 def append_outcome(
     log: BinaryIO, out: EntityOutcome, *, params: Mapping[str, object], bundle: str
 ) -> None:
-    """Append one finished entity as a JSON line and sync it to disk."""
+    """Append one finished entity as a JSON line and sync it to disk.
+
+    ``rejected`` and ``rejected_omitted`` (how many the bound left out) are absent from lines
+    written before PDF-702; no reader needs them.
+    """
+    stored = out.rejected[:MAX_REJECTED_STORED]
     row = {
         "params": params,
         "bundle": bundle,
         "summary": asdict(summarise_outcome(out)),
         "items": [item_row(i) for i in out.items],
+        "rejected": [rejected_row(r) for r in stored],
+        "rejected_omitted": out.invalid - len(stored),
     }
     log.write(json.dumps(row).encode() + b"\n")
     log.flush()

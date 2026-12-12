@@ -1010,8 +1010,8 @@ def test_expected_judge_output_stays_within_the_limit(rs: _Resume) -> None:
         assert res.exit_code == 0, res.output
         return float(res.output.split("expected ")[1].split(" USD")[0])
 
-    assert expected("--judge-max-tokens", "256") < expected() == expected(
-        "--judge-max-tokens", "8000"
+    assert (
+        expected("--judge-max-tokens", "256") < expected() == expected("--judge-max-tokens", "8000")
     )
 
 
@@ -1194,3 +1194,191 @@ def test_cap_in_the_judge_ends_the_entity(oversize: int) -> None:
     assert out.error == (
         f"{9 - done} of 9 grounded item(s) unjudged; judge: run spent 1 USD of budget 1 USD"
     )
+
+
+# --- PDF-702: rejected extractor entries are stored in the outcome log with their reasons ---------
+
+_OK = {"text": "T", "quote": "Annual service contracts", "page": 2}
+
+
+def _without(key: str) -> dict[str, object]:
+    return {k: v for k, v in _OK.items() if k != key}
+
+
+def _outcome_line(path: Path, out: dx.EntityOutcome) -> dict:
+    """The line ``append_outcome`` writes for ``out``, read back as strict JSON."""
+
+    def refuse(token: str) -> object:
+        raise AssertionError(f"not strict JSON: {token}")
+
+    with dx.open_outcome_log(path, 0) as log:
+        dx.append_outcome(log, out, params={}, bundle="b")
+    (line,) = path.read_text().splitlines()
+    return json.loads(line, parse_constant=refuse)
+
+
+@pytest.mark.parametrize(
+    ("entry", "reasons"),
+    [
+        ("just a string", ["not_object"]),
+        (None, ["not_object"]),
+        (_without("text"), ["no_text"]),
+        ({**_OK, "text": "  "}, ["no_text"]),
+        (_without("quote"), ["no_quote"]),
+        (_without("page"), ["page_not_integer"]),
+        ({**_OK, "page": "2"}, ["page_not_integer"]),
+        ({**_OK, "page": True}, ["page_not_integer"]),
+        ({**_OK, "page": 0}, ["page_outside_call"]),
+        ({**_OK, "page": 3}, ["page_outside_call"]),
+        ({"page": 8}, ["no_text", "no_quote", "page_outside_call"]),
+        ({}, ["no_text", "no_quote", "page_not_integer"]),
+    ],
+)
+def test_parse_items_returns_rejected_entries_with_all_reasons(
+    entry: object, reasons: list[str]
+) -> None:
+    items, rejected = dx.parse_items({"service": [_OK, entry]}, PAGES, entity_id=1, model="m")
+    assert [i.text for i in items] == ["T"]
+    assert rejected == [dx.RejectedEntry("service", tuple(reasons), entry, pages_in_call=2)]
+
+
+def test_rejected_entries_are_stored_per_call(tmp_path: Path) -> None:
+    """The page count is that of the entry's own call; ``invalid`` stays the total."""
+    replies: list[dict[str, object]] = [
+        {"business_model": ["loose"], "service": []},
+        {"business_model": [], "service": [{**_OK, "page": 8}]},
+    ]
+    pages = _five_pages()[:3]
+    out = dx.run_entity(
+        1, pages, extractor=FakeLLM("m", replies), judge=FakeLLM("j", []), run_id=1,
+        link_terms=(), input_cap=10**5, pages_per_call=2,
+    )  # fmt: skip
+    row = _outcome_line(tmp_path / "o.jsonl", out)
+    entry = json.dumps({**_OK, "page": 8})
+    assert row["rejected"] == [
+        {"kind": "business_model", "reasons": ["not_object"], "pages_in_call": 2,
+         "page": None, "entry": '"loose"', "entry_chars": 7},
+        {"kind": "service", "reasons": ["page_outside_call"], "pages_in_call": 1,
+         "page": "8", "entry": entry, "entry_chars": len(entry)},
+    ]  # fmt: skip
+    assert row["rejected_omitted"] == 0 and row["items"] == []
+    assert (out.proposed, out.invalid, row["summary"]["invalid"]) == (2, 2, 2)
+
+
+def test_stored_rejected_entries_are_bounded(tmp_path: Path) -> None:
+    long = {"text": "ä" * 500_000, "quote": "", "page": "p" * 500_000}
+    extra = 7
+    reply: dict[str, object] = {"service": [long] * (dx.MAX_REJECTED_STORED + extra)}
+    out = dx.run_entity(
+        1, PAGES, extractor=FakeLLM("m", [reply]), judge=FakeLLM("j", []), run_id=1,
+        link_terms=(), input_cap=10**5,
+    )  # fmt: skip
+    row = _outcome_line(tmp_path / "o.jsonl", out)
+    assert len(row["rejected"]) == len(out.rejected) == dx.MAX_REJECTED_STORED
+    assert row["rejected_omitted"] == extra
+    assert out.invalid == row["summary"]["invalid"] == dx.MAX_REJECTED_STORED + extra
+    first = row["rejected"][0]
+    assert len(first["entry"]) == dx.REJECTED_ENTRY_CHARS and first["entry_chars"] > 10**6
+    assert first["entry"].startswith('{"text": "ää')  # readable, not escaped twice
+    assert len(first["page"]) == dx.REJECTED_PAGE_CHARS
+
+
+def test_page_number_survives_the_cut(tmp_path: Path) -> None:
+    out = dx.EntityOutcome(1, invalid=1)
+    _, out.rejected = dx.parse_items(
+        {"service": [{**_OK, "text": "x" * 5_000, "page": 8}]}, PAGES, entity_id=1, model="m"
+    )
+    stored = _outcome_line(tmp_path / "o.jsonl", out)["rejected"][0]
+    assert '"page"' not in stored["entry"] and stored["page"] == "8"
+
+
+def test_unserialisable_rejected_values_do_not_break_the_line(tmp_path: Path) -> None:
+    class Hostile:
+        def __repr__(self) -> str:
+            raise RuntimeError("no repr")
+
+    cycle: dict[str, object] = {"text": "cycle"}
+    cycle["self"] = cycle
+    deep: list[object] = []
+    for _ in range(100_000):
+        deep = [deep]
+    entries: list[object] = [
+        {1, 2}, b"raw", float("nan"), "\ud800", 10**5_000, {("a",): 1}, cycle, deep, Hostile(),
+        {"page": float("inf")}, {"page": Hostile()},
+    ]  # fmt: skip
+    _, rejected = dx.parse_items({"service": entries}, PAGES, entity_id=1, model="m")
+    out = dx.EntityOutcome(1, invalid=len(rejected), rejected=rejected)
+    row = _outcome_line(tmp_path / "o.jsonl", out)
+    assert len(row["rejected"]) == len(entries)
+    assert all(isinstance(r["entry"], str) and r["entry"] for r in row["rejected"])
+    stored, _ = dx.read_outcomes(tmp_path / "o.jsonl")
+    assert stored[1].summary.invalid == len(entries)
+
+
+def _reject_for(rs: _Resume, monkeypatch, eid: int) -> None:
+    """The extractor adds one malformed entry for entity ``eid``."""
+    complete = rs.ext.complete
+
+    def with_malformed(prompt: str, *, purpose: str, **kw: object) -> LlmResult:
+        res = complete(prompt, purpose=purpose, **kw)
+        if rs.ext.calls[-1] == eid and res.parsed is not None:
+            res.parsed["business_model"] = [{"text": "MALFORMED", "quote": "q", "page": 8}]
+        return res
+
+    monkeypatch.setattr(rs.ext, "complete", with_malformed)
+
+
+def test_cli_stores_rejected_entries_only_in_the_outcome_log(
+    rs: _Resume, monkeypatch, tmp_path: Path
+) -> None:
+    _reject_for(rs, monkeypatch, 2)
+    prompts: list[str] = []
+    judge = rs.judge.complete
+
+    def spy(prompt: str, **kw: object) -> LlmResult:
+        prompts.append(prompt)
+        return judge(prompt, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rs.judge, "complete", spy)
+    res = rs.run()
+    assert res.exit_code == 0, res.output
+    rows = [json.loads(x) for x in (rs.out / "outcomes.jsonl").read_text().splitlines()]
+    assert [len(r["rejected"]) for r in rows] == [0, 1, 0]
+    assert rows[1]["rejected"][0]["reasons"] == ["page_outside_call"]
+    assert "MALFORMED" in rows[1]["rejected"][0]["entry"]
+    assert (rs.report()["proposed"], rs.report()["invalid"]) == (4, 1)
+    # a resumed run rebuilds items.jsonl from the log, also without the rejected entry
+    for run in ("fresh", "resumed"):
+        assert rs.items() == [(n, f"first {n}") for n in (1, 2, 3)], run
+        assert rs.run("--resume").exit_code == 0
+    assert len(prompts) == 3 and not any("MALFORMED" in p for p in prompts)
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    (pages / "2-a.html").write_text("<html><body></body></html>")
+    res = CliRunner().invoke(
+        cli.app,
+        ["dossier-render", "--items", str(rs.out / "items.jsonl"), "--pages", str(pages)],
+    )
+    assert res.exit_code == 0, res.output
+    page = (pages / "2-a.html").read_text()
+    assert "first 2" in page and "MALFORMED" not in page
+
+
+def test_resume_with_a_log_from_before_the_rejected_field(rs: _Resume, monkeypatch) -> None:
+    _reject_for(rs, monkeypatch, 1)
+    rs.ext.fail = {2}
+    rs.run()
+    log = rs.out / "outcomes.jsonl"
+    rows = [json.loads(x) for x in log.read_text().splitlines()]
+    for row in rows:
+        del row["rejected"], row["rejected_omitted"]
+        assert set(row) == {"params", "bundle", "summary", "items"}  # the line format before
+    old = "".join(json.dumps(r) + "\n" for r in rows)
+    log.write_text(old)
+    rs.ext.fail = set()
+    res = rs.run("--resume")
+    assert res.exit_code == 0, res.output
+    assert rs.ext.calls == [2] and rs.items() == [(n, f"first {n}") for n in (1, 2, 3)]
+    assert rs.report()["invalid"] == 1 and rs.report()["resume"]["kept_entities"] == 2
+    assert log.read_text().startswith(old)  # old lines stay as they are
+    assert json.loads(log.read_text().splitlines()[-1])["rejected"] == []
