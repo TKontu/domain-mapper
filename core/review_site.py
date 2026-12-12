@@ -15,7 +15,7 @@ Pure HTML builders (static HTML, inline CSS/JS, no external resources):
   source URL, snapshot date and tier, rule or model and version, judge verdict,
   run id and, for criterion-backed cells, the flag form;
 * :func:`render_compare` and :func:`render_method` built from the same data, and
-  :func:`capabilities_section`, the full per-provider evidence list inserted into entity pages.
+  :func:`capabilities_section`, the per-provider evidence list inserted into entity pages.
 
 Square states: offers/listed, inferred, not stated, n/a, unverified (:data:`STATES`). Every
 state word is derived from the cell, never from a model score.
@@ -36,6 +36,7 @@ from typing import Final
 from core.capability_map import (
     GROUP_LABELS,
     GROUPS,
+    MAX_QUOTES,
     OTHER_FAMILY,
     PROFILE_MARKER,
     Column,
@@ -414,7 +415,11 @@ def render_method(
     product: str = PRODUCT,
     href: Href = served_href,
 ) -> str:
-    """How the map is built: column rule, sources per group, states, models and fill."""
+    """How the map is built: column rule, sources per group, states, models and fill.
+
+    ``report`` is the taxonomy with the column ``rule``, the number of ``unit_rows`` and the
+    ``pdf_owner`` report of ``fill.json`` (see :func:`documents_note`).
+    """
     groups = Counter(c.group for c in columns)
     counts: Counter[str] = Counter(
         square_state(c.cells.get(p.entity_id)) for c in columns for p in providers
@@ -437,16 +442,50 @@ def render_method(
         + f"</ul><p>Selection rule: {_e(report.get('rule', ''))}.</p>"
         + f"<p>{_e(STATEMENTS_NOTE)}</p>"
         + (f"<p>{_e(UNIT_ROWS_NOTE)}</p>" if report.get("unit_rows") else "")
+        + (f"<p>{_e(note)}</p>" if (note := documents_note(report.get("pdf_owner"))) else "")
         + f"<h2>Square states</h2><ul class='legend' style='display:block'>{states}</ul>"
         "<h2>Models and versions</h2><ul>"
         + "".join(f"<li>{_e(k)}: {_e(v)}</li>" for k, v in meta.items() if v)
         + "</ul><h2>What each conclusion rests on</h2><p>Click any square or cell: the drawer"
         " shows the value, verbatim quotes, source URL with snapshot date and tier, the rule or"
-        " model and version, the judge verdict and the run id. Entity pages list the same"
-        " evidence in full, with register receipts, not-stated search receipts and the questions"
-        " to ask.</p></div>"
+        " model and version, the judge verdict and the run id. Entity pages list the evidence of"
+        f" all columns together: at most {MAX_QUOTES} quotes for a service, sector or fact, as in"
+        " the drawer, the register receipt of a fact that has one, and the check date of an"
+        " accreditation. Pages with a rubric assessment add the not-stated search receipts and"
+        " the questions to ask.</p></div>"
     )
     return _page("Method", body, METHOD_ID, href=href, product=product)
+
+
+def documents_note(owner: object) -> str:
+    """The document rule and its result in words, from the ``pdf_owner`` report of ``fill.json``.
+
+    Empty when the rule did not run. Totals only: no provider and no address.
+    """
+    if not isinstance(owner, Mapping) or owner.get("not_run"):
+        return ""
+
+    def counted(n: int, noun: str) -> str:
+        return f"{n} {noun}{'' if n == 1 else 's'}"
+
+    held = owner["held"]
+    statements = sum(d["items_accepted"] for d in held)
+    unchecked = sum(n["items_not_checked"] for n in owner["entities"].values())
+    note = f"{DOCUMENTS_NOTE} "
+    if held:
+        note += (
+            f"For this map {counted(len(held), 'document')} with"
+            f" {counted(statements, 'accepted statement')} (repeated quotes included)"
+            f" {'was' if len(held) == 1 else 'were'} held back."
+        )
+    else:
+        note += "No document was held back for this map."
+    if unchecked:
+        note += (
+            f" {counted(unchecked, 'statement')} could not be checked and"
+            f" {'was' if unchecked == 1 else 'were'} kept."
+        )
+    return note
 
 
 # MAP-702: what the count in hover titles, drill-down and entity pages means.
@@ -459,6 +498,11 @@ STATEMENTS_NOTE: Final = (
 UNIT_ROWS_NOTE: Final = (
     "In services, sectors and profiles, a row declared as named after a legal unit counts only"
     " that unit's pages: pages that name the unit or were checked to describe it."
+)
+# PDF-703: shown, with the result, only when the map was built with the document rule (PDF-702).
+DOCUMENTS_NOTE: Final = (
+    "In services, sectors and profiles, statements from a stored PDF that does not name the"
+    " provider are held back, unless the PDF was checked and accepted as the provider's own."
 )
 _STATE_MEANING: Final[Mapping[str, str]] = {
     "offers": "a judge-accepted, grounded quote states it, or a register lists the provider",
@@ -481,7 +525,10 @@ _GROUP_SOURCE: Final[Mapping[str, str]] = {
 
 
 def capabilities_section(columns: Sequence[Column], entity_id: int) -> str:
-    """Marker-wrapped full evidence of one provider: every topic family and column."""
+    """Marker-wrapped evidence of one provider: every topic family and column.
+
+    A cell has at most ``MAX_QUOTES`` quotes (:mod:`core.capability_map` cuts them).
+    """
     out = [CAPS_MARKER, '<section class="caps"><h2>Capability map evidence</h2>']
     for label, idxs in ordered_rows(columns):
         have = [columns[i] for i in idxs if entity_id in columns[i].cells]

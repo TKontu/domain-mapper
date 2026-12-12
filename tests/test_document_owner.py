@@ -241,6 +241,10 @@ def _args(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
             "--entity-names-db", str(_store(tmp_path / "s.db"))]  # fmt: skip
 
 
+def _method(tmp_path: Path) -> str:
+    return (tmp_path / "o" / "pages" / "method.html").read_text()
+
+
 def _run(args: list[str], tmp_path: Path) -> tuple[str, dict[str, Any], str]:
     """Output, fill.json and the page of entity 1."""
     res = CliRunner().invoke(cli.app, args)
@@ -264,6 +268,8 @@ def test_cli_holds_back_and_lists_documents_of_others(
     assert fill["pdf_owner"]["entities"]["1"]["items_not_checked"] == 2
     assert "2" not in fill["pdf_owner"]["entities"]
     assert fill["after"]["groups"]["services"]["columns"] == 0  # "Gears" has one provider left
+    assert "2 documents with 3 accepted statements" in _method(tmp_path)  # PDF-703
+    assert "2 statements could not be checked" in _method(tmp_path)
     for gone in ("Maker gears", "Maker manual", "Maker sells worldwide", FOREIGN):
         assert gone not in page
     for kept in ("Own service", "Web service", "Scanned service", "Lost service"):
@@ -333,7 +339,7 @@ def test_cli_store_without_page_tables(tmp_path: Path, monkeypatch: pytest.Monke
     assert "warning: the store has no snapshot.content_type" in out and "snapshot" in out
     assert fill["pdf_owner"]["held"] == [] and "snapshot" in fill["pdf_owner"]["not_run"]
     assert fill["pdf_owner"]["entities"]["1"]["items_not_checked"] == 7
-    assert "Maker gears" in page
+    assert "Maker gears" in page and "held back" not in _method(tmp_path)
 
 
 def test_cli_without_a_store_says_that_nothing_was_checked(
@@ -342,6 +348,7 @@ def test_cli_without_a_store_says_that_nothing_was_checked(
     args = _args(tmp_path, monkeypatch)[:-2]
     out, fill, _ = _run(args, tmp_path)
     assert "note: cited PDFs were not checked" in out and "pdf_owner" not in fill
+    assert "held back" not in _method(tmp_path)
     (tmp_path / "docs.json").write_text("{}")
     res = CliRunner().invoke(
         cli.app, [*args, "--accepted-documents", str(tmp_path / "docs.json")]

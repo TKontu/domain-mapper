@@ -33,6 +33,7 @@ import html
 import json
 import os
 import re
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -651,7 +652,7 @@ def append_outcome(
     """Append one finished entity as a JSON line and sync it to disk.
 
     ``rejected`` and ``rejected_omitted`` (how many the bound left out) are absent from lines
-    written before PDF-702; no reader needs them.
+    written before PDF-702; :func:`rejected_reasons` reads them.
     """
     stored = out.rejected[:MAX_REJECTED_STORED]
     row = {
@@ -723,6 +724,31 @@ def stored_item_rows(
         for entry in stored.values():
             lines.seek(entry.offset)
             yield from json.loads(lines.readline())["items"]
+
+
+def rejected_reasons(path: Path, stored: Mapping[int, StoredOutcome]) -> dict[str, object]:
+    """DX-704: rejected entries of the ``stored`` outcomes of log ``path``, counted per reason.
+
+    ``entries_per_reason`` covers the ``entries_counted`` entries whose reasons are in the log. An
+    entry counts once for each of its reasons, so the numbers may add up to more.
+    ``entries_left_out`` are rejected entries beyond the bound of a line, or of lines written before
+    PDF-702; counted and left out together are ``invalid``. One line is in memory at a time.
+    """
+    reasons: Counter[str] = Counter()
+    counted = invalid = 0
+    with path.open("rb") as lines:
+        for entry in stored.values():
+            lines.seek(entry.offset)
+            rejected = json.loads(lines.readline()).get("rejected", [])
+            counted += len(rejected)
+            invalid += entry.summary.invalid
+            for one in rejected:
+                reasons.update(one["reasons"])
+    return {
+        "entries_counted": counted,
+        "entries_left_out": invalid - counted,
+        "entries_per_reason": dict(sorted(reasons.items())),
+    }
 
 
 def render_section(items: Sequence[Mapping[str, object]]) -> str:
