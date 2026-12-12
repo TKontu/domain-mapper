@@ -16,7 +16,8 @@ Each finished entity is appended to an outcome log (``outcomes.jsonl``, DX-691),
 with the run parameters and a digest of its bundle, so ``dossier-extract --resume`` can keep the
 error-free entities unpaid. The last line of an entity is the current one. An entity is in error
 when an extractor group failed or a grounded item got no verdict; failed judge calls that the split
-retry recovered are only counted (``judge_failures``, DX-693).
+retry recovered are only counted (``judge_failures``, DX-693). An entity cut off by the run's spend
+cap is in error and ``stopped`` (CAP-699); the caller then starts no further entity.
 
 Production callers: ``landscape dossier-extract`` and ``landscape dossier-render``
 (:mod:`app.cli`).
@@ -147,6 +148,7 @@ class EntityOutcome:
     pages_dropped: int = 0
     error: str | None = None
     judge_failures: int = 0  # failed judge calls, recovered by the split retry or not
+    stopped: bool = False  # cut off by the run's spend cap (CAP-699); not stored in the log
 
     @property
     def proposed(self) -> int:
@@ -379,6 +381,7 @@ def run_entity(
     input_cap: int,
     judge_batch: int = JUDGE_BATCH,
     catch: tuple[type[Exception], ...] = (),
+    stop: tuple[type[Exception], ...] = (),
     pages_per_call: int = 0,
 ) -> EntityOutcome:
     """Extract, ground and judge one entity: extractor call(s), judge calls per batch.
@@ -390,6 +393,9 @@ def run_entity(
     Exceptions in ``catch`` (the caller's LLM errors) are recorded on the outcome, not raised.
     ``error`` is set when a group failed or a grounded item ended without a verdict; failed
     judge calls are counted in ``judge_failures`` either way.
+    An exception in ``stop`` (the caller's spend-cap refusal; tested before ``catch``) ends the
+    entity: no further group, batch or split retry is tried, ``stopped`` and ``error`` are set and
+    the results so far are kept. The refused call is not a judge failure.
     """
     out = EntityOutcome(entity_id)
     packed = pack_pages(pages, link_terms=link_terms, input_cap=input_cap)
@@ -407,9 +413,12 @@ def run_entity(
                 run_id=run_id,
                 json_schema=EXTRACT_SCHEMA,
             )
-        except catch as exc:
+        except (*stop, *catch) as exc:
             where = f"extract group {n}/{len(groups)}" if len(groups) > 1 else "extract"
             extract_errors.append(f"{where}: {str(exc)[:200]}")
+            if isinstance(exc, stop):
+                out.stopped = True
+                break
             continue
         out.tokens_in += res.tokens_in
         out.tokens_out += res.tokens_out
@@ -423,13 +432,20 @@ def run_entity(
         return out
     grounded = [i for i in out.items if i.grounded]
     judge_errors: list[str] = []
-    for start in range(0, len(grounded), judge_batch):
-        _judge_split(grounded[start : start + judge_batch], out, judge_errors, judge, run_id, catch)
+    reasons = judge_errors
+    if not out.stopped:
+        try:
+            for start in range(0, len(grounded), judge_batch):
+                batch = grounded[start : start + judge_batch]
+                _judge_split(batch, out, judge_errors, judge, run_id, catch, stop)
+        except stop as exc:
+            out.stopped = True
+            reasons = [f"judge: {str(exc)[:200]}"]
     out.judge_failures = len(judge_errors)
     unjudged = sum(i.verdict is None for i in grounded)
     if unjudged:
         extract_errors.append(f"{unjudged} of {len(grounded)} grounded item(s) unjudged")
-        extract_errors.extend(judge_errors[:1])
+        extract_errors.extend(reasons[:1])
     if extract_errors:
         out.error = "; ".join(extract_errors)
     return out
@@ -442,22 +458,26 @@ def _judge_split(
     judge: LLM,
     run_id: int,
     catch: tuple[type[Exception], ...],
+    stop: tuple[type[Exception], ...],
 ) -> None:
     """Judge ``batch``; on a caught failure retry each half, down to single items.
 
     Every failed call is appended to ``errors``; a single item whose call fails stays
     unjudged (so not accepted). Tokens and cost of every successful call are summed.
+    An exception in ``stop`` propagates.
     """
     try:
         jr = judge.complete(
             judge_prompt(batch), purpose=JUDGE_PURPOSE, run_id=run_id, json_schema=JUDGE_SCHEMA
         )
+    except stop:
+        raise
     except catch as exc:
         errors.append(f"judge: {str(exc)[:200]}")
         if len(batch) > 1:
             mid = len(batch) // 2
-            _judge_split(batch[:mid], out, errors, judge, run_id, catch)
-            _judge_split(batch[mid:], out, errors, judge, run_id, catch)
+            _judge_split(batch[:mid], out, errors, judge, run_id, catch, stop)
+            _judge_split(batch[mid:], out, errors, judge, run_id, catch, stop)
         return
     out.tokens_in += jr.tokens_in
     out.tokens_out += jr.tokens_out
