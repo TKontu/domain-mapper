@@ -62,6 +62,16 @@ HTTP_RETRY_DELAY_SECONDS: Final = 2.0
 HTTP_RETRY_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504, 529})
 
 SchemaMode = Literal["response_format", "guided_json", "json_object"]
+Reasoning = Literal["on", "off"]
+# TAX-699: request fields that switch reasoning, per provider of the provider table. A provider
+# belongs here only once its field is known: deepseek, https://api-docs.deepseek.com/guides/
+# thinking_mode (read 2026-12-12; "disabled" also seen live, docs/runs/TAX-698.md).
+REASONING_FIELDS: Final[Mapping[str, Mapping[Reasoning, Mapping[str, object]]]] = {
+    "deepseek": {
+        "on": {"thinking": {"type": "enabled"}},
+        "off": {"thinking": {"type": "disabled"}},
+    },
+}
 DbTarget = Session | Engine
 
 
@@ -128,6 +138,7 @@ class LlmResult:
     tokens_out: int
     cost: float
     cache_hit: bool
+    tokens_reasoning: int | None = None  # part of tokens_out; None when not reported
 
 
 class LLM(Protocol):
@@ -233,6 +244,24 @@ def _usage_int(payload: Mapping[str, Any], *keys: str) -> int:
     return value
 
 
+def _reasoning_tokens(payload: Mapping[str, Any]) -> int | None:
+    """``usage.completion_tokens_details.reasoning_tokens``; None when absent or malformed."""
+    details = payload["usage"].get("completion_tokens_details")
+    value = details.get("reasoning_tokens") if isinstance(details, Mapping) else None
+    return value if type(value) is int and value >= 0 else None
+
+
+def reasoning_fields(provider: str, reasoning: Reasoning) -> Mapping[str, object]:
+    """Request fields that set ``reasoning`` at ``provider``; ``ValueError`` if not known."""
+    known = REASONING_FIELDS.get(provider)
+    if known is None:
+        raise ValueError(
+            f"reasoning cannot be set for provider {provider!r}; known for"
+            f" {', '.join(sorted(REASONING_FIELDS))}"
+        )
+    return known[reasoning]
+
+
 def _parse_structured(text: str, *, source: str) -> dict[str, object]:
     try:
         value = json.loads(text)
@@ -312,6 +341,7 @@ class _BaseHttpLLM:
     """Shared configuration and cost arithmetic for the two HTTP backends."""
 
     model: str
+    _reasoning: Reasoning | None = None  # as requested; part of the call record
 
     def __init__(
         self,
@@ -382,6 +412,7 @@ class _BaseHttpLLM:
             model=self.model,
             purpose=purpose,
             prompt=prompt,
+            reasoning=self._reasoning,
         ) as usage:
             try:
                 yield usage
@@ -407,6 +438,8 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         cost_per_mtok_out: float = 0.0,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        provider: str = "",
+        reasoning: Reasoning | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         super().__init__(
@@ -431,6 +464,11 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         )
         # CV-10-DT: optional sampling temperature; omitted from the payload when unset.
         self._temperature = _optional_temperature(temperature)
+        # TAX-699: unset sends nothing, so the model's own default applies.
+        self._reasoning = reasoning
+        self._reasoning_fields = (
+            {} if reasoning is None else dict(reasoning_fields(provider, reasoning))
+        )
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -455,6 +493,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
             payload["max_tokens"] = self._max_tokens
         if self._temperature is not None:
             payload["temperature"] = self._temperature
+        payload.update(self._reasoning_fields)
         if json_schema is not None:
             if self._schema_mode == "json_object":
                 payload["response_format"] = {"type": "json_object"}
@@ -488,6 +527,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
             tokens_in = _usage_int(payload, "usage", "prompt_tokens")
             tokens_out = _usage_int(payload, "usage", "completion_tokens")
             cost = self._cost(tokens_in, tokens_out)
+            usage.tokens_reasoning = _reasoning_tokens(payload)
             usage.tokens_in = tokens_in
             usage.tokens_out = tokens_out
             usage.cost = cost
@@ -510,6 +550,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
                 tokens_out=tokens_out,
                 cost=cost,
                 cache_hit=False,
+                tokens_reasoning=usage.tokens_reasoning,
             )
 
     @staticmethod
@@ -855,6 +896,8 @@ class NamedEndpoint(Protocol):
     """What :func:`build_named_llm` reads of a resolved role (``core.model_routing.NamedModel``)."""
 
     @property
+    def provider(self) -> str: ...
+    @property
     def model(self) -> str: ...
     @property
     def base_url(self) -> str: ...
@@ -878,6 +921,7 @@ def build_named_llm(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_tokens: int | None = None,
     spend: RunSpend | None = None,
+    reasoning: Reasoning | None = None,
 ) -> BudgetedLLM:
     """RD-00 named model (Op r500): an OpenAI-compatible client at the role's provider endpoint.
 
@@ -885,7 +929,8 @@ def build_named_llm(
     model and its cost. A paid model (any rate > 0) first passes the CS-01 cumulative guard
     (:class:`CloudSpendRefused`, before any call) and adds its spend to the ledger line of this
     process. Always wrapped in :class:`BudgetedLLM` with ``budget_usd`` (the per-run cap).
-    ``max_tokens`` defaults to ``settings.cloud_max_tokens``.
+    ``max_tokens`` defaults to ``settings.cloud_max_tokens``. ``reasoning`` (TAX-699) is sent only
+    when set; a provider without a known field raises ``ValueError`` (:func:`reasoning_fields`).
     """
     on_cost: Callable[[float, int], None] | None = None
     if named.rate_in > 0 or named.rate_out > 0:
@@ -902,6 +947,8 @@ def build_named_llm(
         cost_per_mtok_in=named.rate_in,
         cost_per_mtok_out=named.rate_out,
         max_tokens=settings.cloud_max_tokens if max_tokens is None else max_tokens,
+        provider=named.provider,
+        reasoning=reasoning,
     )
     return BudgetedLLM(_CostReporting(inner, on_cost), budget_usd, spend=spend)
 

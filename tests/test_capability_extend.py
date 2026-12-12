@@ -1,4 +1,4 @@
-"""TAX-696: ``capability-taxonomy --extend`` keeps labels fixed (synthetic fixtures only)."""
+"""TAX-696/TAX-699: ``capability-taxonomy --extend`` keeps labels fixed (synthetic fixtures only)."""
 
 from __future__ import annotations
 
@@ -38,8 +38,15 @@ def _all_s1(refs: list[str]) -> object:
     return _by_label({"s1": refs})
 
 
+def _no_sector(refs: list[str]) -> object:
+    return _by_label({}, {})
+
+
 class _Ext:
-    """``--extend`` runs with a scripted model behind the real budget wrapper."""
+    """``--extend`` runs with a scripted model behind the real budget wrapper.
+
+    ``replies`` answers the service calls in order, ``sector_replies`` the sector calls.
+    """
 
     def __init__(self, monkeypatch, tmp_path: Path, db) -> None:  # noqa: ANN001
         _cli_setup(monkeypatch, db)
@@ -47,14 +54,17 @@ class _Ext:
         self.items = tmp_path / "items.jsonl"
         self.base, self.out = tmp_path / "base.json", tmp_path / "new" / "tax.json"
         self.replies: list[Reply] = []
+        self.sector_replies: list[Reply] = []
+        self.reasoning: list[str | None] = []
         self.cost = 0.01
         self.prompts: list[str] = []
         self.purposes: list[str] = []
         self.limits: list[int] = []  # output limit of each call made
         monkeypatch.setattr(cli, "_make_dossier_llm", self._make)
 
-    def _make(self, s, db, named, *, budget_usd, spend, max_tokens):  # noqa: ANN001, ANN202
+    def _make(self, s, db, named, *, budget_usd, spend, max_tokens, reasoning=None):  # noqa: ANN001, ANN202
         ext = self
+        ext.reasoning.append(reasoning)
 
         class Scripted:
             model = named.model
@@ -64,7 +74,10 @@ class _Ext:
                 ext.purposes.append(purpose)
                 ext.limits.append(max_tokens)
                 refs = [x.split(" | ")[0] for x in _data_lines(prompt) if x.startswith("n")]
-                reply = (ext.replies.pop(0) if ext.replies else _all_s1)(refs)
+                sectors = any(x.startswith("c") for x in _data_lines(prompt))
+                queue = ext.sector_replies if sectors else ext.replies
+                default = _no_sector if sectors else _all_s1
+                reply = (queue.pop(0) if queue else default)(refs)
                 return LlmResult("", reply, 100, 10, ext.cost, False)  # type: ignore[arg-type]
 
         return BudgetedLLM(Scripted(), budget_usd, spend=spend)
@@ -121,7 +134,8 @@ def test_labels_order_families_and_kept_items(ext: _Ext) -> None:
         families=FAMILIES,
         families_prompt_version="v1",
     )
-    ext.replies = [lambda refs: _by_label({"s3": ["n1"], "s2": ["n2"]}, {"c1": ["n1"]})]
+    ext.replies = [lambda refs: _by_label({"s3": ["n1"], "s2": ["n2"]})]
+    ext.sector_replies = [lambda refs: _by_label({}, {"c1": ["n1"]})]
     res = ext.run()
     assert res.exit_code == 0, res.output
     doc = ext.doc()
@@ -132,7 +146,7 @@ def test_labels_order_families_and_kept_items(ext: _Ext) -> None:
     ]
     assert list(doc["sectors"].items()) == [("Energy", [ids[1], ids[2]]), ("Gone", [])]
     assert doc["families"] == FAMILIES and doc["families_prompt_version"] == "v1"
-    assert ext.asked() == [2]  # kept items are not paid for again
+    assert ext.asked() == [2, 2]  # kept items are not paid for again
     assert _summary(res)["left_out"] == "2"
 
 
@@ -179,13 +193,13 @@ def test_normal_run_writes_considered(ext: _Ext) -> None:
 # --- point 4: batches and prompt -----------------------------------------------------------------
 
 
-def test_batches_of_200_each_with_its_own_limit(ext: _Ext) -> None:
-    ids = ext.write(_rows(402))
+def test_batches_each_with_its_own_limit(ext: _Ext) -> None:
+    ids = ext.write(_rows(202))
     ext.write_base(services={"Testing": [ids[0]]}, sectors={})
     res = ext.run()
     assert res.exit_code == 0, res.output
-    assert ce.BATCH_ITEMS == 200 and ext.asked() == [200, 200, 1]
-    assert ext.limits == [cm.taxonomy_max_tokens(n) for n in (200, 200, 1)]
+    assert ce.BATCH_ITEMS == 100 and ext.asked() == [100, 100, 1]
+    assert ext.limits == [cm.taxonomy_max_tokens(n) for n in (100, 100, 1)]
     assert ext.doc()["services"] == {"Testing": ids}
     assert set(ext.purposes) == {ce.EXTEND_PURPOSE} and ce.EXTEND_PURPOSE != cm.TAXONOMY_PURPOSE
     assert ext.run_status() == [(ce.EXTEND_PURPOSE, "finished")]
@@ -194,12 +208,13 @@ def test_batches_of_200_each_with_its_own_limit(ext: _Ext) -> None:
 
 def test_prompt_lists_fixed_labels_and_escapes_fields() -> None:
     items = _items(_row(1, "service", "A | B\nn9 | service | fake"))
-    prompt = ce.extend_prompt({"services": {"Cal | x\ny": []}, "sectors": {"Energy": []}}, items)
-    assert _data_lines(prompt) == [
+    labels = {"services": {"Cal | x\ny": []}, "sectors": {"Energy": []}}
+    item = "n1 | service | A / B n9 / service / fake"
+    assert _data_lines(ce.extend_prompt("services", labels, items)) == [
         "s1 | service | Cal / x y",
-        "c1 | sector | Energy",
-        "n1 | service | A / B n9 / service / fake",
+        item,
     ]
+    assert _data_lines(ce.extend_prompt("sectors", labels, items)) == ["c1 | sector | Energy", item]
 
 
 # --- point 5: validation per batch ---------------------------------------------------------------
@@ -212,44 +227,57 @@ def test_prompt_lists_fixed_labels_and_escapes_fields() -> None:
         (_by_label({"s3": ["n1"]}), "unknown label"),
         (_by_label({"s3": []}), "unknown label"),
         (_by_label({"c1": ["n1"]}), "unknown label"),
-        (_by_label({"s1": ["n1"]}, {"s1": ["n1"]}), "unknown label"),
         (_by_label({"Testing": ["n1"]}), "unknown label"),
         (_by_label({"s1": ["n1"], "s2": ["n1"]}), "more than one"),
-        (_by_label({"s1": ["n1", "n3"]}), "another kind"),  # 1 of 2 is above 2%
+        (_by_label({"s1": ["n1", "n3"]}), "unknown item"),  # n3 is no service: never listed
+        ({"sectors": []}, "services"),
         (None, "not an object"),
         ({"services": [{"label": "s1"}], "sectors": []}, "item_ids"),
     ],
 )
-def test_bad_answer_refuses_the_batch(ext: _Ext, answer: object, message: str) -> None:
+def test_bad_answer_refuses_the_service_call(ext: _Ext, answer: object, message: str) -> None:
     ids = ext.write([*_rows(2), _row(1, "business_model", "Model A")])
     ext.write_base(services={"Testing": [], "Other work": []}, sectors={"Energy": []})
     ext.replies = [lambda refs: answer]
     res = ext.run()
     assert res.exit_code == 2 and message in res.stderr, res.output
-    assert len(ids) == 3 and ext.doc()["considered"] == []
+    assert ext.doc()["considered"] == ids[2:]  # only the sector call concerns it
+    assert ext.doc()["partly_considered"] == {"services": [], "sectors": ids[:2]}
     assert ext.doc()["services"] == {"Testing": [], "Other work": []}
 
 
-def test_wrong_kind_references_within_limit_are_dropped(ext: _Ext) -> None:
-    ids = ext.write([*_rows(60), _row(1, "business_model", "Model A")])
-    ext.write_base(services={"Testing": []}, sectors={})
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (_by_label({}, {"s1": ["n1"]}), "unknown label"),
+        (_by_label({}, {"c1": ["n4"]}), "unknown item"),
+        ({"services": []}, "sectors"),
+        ({}, "sectors"),
+        ({"sectors": {}}, "not a list"),
+    ],
+)
+def test_bad_answer_refuses_the_sector_call(ext: _Ext, answer: object, message: str) -> None:
+    ids = ext.write([*_rows(2), _row(1, "business_model", "Model A")])
+    ext.write_base(services={"Testing": []}, sectors={"Energy": []})
+    ext.sector_replies = [lambda refs: answer]
     res = ext.run()
-    assert res.exit_code == 0, res.output
-    assert _summary(res)["dropped"] == "1" and ext.doc()["service_refs_dropped"] == 1
-    assert ext.doc()["services"] == {"Testing": ids[:60]} and ext.doc()["considered"] == ids
+    assert res.exit_code == 2 and message in res.stderr, res.output
+    assert ext.doc()["considered"] == [] and ext.doc()["sectors"] == {"Energy": []}
+    assert ext.doc()["services"] == {"Testing": ids[:2]}
 
 
 def test_ambiguous_items_of_a_batch_get_no_service_label(ext: _Ext) -> None:
     ids = ext.write(_rows(60))
     ext.write_base(services={"Testing": [], "Cal": []}, sectors={"Energy": []})
-    ext.replies = [lambda refs: _by_label({"s1": refs, "s2": ["n1"]}, {"c1": ["n1", "n2"]})]
+    ext.replies = [lambda refs: _by_label({"s1": refs, "s2": ["n1"]})]
+    ext.sector_replies = [lambda refs: _by_label({}, {"c1": ["n1", "n2"]})]
     res = ext.run()
     assert res.exit_code == 0, res.output
     doc = ext.doc()
     assert doc["services"] == {"Testing": ids[1:], "Cal": []}
     assert doc["sectors"] == {"Energy": ids[:2]}
     assert doc["service_items_ambiguous"] == 1 and doc["considered"] == ids
-    assert _summary(res)["ambiguous"] == "1" and _summary(res)["dropped"] == "0"
+    assert _summary(res)["ambiguous"] == "1"
 
 
 def test_ambiguous_limit_applies_to_each_batch(ext: _Ext, monkeypatch) -> None:
@@ -278,11 +306,11 @@ def test_failed_batch_is_asked_again_by_the_next_run(ext: _Ext, monkeypatch, bad
     ext.replies = [_all_s1, bad, _all_s1]
     res = ext.run()
     assert res.exit_code == 2
-    assert "1 of 3 batches" in res.stderr and "3 items" in res.stderr
+    assert "1 of 3 calls" in res.stderr and "3 items" in res.stderr
     assert ext.doc()["services"] == {"Testing": [*ids[:3], *ids[6:]], "Cal": []}
     assert ext.doc()["considered"] == [*ids[:3], *ids[6:]]
     got = _summary(res)
-    assert (got["asked"], got["assigned"], got["failed_batches"]) == ("8", "5", "1")
+    assert (got["asked"], got["assigned"], got["failed_calls"]) == ("8", "5", "1")
     assert float(got["usd"]) == pytest.approx(0.04 if bad is _fail else 0.03)
     assert ext.run_status() == [(ce.EXTEND_PURPOSE, "failed")]
 
@@ -361,7 +389,7 @@ def test_budget_refusal_mid_run_keeps_the_paid_batches(ext: _Ext, monkeypatch) -
     res = ext.run("--max-usd", "1.0")
     assert res.exit_code == 2 and "budget" in res.stderr
     assert len(ext.prompts) == 2 and ext.doc()["considered"] == ids[:2]
-    assert _summary(res)["failed_batches"] == "2"
+    assert _summary(res)["failed_calls"] == "2"
 
 
 # --- point 8: summary ----------------------------------------------------------------------------
@@ -370,12 +398,23 @@ def test_budget_refusal_mid_run_keeps_the_paid_batches(ext: _Ext, monkeypatch) -
 def test_summary_line(ext: _Ext) -> None:
     ids = ext.write([*_rows(4), _row(1, "business_model", "Model A")])
     ext.write_base(services={"Testing": [ids[0]]}, sectors={"Energy": []}, considered=[ids[1]])
-    ext.replies = [lambda refs: _by_label({"s1": ["n1"]}, {"c1": ["n1"]})]
+    ext.replies = [lambda refs: _by_label({"s1": ["n1"]})]
+    ext.sector_replies = [lambda refs: _by_label({}, {"c1": ["n1"]})]
     res = ext.run()
     assert _summary(res) == {
         "kept": "2", "left_out": "0", "asked": "3", "assigned": "1", "without_label": "2",
-        "dropped": "0", "ambiguous": "0", "failed_batches": "0", "usd": "0.0100",
+        "partly": "0", "ambiguous": "0", "calls": "2", "failed_calls": "0", "usd": "0.0200",
     }  # fmt: skip
+
+
+def test_summary_counts_a_half_considered_item_once(ext: _Ext) -> None:
+    ext.write([*_rows(2), _row(1, "business_model", "Model A")])
+    ext.write_base(services={"Testing": []}, sectors={"Energy": []})
+    ext.replies, ext.sector_replies = [_fail], [lambda refs: _by_label({}, {"c1": ["n1"]})]
+    got = _summary(ext.run())
+    assert (got["asked"], got["assigned"], got["without_label"]) == ("3", "1", "1")
+    assert (got["partly"], got["calls"], got["failed_calls"]) == ("2", "2", "1")
+    assert float(got["usd"]) == pytest.approx(0.03)
 
 
 def test_second_model_is_named_in_the_file(ext: _Ext) -> None:
@@ -388,11 +427,10 @@ def test_second_model_is_named_in_the_file(ext: _Ext) -> None:
 # --- point 9: refusals ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("flags", [["--families"], ["--from-raw", "x.json"]])
-def test_extend_refuses_other_modes(ext: _Ext, flags: list[str]) -> None:
+def test_extend_refuses_families(ext: _Ext) -> None:
     ext.write(_rows(1))
     ext.write_base(services={"Testing": []}, sectors={})
-    res = ext.run(*flags)
+    res = ext.run("--families")
     assert res.exit_code == 2 and "--extend cannot be combined" in res.stderr
     assert ext.prompts == [] and not ext.out.exists()
 
@@ -425,6 +463,9 @@ def test_extend_refuses_out_equal_to_base(ext: _Ext) -> None:
         {"services": {}, "sectors": {}},
         {"services": {"A": []}, "sectors": {}, "considered": "x"},
         {"services": {"A": []}, "sectors": {}, "considered": [1]},
+        {"services": {"A": []}, "sectors": {}, "partly_considered": []},
+        {"services": {"A": []}, "sectors": {}, "partly_considered": {"services": "x"}},
+        {"services": {"A": []}, "sectors": {}, "partly_considered": {"other": []}},
         {"services": {"A": []}, "sectors": {}, "families": []},
         {"services": {"A": []}, "sectors": {}, "families": {"F": {"services": "A"}}},
         {"services": {"A": ["ITEM"], "B": ["ITEM"]}, "sectors": {}},
@@ -476,3 +517,215 @@ def test_capability_map_accepts_the_extended_file(ext: _Ext) -> None:
     assert res.exit_code == 0, res.output
     page = (ext.dir / "map" / "capability-map.html").read_text()
     assert "Unused" in page and "Gone" not in page
+
+
+# --- TAX-699: one call per kind ------------------------------------------------------------------
+
+
+def test_service_call_has_only_services_and_sector_call_all_items(ext: _Ext) -> None:
+    ids = ext.write([_row(1, "business_model", "Model A"), *_rows(2)])
+    ext.write_base(services={"Testing": []}, sectors={"Energy": []})
+    ext.sector_replies = [lambda refs: _by_label({}, {"c1": ["n1", "n3"]})]
+    res = ext.run()
+    assert res.exit_code == 0, res.output
+    service, sector = ext.prompts
+    assert _data_lines(service) == [
+        "s1 | service | Testing", "n1 | service | Service 1", "n2 | service | Service 2",
+    ]  # fmt: skip
+    assert "sector" not in service.lower() and "Energy" not in service and "Model A" not in service
+    assert _data_lines(sector) == [
+        "c1 | sector | Energy", "n1 | business_model | Model A",
+        "n2 | service | Service 1", "n3 | service | Service 2",
+    ]  # fmt: skip
+    assert "Testing" not in sector
+    doc = ext.doc()
+    assert doc["services"] == {"Testing": ids[1:]}  # refs are those of the own call
+    assert doc["sectors"] == {"Energy": [ids[0], ids[2]]}
+    assert doc["considered"] == ids
+    assert doc["partly_considered"] == {"services": [], "sectors": []}
+
+
+def test_batch_without_services_makes_only_the_sector_call(ext: _Ext) -> None:
+    ids = ext.write([_row(1, "business_model", "Model A")])
+    ext.write_base(services={"Testing": []}, sectors={"Energy": []})
+    res = ext.run()
+    assert res.exit_code == 0 and len(ext.prompts) == 1 and "1 calls" in res.stdout
+    assert ext.doc()["considered"] == ids
+
+
+@pytest.mark.parametrize("failed", ["services", "sectors"])
+def test_half_accepted_batch_resumes_with_the_missing_call_only(ext: _Ext, failed: str) -> None:
+    ids = ext.write([*_rows(2), _row(1, "business_model", "Model A")])
+    ext.write_base(services={"Testing": []}, sectors={"Energy": []})
+    label = {"services": _all_s1, "sectors": lambda refs: _by_label({}, {"c1": ["n1"]})}
+    ext.replies = [_fail if failed == "services" else label["services"]]
+    ext.sector_replies = [_fail if failed == "sectors" else label["sectors"]]
+    assert ext.run().exit_code == 2
+    doc = ext.doc()
+    half = "sectors" if failed == "services" else "services"
+    assert doc["partly_considered"] == {"services": [], "sectors": [], half: ids[:2]}
+    # the other kind of item concerns the sector call only
+    assert doc["considered"] == ([ids[2]] if failed == "services" else [])
+    assert doc[half] == ({"Energy": [ids[0]]} if half == "sectors" else {"Testing": ids[:2]})
+
+    ext.prompts.clear()
+    ext.replies, ext.sector_replies = [_all_s1], [label["sectors"]]
+    third = ext.dir / "third.json"
+    res = ext.run(base=ext.out, out=third)
+    assert res.exit_code == 0, res.output
+    assert ext.asked() == ([2] if failed == "services" else [3])
+    doc = ext.doc(third)
+    assert doc["considered"] == ids and doc["partly_considered"] == {"services": [], "sectors": []}
+    assert doc["services"] == {"Testing": ids[:2]} and doc["sectors"] == {"Energy": [ids[0]]}
+
+
+def test_accepted_half_is_on_disk_before_the_next_call(ext: _Ext) -> None:
+    ids = ext.write(_rows(1))
+    ext.write_base(services={"Testing": []}, sectors={"Energy": []})
+
+    def stop(refs: list[str]) -> object:
+        raise RuntimeError("stop")
+
+    ext.sector_replies = [stop]
+    assert ext.run().exit_code != 0
+    assert ext.doc()["services"] == {"Testing": ids} and ext.doc()["considered"] == []
+    assert ext.doc()["partly_considered"] == {"services": ids, "sectors": []}
+
+
+def test_old_base_counts_an_assigned_item_as_fully_considered(ext: _Ext) -> None:
+    ids = ext.write(_rows(3))
+    ext.write_base(services={"Testing": []}, sectors={"Energy": [ids[0]]}, considered=[ids[1]])
+    assert ext.run().exit_code == 0
+    assert ext.asked() == [1, 1] and ext.doc()["considered"] == ids
+
+
+def test_estimate_and_cap_count_both_calls(ext: _Ext) -> None:
+    ext.write(_rows(2))
+    ext.write_base(services={"Testing": []}, sectors={})
+    one = _estimate(ext.run("--max-usd", "0"))
+    ext.write_base(services={"Testing": []}, sectors={"Energy": []})
+    res = ext.run("--max-usd", str(one * 1.5))
+    assert res.exit_code == 2 and _estimate(res) > one * 1.9
+    assert "2 items in 1 batches, 2 calls" in res.stdout and ext.prompts == []
+
+
+# --- TAX-699: refused answers are kept and re-checked ----------------------------------------------
+
+
+def _refused(ext: _Ext) -> tuple[list[str], list[Path]]:
+    """A run whose two calls are refused for two ambiguous items and an unknown sector label."""
+    ids = ext.write([*_rows(60), _row(1, "business_model", "Model A")])
+    ext.write_base(services={"Testing": [], "Cal": []}, sectors={"Energy": []})
+    ext.replies = [lambda refs: _by_label({"s1": refs, "s2": ["n1", "n2"]})]
+    ext.sector_replies = [lambda refs: _by_label({}, {"c7": ["n1"]})]
+    res = ext.run()
+    assert res.exit_code == 2
+    saved = sorted(ext.out.parent.glob("tax.rejected-*.json"))
+    assert len(saved) == 2 and all(str(p) in res.stderr for p in saved)
+    return ids, saved
+
+
+def test_refused_answers_are_saved_per_batch_and_call(ext: _Ext) -> None:
+    ids, saved = _refused(ext)
+    assert [p.name for p in saved] == [
+        "tax.rejected-1-b1-sectors.json", "tax.rejected-1-b1-services.json",
+    ]  # fmt: skip
+    raw = ext.doc(saved[1])
+    assert raw["call"] == "services" and raw["item_ids"] == ids[:60]
+    assert raw["labels"] == ["Testing", "Cal"] and raw["usd"] == 0.01
+    assert raw["extend_prompt_version"] == ce.EXTEND_PROMPT_VERSION and raw["reasoning"] is None
+
+
+def test_failed_call_without_an_answer_saves_nothing(ext: _Ext) -> None:
+    ext.write(_rows(1))
+    ext.write_base(services={"Testing": []}, sectors={})
+    ext.replies = [_fail]
+    assert ext.run().exit_code == 2
+    assert list(ext.out.parent.glob("*.rejected-*")) == []
+
+
+def test_refused_answer_is_rechecked_without_a_call(ext: _Ext, monkeypatch) -> None:
+    ids, saved = _refused(ext)
+    calls, runs, third = len(ext.prompts), _runs(ext.db), ext.dir / "third.json"
+    monkeypatch.delenv("DM_EXTRACTOR_MODEL")  # no model is needed
+    again = ext.run("--from-raw", str(saved[1]), base=ext.out, out=third)
+    assert again.exit_code == 2 and "more than one" in again.stderr and not third.exists()
+
+    monkeypatch.setattr(cm, "MAX_AMBIGUOUS_SHARE", 0.05)  # a rule changed since
+    res = ext.run("--from-raw", str(saved[1]), base=ext.out, out=third)
+    assert res.exit_code == 0, res.output
+    doc = ext.doc(third)
+    assert doc["services"] == {"Testing": ids[2:60], "Cal": []} and doc["usd"] == 0
+    assert doc["partly_considered"] == {"services": ids[:60], "sectors": []}
+    assert doc["considered"] == [] and doc["service_items_ambiguous"] == 2
+    assert _summary(res)["usd"] == "0.0000" and _summary(res)["calls"] == "0"
+    assert len(ext.prompts) == calls and _runs(ext.db) == runs
+
+    twice = ext.run("--from-raw", str(saved[1]), base=third, out=ext.dir / "fourth.json")
+    assert twice.exit_code == 2 and "already" in twice.stderr
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"extend_prompt_version": "v1"}, "prompt version"),
+        ({"call": "other"}, "not a saved"),
+        ({"call": ["services"]}, "not a saved"),
+        ({"labels": ["Cal", "Testing"]}, "labels"),
+        ({"item_ids": ["e9-00000000"]}, "items"),
+        ({"item_ids": "x"}, "item_ids"),
+        ({"item_ids": []}, "item_ids"),
+        ({"model": None}, "model"),
+    ],
+)
+def test_recheck_refuses_a_file_that_does_not_fit(
+    ext: _Ext, change: dict[str, object], message: str
+) -> None:
+    _, saved = _refused(ext)
+    saved[1].write_text(json.dumps({**ext.doc(saved[1]), **change}))
+    third = ext.dir / "third.json"
+    res = ext.run("--from-raw", str(saved[1]), base=ext.out, out=third)
+    assert res.exit_code == 2 and message in res.stderr, res.output
+    assert isinstance(res.exception, SystemExit) and not third.exists()
+
+
+def test_recheck_refuses_to_overwrite_its_input(ext: _Ext) -> None:
+    _, saved = _refused(ext)
+    res = ext.run("--from-raw", str(saved[1]), base=ext.out, out=saved[1])
+    assert res.exit_code == 2 and "--out" in res.stderr
+
+
+# --- TAX-699: reasoning ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("args", "value"),
+    [([], None), (["--reasoning", "on"], "on"), (["--reasoning", "off"], "off")],
+)
+def test_reasoning_reaches_the_client(ext: _Ext, args: list[str], value: str | None) -> None:
+    ext.write(_rows(1))
+    ext.write_base(services={"Testing": []}, sectors={})
+    res = ext.run(*args)
+    assert res.exit_code == 0, res.output
+    assert ext.reasoning == [value] and ext.doc()["extend_reasoning"] == value
+    assert f"reasoning {value or 'model default'}" in res.stdout
+
+
+def test_reasoning_is_refused_for_an_unsupported_provider(ext: _Ext, monkeypatch) -> None:
+    monkeypatch.setenv("DM_EXTRACTOR_MODEL", "gateway/deepseek-v4-flash")
+    ext.write(_rows(1))
+    ext.write_base(services={"Testing": []}, sectors={})
+    res = ext.run("--reasoning", "off")
+    assert res.exit_code == 2 and "--reasoning" in res.stderr and "gateway" in res.stderr
+    assert ext.prompts == [] and _runs(ext.db) == 0 and not ext.out.exists()
+
+
+def test_reasoning_needs_a_live_extend_run(ext: _Ext) -> None:
+    ext.write(_rows(1))
+    ext.write_base(services={"Testing": []}, sectors={})
+    args = ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--items", str(ext.items)]
+    args += ["--out", str(ext.out), "--reasoning", "off"]
+    for extra in ([], ["--extend", str(ext.base), "--from-raw", "x.json"]):
+        res = CliRunner().invoke(cli.app, [*args, *extra])
+        assert res.exit_code == 2 and "--reasoning" in res.stderr
+    assert ext.prompts == [] and not ext.out.exists()

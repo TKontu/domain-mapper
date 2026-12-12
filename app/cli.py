@@ -125,11 +125,13 @@ from adapters.llm import (
     DbTarget,
     LlmBudgetExceeded,
     LlmError,
+    Reasoning,
     RunSpend,
     Transport,
     build_llm,
     build_named_llm,
     read_ledger_total,
+    reasoning_fields,
 )
 from adapters.mineru import MineruError, MineruParser
 from adapters.parser import ParsedDocument, ParseError
@@ -6848,11 +6850,12 @@ def _make_dossier_llm(
     budget_usd: float,
     spend: RunSpend,
     max_tokens: int,
+    reasoning: Reasoning | None = None,
 ) -> LLM:
     """Named model at its provider endpoint, capped per run; the test seam."""
     return build_named_llm(
         settings, named, db=db, budget_usd=budget_usd, timeout=settings.llm_timeout_s,
-        spend=spend, max_tokens=max_tokens,
+        spend=spend, max_tokens=max_tokens, reasoning=reasoning,
     )  # fmt: skip
 
 
@@ -7190,7 +7193,8 @@ _FAMILIES_MAX_TOKENS = 16_000
     help="CAPMAP-582: cluster verified dossier items into services and sectors (one paid call);"
     " --families adds service families to an existing taxonomy (CAPMAP-583, one paid call);"
     " --from-raw re-validates a saved refused answer without a call (TAX-693);"
-    " --extend keeps the labels of an existing taxonomy and only assigns new items (TAX-696).",
+    " --extend keeps the labels of an existing taxonomy and only assigns new items, with a service"
+    " call and a sector call per batch (TAX-696, TAX-699).",
 )
 def capability_taxonomy_cmd(
     scope: ScopeOpt,
@@ -7204,7 +7208,9 @@ def capability_taxonomy_cmd(
     from_raw: Annotated[
         Path | None,
         typer.Option(
-            "--from-raw", help="Validate this saved <out>.rejected-*.json; no model call, no spend."
+            "--from-raw",
+            help="Validate this saved <out>.rejected-*.json; no model call, no spend. For a refused"
+            " --extend answer also give --extend with the file that run wrote.",
         ),
     ] = None,
     extend: Annotated[
@@ -7212,8 +7218,17 @@ def capability_taxonomy_cmd(
         typer.Option(
             "--extend",
             help="Keep the labels and assignments of this taxonomy; ask only for items it has not"
-            f" considered, {capability_extend_mod.BATCH_ITEMS} per call. Exit 2 if a batch failed:"
-            " run again with --extend on the new file.",
+            f" considered, in batches of {capability_extend_mod.BATCH_ITEMS}: one call for"
+            " services, one for sectors. Exit 2 if a call failed: run again with --extend on the"
+            " new file, which asks only what is missing. Refused answers are saved: --from-raw.",
+        ),
+    ] = None,
+    reasoning: Annotated[
+        Reasoning | None,
+        typer.Option(
+            "--reasoning",
+            help="Switch the model's reasoning on or off in --extend calls. Default: not sent, so"
+            " the model's own default applies. Refused for a provider whose field is not known.",
         ),
     ] = None,
     max_usd: Annotated[float, typer.Option("--max-usd", help="Run spend cap (USD).")] = 1.0,
@@ -7233,8 +7248,11 @@ def capability_taxonomy_cmd(
 
     A refused answer is kept beside ``out``; ``--from-raw`` validates it again for free.
     """
-    if extend is not None and (families or from_raw is not None):
-        typer.echo("error: --extend cannot be combined with --families or --from-raw", err=True)
+    if extend is not None and families:
+        typer.echo("error: --extend cannot be combined with --families", err=True)
+        raise typer.Exit(2)
+    if reasoning is not None and (extend is None or from_raw is not None):
+        typer.echo("error: --reasoning needs --extend without --from-raw", err=True)
         raise typer.Exit(2)
     if from_raw is not None and families:
         typer.echo("error: --from-raw cannot be combined with --families", err=True)
@@ -7251,7 +7269,10 @@ def capability_taxonomy_cmd(
         typer.echo("error: --items is required without --families", err=True)
         raise typer.Exit(2)
     if from_raw is not None:
-        _taxonomy_from_raw(from_raw, items, out)
+        if extend is not None:
+            _extend_from_raw(from_raw, extend, items, out)
+        else:
+            _taxonomy_from_raw(from_raw, items, out)
         return
     settings = _load(scope)
     extractor = _taxonomy_extractor(settings)
@@ -7261,8 +7282,9 @@ def capability_taxonomy_cmd(
         raise typer.Exit(2)
     if extend is not None:
         _taxonomy_extend(
-            settings, extractor, extend, verified, out, max_usd=max_usd, max_tokens=max_tokens
-        )
+            settings, extractor, extend, verified, out,
+            max_usd=max_usd, max_tokens=max_tokens, reasoning=reasoning,
+        )  # fmt: skip
         return
     fitting = capability_map_mod.taxonomy_max_tokens(len(verified))
     if max_tokens is None:
@@ -7349,11 +7371,12 @@ def _checked_taxonomy(
     return capability_map_mod.validate_taxonomy(cleaned, verified), dropped, ambiguous
 
 
-def _save_rejected(out: Path, run_id: int, raw: Mapping[str, object]) -> Path:
-    """Write ``raw`` to a new ``<stem>.rejected-<run id>[-n].json`` beside ``out``."""
+def _save_rejected(out: Path, run_id: int, raw: Mapping[str, object], part: str = "") -> Path:
+    """Write ``raw`` to a new ``<stem>.rejected-<run id><part>[-n].json`` beside ``out``."""
     out.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(raw, indent=2) + "\n"
-    path, n = out.with_name(f"{out.stem}.rejected-{run_id}.json"), 1
+    name, n = f"{out.stem}.rejected-{run_id}{part}", 1
+    path = out.with_name(f"{name}.json")
     while True:  # run ids repeat across stores, so the name may be taken
         try:
             with path.open("x", encoding="utf-8") as fh:
@@ -7361,7 +7384,7 @@ def _save_rejected(out: Path, run_id: int, raw: Mapping[str, object]) -> Path:
             return path
         except FileExistsError:
             n += 1
-            path = out.with_name(f"{out.stem}.rejected-{run_id}-{n}.json")
+            path = out.with_name(f"{name}-{n}.json")
 
 
 def _write_taxonomy(
@@ -7429,20 +7452,10 @@ def _taxonomy_from_raw(path: Path, items: Path, out: Path) -> None:
     )
 
 
-def _taxonomy_extend(
-    settings: Settings,
-    extractor: model_routing.NamedModel,
-    path: Path,
-    verified: Sequence[capability_map_mod.Item],
-    out: Path,
-    *,
-    max_usd: float,
-    max_tokens: int | None,
-) -> None:
-    """TAX-696: assign the items taxonomy ``path`` has not considered to its fixed labels.
-
-    ``out`` is written after every accepted batch, so a later failure keeps what was paid for.
-    """
+def _load_extension(
+    path: Path, verified: Sequence[capability_map_mod.Item], out: Path
+) -> tuple[Mapping[str, object], capability_extend_mod.Extension]:
+    """Taxonomy ``path`` as the start of an extension; exit 2 if it cannot be one."""
 
     def refuse(why: str) -> NoReturn:
         typer.echo(f"error: --extend {path}: {why}", err=True)
@@ -7455,18 +7468,137 @@ def _taxonomy_extend(
     except (OSError, ValueError) as exc:
         refuse(f"cannot be read: {exc}")
     try:
-        ext = capability_extend_mod.start_extension(base, verified)
+        return base, capability_extend_mod.start_extension(base, verified)
     except capability_map_mod.TaxonomyError as exc:
         refuse(f"malformed taxonomy: {exc}")
-    kept = len(ext.considered)
-    batches = capability_extend_mod.batches(ext.ask)
-    prompts = [capability_extend_mod.extend_prompt(ext.groups, b) for b in batches]
-    fitting = [capability_map_mod.taxonomy_max_tokens(len(b)) for b in batches]
-    limits = fitting if max_tokens is None else [max_tokens] * len(batches)
+
+
+def _write_extended(
+    out: Path,
+    base: Mapping[str, object],
+    ext: capability_extend_mod.Extension,
+    verified: Sequence[capability_map_mod.Item],
+    *,
+    model: str | None,
+    reasoning: object,
+    usd: float,
+    ambiguous: int,
+) -> None:
+    """Write the extended taxonomy; ``model`` is the one whose answer was accepted, if any."""
+    models = [m for m in str(base.get("model") or "").split(", ") if m]
+    if model is not None and model not in models:
+        models.append(model)
+    doc = {
+        "prompt_version": base.get("prompt_version"),  # of the run that made the labels
+        "extend_prompt_version": capability_extend_mod.EXTEND_PROMPT_VERSION,
+        "extend_reasoning": reasoning,  # of this run; null = the model's default
+        "model": ", ".join(models),
+        "usd": round(usd, 4),  # of this run
+        "items": len(verified),
+        "service_items_assigned": len({i for x in ext.groups["services"].values() for i in x}),
+        "service_items_ambiguous": ambiguous,  # of this run
+        **ext.groups,
+        "considered": [i.id for i in verified if ext.considered(i)],
+        "partly_considered": ext.partly(verified),  # ids with one of their two answers, by kind
+        **{k: base[k] for k in ("families", "families_prompt_version") if k in base},
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _write_lines_atomic(out, [json.dumps(doc, indent=2) + "\n"])
+
+
+def _echo_extended(
+    ext: capability_extend_mod.Extension,
+    verified: Sequence[capability_map_mod.Item],
+    asked: Sequence[capability_map_mod.Item],
+    *,
+    kept: int,
+    ambiguous: int,
+    calls: int,
+    failed: int,
+    usd: float,
+) -> None:
+    """Summary line. Each of the ``asked`` items is in at most one of ``assigned`` (has a label)
+    and ``without_label`` (fully considered, no label); ``partly`` items lack one answer."""
+    labelled = {i for g in ext.groups.values() for ids in g.values() for i in ids}
+    without = sum(1 for i in asked if i.id not in labelled and ext.considered(i))
+    partly = {i for ids in ext.partly(verified).values() for i in ids}
+    typer.echo(
+        f"kept={kept} left_out={ext.left_out} asked={len(asked)}"
+        f" assigned={sum(1 for i in asked if i.id in labelled)} without_label={without}"
+        f" partly={len(partly)} ambiguous={ambiguous} calls={calls} failed_calls={failed}"
+        f" usd={usd:.4f}"
+    )
+
+
+def _extend_from_raw(path: Path, extend: Path, items: Path, out: Path) -> None:
+    """TAX-699: validate a saved refused ``--extend`` answer again and add it to taxonomy
+    ``extend``; no model, run row or spend."""
+
+    def refuse(why: str) -> NoReturn:
+        typer.echo(f"error: --from-raw {path}: {why}", err=True)
+        raise typer.Exit(2)
+
+    if path.resolve() == out.resolve():
+        refuse("--out must be another file")
+    verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
+    base, ext = _load_extension(extend, verified, out)
+    kept = sum(1 for i in verified if ext.considered(i))
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        refuse(f"cannot be read: {exc}")
+    try:
+        call = capability_extend_mod.rejected_call(raw, ext, verified)
+    except capability_map_mod.TaxonomyError as exc:
+        refuse(str(exc))
+    try:
+        assigned, ambiguous = capability_extend_mod.check_call(
+            call.group, raw["answer"], ext.groups, call.items
+        )
+    except capability_map_mod.TaxonomyError as exc:
+        refuse(f"answer rejected: {exc}")
+    ext.add(call, assigned)
+    _write_extended(
+        out, base, ext, verified,
+        model=raw["model"], reasoning=raw.get("reasoning"), usd=0.0, ambiguous=ambiguous,
+    )  # fmt: skip
+    _echo_extended(
+        ext, verified, call.items, kept=kept, ambiguous=ambiguous, calls=0, failed=0, usd=0.0
+    )
+
+
+def _taxonomy_extend(
+    settings: Settings,
+    extractor: model_routing.NamedModel,
+    path: Path,
+    verified: Sequence[capability_map_mod.Item],
+    out: Path,
+    *,
+    max_usd: float,
+    max_tokens: int | None,
+    reasoning: Reasoning | None,
+) -> None:
+    """TAX-696: assign the items taxonomy ``path`` has not considered to its fixed labels.
+
+    ``out`` is written after every accepted call, so a later failure keeps what was paid for.
+    """
+    if reasoning is not None:
+        try:
+            reasoning_fields(extractor.provider, reasoning)
+        except ValueError as exc:
+            typer.echo(f"error: --reasoning {reasoning}: {exc}", err=True)
+            raise typer.Exit(2) from None
+    base, ext = _load_extension(path, verified, out)
+    kept = len(verified) - len(ext.ask)
+    calls = capability_extend_mod.plan_calls(ext)
+    n_batches = max((c.batch for c in calls), default=0)
+    prompts = [capability_extend_mod.extend_prompt(c.group, ext.groups, c.items) for c in calls]
+    fitting = [capability_map_mod.taxonomy_max_tokens(len(c.items)) for c in calls]
+    limits = fitting if max_tokens is None else [max_tokens] * len(calls)
     if max_tokens is not None and max_tokens < max(fitting, default=0):
         typer.echo(
             f"warning: --max-tokens {max_tokens} is below {max(fitting)}, the default for"
-            f" {len(batches[0])} items; a truncated answer is paid for and lost",
+            f" {max(len(c.items) for c in calls)} items; a truncated answer is paid for and lost",
             err=True,
         )
     estimate = sum(
@@ -7474,36 +7606,24 @@ def _taxonomy_extend(
         for p, limit in zip(prompts, limits, strict=True)
     )
     typer.echo(
-        f"estimate: {len(ext.ask)} items in {len(batches)} batches, up to {estimate:.4f} USD;"
-        f" model {extractor.model} on provider {extractor.provider};"
+        f"estimate: {len(ext.ask)} items in {n_batches} batches, {len(calls)} calls, up to"
+        f" {estimate:.4f} USD; model {extractor.model} on provider {extractor.provider};"
+        f" reasoning {reasoning or 'model default'};"
         f" output limit {max(limits, default=0)} tokens per call; cap {max_usd:.4f} USD"
     )
     if estimate > max_usd:
         typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
         raise typer.Exit(2)
-    usd, dropped, ambiguous, failed, failed_items, accepted = 0.0, 0, 0, 0, 0, 0
+    usd, ambiguous, failed, accepted = 0.0, 0, 0, 0
 
     def write() -> None:
-        models = [m for m in str(base.get("model") or "").split(", ") if m]
-        if accepted and extractor.model not in models:
-            models.append(extractor.model)
-        doc = {
-            "prompt_version": base.get("prompt_version"),  # of the run that made the labels
-            "extend_prompt_version": capability_extend_mod.EXTEND_PROMPT_VERSION,
-            "model": ", ".join(models),
-            "usd": round(usd, 4),  # of this run
-            "items": len(verified),
-            "service_items_assigned": len({i for x in ext.groups["services"].values() for i in x}),
-            "service_refs_dropped": dropped,
-            "service_items_ambiguous": ambiguous,  # of this run, like the dropped references
-            **ext.groups,
-            "considered": [i.id for i in verified if i.id in ext.considered],
-            **{k: base[k] for k in ("families", "families_prompt_version") if k in base},
-        }
-        out.parent.mkdir(parents=True, exist_ok=True)
-        _write_lines_atomic(out, [json.dumps(doc, indent=2) + "\n"])
+        _write_extended(
+            out, base, ext, verified,
+            model=extractor.model if accepted else None,
+            reasoning=reasoning, usd=usd, ambiguous=ambiguous,
+        )  # fmt: skip
 
-    if batches:
+    if calls:
         engine = _open_engine(settings)
         spend = RunSpend()
         try:
@@ -7511,7 +7631,7 @@ def _taxonomy_extend(
                 llms = {
                     limit: _make_dossier_llm(
                         settings, engine, extractor, budget_usd=max_usd, spend=spend,
-                        max_tokens=limit,
+                        max_tokens=limit, reasoning=reasoning,
                     )
                     for limit in dict.fromkeys(limits)
                 }  # fmt: skip
@@ -7520,28 +7640,44 @@ def _taxonomy_extend(
                 raise typer.Exit(2) from None
             run_id = _open_run(engine, capability_extend_mod.EXTEND_PURPOSE)
             try:
-                for n, (batch, prompt, limit) in enumerate(
-                    zip(batches, prompts, limits, strict=True), start=1
-                ):
+                for call, prompt, limit in zip(calls, prompts, limits, strict=True):
+                    where = f"batch {call.batch} of {n_batches}, {call.group} call"
                     try:
                         res = llms[limit].complete(
                             prompt,
                             purpose=capability_extend_mod.EXTEND_PURPOSE,
                             run_id=run_id,
-                            json_schema=capability_map_mod.TAXONOMY_SCHEMA,
+                            json_schema=capability_extend_mod.call_schema(call.group),
                         )
-                        usd += res.cost
-                        groups, lost, unclear = capability_extend_mod.check_batch(
-                            res.parsed, ext.groups, batch
-                        )
-                    except (LlmError, capability_map_mod.TaxonomyError) as exc:
-                        usd += exc.cost if isinstance(exc, LlmError) else 0.0
+                    except LlmError as exc:
+                        usd += exc.cost
                         failed += 1
-                        failed_items += len(batch)
-                        typer.echo(f"error: batch {n} of {len(batches)}: {exc}", err=True)
+                        typer.echo(f"error: {where}: {exc}", err=True)
                         continue
-                    ext.add(batch, groups)
-                    dropped += lost
+                    usd += res.cost
+                    try:
+                        assigned, unclear = capability_extend_mod.check_call(
+                            call.group, res.parsed, ext.groups, call.items
+                        )
+                    except capability_map_mod.TaxonomyError as exc:
+                        failed += 1
+                        typer.echo(f"error: {where}: {exc}", err=True)
+                        raw = capability_extend_mod.rejected_record(
+                            call, res.parsed, ext,
+                            model=extractor.model, usd=res.cost, reasoning=reasoning,
+                        )  # fmt: skip
+                        try:
+                            saved = _save_rejected(out, run_id, raw, f"-b{call.batch}-{call.group}")
+                        except OSError as err:
+                            typer.echo(f"error: raw answer not saved: {err}", err=True)
+                        else:
+                            typer.echo(
+                                f"raw answer saved, re-check with --extend {out} --from-raw"
+                                f" {saved} and a new --out",
+                                err=True,
+                            )
+                        continue
+                    ext.add(call, assigned)
                     ambiguous += unclear
                     accepted += 1
                     write()
@@ -7552,17 +7688,15 @@ def _taxonomy_extend(
         finally:
             engine.dispose()
     write()
-    labelled = {i for g in ext.groups.values() for ids in g.values() for i in ids}
-    assigned = sum(1 for i in ext.ask if i.id in labelled)
-    typer.echo(
-        f"kept={kept} left_out={ext.left_out} asked={len(ext.ask)} assigned={assigned}"
-        f" without_label={len(ext.ask) - failed_items - assigned} dropped={dropped}"
-        f" ambiguous={ambiguous} failed_batches={failed} usd={usd:.4f}"
-    )
+    _echo_extended(
+        ext, verified, ext.ask,
+        kept=kept, ambiguous=ambiguous, calls=len(calls), failed=failed, usd=usd,
+    )  # fmt: skip
     if failed:
+        left = sum(1 for i in ext.ask if not ext.considered(i))
         typer.echo(
-            f"error: {failed} of {len(batches)} batches failed, {failed_items} items not"
-            f" considered; ask only those with --extend {out} and a new --out",
+            f"error: {failed} of {len(calls)} calls failed, {left} items not fully considered;"
+            f" ask only what is missing with --extend {out} and a new --out",
             err=True,
         )
         raise typer.Exit(2)
