@@ -6951,10 +6951,11 @@ def run_dossier_extract(
     try:
         judges = model_routing.check_independence(settings, model_routing.JUDGE)
         extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+        judge = judges[0]  # a second configured judge is compared, not called
+        model_routing.require_explicit_provider(settings, [extractor, judge])
     except model_routing.ModelRoutingError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
-    judge = judges[0]
     for m in (extractor, judge):
         if m.rate_in <= 0 or m.rate_out <= 0:
             typer.echo(f"error: {m.setting} ({m.model}) needs DM_MODEL_RATES > 0", err=True)
@@ -6994,7 +6995,8 @@ def run_dossier_extract(
     )  # fmt: skip
     typer.echo(
         f"estimate: {len(loaded)} entities, up to {estimate:.4f} USD; extractor {extractor.model}"
-        f" (family {extractor.family}), judge {judge.model} (family {judge.family});"
+        f" on provider {extractor.provider} (family {extractor.family}), judge {judge.model}"
+        f" on provider {judge.provider} (family {judge.family});"
         f" input cap {input_cap}; cap {max_usd:.4f} USD"
     )
     if estimate > max_usd:
@@ -7164,6 +7166,7 @@ def capability_taxonomy_cmd(
     settings = _load(scope)
     try:
         extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+        model_routing.require_explicit_provider(settings, [extractor])
     except model_routing.ModelRoutingError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
@@ -7179,8 +7182,8 @@ def capability_taxonomy_cmd(
         estimate_tokens(prompt) * extractor.rate_in + max_tokens * extractor.rate_out
     ) / 1_000_000
     typer.echo(
-        f"estimate: {len(verified)} items, up to {estimate:.4f} USD; model {extractor.model};"
-        f" cap {max_usd:.4f} USD"
+        f"estimate: {len(verified)} items, up to {estimate:.4f} USD; model {extractor.model}"
+        f" on provider {extractor.provider}; cap {max_usd:.4f} USD"
     )
     if estimate > max_usd:
         typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
@@ -7241,6 +7244,7 @@ def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: 
     settings = _load(scope)
     try:
         extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+        model_routing.require_explicit_provider(settings, [extractor])
     except model_routing.ModelRoutingError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
@@ -7256,7 +7260,10 @@ def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: 
     estimate = (
         estimate_tokens(prompt) * extractor.rate_in + max_tokens * extractor.rate_out
     ) / 1_000_000
-    typer.echo(f"estimate: up to {estimate:.4f} USD; model {extractor.model}; cap {max_usd:.4f}")
+    typer.echo(
+        f"estimate: up to {estimate:.4f} USD; model {extractor.model}"
+        f" on provider {extractor.provider}; cap {max_usd:.4f}"
+    )
     if estimate > max_usd:
         typer.echo(f"error: estimate {estimate:.4f} USD exceeds cap {max_usd:.4f}", err=True)
         raise typer.Exit(2)
@@ -9234,11 +9241,12 @@ def run_understand(
     ``extractor_model`` (``--extractor-model``, RD-00 follow-up, off by default) runs the
     extractor on the named ``DM_EXTRACTOR_MODEL`` (:func:`core.model_routing.resolve`, else
     ``DM_CLOUD_LLM_MODEL``) at its provider endpoint instead of the Anthropic cloud backend; its
-    ``DM_MODEL_RATES`` price the extractor's pre-flight and must be above zero. A resolve error
-    or missing rates exit 2 before any call or run row; the verifier's own rates (above) are then
-    still required whenever a verifier is built; ``--no-verify`` runs without. After the budget
-    pre-flight one tiny call checks the endpoint (``preflight`` run, as ``support-check``);
-    failure exits 2.
+    ``DM_MODEL_RATES`` price the extractor's pre-flight and must be above zero. A resolve error,
+    an unprefixed name of a configured provider's family (ROUTE-692) or missing rates exit 2
+    before any call or run row; the verifier's own rates (above) are then still required whenever
+    a verifier is built; ``--no-verify`` runs without. After the budget pre-flight the model and
+    its provider are printed and one tiny call checks the endpoint (``preflight`` run, as
+    ``support-check``); failure exits 2.
     """
     if (entity_id is None) == (not all_entities):
         typer.echo("error: give --entity ID or --all", err=True)
@@ -9255,6 +9263,7 @@ def run_understand(
     if extractor_model:
         try:
             named = model_routing.resolve(settings, model_routing.EXTRACTOR)
+            model_routing.require_explicit_provider(settings, [named])
         except model_routing.ModelRoutingError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -9415,6 +9424,10 @@ def run_understand(
                 projected, settings.llm_budget_usd, model, basis=basis, measured=measured
             )
         if named is not None:  # endpoint check, as support-check (one tiny logged call)
+            typer.echo(
+                f"preflight: {named.setting} {named.model} on provider {named.provider};"
+                f" planned up to {projected:.4f} USD"
+            )
             _preflight_named(
                 settings, engine, [named], budget_usd=settings.llm_budget_usd, spend=spend
             )
@@ -9873,6 +9886,7 @@ def run_support_check(
         role = model_routing.JUDGE if judge == "model" else model_routing.JUDGE2
         try:
             judges = model_routing.check_independence(settings, role)
+            model_routing.require_explicit_provider(settings, judges)  # all are preflighted
         except model_routing.ModelRoutingError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -9963,6 +9977,7 @@ def run_support_check(
                     if exclude_family is not None
                     else ""
                 )
+                + "".join(f"; {j.setting} {j.model} on provider {j.provider}" for j in judges)
             )
             if estimate > max_usd:  # type: ignore[operator]
                 typer.echo(
