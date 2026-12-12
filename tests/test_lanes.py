@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +31,10 @@ class FakeWorld:
         self.dirty = set()
         self.status = {}  # path -> exact `git status --porcelain` output
         self.unpushed = set()
+        self.heads = {}  # path -> HEAD sha
+        self.on_main = set()  # paths whose HEAD is an ancestor of origin/main
+        self.pr_rows = []  # rows of the one `gh pr list` call for every branch
+        self.pr_list_rc = 0
         self.tabs = []  # {"tab_id", "label"}
         self.panes = []  # {"tab_id", "cwd", "agent_status"}
         self.agents = {}  # name -> agent_status
@@ -72,6 +77,12 @@ class FakeWorld:
             if cmd[2] == "remove":
                 self.trees.pop(cmd[3], None)
             return 0, ""
+        if cmd[:2] == ["git", "-C"] and cmd[3] == "rev-parse":
+            return 0, self.heads.get(cmd[2], "unset")
+        if cmd[:2] == ["git", "-C"] and cmd[3] == "merge-base":
+            return int(cmd[2] not in self.on_main), ""
+        if cmd[:3] == ["gh", "pr", "list"] and "--head" not in cmd:
+            return self.pr_list_rc, json.dumps(self.pr_rows)
         if cmd[:3] == ["gh", "pr", "list"]:
             branch = cmd[cmd.index("--head") + 1]
             return 0, json.dumps([{"state": s} for s in self.prs.get(branch, [])])
@@ -612,6 +623,128 @@ class CleanupTests(LaneTestCase):
         self.world.panes[0]["agent_status"] = "working"
         report = self.cleanup(go=False)
         self.assertIn(f"hold tab {record['tab_id']} live-proj-a1: active: working", report)
+
+
+class SubagentCleanupTests(LaneTestCase):
+    """Worktrees named `<repo>-...` outside the sibling path, with no lane record (LANE-705)."""
+
+    branch = "task/r9-x"
+
+    def tree(self, rel="wt/proj-r9a1", branch=branch, head="h1"):
+        path = Path(self.tmp.name) / rel
+        path.mkdir(parents=True)
+        self.world.trees[str(path)] = branch
+        self.world.heads[str(path)] = head
+        return str(path)
+
+    def pr(self, number=5, state="MERGED", head="h1", branch=branch, fork=False):
+        self.world.pr_rows.append(
+            {"number": number, "state": state, "headRefName": branch, "headRefOid": head,
+             "isCrossRepository": fork}
+        )  # fmt: skip
+
+    def removals(self):
+        return [c for c in self.world.calls if c[:3] == ["git", "worktree", "remove"]]
+
+    def test_a_merged_subagent_tree_is_removed_without_force(self):
+        path = self.tree()
+        self.pr()
+        self.assertEqual(self.cleanup(go=False), [f"would remove {path} ({self.branch})"])
+        self.assertEqual(self.removals(), [])
+        self.assertEqual(self.cleanup(), [f"removed {path} ({self.branch})"])
+        self.assertEqual(self.removals(), [["git", "worktree", "remove", path]])
+
+    def test_a_head_behind_the_merged_one_is_removed_when_it_is_on_main(self):
+        path = self.tree(head="older")
+        self.pr()
+        self.world.on_main.add(path)
+        self.assertIn(f"removed {path} ({self.branch})", self.cleanup())
+
+    def test_a_branch_name_used_again_after_a_merge_keeps_its_newer_commits(self):
+        path = self.tree(head="newer")  # pushed, clean, but in no merged PR
+        self.pr()
+        self.assertIn(f"hold {path} ({self.branch}): head-not-merged", self.cleanup())
+        self.assertEqual(self.removals(), [])
+
+    def test_the_newest_pr_decides_whatever_the_list_order(self):
+        path = self.tree()
+        self.pr(number=5, state="MERGED")
+        self.pr(number=8, state="CLOSED")
+        for rows in (self.world.pr_rows, self.world.pr_rows[::-1]):
+            self.world.pr_rows = rows
+            self.assertIn(f"hold {path} ({self.branch}): closed-unmerged", self.cleanup())
+        self.pr(number=9, state="MERGED")
+        self.assertIn(f"removed {path} ({self.branch})", self.cleanup())
+
+    def test_uncertain_subagent_trees_are_held_with_a_reason(self):
+        path = self.tree()
+        raw = Path(path) / "out"
+        world = self.world
+        cases = [
+            ("no-pr", lambda: world.pr_rows.clear()),
+            ("no-pr", lambda: world.pr_rows[0].update(isCrossRepository=True)),
+            ("open-pr", lambda: self.pr(number=2, state="OPEN")),
+            ("dirty", lambda: world.dirty.add(path)),
+            ("unpushed", lambda: world.unpushed.add(path)),
+            ("busy", lambda: world.cwds.append(path + "/sub")),
+            ("detached", lambda: world.trees.__setitem__(path, "")),
+            ("unreachable", lambda: setattr(world, "pr_list_rc", 1)),
+            ("raw-store out/", lambda: (raw.mkdir(), (raw / "a.db").write_text("x"))),
+        ]
+        for reason, arrange in cases:
+            with self.subTest(reason):
+                world.pr_rows, world.pr_list_rc = [], 0
+                self.pr()
+                world.trees[path] = self.branch
+                world.dirty.clear(), world.unpushed.clear(), world.cwds.clear()
+                arrange()
+                branch = world.trees[path] or "detached"
+                self.assertEqual(self.cleanup(), [f"hold {path} ({branch}): {reason}"])
+        self.assertEqual(self.removals(), [])
+
+    def test_a_carried_subagent_tree_is_held_by_path_name_short_name_or_branch(self):
+        path = self.tree()
+        self.pr()
+        for name in (path, "proj-r9a1", "r9a1", self.branch):
+            with self.subTest(name):
+                report = self.cleanup(handoff=f"## Carried lanes\n- {name}: still needed\n")
+                self.assertEqual(report, [f"hold {path} ({self.branch}): carried"])
+
+    def test_other_names_agent_worktrees_and_the_main_checkout_stay_outside(self):
+        for rel in (
+            "wt/r9a1", "wt/other-r9a1", "wt/projx-r9a1", "proj/.claude/worktrees/proj-a",
+            "proj/.agent-runs/proj-b", "wt/clone/.claude/worktrees/proj-c",
+        ):  # fmt: skip
+            self.tree(rel)
+        self.pr()
+        self.assertEqual(self.cleanup(), ["no lanes to release"])
+        self.assertFalse(any(c[0] == "gh" for c in self.world.calls))
+
+    def test_all_subagent_trees_share_one_pr_query(self):
+        for i in range(3):
+            self.tree(f"wt/proj-r{i}", branch=f"task/{i}")
+            self.pr(branch=f"task/{i}")
+        self.assertEqual(len([r for r in self.cleanup() if r.startswith("removed")]), 3)
+        self.assertEqual(len([c for c in self.world.calls if c[0] == "gh"]), 1)
+
+    def test_a_pr_list_at_its_limit_releases_nothing(self):
+        path = self.tree()
+        self.pr()
+        with unittest.mock.patch.object(lanes, "PR_LIMIT", 1):
+            self.assertEqual(self.cleanup(), [f"hold {path} ({self.branch}): pr-list-limit"])
+
+    def test_siblings_and_recorded_lanes_keep_their_rules(self):
+        """A closed PR and a HEAD outside it still release both, by the per-branch query."""
+        sibling = self.tree("proj-r9a2", branch="task/sib", head="newer")
+        record = self.start(cwd=Path(self.tree(head="newer")), branch=self.branch)
+        Path(record["rc_file"]).write_text("0\n2026-01-01T00:00:00Z\n")
+        self.world.trees[record["cwd"]] = self.world.trees.pop(record["cwd"], self.branch)
+        self.world.tabs = []
+        self.world.prs = {self.branch: ["CLOSED"], "task/sib": ["CLOSED"]}
+        report = self.cleanup(go=False)
+        self.assertIn(f"would remove {sibling} (task/sib)", report)
+        self.assertIn(f"would remove {record['cwd']} ({self.branch})", report)
+        self.assertTrue(all("--head" in c for c in self.world.calls if c[0] == "gh"))
 
 
 @unittest.skipUnless(
