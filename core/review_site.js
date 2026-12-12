@@ -40,7 +40,7 @@ function openKey(k){
   (d.matches||[]).forEach(function(m){h+='<blockquote><b>'+esc(m.register)+'</b> '+esc(m.register_id||'')+' '+esc(m.status||'')
     +'<br>'+esc(m.scope||'')+'<br>'+link(m.source_url)+'</blockquote>';});
   var qs=d.quotes||[];
-  if(qs.length){h+='<h3>Quotes ('+qs.length+')</h3>';}
+  if(qs.length){h+='<h3>Quotes'+(d.shown?': '+esc(d.shown):' ('+qs.length+')')+'</h3>';}
   qs.forEach(function(q){h+='<blockquote>\u201c'+marked(q.quote,d.statement||c.v)+'\u201d<br><small>'+link(q.url)
     +(q.date?' \u00b7 snapshot '+esc(String(q.date).slice(0,10)):'')+(q.tier?' \u00b7 '+esc(q.tier):'')+'</small></blockquote>';});
   if(!qs.length&&!(d.matches||[]).length){h+='<p class="lede">'+esc(d.why||c.t||'No source supports a value here.')+'</p>';}
@@ -52,7 +52,7 @@ window.rsOpen=openKey;
 document.addEventListener('mouseover',function(e){var t=e.target.closest&&e.target.closest('[data-k]');
   if(!t||!D){tip.style.display='none';return;}
   var k=t.getAttribute('data-k'),c=cellOf(k)||{s:'not_stated'},col=colOf(k),d=c.d||{},q=(d.quotes||[])[0];
-  tip.innerHTML='<b>'+esc(col.label)+'</b>'+esc(WORDS[c.s])+(c.v?': '+esc(c.v):'')
+  tip.innerHTML='<b>'+esc(col.label)+'</b>'+esc(WORDS[c.s])+(c.v?': '+esc(c.v):'')+(d.statements?' \u00b7 '+esc(d.statements):'')
     +(q?'<q>\u201c'+esc(String(q.quote).slice(0,160))+'\u201d</q><small>'+esc(host(q.url))+'</small>':'');
   tip.style.display='block';});
 document.addEventListener('mousemove',function(e){if(tip.style.display==='block'){

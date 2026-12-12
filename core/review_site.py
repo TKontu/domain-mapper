@@ -11,8 +11,9 @@ Pure HTML builders (static HTML, inline CSS/JS, no external resources):
   fixed order, one row per topic family; a status legend with counts and a topic key, both
   clickable to highlight across cards; filter and sort controls;
 * an evidence drill-down drawer shared by cards, matrix and compare: value and status, verbatim
-  quotes with the claim highlighted, source URL, snapshot date and tier, rule or model and
-  version, judge verdict, run id and, for criterion-backed cells, the flag form;
+  quotes with the claim highlighted (for services and sectors also the number of statements),
+  source URL, snapshot date and tier, rule or model and version, judge verdict,
+  run id and, for criterion-backed cells, the flag form;
 * :func:`render_compare` and :func:`render_method` built from the same data, and
   :func:`capabilities_section`, the full per-provider evidence list inserted into entity pages.
 
@@ -434,6 +435,7 @@ def render_method(
             for g in GROUPS
         )
         + f"</ul><p>Selection rule: {_e(report.get('rule', ''))}.</p>"
+        + f"<p>{_e(STATEMENTS_NOTE)}</p>"
         + (f"<p>{_e(UNIT_ROWS_NOTE)}</p>" if report.get("unit_rows") else "")
         + f"<h2>Square states</h2><ul class='legend' style='display:block'>{states}</ul>"
         "<h2>Models and versions</h2><ul>"
@@ -447,6 +449,12 @@ def render_method(
     return _page("Method", body, METHOD_ID, href=href, product=product)
 
 
+# MAP-702: what the count in hover titles, drill-down and entity pages means.
+STATEMENTS_NOTE: Final = (
+    "The number of statements given for a service or sector is the number of different quotes"
+    " found for it (a repeated quote, or one contained in a longer quote, counts once); it is"
+    " not a measure of quality."
+)
 # UNIT-698: shown only when the map was built with declared unit rows.
 UNIT_ROWS_NOTE: Final = (
     "In services, sectors and profiles, a row declared as named after a legal unit counts only"
@@ -511,7 +519,7 @@ def capabilities_section(columns: Sequence[Column], entity_id: int) -> str:
                 how = f"{how} · {receipt}" if how else receipt
             out.append(
                 f'<li><span class="chip"><span class="sq st-{state}"></span>{_e(c.label)}</span>'
-                f" {_e(cell.text)}{src}"
+                f" {_e(cell.text)}{' · ' + _e(d['shown']) if d.get('shown') else ''}{src}"
                 + (f'<div class="src">{how}</div>' if how else "")
                 + (
                     f'<div class="src">{_e(cell.title)}</div>'
