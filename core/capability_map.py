@@ -4,7 +4,8 @@ Pure helpers, no I/O beyond what callers pass in:
 
 * item ids and loading of accepted dossier items (``items.jsonl`` of ``dossier-extract``);
 * the service/sector taxonomy prompt and its mechanical validation (unknown item ids are
-  rejected, labels deduplicated, a service item belongs to at most one service);
+  rejected, labels deduplicated, a service item belongs to at most one service); a few service
+  references to items of another kind are dropped and counted first (TAX-693);
 * the capability-map grid: column groups services / sectors / company facts / accreditation.
   Services and sectors (LM r583) are kept when at least ``MIN_PROVIDERS`` (2) providers offer
   them and are sorted by provider count, descending, ties by label; facts and accreditation keep
@@ -38,6 +39,9 @@ PROMPT_VERSION: Final = "v1"  # PV-01: bump on any prompt-template change
 MIN_SHARE: Final = 0.30
 MAX_QUOTES: Final = 5  # STYLE-597: quotes per drill-down cell
 MIN_PROVIDERS: Final = 2  # LM r583: services/sectors shown when >= 2 providers offer them
+# TAX-693: largest share of service references that may name an item of another kind and be
+# dropped (observed: 3 of 972); above it the whole answer is refused.
+MAX_WRONG_KIND_SHARE: Final = 0.02
 COUNT_GROUPS: Final = ("services", "sectors")
 OTHER_FAMILY: Final = "Other"
 FAMILIES_PURPOSE: Final = "capability_families"
@@ -199,6 +203,38 @@ def resolve_refs(parsed: object, items: Sequence[Item]) -> object:
             for e in entries
         ]
     return out
+
+
+def items_digest(items: Sequence[Item]) -> str:
+    """SHA-256 of the ordered item ids: prompt refs mean the same items only if it matches."""
+    return hashlib.sha256("\n".join(i.id for i in items).encode()).hexdigest()
+
+
+def drop_wrong_kind_services(parsed: object, items: Sequence[Item]) -> tuple[object, int]:
+    """``parsed`` (refs resolved) without service references to known non-service items.
+
+    Returns the cleaned answer and the dropped count; raises :class:`TaxonomyError` when more than
+    :data:`MAX_WRONG_KIND_SHARE` of all service references are of the wrong kind. Every other
+    defect is left for :func:`validate_taxonomy`, which stays strict.
+    """
+    if not isinstance(parsed, Mapping) or not isinstance(parsed.get("services"), list):
+        return parsed, 0
+    wrong = {i.id for i in items if i.kind != "service"}
+    total = dropped = 0
+    services: list[object] = []
+    for entry in parsed["services"]:
+        if isinstance(entry, Mapping) and isinstance(entry.get("item_ids"), list):
+            kept = [i for i in entry["item_ids"] if str(i) not in wrong]
+            total += len(entry["item_ids"])
+            dropped += len(entry["item_ids"]) - len(kept)
+            entry = {**entry, "item_ids": kept}
+        services.append(entry)
+    if dropped and dropped / total > MAX_WRONG_KIND_SHARE:
+        raise TaxonomyError(
+            f"services: {dropped} of {total} references name an item of another kind"
+            f" (limit {MAX_WRONG_KIND_SHARE:.0%})"
+        )
+    return {**parsed, "services": services}, dropped
 
 
 def _fold(label: str) -> str:

@@ -7149,7 +7149,8 @@ def dossier_render_cmd(
 @app.command(
     name="capability-taxonomy",
     help="CAPMAP-582: cluster verified dossier items into services and sectors (one paid call);"
-    " --families adds service families to an existing taxonomy (CAPMAP-583, one paid call).",
+    " --families adds service families to an existing taxonomy (CAPMAP-583, one paid call);"
+    " --from-raw re-validates a saved refused answer without a call (TAX-693).",
 )
 def capability_taxonomy_cmd(
     scope: ScopeOpt,
@@ -7160,16 +7161,31 @@ def capability_taxonomy_cmd(
     families: Annotated[
         bool, typer.Option("--families", help="Add a families mapping to the --out taxonomy.")
     ] = False,
+    from_raw: Annotated[
+        Path | None,
+        typer.Option(
+            "--from-raw", help="Validate this saved <out>.rejected-*.json; no model call, no spend."
+        ),
+    ] = None,
     max_usd: Annotated[float, typer.Option("--max-usd", help="Run spend cap (USD).")] = 1.0,
     max_tokens: Annotated[int, typer.Option("--max-tokens", min=256)] = 16_000,
 ) -> None:
-    """One extractor-model call proposes labels; assignments are validated mechanically."""
+    """One extractor-model call proposes labels; assignments are validated mechanically.
+
+    A refused answer is kept beside ``out``; ``--from-raw`` validates it again for free.
+    """
+    if from_raw is not None and families:
+        typer.echo("error: --from-raw cannot be combined with --families", err=True)
+        raise typer.Exit(2)
     if families:
         _capability_families(scope, out, max_usd=min(max_usd, 0.5), max_tokens=max_tokens)
         return
     if items is None:
         typer.echo("error: --items is required without --families", err=True)
         raise typer.Exit(2)
+    if from_raw is not None:
+        _taxonomy_from_raw(from_raw, items, out)
+        return
     settings = _load(scope)
     try:
         extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
@@ -7219,31 +7235,116 @@ def capability_taxonomy_cmd(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
         try:
-            taxonomy = capability_map_mod.validate_taxonomy(
-                capability_map_mod.resolve_refs(res.parsed, verified), verified
-            )
+            taxonomy, dropped = _checked_taxonomy(res.parsed, verified)
         except capability_map_mod.TaxonomyError as exc:
-            _close_run(engine, run_id, FAILED)
             typer.echo(f"error: taxonomy rejected: {exc} (usd {res.cost:.4f})", err=True)
+            raw = {
+                "prompt_version": capability_map_mod.PROMPT_VERSION,
+                "model": extractor.model,
+                "usd": res.cost,
+                "items": len(verified),
+                "items_sha256": capability_map_mod.items_digest(verified),
+                "answer": res.parsed,
+            }
+            try:
+                saved = _save_rejected(out, run_id, raw)
+            except OSError as err:
+                typer.echo(f"error: raw answer not saved: {err}", err=True)
+            else:
+                typer.echo(f"raw answer saved, re-check with --from-raw {saved}", err=True)
+            _close_run(engine, run_id, FAILED)
             raise typer.Exit(2) from None
         _close_run(engine, run_id, FINISHED)
     finally:
         engine.dispose()
+    _write_taxonomy(
+        out, taxonomy, dropped=dropped, items=len(verified), model=extractor.model, usd=res.cost
+    )
+
+
+def _checked_taxonomy(
+    answer: object, verified: Sequence[capability_map_mod.Item]
+) -> tuple[dict[str, dict[str, list[str]]], int]:
+    """Validated groups of a raw model answer and its dropped wrong-kind service references."""
+    cleaned, dropped = capability_map_mod.drop_wrong_kind_services(
+        capability_map_mod.resolve_refs(answer, verified), verified
+    )
+    return capability_map_mod.validate_taxonomy(cleaned, verified), dropped
+
+
+def _save_rejected(out: Path, run_id: int, raw: Mapping[str, object]) -> Path:
+    """Write ``raw`` to a new ``<stem>.rejected-<run id>[-n].json`` beside ``out``."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(raw, indent=2) + "\n"
+    path, n = out.with_name(f"{out.stem}.rejected-{run_id}.json"), 1
+    while True:  # run ids repeat across stores, so the name may be taken
+        try:
+            with path.open("x", encoding="utf-8") as fh:
+                fh.write(text)
+            return path
+        except FileExistsError:
+            n += 1
+            path = out.with_name(f"{out.stem}.rejected-{run_id}-{n}.json")
+
+
+def _write_taxonomy(
+    out: Path,
+    taxonomy: Mapping[str, Mapping[str, Sequence[str]]],
+    *,
+    dropped: int,
+    items: int,
+    model: str,
+    usd: float,
+) -> None:
+    """Write the ``capability-taxonomy`` document to ``out`` and print its summary line."""
     assigned = {i for ids in taxonomy["services"].values() for i in ids}
     doc = {
         "prompt_version": capability_map_mod.PROMPT_VERSION,
-        "model": extractor.model,
-        "usd": round(res.cost, 4),
-        "items": len(verified),
+        "model": model,
+        "usd": round(usd, 4),
+        "items": items,
         "service_items_assigned": len(assigned),
+        "service_refs_dropped": dropped,
         **taxonomy,
     }
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     typer.echo(
         f"services={len(taxonomy['services'])} sectors={len(taxonomy['sectors'])}"
-        f" assigned={len(assigned)} usd={res.cost:.4f}"
+        f" assigned={len(assigned)} dropped={dropped} usd={usd:.4f}"
     )
+
+
+def _taxonomy_from_raw(path: Path, items: Path, out: Path) -> None:
+    """TAX-693: validate a saved refused answer against ``items``; no model, run row or spend."""
+
+    def refuse(why: str) -> NoReturn:
+        typer.echo(f"error: --from-raw {path}: {why}", err=True)
+        raise typer.Exit(2)
+
+    if path.resolve() == out.resolve():
+        refuse("--out must be another file")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        refuse(f"cannot be read: {exc}")
+    if not isinstance(raw, dict) or "answer" not in raw:
+        refuse("not a saved taxonomy answer")
+    model, usd = raw.get("model"), raw.get("usd")
+    if not isinstance(model, str):
+        refuse("model is missing or malformed")
+    if isinstance(usd, bool) or not isinstance(usd, int | float) or not 0 <= usd < math.inf:
+        refuse("usd is missing or malformed")
+    if raw.get("prompt_version") != capability_map_mod.PROMPT_VERSION:
+        refuse(f"prompt version is not {capability_map_mod.PROMPT_VERSION}")
+    verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
+    if raw.get("items_sha256") != capability_map_mod.items_digest(verified):
+        refuse(f"answer was given for other items or another item order than {items}")
+    try:
+        taxonomy, dropped = _checked_taxonomy(raw["answer"], verified)
+    except capability_map_mod.TaxonomyError as exc:
+        refuse(f"taxonomy rejected: {exc}")
+    _write_taxonomy(out, taxonomy, dropped=dropped, items=len(verified), model=model, usd=usd)
 
 
 def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: int) -> None:
