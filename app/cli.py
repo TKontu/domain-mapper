@@ -8436,6 +8436,9 @@ def _with_unit_rows[T](
     is one of ``url``, else of the first snapshot of ``url`` with the same content digest, so a
     statement is judged on the page version it cites, also when that version's text is stored
     under an identical snapshot.
+
+    UNIT-702: each unit also gets the repeated blocks of its entity's stored pages. They are read
+    once per declared entity, one snapshot at a time; only line digests are kept.
     """
     if db is None:
         typer.echo("error: --unit-rows reads page text and needs --entity-names-db", err=True)
@@ -8451,10 +8454,35 @@ def _with_unit_rows[T](
         try:
 
             def stored(snapshot_id: int | None) -> str | None:
-                rows = con.execute(
-                    "SELECT text FROM chunk WHERE snapshot_id = ? ORDER BY seq", (snapshot_id,)
-                )
-                return "\n".join(str(t) for (t,) in rows) or None
+                """Text of one snapshot; overlap of chunks is skipped within one document page.
+
+                A repeated overlap would start inside a line and make that line look unique.
+                """
+                parts: list[str] = []
+                end, last = 0, None
+                for body, start, stop, page in con.execute(
+                    "SELECT text, char_start, char_end, page FROM chunk"
+                    " WHERE snapshot_id = ? ORDER BY seq",
+                    (snapshot_id,),
+                ):
+                    if page != last:
+                        end, last = 0, page
+                    if parts and start >= end:
+                        parts.append("\n")
+                    parts.append(str(body)[max(0, end - start) :])
+                    end = max(end, stop)
+                return "".join(parts) or None
+
+            def entity_pages(entity_id: int) -> Iterator[Iterator[str]]:
+                """Per stored page of the entity, the texts of its versions."""
+                versions: dict[str, list[int]] = {}
+                for sid, url in con.execute(
+                    "SELECT id, COALESCE(final_url, url) FROM snapshot WHERE entity_id = ?",
+                    (entity_id,),
+                ):
+                    versions.setdefault(unit_rows_mod.url_key(url), []).append(sid)
+                for sids in versions.values():
+                    yield (text for sid in sids if (text := stored(sid)))
 
             def page_text(url: str, sha256: str | None, snapshot_id: int | None) -> str | None:
                 if snapshot_id is not None:
@@ -8478,6 +8506,12 @@ def _with_unit_rows[T](
                 ).fetchone()
                 return stored(same)
 
+            units = {
+                eid: dataclasses.replace(
+                    unit, repeated=unit_rows_mod.repeated_blocks(entity_pages(eid))
+                )
+                for eid, unit in units.items()
+            }
             return apply(units, page_text)
         finally:
             con.close()

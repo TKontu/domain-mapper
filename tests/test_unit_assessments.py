@@ -148,16 +148,18 @@ def _store(path: Path) -> Path:
     con = sqlite3.connect(path)
     con.executescript(
         "CREATE TABLE entity (id INTEGER, name TEXT, primary_domain TEXT);"
-        "CREATE TABLE snapshot (id INTEGER, url TEXT, final_url TEXT, sha256 TEXT);"
-        "CREATE TABLE chunk (snapshot_id INTEGER, seq INTEGER, text TEXT);"
+        "CREATE TABLE snapshot (id INTEGER, url TEXT, final_url TEXT, sha256 TEXT,"
+        " entity_id INTEGER DEFAULT 1);"
+        "CREATE TABLE chunk (snapshot_id INTEGER, seq INTEGER, text TEXT, page INTEGER,"
+        " char_start INTEGER DEFAULT 0, char_end INTEGER DEFAULT 0);"
         "INSERT INTO entity VALUES (1, 'Acme Oy', 'acme.example'), (2, 'Beta', 'beta.example');"
     )
     con.executemany(
-        "INSERT INTO snapshot VALUES (?, ?, ?, ?)",
+        "INSERT INTO snapshot (id, url, final_url, sha256) VALUES (?, ?, ?, ?)",
         [(1, GROUP, GROUP, "a"), (2, OWN, OWN, "b"), (3, OWN, OWN, "b"), (4, OWN, OWN, "c")],
     )
     con.executemany(  # snapshot 3 has no text of its own, 2 is identical; 4 is an older version
-        "INSERT INTO chunk VALUES (?, ?, ?)",
+        "INSERT INTO chunk (snapshot_id, seq, text) VALUES (?, ?, ?)",
         [(1, 0, "The Acme group"), (2, 1, "Oy prints"), (2, 0, "Acme"), (4, 0, "The group")],
     )
     con.commit()
