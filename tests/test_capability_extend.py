@@ -387,9 +387,9 @@ def test_budget_refusal_mid_run_keeps_the_paid_batches(ext: _Ext, monkeypatch) -
     ext.write_base(services={"Testing": []}, sectors={})
     ext.cost = 0.6
     res = ext.run("--max-usd", "1.0")
-    assert res.exit_code == 2 and "budget" in res.stderr
+    assert res.exit_code == 1 and "spend cap" in res.stderr  # CAP-701: exit 1, no failed calls
     assert len(ext.prompts) == 2 and ext.doc()["considered"] == ids[:2]
-    assert _summary(res)["failed_calls"] == "2"
+    assert _summary(res)["failed_calls"] == "0" and _summary(res)["not_done"] == "2"
 
 
 # --- point 8: summary ----------------------------------------------------------------------------

@@ -206,8 +206,8 @@ def test_cloud_all_extractor_and_verifier_share_one_budget(engine, monkeypatch) 
     assert _logged_usd(engine) <= 1.0 + CALL_USD
     assert len(posts) == 3  # the first entity; later units make no call
     assert _logged_usd(engine) == pytest.approx(3 * CALL_USD)
-    assert "LlmBudgetExceeded" in result.output
-    assert "entities 4 failed 6 adjudicated 0" in result.output
+    assert "stopped by the spend cap" in result.output
+    assert "entities 2 failed 0 adjudicated 0 not_done 6" in result.output  # CAP-701
     assert {r.entity_id for r in assessments(engine)} == {seeded[0][0]}
     assert [r.status for r in runs(engine)] == [FAILED]
 

@@ -659,7 +659,7 @@ def test_cli_all_stops_after_billed_truncated_answers(engine, monkeypatch) -> No
     posts = _cloud_env(monkeypatch, lambda n: _billed("max_tokens", response([])))
     result = _understand()
     assert result.exit_code == 1, result.output
-    assert "understood 0 skipped 0 failed 8" in result.output
+    assert "understood 0 skipped 0 failed 3 not_done 5" in result.output
     assert len(posts) == 3
     assert _logged_usd(engine) == pytest.approx(3 * CALL_USD)
     assert _logged_usd(engine) <= 1.0 + CALL_USD
@@ -752,7 +752,7 @@ def test_cli_measured_run_proceeds_and_still_stops_at_the_budget(engine, monkeyp
     seed_calls(engine, 30, model=load_settings().cloud_llm_model)
     result = _understand("--no-verify")
     assert result.exit_code == 1, result.output
-    assert "understood 3 skipped 0 failed 5" in result.output
+    assert "understood 3 skipped 0 failed 0 not_done 5" in result.output
     assert len(posts) == 3  # 1.2 USD: the budget plus at most one call
     planned, actual = _cost_line(result.output)
     assert planned < 1.0 and actual == pytest.approx(3 * CALL_USD)

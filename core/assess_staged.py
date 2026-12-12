@@ -27,7 +27,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from typing import Final, Literal
 
-from adapters.llm import LLM, LlmError
+from adapters.llm import LLM, LlmBudgetExceeded, LlmError
 from core.assess import (
     EVIDENCE_BEGIN,
     EVIDENCE_END,
@@ -1132,6 +1132,7 @@ def assess_staged_batch(
     partial_support: bool = False,
     identity: EntityIdentity | None = None,
     quote_vote: int = 1,
+    finished: dict[str, StagedOutcome] | None = None,
 ) -> dict[str, StagedOutcome]:
     """Step 7c for several gated-in criteria with one extractor call per batch.
 
@@ -1139,7 +1140,9 @@ def assess_staged_batch(
     :func:`plan_batches`. A missing, duplicated or unparseable entry falls back to one
     :func:`assess_staged` call for that criterion. Verifier and routing run per criterion.
     An ``LlmError`` from a batch call sends every criterion of that batch to the same
-    single-call fallback; an ``LlmError`` from a single call propagates.
+    single-call fallback; an ``LlmError`` from a single call propagates. ``LlmBudgetExceeded``
+    propagates at once from any call, without a fallback (CAP-701). ``finished``, when given, is
+    the dict that is filled and returned, so the caller has the finished outcomes after an error.
     Criteria in ``calibrate_weak_skip`` (CV-10) are batched apart from the others, without
     :data:`CALIBRATE_WEAK`; empty leaves batching unchanged.
     ``quote_vote`` N > 1 (SA-09) makes N calls per batch; each criterion keeps the
@@ -1150,7 +1153,7 @@ def assess_staged_batch(
         raise ValueError("max_batch_chars must be >= 1")
     if quote_vote < 1:
         raise ValueError("quote_vote must be >= 1")
-    out: dict[str, StagedOutcome] = {}
+    out: dict[str, StagedOutcome] = {} if finished is None else finished
     packed: list[tuple[BatchUnit, list[tuple[int, str]]]] = []
     dropped: dict[str, int] = {}
     for unit in units:
@@ -1193,6 +1196,8 @@ def assess_staged_batch(
                     run_id=run_id,
                     json_schema=batch_schema(rubric, group, subject_match, identity is not None),
                 )
+            except LlmBudgetExceeded:
+                raise
             except LlmError as exc:
                 _log.info("%s: batch call failed for %s: %s", BATCH_PURPOSE, ", ".join(ids), exc)
                 answers = {}
