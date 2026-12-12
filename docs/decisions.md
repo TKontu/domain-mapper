@@ -257,3 +257,15 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   differ (1 of 38 did here). Repeatability is shown by agreement across repeats, not by identical
   output, and any rule that leans on screen verdicts states the repeat agreement it rests on.
 - **Carried in:** `todo.md` SC-06 row, PR #824.
+
+## LM r697 A row named after a legal unit counts only that unit (2026-12-12, loop manager under Op r471; drafted by planner, operator-owned per D-002)
+
+- **Context:** two in-scope providers are named after a national legal unit, but nearly all their stored pages
+  describe the international group. 28 of the 202 filled service and sector cells of the map
+  come from those two rows (IDENT-697, PR #1285, `docs/runs/IDENT-697.md`).
+- **Ruling:** the recommended option is taken (Op r471). A row named after a legal unit counts only
+  that unit's own pages and register records. Group-level pages do not fill the unit's cells: the 28
+  cells are dropped, and the 11 cells from the unit's register identifiers are added.
+- **Optional:** group evidence may be kept as a separate note labelled as the group's, never as a cell.
+- **Effect on fill:** the fill figure falls, because the dropped cells did not describe the provider in the row.
+- **Carried in:** `todo.md` UNIT-698 row.

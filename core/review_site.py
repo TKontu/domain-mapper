@@ -434,7 +434,8 @@ def render_method(
             for g in GROUPS
         )
         + f"</ul><p>Selection rule: {_e(report.get('rule', ''))}.</p>"
-        f"<h2>Square states</h2><ul class='legend' style='display:block'>{states}</ul>"
+        + (f"<p>{_e(UNIT_ROWS_NOTE)}</p>" if report.get("unit_rows") else "")
+        + f"<h2>Square states</h2><ul class='legend' style='display:block'>{states}</ul>"
         "<h2>Models and versions</h2><ul>"
         + "".join(f"<li>{_e(k)}: {_e(v)}</li>" for k, v in meta.items() if v)
         + "</ul><h2>What each conclusion rests on</h2><p>Click any square or cell: the drawer"
@@ -446,6 +447,11 @@ def render_method(
     return _page("Method", body, METHOD_ID, href=href, product=product)
 
 
+# UNIT-698: shown only when the map was built with declared unit rows.
+UNIT_ROWS_NOTE: Final = (
+    "In services, sectors and profiles, a row declared as named after a legal unit counts only"
+    " that unit's pages: pages that name the unit or were checked to describe it."
+)
 _STATE_MEANING: Final[Mapping[str, str]] = {
     "offers": "a judge-accepted, grounded quote states it, or a register lists the provider",
     "inferred": "derived from stated facts rather than stated directly",
