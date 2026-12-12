@@ -383,7 +383,10 @@ def keep_column(column: Column, providers: Sequence[Provider], share: float = MI
 def service_columns(
     taxonomy: Mapping[str, Mapping[str, Sequence[str]]], items: Sequence[Item], group: str
 ) -> list[Column]:
-    """One column per taxonomy label; a cell cites the provider's first supporting item."""
+    """One column per taxonomy label; a cell cites the provider's first supporting item.
+
+    Its title and drill-down also say how many statements it rests on (MAP-702).
+    """
     by_id = {i.id: i for i in items}
     cols: list[Column] = []
     for label, ids in taxonomy.get(group, {}).items():
@@ -396,20 +399,56 @@ def service_columns(
         for eid, found in support.items():
             item = found[0]
             text = "offers" if group == "services" else "serves"
-            col.cells[eid] = Cell(
-                text, f"{item.text} — “{item.quote}”", item.url, detail=_item_detail(found)
-            )
+            detail = _item_detail(found)
+            title = f"{detail['statements']} · {item.text} — “{item.quote}”"
+            col.cells[eid] = Cell(text, title, item.url, detail=detail)
         cols.append(col)
     return cols
 
 
+def distinct_statements(found: Sequence[Item]) -> list[Item]:
+    """MAP-702: one item per different quote, in input order; their number is the cell's count.
+
+    The quote is what the source says, so it alone decides, with case and whitespace folded:
+
+    * the same quote counts once, from the same or another address, also when two items word
+      their own text differently; the first item is kept;
+    * a quote contained in another one as whole words (a heading repeated in a sentence) adds
+      nothing to it and is not counted; the longer quote takes the place of the shorter one, so
+      the first listed quote always contains the quote of the cell's first item.
+    """
+    by_quote: dict[str, Item] = {}
+    for item in found:
+        by_quote.setdefault(_fold(item.quote), item)
+    quotes = list(by_quote)
+    place = {q: n for n, q in enumerate(quotes)}
+    inner: set[str] = set()
+    for q in quotes:
+        whole = re.compile(rf"(?<!\w){re.escape(q)}(?!\w)")
+        for other in quotes:
+            if other != q and (not q or whole.search(other)):
+                inner.add(q)
+                place[other] = min(place[other], quotes.index(q))
+    kept = [q for q in quotes if q not in inner]
+    return [by_quote[q] for q in sorted(kept, key=place.__getitem__)]
+
+
 def _item_detail(found: Sequence[Item]) -> dict[str, object]:
-    """Drill-down of a service/sector cell: its supporting items' quotes, model and judge."""
+    """Drill-down of a service/sector cell: its statements' quotes, model and judge.
+
+    ``statements`` is the full count in words, ``shown`` the same or, when the list is cut at
+    :data:`MAX_QUOTES`, "showing 5 of 8 statements". No other cell has these keys.
+    """
     first = found[0]
+    distinct = distinct_statements(found)
+    count = f"{len(distinct)} statement{'' if len(distinct) == 1 else 's'}"
+    cut = len(distinct) > MAX_QUOTES
     return {
         "statement": first.text,
+        "statements": count,
+        "shown": f"showing {MAX_QUOTES} of {count}" if cut else count,
         "quotes": [
-            {"quote": i.quote, "url": i.url, "date": i.retrieved_utc} for i in found[:MAX_QUOTES]
+            {"quote": i.quote, "url": i.url, "date": i.retrieved_utc} for i in distinct[:MAX_QUOTES]
         ],
         "rule": "dossier item accepted by the judge and grounded verbatim"
         + (f" ({first.grounding_method})" if first.grounding_method else ""),

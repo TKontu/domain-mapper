@@ -286,3 +286,142 @@ def test_entity_page_fact_line_shows_register_receipt() -> None:
     assert '<a href="https://avoindata.prh.fi/x">' in html_out
     assert "sha256: " + "ab" * 32 in html_out
     assert "run_id: 7" in html_out and "stage: register" in html_out
+
+
+# --- MAP-702: how many statements a service or sector cell rests on -----------------------------
+
+
+def _counted(quotes: list[str], group: str = "services") -> cm.Cell:
+    """The one cell built from items with these quotes, each on its own address."""
+    items = [
+        cm.Item(f"e1-{n}", 1, "service", f"Text {n}", q, f"https://a.example/{n}", "2026-12-01")
+        for n, q in enumerate(quotes)
+    ]
+    cols = cm.service_columns({group: {"L": [i.id for i in items]}}, items, group)
+    return cols[0].cells[1]
+
+
+def _listed(cell: cm.Cell) -> list[str]:
+    quotes = cell.detail["quotes"]
+    assert isinstance(quotes, list)
+    return [q["quote"] for q in quotes]
+
+
+def _rows(n: int) -> list[str]:
+    return [f"Quote number {k}." for k in range(n)]
+
+
+def test_statement_count_singular_plural_and_both_groups() -> None:
+    for group in cm.COUNT_GROUPS:
+        one, three = _counted(_rows(1), group), _counted(_rows(3), group)
+        assert one.detail["statements"] == "1 statement"
+        assert three.detail["statements"] == "3 statements"
+        assert one.title == "1 statement · Text 0 — “Quote number 0.”"
+        assert three.title.startswith("3 statements · Text 0 — ")
+        assert one.text == three.text == ("offers" if group == "services" else "serves")
+
+
+def test_repeated_quote_counts_and_shows_once() -> None:
+    cell = _counted(["We test oil.", "  we TEST\n oil. ", "We test steel."])
+    assert cell.detail["statements"] == "2 statements"
+    assert _listed(cell) == ["We test oil.", "We test steel."]
+
+
+def test_quote_contained_in_another_counts_once_and_the_longer_is_shown() -> None:
+    longer = "Our laboratory offers Oil analysis for ships."
+    cell = _counted(["Oil analysis", "We test steel.", longer])
+    assert cell.detail["statements"] == "2 statements"
+    assert _listed(cell) == [longer, "We test steel."]  # in the place of the shorter one
+    # the cell itself still names its first item
+    assert "Text 0 — “Oil analysis”" in cell.title and cell.href == "https://a.example/0"
+    # whole words only
+    assert _counted(["oil", "We test soil."]).detail["statements"] == "2 statements"
+    # one quote in two longer ones: the two longer ones are the statements
+    assert _listed(_counted(["oil", "oil A", "oil B"])) == ["oil A", "oil B"]
+    assert _listed(_counted(["oil", "test oil", "we test oil"])) == ["we test oil"]
+    assert _counted(["", "We test oil."]).detail["statements"] == "1 statement"
+
+
+def test_count_is_full_when_the_list_is_capped() -> None:
+    at, over = _counted(_rows(cm.MAX_QUOTES)), _counted([*_rows(8), "quote number 0."])
+    assert at.detail["shown"] == "5 statements" and len(_listed(at)) == 5
+    assert over.detail["statements"] == "8 statements"
+    assert over.detail["shown"] == "showing 5 of 8 statements" and len(_listed(over)) == 5
+
+
+def test_statement_count_on_entity_matrix_and_method_pages() -> None:
+    cell = _counted([f"{HOSTILE} {q}" for q in _rows(8)])
+    cols = [cm.Column("services", "services:L", "L", {1: cell}), *_columns()[2:]]
+    section = rs.capabilities_section(cols, 1)
+    assert "</span> offers · showing 5 of 8 statements<blockquote>" in section
+    assert section.count("statements") == 1  # facts and accreditation carry no count
+    matrix = rs.matrix_page(cm.render_map(cols, PROVIDERS), cols, PROVIDERS)
+    table = matrix.split('<table class="mx">', 1)[1].split("</table>", 1)[0]
+    assert table.count(" statements · ") == 1 and "<script>" not in table
+    assert ">offers</a></td>" in table  # the visible text is unchanged
+    method = rs.render_method(cols, PROVIDERS, {"rule": "r1"})
+    assert method.count(rs._e(rs.STATEMENTS_NOTE)) == 1
+
+
+def test_facts_and_accreditation_carry_no_count() -> None:
+    for c in _columns()[2:]:
+        for cell in c.cells.values():
+            assert not {"statements", "shown"} & set(cell.detail)
+            assert "statement" not in cell.title
+
+
+_DOM_STUB = """
+const fs=require('fs'),[,,js,data,keys]=process.argv,on={},made=[];
+const node=()=>({style:{},dataset:{},classList:{add(){},remove(){},toggle(){}},setAttribute(){}});
+global.window=global;global.innerWidth=1000;global.location={search:''};
+global.localStorage={getItem(){return null;},setItem(){}};
+global.document={documentElement:node(),body:{appendChild(){},classList:node().classList},
+ createElement(){const n=node();made.push(n);return n;},
+ getElementById(){return {textContent:fs.readFileSync(data,'utf8')};},
+ querySelector(){return null;},querySelectorAll(){return [];},
+ addEventListener(t,f){(on[t]=on[t]||[]).push(f);}};
+new Function(fs.readFileSync(js,'utf8'))();
+const out={};
+for(const k of JSON.parse(keys)){
+ window.rsOpen(k);const cell={getAttribute(){return k;}};
+ on.mouseover.forEach(f=>f({target:{closest(){return cell;}}}));
+ out[k]={tip:made[0].innerHTML,drawer:made[1].innerHTML};}
+console.log(JSON.stringify(out));
+"""
+
+
+def test_drawer_and_tooltip_show_the_count(tmp_path):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    cols = [
+        cm.Column("services", "services:A", "A", {2: _counted(_rows(8))}),
+        cm.Column("sectors", "sectors:B", "B", {2: _counted(_rows(1), "sectors")}),
+        *_columns()[2:],
+    ]
+    staff = next(i for i, c in enumerate(cols) if c.label == "staff")
+    for name, text in (
+        ("rs.js", rs.JS),
+        ("stub.js", _DOM_STUB),
+        ("data.json", json.dumps(rs.site_data(cols, PROVIDERS))),
+    ):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    keys = ["2:0", "2:1", f"2:{staff}"]
+    r = subprocess.run(
+        [node, "stub.js", "rs.js", "data.json", json.dumps(keys)],
+        capture_output=True, text=True, cwd=tmp_path,
+    )  # fmt: skip
+    assert r.returncode == 0, r.stderr
+    many, one, fact = (json.loads(r.stdout)[k] for k in keys)
+    assert "<h3>Quotes: showing 5 of 8 statements</h3>" in many["drawer"]
+    assert many["drawer"].count("<blockquote>") == 5
+    assert "Offers / listed: offers · 8 statements<q>" in many["tip"]
+    assert "<h3>Quotes: 1 statement</h3>" in one["drawer"]
+    assert "serves · 1 statement<q>" in one["tip"]
+    assert "<h3>Quotes (1)</h3>" in fact["drawer"] and "Inferred: 12<q>" in fact["tip"]
+    assert "statement" not in fact["drawer"] + fact["tip"]
