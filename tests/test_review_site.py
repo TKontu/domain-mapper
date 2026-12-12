@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 
+import pytest
+
 from core import capability_map as cm
 from core import review_site as rs
 
@@ -361,6 +363,79 @@ def test_statement_count_on_entity_matrix_and_method_pages() -> None:
     assert ">offers</a></td>" in table  # the visible text is unchanged
     method = rs.render_method(cols, PROVIDERS, {"rule": "r1"})
     assert method.count(rs._e(rs.STATEMENTS_NOTE)) == 1
+
+
+def _owner(held: list[int], unchecked: int = 0) -> dict[str, object]:
+    """A ``pdf_owner`` report: accepted statements per held-back document, items not checked."""
+    return {
+        "entities": {"1": {"items_not_checked": unchecked}, "2": {"items_not_checked": 0}},
+        "held": [
+            {"entity_id": 1, "url": f"https://a.example/{n}.pdf", "items": 9, "items_accepted": k}
+            for n, k in enumerate(held)
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("owner", "result"),
+    [
+        (_owner([]), "No document was held back for this map."),
+        (
+            _owner([1]),
+            "For this map 1 document with 1 accepted statement (repeated quotes included)"
+            " was held back.",
+        ),
+        (
+            _owner([2, 1]),
+            "For this map 2 documents with 3 accepted statements (repeated quotes included)"
+            " were held back.",
+        ),
+        (
+            _owner([], 1),
+            "No document was held back for this map. 1 statement could not be checked and was"
+            " kept.",
+        ),
+        (
+            _owner([1], 4),
+            "For this map 1 document with 1 accepted statement (repeated quotes included)"
+            " was held back. 4 statements could not be checked and were kept.",
+        ),
+    ],
+)
+def test_method_page_tells_the_document_rule(owner: dict[str, object], result: str) -> None:
+    method = rs.render_method(_columns(), PROVIDERS, {"rule": "r1", "pdf_owner": owner})
+    assert f"<p>{rs._e(rs.DOCUMENTS_NOTE)} {result}</p>" in method
+    assert "a.example" not in method and not any(p.name in method for p in PROVIDERS)
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        {},
+        {"pdf_owner": None},
+        {"pdf_owner": {"not_run": "no table", "held": [], "entities": _owner([], 7)["entities"]}},
+    ],
+)
+def test_method_page_is_silent_when_the_document_rule_did_not_run(
+    report: dict[str, object],
+) -> None:
+    method = rs.render_method(_columns(), PROVIDERS, {"rule": "r1", **report})
+    assert "held back" not in method and "could not be checked" not in method
+
+
+def test_method_page_gives_the_number_of_quotes_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    method = rs.render_method(_columns(), PROVIDERS, {"rule": "r1"})
+    assert "in full" not in method and f"at most {cm.MAX_QUOTES} quotes" in method
+    monkeypatch.setattr(rs, "MAX_QUOTES", 3)
+    assert "at most 3 quotes" in rs.render_method(_columns(), PROVIDERS, {"rule": "r1"})
+
+
+def test_fact_cells_list_at_most_the_same_number_of_quotes() -> None:
+    """The method page gives one number for services, sectors and facts."""
+    evidence = [{"quote": f"quote {n}", "url": "https://a.example/"} for n in range(8)]
+    rows = [{"entity_id": 1, "facts": {"size": {"value": "12", "evidence": evidence}}}]
+    cols = cm.fact_columns(rows, {})
+    assert rs.capabilities_section(cols, 1).count("<blockquote>") == cm.MAX_QUOTES
 
 
 def test_facts_and_accreditation_carry_no_count() -> None:

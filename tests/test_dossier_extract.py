@@ -1382,3 +1382,72 @@ def test_resume_with_a_log_from_before_the_rejected_field(rs: _Resume, monkeypat
     assert rs.report()["invalid"] == 1 and rs.report()["resume"]["kept_entities"] == 2
     assert log.read_text().startswith(old)  # old lines stay as they are
     assert json.loads(log.read_text().splitlines()[-1])["rejected"] == []
+
+
+# --- DX-704: rejected entries per reason in the report -----------------------------------------
+
+
+def test_rejected_reasons_count_stored_entries_once_per_reason(tmp_path: Path) -> None:
+    log = tmp_path / "o.jsonl"
+    over = dx.MAX_REJECTED_STORED + 7
+    replies: dict[int, list[object]] = {
+        1: ["loose", {"page": 8}, {**_OK, "page": 8}],
+        2: ["loose"] * over,
+        3: [_OK],
+    }
+    with dx.open_outcome_log(log, 0) as lines:
+        for eid, entries in replies.items():
+            out = dx.run_entity(
+                eid, PAGES, extractor=FakeLLM("m", [{"service": entries}]),
+                judge=FakeLLM("j", [{"verdicts": []}] * 3), run_id=1, link_terms=(),
+                input_cap=10**5,
+            )  # fmt: skip
+            dx.append_outcome(lines, out, params={}, bundle="b")
+    stored, _ = dx.read_outcomes(log)
+    assert dx.rejected_reasons(log, stored) == {
+        "entries_counted": 3 + dx.MAX_REJECTED_STORED,
+        "entries_left_out": 7,
+        "entries_per_reason": {
+            "no_quote": 1,
+            "no_text": 1,
+            "not_object": 1 + dx.MAX_REJECTED_STORED,
+            "page_outside_call": 2,
+        },
+    }
+    only = dx.rejected_reasons(log, {3: stored[3]})
+    assert only == {"entries_counted": 0, "entries_left_out": 0, "entries_per_reason": {}}
+
+
+def test_cli_reports_rejected_reasons_fresh_and_resumed(rs: _Resume, monkeypatch) -> None:
+    _reject_for(rs, monkeypatch, 2)
+    rs.ext.fail = {3}
+    expected = {
+        "entries_counted": 1, "entries_left_out": 0,
+        "entries_per_reason": {"page_outside_call": 1},
+    }  # fmt: skip
+    res = rs.run()
+    assert res.exit_code == 0, res.output
+    assert rs.report()["invalid_reasons"] == expected and '"entries_per_reason"' in res.output
+    rs.ext.fail = set()
+    assert rs.run("--resume").exit_code == 0
+    assert rs.ext.calls == [3] and rs.report()["invalid_reasons"] == expected
+    # a changed bundle runs again: only the latest outcome of the entity counts
+    rs.bundle(2, "Entity offers service2. New.")
+    assert rs.run("--resume").exit_code == 0
+    assert rs.ext.calls == [2] and rs.report()["invalid_reasons"] == expected
+
+
+def test_cli_leaves_old_outcome_lines_out_of_the_reasons(rs: _Resume, monkeypatch) -> None:
+    _reject_for(rs, monkeypatch, 1)
+    rs.run()
+    log = rs.out / "outcomes.jsonl"
+    rows = [json.loads(x) for x in log.read_text().splitlines()]
+    for row in rows:
+        del row["rejected"], row["rejected_omitted"]
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    res = rs.run("--resume")
+    assert res.exit_code == 0, res.output
+    assert rs.report()["invalid"] == 1
+    assert rs.report()["invalid_reasons"] == {
+        "entries_counted": 0, "entries_left_out": 1, "entries_per_reason": {},
+    }  # fmt: skip

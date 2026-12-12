@@ -7332,8 +7332,8 @@ def run_dossier_extract(
         finally:
             engine.dispose()
     ran = {o.entity_id for o in outcomes}
+    final, _ = dossier_extract_mod.read_outcomes(log_path)
     if stored:
-        final, _ = dossier_extract_mod.read_outcomes(log_path)
         # an older outcome of an entity the cap kept from re-running is superseded, not current
         final = {i: s for i, s in final.items() if i in ran or i not in cut_off}
         outcomes = [s.summary for s in final.values()]
@@ -7350,6 +7350,7 @@ def run_dossier_extract(
         "expected_usd": round(expected, 4),
         "proposed": sum(o.proposed for o in outcomes),
         "invalid": sum(o.invalid for o in outcomes),
+        "invalid_reasons": dossier_extract_mod.rejected_reasons(log_path, final),
         "grounded": sum(o.grounded for o in outcomes),
         "ungrounded_dropped": sum(o.ungrounded for o in outcomes),
         "accepted": sum(o.accepted for o in outcomes),
@@ -8955,7 +8956,9 @@ def capability_map_cmd(
         ),
         review_site.COMPARE_ID: review_site.render_compare(kept, served),
         review_site.METHOD_ID: review_site.render_method(
-            kept, served, {**tax, "rule": rule, "unit_rows": len(unit_counts)}
+            kept,
+            served,
+            {**tax, "rule": rule, "unit_rows": len(unit_counts), "pdf_owner": pdf_owner},
         ),
     }
     for page_id, text in site_pages.items():
