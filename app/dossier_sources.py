@@ -38,7 +38,12 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import Engine, text
 
-from adapters.crawl_policy import MAX_ROBOTS_BYTES, RobotsPolicy
+from adapters.crawl_policy import (
+    MAX_ROBOTS_BYTES,
+    ExcludedDomains,
+    RobotsPolicy,
+    SiteExcludedError,
+)
 from core.dossier import (
     DossierPrice,
     EntityDeduper,
@@ -168,8 +173,13 @@ def build_entity(
     link_terms: tuple[str, ...],
     web: Web | None,
     robots_sitemaps: Callable[[EntityRef], list[str]] | None = None,
+    excluded: ExcludedDomains | None = None,
 ) -> EntityReport:
-    """Write ``out/<id>/pages.jsonl`` and ``bundle.md`` for ``entity``; return its counts."""
+    """Write ``out/<id>/pages.jsonl`` and ``bundle.md`` for ``entity``; return its counts.
+
+    No page of an ``excluded`` domain is used, stored ones included (SITE-707).
+    """
+    excluded = excluded or ExcludedDomains()
     report = EntityReport(entity.id)
     directory = out / str(entity.id)
     directory.mkdir(parents=True, exist_ok=True)
@@ -209,6 +219,8 @@ def build_entity(
                 bundle.write(f"\n\n# Source: {page.url}\n\n{kept}\n")
 
         for page in stored_pages(engine, entity.id):
+            if excluded.refuse(page.url):
+                continue
             seen.add(url_key(page.url))
             if report.pages >= page_cap:
                 report.capped = True
@@ -217,7 +229,7 @@ def build_entity(
         if web is None:
             return report
         sitemaps = robots_sitemaps(entity) if robots_sitemaps else []
-        found = sitemap_urls(web, entity, sitemaps)
+        found = [u for u in sitemap_urls(web, entity, sitemaps) if not excluded.refuse(u)]
         primary = entity.primary_domain.lower()
         room = page_cap - report.pages
         candidates = rank_sitemap_urls(
@@ -302,6 +314,7 @@ class LiveWeb:
     ``get_robots(url)`` returns ``(status, body, location)`` for one hop without following
     redirects, so :class:`RobotsPolicy` applies the RFC 9309 hop limit (DOSSIER-569 residual);
     without it robots.txt goes through ``get_bytes`` (no redirect handling of its own).
+    No address on an ``excluded`` domain is requested, robots.txt included (SITE-707).
     """
 
     def __init__(
@@ -315,6 +328,7 @@ class LiveWeb:
         fetch_pdf: Callable[[str], Page],
         echo: Callable[[str], None],
         get_robots: Callable[[str], tuple[int, bytes, str | None]] | None = None,
+        excluded: ExcludedDomains | None = None,
     ) -> None:
         self._ua = user_agent
         self._wait = wait
@@ -327,7 +341,8 @@ class LiveWeb:
         self._robots_origin = ""
         self._sitemaps: dict[str, list[str]] = {}
         self._delay_set: set[str] = set()
-        self._policy = RobotsPolicy(self._fetch_robots, user_agent)
+        self._excluded = excluded or ExcludedDomains()
+        self._policy = RobotsPolicy(self._fetch_robots, user_agent, excluded=self._excluded)
 
     def _fetch_robots(self, url: str) -> tuple[int, bytes, str | None]:
         """RobotsPolicy fetch, one hop: rate-limited; records ``Sitemap:`` lines of a 2xx body.
@@ -373,6 +388,9 @@ class LiveWeb:
         return list(self._sitemaps.get(f"https://{entity.primary_domain}", []))
 
     def _admit(self, url: str) -> bool:
+        if self._excluded.refuse(url):
+            self._echo(f"skipped {url} excluded")
+            return False
         if not self._check(url):
             self._echo(f"skipped {url} robots")
             return False
@@ -402,6 +420,9 @@ class LiveWeb:
             return None
         try:
             fetched = (self._pdf if is_pdf_url(url) else self._html)(url)
+        except SiteExcludedError:
+            self._echo(f"skipped {url} excluded")
+            return None
         except Exception as exc:  # noqa: BLE001 - report and continue
             self._echo(f"error {url} {type(exc).__name__}")
             return None
