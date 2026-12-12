@@ -42,6 +42,10 @@ request time per host: two calls for the same host are at least
 each other, and the first call for a host never sleeps. Clock and sleep are
 injected; production passes :func:`time.monotonic` and :func:`time.sleep`.
 
+:class:`ExcludedDomains` (SITE-707) holds the domains a scope pack excludes. An excluded
+host is never asked for its robots.txt, and :class:`ExcludingFetcher` refuses a page whose
+address or final address is excluded before anything of it is stored.
+
 Thread safety is out of scope (residual): one policy and one limiter per crawl
 run.
 """
@@ -56,6 +60,8 @@ from dataclasses import dataclass
 from typing import Final
 from urllib.parse import SplitResult, unquote, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
+
+from adapters.fetcher import Fetcher, FetchError, FetchResult
 
 #: Largest robots.txt body that is decoded and parsed (512 KiB).
 MAX_ROBOTS_BYTES: Final = 512 * 1024
@@ -76,6 +82,80 @@ RobotsFetch = Callable[[str], tuple[int, bytes] | tuple[int, bytes, str | None]]
 
 class CrawlPolicyError(ValueError):
     """A crawl-policy input is invalid: a non-http URL, host or interval."""
+
+
+class SiteExcludedError(FetchError):
+    """The address, or the one it redirects to, is on a domain the scope pack excludes."""
+
+
+def _ascii_host(host: str) -> str:
+    """``host`` in lower case without a final dot, in its ASCII (IDNA) spelling if it has one."""
+    host = unquote(host).strip().rstrip(".").lower()
+    try:
+        return host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return host
+
+
+class ExcludedDomains:
+    """Domains the pack excludes, each with all its subdomains (``excluded_domains``, SITE-707).
+
+    Hosts are compared by whole labels: ``notexample.org`` is not ``example.org``. An address
+    without a scheme is read as a host with a path. :meth:`refuse` also counts the address for
+    the line on stderr; it keeps one string per distinct refused address.
+    """
+
+    def __init__(self, domains: Iterable[str] = ()) -> None:
+        self._domains = frozenset(_ascii_host(d) for d in domains)
+        self._refused: set[str] = set()
+
+    def __bool__(self) -> bool:
+        """Whether any domain is excluded."""
+        return bool(self._domains)
+
+    @property
+    def refused(self) -> int:
+        """Distinct addresses refused so far."""
+        return len(self._refused)
+
+    def matches(self, url: str) -> bool:
+        """Whether the host of ``url`` is an excluded domain or below one."""
+        if not self._domains or not url:
+            return False
+        try:
+            host = urlsplit(url if "//" in url.split("?", 1)[0] else f"//{url}").hostname
+        except ValueError:
+            return False
+        labels = _ascii_host(host or "").split(".")
+        return any(".".join(labels[i:]) in self._domains for i in range(len(labels)))
+
+    def refuse(self, url: str) -> bool:
+        """:meth:`matches`, and count ``url`` when it does."""
+        if not self.matches(url):
+            return False
+        self._refused.add(url)
+        return True
+
+
+class ExcludingFetcher:
+    """A :class:`~adapters.fetcher.Fetcher` that gives nothing from an excluded domain.
+
+    An excluded address is not fetched. The page fetcher service follows redirects itself, so
+    a page that ends on an excluded domain is known only afterwards; it is dropped here, before
+    its body reaches the raw store or the database.
+    """
+
+    def __init__(self, inner: Fetcher, excluded: ExcludedDomains) -> None:
+        self._inner = inner
+        self._excluded = excluded
+
+    def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
+        if self._excluded.refuse(url):
+            raise SiteExcludedError("excluded domain")
+        result = self._inner.fetch(url, render_js=render_js)
+        if self._excluded.refuse(result.final_url):
+            raise SiteExcludedError("redirect to an excluded domain")
+        return result
 
 
 def _split_http(url: str) -> SplitResult:
@@ -256,10 +336,18 @@ class RobotsPolicy:
 
     At most ``max_origins`` origins are cached; the least recently used one is
     evicted and its robots.txt is fetched again on its next use. Not thread-safe.
+
+    Nothing is allowed on an ``excluded`` host and its robots.txt is not fetched; a robots.txt
+    redirect to one is not followed and disallows the host that sent it.
     """
 
     def __init__(
-        self, fetch_robots: RobotsFetch, user_agent: str, *, max_origins: int = 1024
+        self,
+        fetch_robots: RobotsFetch,
+        user_agent: str,
+        *,
+        max_origins: int = 1024,
+        excluded: ExcludedDomains | None = None,
     ) -> None:
         if not isinstance(user_agent, str) or not user_agent.strip():
             raise CrawlPolicyError("user_agent must be a non-empty string")
@@ -268,6 +356,7 @@ class RobotsPolicy:
         if isinstance(max_origins, bool) or not isinstance(max_origins, int) or max_origins < 1:
             raise CrawlPolicyError(f"max_origins must be an int >= 1: {max_origins!r}")
         self._max_origins = max_origins
+        self._excluded = excluded or ExcludedDomains()
         self._fetch_robots = fetch_robots
         self._user_agent = user_agent
         self._cache: OrderedDict[tuple[str, str, int | None], _HostRules] = OrderedDict()
@@ -286,6 +375,8 @@ class RobotsPolicy:
 
     def _rules_for(self, url: str) -> _HostRules:
         scheme, host, port, robots_url = _origin(url)
+        if self._excluded.refuse(url):
+            return _disallow_all()
         key = (scheme, host, port)
         rules = self._cache.get(key)
         if rules is None:
@@ -312,7 +403,7 @@ class RobotsPolicy:
             if status not in _REDIRECT_STATUSES:
                 break
             target = _redirect_target(current, location)
-            if target is None or target in seen:
+            if target is None or target in seen or self._excluded.refuse(target):
                 return _disallow_all()
             seen.add(target)
             current = target

@@ -113,7 +113,13 @@ from adapters.accreditation_csv import CsvAccreditationRegister
 from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
 from adapters.business_csv import CsvBusinessRegister
 from adapters.ch_api import OGL_NOTICE, ChApiRegister
-from adapters.crawl_policy import HostRateLimiter, RobotsPolicy
+from adapters.crawl_policy import (
+    ExcludedDomains,
+    ExcludingFetcher,
+    HostRateLimiter,
+    RobotsPolicy,
+    SiteExcludedError,
+)
 from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
 from adapters.fetcher import DEFAULT_MAX_BYTES, Fetcher, FetchError, TransientFetchError
@@ -146,7 +152,7 @@ from adapters.searxng import SearxngSearch
 from adapters.ted_api import MAX_BYTES as TED_MAX_BYTES
 from adapters.ted_api import TedSearch
 from adapters.ytj_api import YtjApiRegister
-from app import dossier_sources
+from app import dossier_sources, site_purge
 from app.compare import CompareError, render_compare
 from app.market import render_market
 from app.matrix import render_matrix
@@ -561,9 +567,35 @@ def run_crawl(
         _print_plan("crawl", scope, layer, limit, settings)
         return
     if urls:
-        _crawl_urls(settings, urls)
+        try:
+            pack = load_scope_pack(scope)
+        except ScopePackError as exc:  # its exclusions are unknown, so nothing is fetched
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(1) from None
+        with _excluded_domains(pack) as excluded:
+            _crawl_urls(settings, urls, excluded)
         return
     _crawl_entities(scope, settings, limit, scheme)
+
+
+def _pack_exclusions(pack: ScopePack) -> ExcludedDomains:
+    return ExcludedDomains(e.domain for e in pack.scope.excluded_domains)
+
+
+def _echo_excluded(excluded: ExcludedDomains) -> None:
+    """One stderr line counting the refused addresses, without naming a domain."""
+    if excluded.refused:
+        typer.echo(f"excluded domains: {excluded.refused} address(es) not used", err=True)
+
+
+@contextlib.contextmanager
+def _excluded_domains(pack: ScopePack) -> Iterator[ExcludedDomains]:
+    """The pack's excluded domains (SITE-707); on leaving, says how many addresses were refused."""
+    excluded = _pack_exclusions(pack)
+    try:
+        yield excluded
+    finally:
+        _echo_excluded(excluded)
 
 
 def _make_fetcher() -> FirecrawlFetcher:
@@ -616,7 +648,7 @@ def _open_engine(settings: Settings) -> Engine:
     return engine
 
 
-def _crawl_urls(settings: Settings, urls: list[str]) -> None:
+def _crawl_urls(settings: Settings, urls: list[str], excluded: ExcludedDomains) -> None:
     """Crawl explicit URLs with ``entity_id`` None; exit 1 if any failed, 2 on a database error."""
     fetcher = _make_fetcher()
     engine = _open_engine(settings)
@@ -624,7 +656,9 @@ def _crawl_urls(settings: Settings, urls: list[str]) -> None:
     try:
         run_id = _open_run(engine, "crawl")
         try:
-            failed = _crawl_targets(engine, fetcher, ((url, None) for url in urls), run_id=run_id)
+            failed = _crawl_targets(
+                engine, fetcher, ((url, None) for url in urls), run_id=run_id, excluded=excluded
+            )
         except SQLAlchemyError:
             raise  # closed best-effort below
         except BaseException as exc:
@@ -650,6 +684,14 @@ def _crawl_entities(
     except ScopePackError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from None
+    with _excluded_domains(pack) as excluded:
+        _crawl_pack_entities(pack, settings, limit, scheme, excluded)
+
+
+def _crawl_pack_entities(
+    pack: ScopePack, settings: Settings, limit: int | None, scheme: str, excluded: ExcludedDomains
+) -> None:
+    """:func:`_crawl_entities` for a loaded pack and its excluded domains."""
     policy = pack.scope.crawl
     engine = _open_engine(settings)
     run_id: int | None = None
@@ -678,7 +720,9 @@ def _crawl_entities(
                 typer.echo(f"error: {exc}", err=True)
                 raise typer.Exit(2) from None
         run_id = _open_run(engine, "crawl")
-        crawler = _Crawler(engine, fetcher, run_id=run_id, document_parser=document_parser)
+        crawler = _Crawler(
+            engine, fetcher, run_id=run_id, document_parser=document_parser, excluded=excluded
+        )
         try:
             skipped = _run_crawl_entity_units(
                 engine,
@@ -736,6 +780,7 @@ def _run_crawl_entity_units(
     URL marks its unit failed (retried next time) and sets ``crawler.failed``; the rest
     continue. Entities stream one at a time. Returns the skipped count.
     Pages written per entity are added to ``pages_by_status`` under the entity's status (CR-350).
+    An entity whose own domain is excluded gets no unit, so it is crawled if that is lifted.
     """
     off = {name for name in ("max_documents", "priority_links") if not getattr(policy, name)}
     policy_json = json.dumps(policy.model_dump(mode="json", exclude=off), sort_keys=True)
@@ -743,6 +788,8 @@ def _run_crawl_entity_units(
 
     def units() -> Iterator[tuple[str, str]]:
         for entity in entities:
+            if crawler.excluded.refuse(_homepage(entity, scheme)):
+                continue
             key = str(entity.id)
             current.clear()
             current[key] = entity
@@ -931,9 +978,10 @@ def _crawl_targets(
     fetcher: Fetcher,
     targets: Iterable[tuple[str, int | None]],
     run_id: int | None = None,
+    excluded: ExcludedDomains | None = None,
 ) -> bool:
     """Fetch ``(url, entity_id)`` targets sequentially; return whether any failed."""
-    crawler = _Crawler(engine, fetcher, run_id=run_id)
+    crawler = _Crawler(engine, fetcher, run_id=run_id, excluded=excluded)
     for url, entity_id in targets:
         crawler.crawl(url, entity_id)
     return crawler.failed
@@ -981,6 +1029,9 @@ class _Crawler:
     ``document_parser`` (SO-01) parses PDF bodies, HtmlParser all others. A document that cannot
     be used (not a PDF, over the byte cap, a refused redirect) is printed as a skip; one the parser
     service fails on keeps its raw bytes and snapshot and is recorded in :attr:`failed`.
+
+    An address on an ``excluded`` domain, or a page that redirects to one, is printed as a skip
+    and nothing of it is stored (SITE-707).
     """
 
     def __init__(
@@ -991,8 +1042,10 @@ class _Crawler:
         sleep: Callable[[float], None] = time.sleep,
         run_id: int | None = None,
         document_parser: MineruParser | None = None,
+        excluded: ExcludedDomains | None = None,
     ) -> None:
         self.engine = engine
+        self.excluded = excluded or ExcludedDomains()
         self.fetcher = fetcher
         self.run_id = run_id
         self._sleep = sleep
@@ -1005,7 +1058,7 @@ class _Crawler:
             limiter.wait(robots_url)
             return get_robots(robots_url, user_agent=USER_AGENT, timeout_s=_ROBOTS_TIMEOUT_S)
 
-        self.robots = RobotsPolicy(fetch_robots, USER_AGENT)
+        self.robots = RobotsPolicy(fetch_robots, USER_AGENT, excluded=self.excluded)
         self.blob_store = FilesystemBlobStore(raw_store_root(os.environ))
         self.parser = _ParserByType(document_parser)
         self.failed = False
@@ -1027,8 +1080,11 @@ class _Crawler:
         """Fetch and ingest ``url``; None if robots-skipped, non-2xx or failed.
 
         ``fetcher`` replaces the page fetcher for this URL (documents)."""
-        fetcher = fetcher or self.fetcher
+        fetcher = ExcludingFetcher(fetcher or self.fetcher, self.excluded)
         try:
+            if self.excluded.refuse(url):
+                typer.echo(f"skipped {url} excluded")
+                return None
             if not self.admit(url):
                 typer.echo(f"skipped {url} robots")
                 return None
@@ -1044,6 +1100,9 @@ class _Crawler:
             return None
         except DocumentSkippedError as exc:
             typer.echo(f"skipped {url} {exc.reason}")
+            return None
+        except SiteExcludedError:
+            typer.echo(f"skipped {url} excluded")
             return None
         except SQLAlchemyError:  # CR-20: the database is gone, not this target; stop the crawl
             raise
@@ -1123,8 +1182,13 @@ def run_discovery_recall(reference: Path, channels: list[str], format: str) -> N
         typer.echo(f"  +{len(result.missed_domains) - len(shown)} more")
 
 
-def run_candidates_load(list_file: Path, channel: str, apply: bool) -> None:
-    """Load a candidate list as ``candidate`` rows (SC-10); exit 2 on bad input or DB error."""
+def run_candidates_load(
+    list_file: Path, channel: str, apply: bool, scope: Path | None = None
+) -> None:
+    """Load a candidate list as ``candidate`` rows (SC-10); exit 2 on bad input or DB error.
+
+    Entries on a domain that ``scope`` excludes are left out (SITE-707).
+    """
     if not channel.strip():
         typer.echo("error: --channel must not be blank", err=True)
         raise typer.Exit(2)
@@ -1136,6 +1200,11 @@ def run_candidates_load(list_file: Path, channel: str, apply: bool) -> None:
     except (CandidateListError, UnicodeDecodeError) as exc:
         typer.echo(f"error: list file: {exc}", err=True)
         raise typer.Exit(2) from None
+    if scope is None:
+        typer.echo("note: no --scope, so excluded domains were not checked", err=True)
+    else:
+        with _excluded_domains(_load_pack_or_exit(scope)) as excluded:
+            entries = [e for e in entries if not excluded.refuse(e.url)]
     engine = _open_engine(load_settings())
     try:
         stored = {
@@ -6917,9 +6986,12 @@ def candidates_load_cmd(
     ],
     channel: Annotated[str, typer.Option("--channel", help="Channel for written rows.")] = "list",
     apply: Annotated[bool, typer.Option("--apply", help="Write the new rows.")] = False,
+    scope: Annotated[
+        Path | None, typer.Option("--scope", help="Scope pack whose excluded domains to leave out.")
+    ] = None,
 ) -> None:
     """Print lines/new/already/duplicate/invalid counts; with --apply write the new rows."""
-    run_candidates_load(list_file, channel, apply)
+    run_candidates_load(list_file, channel, apply, scope)
 
 
 @app.command(
@@ -6998,8 +7070,9 @@ def run_dossier_sources(
         raise typer.Exit(1) from None
     settings = _load(scope)
     terms = tuple(filter(None, map(fold_link_term, pack.scope.crawl.priority_links)))
+    excluded = _pack_exclusions(pack)
     if live and web is None:
-        web = _live_dossier_web()
+        web = _live_dossier_web(excluded)
     sitemaps = getattr(web, "sitemaps", None)
     engine = _open_engine(settings)
     out.mkdir(parents=True, exist_ok=True)
@@ -7015,6 +7088,7 @@ def run_dossier_sources(
                     link_terms=terms,
                     web=web if live else None,
                     robots_sitemaps=sitemaps,
+                    excluded=excluded,
                 )
                 reports.append(report)
                 lines.write(json.dumps(dataclasses.asdict(report)) + "\n")
@@ -7025,6 +7099,7 @@ def run_dossier_sources(
                 )
     finally:
         engine.dispose()
+        _echo_excluded(excluded)
     summary = dossier_sources.summarise(
         reports,
         price,
@@ -7140,9 +7215,19 @@ def _dossier_stored(out: Path) -> tuple[dict[int, dossier_extract_mod.StoredOutc
         raise typer.Exit(2) from None
 
 
+def _dossier_bundle(
+    path: Path, excluded: ExcludedDomains
+) -> list[dossier_extract_mod.BundlePage] | None:
+    """The bundle's pages without those of an excluded domain; None if only such pages are in it."""
+    pages = dossier_extract_mod.load_bundle(path)
+    kept = [p for p in pages if not excluded.refuse(p.url)]
+    return kept if kept or not pages else None
+
+
 def _dossier_keep(
     stored: Mapping[int, dossier_extract_mod.StoredOutcome],
     bundles: Path,
+    excluded: ExcludedDomains,
     digests: Mapping[int, str],
     params: Mapping[str, object],
 ) -> set[int]:
@@ -7176,7 +7261,7 @@ def _dossier_keep(
         if i not in digests and (
             not (bundles / str(i) / "pages.jsonl").exists()
             or dossier_extract_mod.bundle_digest(
-                dossier_extract_mod.load_bundle(bundles / str(i))
+                _dossier_bundle(bundles / str(i), excluded) or []
             ) != s.bundle
         )
     ]  # fmt: skip
@@ -7239,7 +7324,10 @@ def run_dossier_extract(
     ids = sorted(int(p.name) for p in bundles.iterdir() if p.is_dir() and p.name.isdigit())
     if entities:
         ids = [i for i in ids if i in set(entities)]
-    loaded = {i: dossier_extract_mod.load_bundle(bundles / str(i)) for i in ids}
+    excluded = _pack_exclusions(pack)
+    bundled = ((i, _dossier_bundle(bundles / str(i), excluded)) for i in ids)
+    loaded = {i: pages for i, pages in bundled if pages is not None}
+    _echo_excluded(excluded)
     terms = tuple(filter(None, map(fold_link_term, pack.scope.crawl.priority_links)))
     digests = {i: dossier_extract_mod.bundle_digest(pages) for i, pages in loaded.items()}
     params: dict[str, object] = {
@@ -7252,7 +7340,7 @@ def run_dossier_extract(
     }
     stored, log_end = _dossier_stored(out) if resume else ({}, 0)
     if stored:
-        keep = _dossier_keep(stored, bundles, digests, params)
+        keep = _dossier_keep(stored, bundles, excluded, digests, params)
         loaded = {i: pages for i, pages in loaded.items() if i not in keep}
         typer.echo(f"resume: keeping {len(stored.keys() - loaded.keys())} stored entities")
     tokens = [sum(estimate_tokens(p.text) for p in pages) for pages in loaded.values()]
@@ -9445,17 +9533,26 @@ def capability_map_cmd(
     typer.echo(json.dumps(report, indent=2))
 
 
-def _live_dossier_web() -> dossier_sources.LiveWeb:
-    """The live :class:`app.dossier_sources.LiveWeb`: Firecrawl for HTML, direct GET for PDFs."""
+def _live_dossier_web(excluded: ExcludedDomains) -> dossier_sources.LiveWeb:
+    """The live :class:`app.dossier_sources.LiveWeb`: Firecrawl for HTML, direct GET for PDFs.
+
+    No redirect to an ``excluded`` domain is followed or, for HTML, used (SITE-707).
+    """
     fetcher = _make_fetcher()
     parser = _ParserByType(None)
     limiter = HostRateLimiter(CRAWL_MIN_INTERVAL_S, time.monotonic, time.sleep)
 
     def get_bytes(url: str, limit: int) -> tuple[int, bytes]:
-        return get_capped(url, user_agent=USER_AGENT, timeout_s=_ROBOTS_TIMEOUT_S, limit=limit)
+        return get_capped(
+            url,
+            user_agent=USER_AGENT,
+            timeout_s=_ROBOTS_TIMEOUT_S,
+            limit=limit,
+            accept_redirect=lambda target: not excluded.refuse(target),
+        )
 
     def parsed(url: str, f: Fetcher, kind: str) -> dossier_sources.Page:
-        result = f.fetch(url)
+        result = ExcludingFetcher(f, excluded).fetch(url)
         if not 200 <= result.status < 300:
             raise NonSuccessStatusError(result.status)
         doc = parser.parse(result.body_bytes, content_type=result.content_type, url=url)
@@ -9467,7 +9564,9 @@ def _live_dossier_web() -> dossier_sources.LiveWeb:
         host = (urlsplit(url).hostname or "").lower()
         documents = DocumentFetcher(
             user_agent=USER_AGENT,
-            accept_redirect=lambda target: is_on_host(target, (host, www_counterpart(host))),
+            accept_redirect=lambda target: (
+                is_on_host(target, (host, www_counterpart(host))) and not excluded.refuse(target)
+            ),
         )
         return parsed(url, documents, "pdf")
 
@@ -9480,6 +9579,7 @@ def _live_dossier_web() -> dossier_sources.LiveWeb:
         fetch_pdf=pdf,
         echo=typer.echo,
         get_robots=lambda url: get_robots(url, user_agent=USER_AGENT, timeout_s=_ROBOTS_TIMEOUT_S),
+        excluded=excluded,
     )
 
 
@@ -10431,6 +10531,69 @@ def publish(
     run_publish(scope, export_file, gate_report_file, out, hide_experimental)
 
 
+@app.command(
+    name="site-purge",
+    help="List, then with --go remove, what stores and run files hold of the excluded domains.",
+)
+def site_purge_cmd(
+    scope: ScopeOpt,
+    target_list: Annotated[
+        Path, typer.Option("--list", help="Target list (private): written, or read with --go.")
+    ],
+    store: Annotated[
+        list[Path] | None, typer.Option("--store", help="SQLite store file (repeatable).")
+    ] = None,
+    raw: Annotated[
+        list[Path] | None, typer.Option("--raw", help="Raw store directory (repeatable).")
+    ] = None,
+    file: Annotated[
+        list[Path] | None,
+        typer.Option("--file", help="Run file, .json or .jsonl: items, labels, export."),
+    ] = None,
+    reference: Annotated[
+        list[Path] | None,
+        typer.Option("--reference", help="Store only read, to find its pages' bytes in --raw."),
+    ] = None,
+    go: Annotated[
+        bool, typer.Option("--go", help="Remove what the reviewed --list names.")
+    ] = False,
+) -> None:
+    """SITE-707: without ``--go`` nothing is changed; with it the list must still hold."""
+    excluded = _pack_exclusions(_load_pack_or_exit(scope))
+    if not excluded:
+        typer.echo("error: the pack has no excluded domain", err=True)
+        raise typer.Exit(2)
+    try:
+        if not go:
+            listed = site_purge.build_list(
+                excluded, store or [], raw or [], file or [], reference or []
+            )
+            _write_atomic(target_list, json.dumps(listed, indent=2) + "\n")
+        elif store or raw or file or reference:
+            raise site_purge.PurgeError("--go takes its targets from the list only")
+        else:
+            listed = json.loads(target_list.read_text(encoding="utf-8"))
+            site_purge.apply_list(excluded, listed)
+    except (site_purge.PurgeError, OSError, ValueError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    for entry in listed["stores"]:
+        typer.echo(
+            f"store {entry['path']}: {len(entry['snapshots'])} pages,"
+            f" {sum(entry['delete'].values())} rows, {sum(entry['rewrite'].values())} rewritten"
+        )
+    for entry in listed["raw"]:
+        typer.echo(
+            f"raw {entry['path']}: {len(entry['delete'])} files, {len(entry['kept'])} kept"
+            f" (used by another page), {len(entry['absent'])} not there"
+        )
+    for entry in listed["files"]:
+        typer.echo(
+            f"file {entry['path']}: {entry['removed']} removed, {entry['rewritten']} rewritten"
+        )
+    typer.echo("removed" if go else f"dry run: nothing changed; list in {target_list}")
+
+
 @app.command(name="validate", help="Validate a scope pack and print a summary.")
 def validate(scope: ScopeOpt) -> None:
     """Load ``scope`` with ``load_scope_pack``; exit 1 on an invalid pack, 2 if missing."""
@@ -10502,6 +10665,7 @@ def web_search(
     if not query.strip():
         typer.echo("error: --query must be non-blank", err=True)
         raise typer.Exit(2)
+    pack = _load_pack_or_exit(scope)
     try:
         search = SearxngSearch.from_env()
     except ValueError as exc:  # names SEARXNG_URL, never its value
@@ -10514,6 +10678,8 @@ def web_search(
     except SearchError as exc:  # message omits base URL and query
         typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
         raise typer.Exit(1) from None
+    with _excluded_domains(pack) as excluded:
+        results = [r for r in results if not excluded.refuse(r.url)]
     for r in results:
         typer.echo(f"{r.rank}\t{r.url}\t{r.title}")
     if not save:
@@ -10597,6 +10763,8 @@ def run_recall(
                 _close_run(engine, run_id, FAILED)
                 typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
                 raise typer.Exit(1) from None
+            with _excluded_domains(pack) as excluded:
+                rows = [row for row in rows if not excluded.refuse(row.url)]
             for row in rows:
                 typer.echo(f"{row.name}\t{row.url}")
             saved = record_candidates(engine, rows) if save else None

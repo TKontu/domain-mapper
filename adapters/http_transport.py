@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 from urllib.parse import urlsplit
 
 from adapters.crawl_policy import MAX_ROBOTS_BYTES
@@ -43,6 +44,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, *args: object, **kwargs: object) -> None:
         return None
+
+
+class _AskedRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only when ``accept`` allows its absolute target."""
+
+    def __init__(self, accept: Callable[[str], bool]) -> None:
+        self._accept = accept
+
+    def redirect_request(
+        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> urllib.request.Request | None:
+        if not self._accept(newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
@@ -87,16 +102,25 @@ def get_robots(url: str, *, user_agent: str, timeout_s: float) -> tuple[int, byt
     return _request(request, timeout_s, MAX_ROBOTS_BYTES)
 
 
-def get_capped(url: str, *, user_agent: str, timeout_s: float, limit: int) -> tuple[int, bytes]:
+def get_capped(
+    url: str,
+    *,
+    user_agent: str,
+    timeout_s: float,
+    limit: int,
+    accept_redirect: Callable[[str], bool],
+) -> tuple[int, bytes]:
     """GET ``url`` following redirects; return ``(status, at most limit bytes)`` (DOSSIER-1).
 
-    Non-2xx bodies are dropped. Production caller: ``landscape dossier-sources`` (sitemaps,
-    robots.txt).
+    A redirect whose target ``accept_redirect`` refuses is not followed; its 3xx status is
+    returned (SITE-707). Non-2xx bodies are dropped. Production caller:
+    ``landscape dossier-sources`` (sitemaps, robots.txt).
     """
     _check_http(url)
     request = urllib.request.Request(url, headers={"User-Agent": user_agent}, method="GET")
+    opener = urllib.request.build_opener(_AskedRedirect(accept_redirect))
     try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:  # noqa: S310
+        with opener.open(request, timeout=timeout_s) as response:
             return int(response.status), response.read(limit)
     except urllib.error.HTTPError as exc:
         exc.close()

@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from adapters.http_transport import get_robots, make_post_transport
+from adapters.http_transport import get_capped, get_robots, make_post_transport
 
 from adapters.fetcher import FetchError
 
@@ -119,3 +119,23 @@ def test_robots_get_does_not_follow_redirect(base: str) -> None:
 def test_robots_get_non_redirect_has_no_location(base: str) -> None:
     assert get_robots(base + "/missing/robots.txt", user_agent="ua", timeout_s=5)[2] is None
     assert get_robots(base + "/robots.txt", user_agent="ua", timeout_s=5)[2] is None
+
+
+def test_get_capped_asks_before_following_a_redirect(base: str) -> None:
+    asked: list[str] = []
+
+    def refuse(target: str) -> bool:
+        asked.append(target)
+        return False
+
+    _Handler.seen = {}
+    got = get_capped(
+        base + "/moved/robots.txt", user_agent="ua", timeout_s=5, limit=99, accept_redirect=refuse
+    )
+    assert got == (302, b"") and asked == [base + "/target"]
+    assert "followed" not in _Handler.seen
+    got = get_capped(
+        base + "/moved/robots.txt", user_agent="ua", timeout_s=5, limit=99,
+        accept_redirect=lambda target: True,
+    )  # fmt: skip
+    assert got[0] == 200 and "followed" in _Handler.seen

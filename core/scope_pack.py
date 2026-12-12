@@ -11,6 +11,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Iterable
+from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal
 
@@ -119,6 +120,38 @@ class CrawlPolicy(_Model):
         return paths
 
 
+_HOST_LABEL: Final = re.compile(r"(?!-)[^\W_](?:[\w-]*[^\W_])?")
+
+
+class ExcludedDomain(_Model):
+    """SITE-707: a registrable domain whose pages are not collected, with all its subdomains."""
+
+    domain: str
+    reason: str
+    since: date
+
+    @field_validator("domain")
+    @classmethod
+    def _valid_domain(cls, value: str) -> str:
+        domain = value.strip().removesuffix(".").lower()
+        labels = domain.split(".")
+        if (
+            len(labels) < 2
+            or labels[0] == "www"
+            or labels[-1].isdigit()
+            or not all(_HOST_LABEL.fullmatch(label) for label in labels)
+        ):
+            raise ValueError(f"not a bare registrable domain such as example.org: {value!r}")
+        return domain
+
+    @field_validator("reason")
+    @classmethod
+    def _valid_reason(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("an excluded domain needs a reason")
+        return value
+
+
 class Scope(_Model):
     id: str
     version: str
@@ -134,6 +167,17 @@ class Scope(_Model):
     # SO-06: terms; an own-site PDF with one in its file name or title has the source tier
     # ``formal_document`` (``core.source_tier``). Empty = off.
     formal_documents: _Terms = Field(default_factory=list)
+
+    # SITE-707: never fetched, never a candidate, never extracted. Empty = off.
+    excluded_domains: list[ExcludedDomain] = Field(default_factory=list)
+
+    @field_validator("excluded_domains")
+    @classmethod
+    def _unique_excluded_domains(cls, entries: list[ExcludedDomain]) -> list[ExcludedDomain]:
+        repeated = sorted(d for d, n in Counter(e.domain for e in entries).items() if n > 1)
+        if repeated:
+            raise ValueError(f"duplicate excluded domain: {', '.join(repeated)}")
+        return entries
 
     @field_validator("formal_documents")
     @classmethod

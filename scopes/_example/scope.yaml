@@ -22,6 +22,10 @@ layers:
 languages:
   default: [en]
 
+# Domains not collected, subdomains included (SITE-707): no fetch, no candidate, no extraction.
+excluded_domains:
+  - {domain: barred.example, reason: site terms bar collecting its data, since: 2026-12-12}
+
 # Illustrative per-entity crawl policy (CR-05, CR-06): homepage, these paths, then discovered links.
 crawl:
   max_pages: 3
