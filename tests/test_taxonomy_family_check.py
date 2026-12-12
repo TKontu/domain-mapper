@@ -1,0 +1,93 @@
+"""FAM-697: ``capability-taxonomy`` refuses an Anthropic extractor on every path (offline fakes)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from app import cli
+from tests.test_capability_map import TAX, FakeLLM, _write_items
+from tests.test_dossier_extract import _cli_setup, _runs
+from tests.test_support_check import EXAMPLE_SCOPE
+from tests.test_understand import engine  # noqa: F401
+
+PATHS = ["normal", "extend", "families"]
+BASE = {"services": {"Testing": []}, "sectors": {}, "prompt_version": "v1", "model": "model-a"}
+
+
+def _run(monkeypatch, tmp_path: Path, db, path: str, value: str):  # noqa: ANN001, ANN202
+    """Run one path with extractor setting ``value``; returns result, models built and --out."""
+    _cli_setup(monkeypatch, db)
+    monkeypatch.setenv("DM_EXTRACTOR_MODEL", value)
+    monkeypatch.setenv("DM_PROVIDERS", "deepseek,kimi,anthropic,claude")
+    monkeypatch.setenv("DM_ANTHROPIC_BASE_URL", "https://a.test/v1")
+    if value.startswith("claude/"):
+        monkeypatch.setenv("DM_CLAUDE_BASE_URL", "https://c.test/v1")
+    monkeypatch.setenv(
+        "DM_MODEL_FAMILIES", "alias1=anthropic,alias2=Claude,alias3=other,vendor/alias3=other,"
+        "anthropic/alias3=other",
+    )  # fmt: skip
+    out = tmp_path / "tax.json"
+    _write_items(tmp_path / "items.jsonl")
+    args = ["--items", str(tmp_path / "items.jsonl")]
+    reply: dict[str, object] = {"services": [{"label": "X", "item_ids": ["n1"]}], "sectors": []}
+    if path == "extend":
+        (tmp_path / "base.json").write_text(json.dumps(BASE))
+        args += ["--extend", str(tmp_path / "base.json")]
+        reply = {"services": [{"label": "s1", "item_ids": ["n1"]}], "sectors": []}
+    elif path == "families":
+        out.write_text(json.dumps(TAX))
+        args = ["--families"]
+        reply = {"families": [{"label": "Lab", "ids": ["s1", "s2", "c1"]}]}
+    built: list[str] = []
+
+    def make(s: object, db: object, named, **kw: object) -> FakeLLM:  # noqa: ANN001
+        built.append(named.model)
+        return FakeLLM(named.model, [reply])
+
+    monkeypatch.setattr(cli, "_make_dossier_llm", make)
+    res = CliRunner().invoke(
+        cli.app,
+        ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(out), *args],
+    )
+    return res, built, out
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "claude-x-1",
+        "gateway/claude-x-1",
+        "gateway/Claude-X-1",
+        "deepseek/claude-x-1",
+        "gateway/alias1",  # family override "anthropic"
+        "gateway/alias2",  # family override "Claude"
+        "anthropic/alias3",  # provider wins over the override "other"
+        "claude/alias3",
+        "gateway/anthropic/alias3",  # vendor prefix kept in the model name
+    ],
+)
+def test_anthropic_extractor_is_refused(
+    monkeypatch, tmp_path: Path, engine, path: str, value: str  # noqa: F811
+) -> None:  # fmt: skip
+    res, built, out = _run(monkeypatch, tmp_path, engine, path, value)
+    assert res.exit_code == 2, res.output
+    assert "needs a non-Anthropic extractor model" in res.stderr
+    assert built == [] and "estimate:" not in res.output and _runs(engine) == 0
+    assert json.loads(out.read_text()) == TAX if path == "families" else not out.exists()
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize(
+    "value", ["deepseek/deepseek-v4-flash", "gateway/alias3", "gateway/vendor/alias3"]
+)
+def test_other_extractor_still_runs(
+    monkeypatch, tmp_path: Path, engine, path: str, value: str  # noqa: F811
+) -> None:  # fmt: skip
+    res, built, out = _run(monkeypatch, tmp_path, engine, path, value)
+    assert res.exit_code == 0, res.output
+    assert built == [value.partition("/")[2]] and _runs(engine) == 1 and out.exists()
