@@ -86,6 +86,11 @@ class LlmCall(Base):
     )
     latency_ms: Mapped[int] = mapped_column(default=0)
     cache_hit: Mapped[bool] = mapped_column(default=False)
+    # TAX-699: requested reasoning ('on'/'off'; NULL = not set, the model's default). With model
+    # and prompt_hash it identifies what was asked.
+    reasoning: Mapped[str | None] = mapped_column(sa.String(8))
+    # Part of tokens_out spent on reasoning; NULL when the provider did not report it.
+    tokens_reasoning: Mapped[int | None] = mapped_column()
     status: Mapped[str] = mapped_column(sa.String(8), default=OK)
     error: Mapped[str | None] = mapped_column(sa.Text)
     created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), default=_utcnow)
@@ -172,6 +177,8 @@ def record_llm_call(
     cost: float = 0.0,
     latency_ms: int = 0,
     cache_hit: bool = False,
+    reasoning: str | None = None,
+    tokens_reasoning: int | None = None,
     status: str = OK,
     error: str | None = None,
 ) -> int:
@@ -199,6 +206,8 @@ def record_llm_call(
         cost=cost,
         latency_ms=latency_ms,
         cache_hit=cache_hit,
+        reasoning=reasoning,
+        tokens_reasoning=tokens_reasoning,
         status=status,
         error=error,
     )
@@ -229,6 +238,7 @@ class LlmCallUsage:
     tokens_out: int = 0
     cost: float = 0.0
     cache_hit: bool = False
+    tokens_reasoning: int | None = None
 
 
 @contextmanager
@@ -240,6 +250,7 @@ def log_llm_call(
     purpose: str,
     prompt: str | None = None,
     prompt_hash: str | None = None,
+    reasoning: str | None = None,
 ) -> Iterator[LlmCallUsage]:
     """Wrap one model call: measure latency and write exactly one row.
 
@@ -267,6 +278,8 @@ def log_llm_call(
                 cost=usage.cost,
                 latency_ms=_elapsed_ms(started),
                 cache_hit=usage.cache_hit,
+                reasoning=reasoning,
+                tokens_reasoning=usage.tokens_reasoning,
                 status=ERROR,
                 error=_error_text(exc),
             )
@@ -286,6 +299,8 @@ def log_llm_call(
             cost=usage.cost,
             latency_ms=_elapsed_ms(started),
             cache_hit=usage.cache_hit,
+            reasoning=reasoning,
+            tokens_reasoning=usage.tokens_reasoning,
         )
 
 
