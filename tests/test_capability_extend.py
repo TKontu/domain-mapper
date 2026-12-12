@@ -239,6 +239,34 @@ def test_wrong_kind_references_within_limit_are_dropped(ext: _Ext) -> None:
     assert ext.doc()["services"] == {"Testing": ids[:60]} and ext.doc()["considered"] == ids
 
 
+def test_ambiguous_items_of_a_batch_get_no_service_label(ext: _Ext) -> None:
+    ids = ext.write(_rows(60))
+    ext.write_base(services={"Testing": [], "Cal": []}, sectors={"Energy": []})
+    ext.replies = [lambda refs: _by_label({"s1": refs, "s2": ["n1"]}, {"c1": ["n1", "n2"]})]
+    res = ext.run()
+    assert res.exit_code == 0, res.output
+    doc = ext.doc()
+    assert doc["services"] == {"Testing": ids[1:], "Cal": []}
+    assert doc["sectors"] == {"Energy": ids[:2]}
+    assert doc["service_items_ambiguous"] == 1 and doc["considered"] == ids
+    assert _summary(res)["ambiguous"] == "1" and _summary(res)["dropped"] == "0"
+
+
+def test_ambiguous_limit_applies_to_each_batch(ext: _Ext, monkeypatch) -> None:
+    monkeypatch.setattr(ce, "BATCH_ITEMS", 50)
+    ids = ext.write(_rows(150))
+    ext.write_base(services={"Testing": [], "Cal": []}, sectors={})
+    ext.replies = [
+        lambda refs: _by_label({"s1": refs, "s2": ["n1"]}),
+        lambda refs: _by_label({"s1": refs, "s2": ["n1", "n2"]}),
+        lambda refs: _by_label({"s1": refs, "s2": ["n1"]}),
+    ]
+    res = ext.run()
+    assert res.exit_code == 2 and "2 of 50" in res.stderr
+    assert ext.doc()["considered"] == [*ids[:50], *ids[100:]]
+    assert ext.doc()["service_items_ambiguous"] == 2 and _summary(res)["ambiguous"] == "2"
+
+
 # --- point 6: a failed batch does not lose the others --------------------------------------------
 
 
@@ -346,7 +374,7 @@ def test_summary_line(ext: _Ext) -> None:
     res = ext.run()
     assert _summary(res) == {
         "kept": "2", "left_out": "0", "asked": "3", "assigned": "1", "without_label": "2",
-        "dropped": "0", "failed_batches": "0", "usd": "0.0100",
+        "dropped": "0", "ambiguous": "0", "failed_batches": "0", "usd": "0.0100",
     }  # fmt: skip
 
 
