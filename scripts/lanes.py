@@ -24,6 +24,13 @@ or, for a ``recorded`` lane, once its branch has no PR or its tree is detached a
 remote branch. Untracked launchers (``run.sh``, ``*_runner.sh``), caches and main-checkout copies
 (``.env``, ``HANDOFF.md``, ``.claude/settings.local.json``) never make a tree ``dirty``, and a
 ``recorded`` lane is no longer held by a HANDOFF ``carried`` line.
+A registered worktree elsewhere whose directory is named ``<repo>-...`` and that no record names is
+a subagent or reconcile worktree (LANE-705); one below ``.claude/worktrees/`` or inside the main
+checkout is not. It is removed the same way, under a stricter rule: the newest PR of its branch is
+merged, none is open, and its HEAD is that PR's head commit or is on origin/main. Its other holds
+are ``closed-unmerged``, ``head-unknown``, ``head-not-merged`` (commits made after the merge, e.g.
+under a reused branch name), ``unreachable`` (``gh`` failed) and ``pr-list-limit`` (the one PR
+query for all these trees was cut off at ``PR_LIMIT``).
 A lane tab is closed with ``herdr tab close`` only when every pane in it is settled, its worktree
 is gone or removed in this run and its lane is not carried. A pane that reports a parent dir (not
 a lane path) is attributed to the tab's recorded lane worktree when the record names one and no
@@ -569,6 +576,64 @@ def _tree_hold(path: str, branch: str, seams: Seams, recorded: bool = False) -> 
     return "unpushed" if _unpushed(path, seams) else None
 
 
+PR_LIMIT = 5000  # rows of the one PR query; a full page may be cut off, so it releases nothing
+
+
+def _is_subagent_tree(path: str, root: Path) -> bool:
+    """Named ``<repo>-...``, whatever its parent dir, outside the checkout and agent worktrees."""
+    if path.startswith(f"{root}/") or "/.claude/worktrees/" in path:
+        return False
+    return Path(path).name.startswith(f"{root.name}-")
+
+
+def _all_prs(seams: Seams) -> dict[str, list[dict[str, Any]]] | str:
+    """This repository's PRs by head branch, newest first, or the reason they are not known."""
+    fields = "number,state,headRefName,headRefOid,isCrossRepository"
+    rc, out = seams.run(
+        ["gh", "pr", "list", "--state", "all", "--limit", str(PR_LIMIT), "--json", fields], 120
+    )
+    if rc:
+        return "unreachable"
+    prs: dict[str, list[dict[str, Any]]] = {}
+    try:
+        rows = json.loads(out or "[]")
+        if len(rows) >= PR_LIMIT:
+            return "pr-list-limit"
+        for pr in sorted(rows, key=lambda pr: pr["number"], reverse=True):
+            if not pr["isCrossRepository"]:  # a fork's branch may share the name
+                prs.setdefault(pr["headRefName"], []).append(pr)
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return "unreachable"
+    return prs
+
+
+def _subagent_hold(
+    path: str, branch: str, prs: dict[str, list[dict[str, Any]]] | str, seams: Seams
+) -> str | None:
+    """Why a worktree without a lane record must stay (raw store and busy aside), or None."""
+    if not branch:
+        return "detached"
+    if isinstance(prs, str):
+        return prs
+    mine = prs.get(branch)
+    if not mine:
+        return "no-pr"
+    if any(pr["state"] == "OPEN" for pr in mine):
+        return "open-pr"
+    if mine[0]["state"] != "MERGED":
+        return "closed-unmerged"
+    rc, head = seams.run(["git", "-C", path, "rev-parse", "HEAD"], 60)
+    if rc:
+        return "head-unknown"
+    if head != mine[0]["headRefOid"]:
+        ancestor = ["git", "-C", path, "merge-base", "--is-ancestor", head, "origin/main"]
+        if seams.run(ancestor, 60)[0]:
+            return "head-not-merged"
+    if _dirty(path, seams):
+        return "dirty"
+    return "unpushed" if _unpushed(path, seams) else None
+
+
 def _inside(path: str, cwds: Iterable[str]) -> bool:
     return any(c == path or c.startswith(path + "/") for c in cwds)
 
@@ -586,8 +651,8 @@ def cleanup(
     seams = seams or default_seams()
     prefix = prefix or lane_prefix(root)
     if handoff is None:
-        path = root / "HANDOFF.md"
-        handoff = path.read_text(encoding="utf-8") if path.is_file() else ""
+        note = root / "HANDOFF.md"
+        handoff = note.read_text(encoding="utf-8") if note.is_file() else ""
     carried = carried_lines(handoff)
     rows = status_rows(root, seams)
     by_cwd = {r["cwd"]: r for r in rows if r.get("cwd")}
@@ -604,8 +669,19 @@ def cleanup(
     report: list[str] = []
     trees = _worktrees(seams)
     holds: dict[str, str | None] = {}
+    prs: dict[str, list[dict[str, Any]]] | str | None = None
     for path, branch in sorted(trees.items()):
         if not lane_path(path):
+            if not _is_subagent_tree(path, root):
+                continue
+            name = Path(path).name
+            if _is_carried([path, name, name.removeprefix(f"{root.name}-"), branch], carried):
+                holds[path] = "carried"
+                continue
+            prs = _all_prs(seams) if prs is None else prs
+            holds[path] = _subagent_hold(path, branch, prs, seams)
+            if not holds[path] and (held := _holds_raw(path, seams)):
+                holds[path] = f"raw-store {held}"
             continue
         record = by_cwd.get(path)
         names = [path, Path(path).name, *((record["label"], record["lane"]) if record else ())]
