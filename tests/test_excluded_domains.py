@@ -306,7 +306,6 @@ def test_candidates_load_leaves_out_excluded(world: World, tmp_path: Path) -> No
     result = world.run(*args, "--scope", str(pack(tmp_path)))
     assert world.urls(Candidate) == ["https://ok.test/"]
     assert "excluded domains: 1 address(es) not used" in result.stderr
-    assert "no --scope" in world.run(*args).stderr  # says that exclusions were not checked
 
 
 # --- dossier-sources and dossier-extract ------------------------------------------------------

@@ -21,6 +21,8 @@ from core.candidate_list import CandidateListError, load_candidate_list
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.runs import create_all
 
+EXAMPLE_SCOPE = str(Path(__file__).resolve().parent.parent / "scopes" / "_example")
+
 FOUND_AT = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
 
 LIST = (
@@ -72,7 +74,15 @@ class CandidatesLoadCliTest(unittest.TestCase):
             return list(s.scalars(sa.select(Candidate).order_by(Candidate.id)))
 
     def load(self, *args: str):
-        return self.runner.invoke(app, ["candidates-load", *args])
+        return self.runner.invoke(app, ["candidates-load", "--scope", EXAMPLE_SCOPE, *args])
+
+    def test_scope_is_required(self) -> None:
+        path = self.write(LIST)
+        for args in (["--list", path], ["--list", path, "--apply"]):
+            res = self.runner.invoke(app, ["candidates-load", *args])
+            self.assertEqual(res.exit_code, 2)
+            self.assertIn("Missing option '--scope'", res.stderr)
+        self.assertEqual(len(self.rows()), 1)
 
     def test_dry_run_counts_and_writes_nothing(self) -> None:
         res = self.load("--list", self.write(LIST))
