@@ -55,6 +55,7 @@ from core.scope_pack import (
 )
 from core.screen_store import STATUS_INSUFFICIENT_TEXT, STATUS_OUT_OF_SCOPE
 from core.support_check import UNVERIFIED
+from core.unit_rows import UNIT_REASON_WORDS
 
 _STYLE = """
 body{font-family:sans-serif;font-size:13px;margin:1em}
@@ -78,6 +79,7 @@ ABSTAIN_WORDS: Final[Mapping[str, str]] = {
     NOT_ADDRESSED: "the text read does not address the question",
     VERIFIER_DOWNGRADE: "a claim was found, but the check did not confirm it",
     SUBJECT_NOT_DIRECT: "the best quote is about another subject",
+    **UNIT_REASON_WORDS,  # UNIT-699: rows named after a legal unit
 }
 """Plain words per stored ``abstain_reason`` (XP-307); a reason absent here is shown as its id."""
 
@@ -132,7 +134,7 @@ def _why(
             reason = row.get("withheld_reason")
             return _Why("withheld", str(reason) if reason else None)
         if row.get("status") not in (SILENT, PRESENCE_NOT_STATED):  # PA-01
-            return _Why("assessed")
+            return _Why("assessed", row.get("unit_reason"))  # UNIT-699: a reservation, or None
         reason = row.get("abstain_reason")
         return _Why("silent", str(reason)) if reason else _Why("silent_not_recorded")
     status, segments = line.get("entity_status"), line.get("segments")
@@ -197,7 +199,12 @@ def _ratio(value: object) -> str:
 
 
 def _counts(ts: dict[str, Any]) -> str:
-    """Return `` (scored/applicable)`` for a topic line, or "" when either count is missing."""
+    """Return `` (scored/applicable)`` for a topic line, or "" when either count is missing.
+
+    UNIT-699: a topic whose figures rested on evidence about the group says so instead.
+    """
+    if ts.get("unit_withheld"):
+        return " (not shown: based on evidence not tied to the unit)"
     scored, applicable = ts.get("scored"), ts.get("applicable")
     if not isinstance(scored, int) or not isinstance(applicable, int):
         return ""

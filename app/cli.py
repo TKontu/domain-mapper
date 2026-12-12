@@ -94,7 +94,7 @@ import sqlite3
 import subprocess
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from itertools import chain, islice
@@ -332,6 +332,7 @@ from core.runs import (
     create_db_engine,
 )
 from core.scope_pack import (
+    PRESENCE,
     PRESENCE_NOT_STATED,
     Attribute,
     CrawlPolicy,
@@ -4063,6 +4064,7 @@ def run_mosaic(
     neutral_ids: bool = False,
     knowable_only: bool = False,
     refresh_own: bool = False,
+    unit_rows: Path | None = None,
 ) -> None:
     """Write the FE-01 mosaic page for ``scores`` and ``export`` JSON Lines to ``out``.
 
@@ -4093,6 +4095,10 @@ def run_mosaic(
     With ``review_root`` an existing entity page is kept byte-identical (CAPMAP-582) unless
     ``refresh_own`` and it carries mosaic's generator marker; then it is rewritten. The summary
     line reports kept / refreshed / wrote counts.
+    ``unit_rows`` (UNIT-699) is the private declaration of ``capability-map --unit-rows``: the
+    declared rows show only evidence from the unit's own pages, read from ``entity_names_db``
+    (:func:`core.unit_rows.filter_assessments`), and no topic score that rested on other evidence.
+    A bad declaration or store exits 2 before anything is written.
     """
     known_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED, STATUS_MERGED}
     for st in statuses or []:
@@ -4138,8 +4144,10 @@ def run_mosaic(
             lines = (line for line in lines if line.get("entity_status") in keep)
         return lines
 
+    listed = entity_dir is not None or knowable_only or unit_rows is not None
+    declared: set[str] = set()
     try:
-        if entity_dir is None and not knowable_only:
+        if not listed:
             page = render_mosaic(
                 pack,
                 score_lines(),
@@ -4152,26 +4160,34 @@ def run_mosaic(
             )
         else:
             score_rows = list(score_lines())
-            export_rows = list(_iter_jsonl(export))
+            export_rows: list[Mapping[str, Any]] = list(_iter_jsonl(export))
+            if unit_rows is not None:
+                known = {str(r.get("entity_id")) for r in export_rows}
+                known |= {str(r.get("entity_id")) for r in _iter_jsonl(scores)}
     except ValueError as exc:  # includes json.JSONDecodeError
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from None
+    if unit_rows is not None:
+        ids = {int(e) for e in known if e.isdecimal()}
+        score_rows, export_rows, declared = _apply_unit_assessments(
+            unit_rows, entity_names_db, pack, score_rows, export_rows, ids
+        )
     report: dict[str, Any] | None = None
     if knowable_only:
         pack, hidden, split = apply_knowable_only(pack, score_rows, export_rows, hidden)
         report = split.report()
         typer.echo("knowable-only excluded criteria: " + json.dumps(report), err=True)
-        if entity_dir is None:
-            page = render_mosaic(
-                pack,
-                score_rows,
-                export_rows,
-                heading=heading,
-                release=release,
-                hidden=hidden,
-                flag_action=flag_action,
-                names=names,
-            )
+    if listed and entity_dir is None:
+        page = render_mosaic(
+            pack,
+            score_rows,
+            export_rows,
+            heading=heading,
+            release=release,
+            hidden=hidden,
+            flag_action=flag_action,
+            names=names,
+        )
     if entity_dir is not None:
         rel_dir = Path(os.path.relpath(entity_dir.resolve(), out.resolve().parent)).as_posix()
         back = Path(os.path.relpath(out.resolve(), entity_dir.resolve())).as_posix()
@@ -4188,7 +4204,7 @@ def run_mosaic(
             review_root is not None
             and (entity_dir / f"{capability_map_mod.MAP_PAGE_ID}.html").is_file()
         )
-        by_entity: dict[str, dict[str, dict[str, object]]] = {}
+        by_entity: dict[str, dict[str, Mapping[str, Any]]] = {}
         for row in export_rows:
             by_entity.setdefault(str(row.get("entity_id")), {})[str(row.get("criterion_id"))] = row
         kept_pages: set[str] = set()  # CAPMAP-582: never overwrite an existing entity page
@@ -4205,6 +4221,12 @@ def run_mosaic(
                     refreshed += 1
                 else:
                     kept_pages.add(entity_slug(entity))
+                    if entity in declared:
+                        typer.echo(
+                            f"warning: unit row {entity}: existing page kept; it may still show"
+                            " evidence about the group (see --refresh-own)",
+                            err=True,
+                        )
                     continue
             text = render_entity_page(
                 pack, line, by_entity.get(entity, {}), back, hidden, flag_action, names
@@ -7824,16 +7846,21 @@ def _screen_statuses(db: Path) -> dict[int, tuple[str, str]]:
     return {int(i): (str(d or ""), str(s or "")) for i, d, s in rows}
 
 
-def _apply_unit_rows(
+def _with_unit_rows[T](
     declared: Path,
     db: Path | None,
-    ids: Sequence[int],
-    verified: Sequence[capability_map_mod.Item],
-) -> tuple[list[capability_map_mod.Item], dict[int, dict[str, int]]]:
-    """UNIT-698: ``verified`` under the unit-row rule of ``declared``, and its counts per row.
+    ids: Collection[int],
+    apply: Callable[
+        [Mapping[int, unit_rows_mod.UnitRow], Callable[[str, str | None, int | None], str | None]],
+        T,
+    ],
+) -> T:
+    """``apply(units, page_text)`` for the private declaration ``declared``; exit 2 on any error.
 
-    Page text is read from sqlite ``db`` by URL and content digest, so an item is judged on the
-    page version it cites, also when that version's text is stored under an identical snapshot.
+    ``page_text(url, sha256, snapshot_id)`` reads sqlite ``db``: the text of that snapshot when it
+    is one of ``url``, else of the first snapshot of ``url`` with the same content digest, so a
+    statement is judged on the page version it cites, also when that version's text is stored
+    under an identical snapshot.
     """
     if db is None:
         typer.echo("error: --unit-rows reads page text and needs --entity-names-db", err=True)
@@ -7848,24 +7875,57 @@ def _apply_unit_rows(
         con = sqlite3.connect(f"file:{raw}?mode=ro", uri=True)
         try:
 
-            def page_text(item: capability_map_mod.Item) -> str | None:
-                if not item.sha256:
-                    return None
+            def stored(snapshot_id: int | None) -> str | None:
                 rows = con.execute(
-                    "SELECT text FROM chunk WHERE snapshot_id = (SELECT MIN(s.id) FROM snapshot s"
-                    " WHERE (s.final_url = :u OR s.url = :u) AND s.sha256 = :h"
-                    " AND EXISTS (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id))"
-                    " ORDER BY seq",
-                    {"u": item.url, "h": item.sha256},
+                    "SELECT text FROM chunk WHERE snapshot_id = ? ORDER BY seq", (snapshot_id,)
                 )
                 return "\n".join(str(t) for (t,) in rows) or None
 
-            kept, counts = unit_rows_mod.filter_items(verified, units, page_text)
+            def page_text(url: str, sha256: str | None, snapshot_id: int | None) -> str | None:
+                if snapshot_id is not None:
+                    cited = con.execute(
+                        "SELECT sha256 FROM snapshot"
+                        " WHERE id = :i AND (final_url = :u OR url = :u)",
+                        {"i": snapshot_id, "u": url},
+                    ).fetchone()
+                    if cited is None:  # not a snapshot of this page: another store
+                        return None
+                    if text := stored(snapshot_id):
+                        return text
+                    sha256 = cited[0]
+                if not sha256:
+                    return None
+                (same,) = con.execute(
+                    "SELECT MIN(s.id) FROM snapshot s"
+                    " WHERE (s.final_url = :u OR s.url = :u) AND s.sha256 = :h"
+                    " AND EXISTS (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id)",
+                    {"u": url, "h": sha256},
+                ).fetchone()
+                return stored(same)
+
+            return apply(units, page_text)
         finally:
             con.close()
     except sqlite3.Error as exc:
         typer.echo(f"error: cannot read page text: {exc}", err=True)
         raise typer.Exit(2) from None
+
+
+def _apply_unit_rows(
+    declared: Path,
+    db: Path | None,
+    ids: Sequence[int],
+    verified: Sequence[capability_map_mod.Item],
+) -> tuple[list[capability_map_mod.Item], dict[int, dict[str, int]]]:
+    """UNIT-698: ``verified`` under the unit-row rule of ``declared``, and its counts per row."""
+    kept, counts = _with_unit_rows(
+        declared,
+        db,
+        ids,
+        lambda units, page_text: unit_rows_mod.filter_items(
+            verified, units, lambda item: page_text(item.url, item.sha256, None)
+        ),
+    )
     for eid, n in sorted(counts.items()):
         typer.echo(
             f"unit row {eid}: excluded {n['items_excluded']} of {n['items']} items and"
@@ -7874,6 +7934,38 @@ def _apply_unit_rows(
             err=True,
         )
     return kept, counts
+
+
+def _apply_unit_assessments(
+    declared: Path,
+    db: Path | None,
+    pack: ScopePack,
+    score_rows: Sequence[Mapping[str, Any]],
+    export_rows: Sequence[Mapping[str, Any]],
+    ids: Collection[int],
+) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], set[str]]:
+    """UNIT-699: scores and export rows under the unit-row rule, and the declared entity ids."""
+    criteria = [(t.id, c) for t in pack.rubric.topics for c in t.criteria]
+    presence = {c.id for _, c in criteria if c.answer == PRESENCE}
+    rows, counts, hit = _with_unit_rows(
+        declared,
+        db,
+        ids,
+        lambda units, page_text: unit_rows_mod.filter_assessments(
+            export_rows, units, lambda url, snapshot: page_text(url, None, snapshot), presence
+        ),
+    )
+    for eid, n in sorted(counts.items()):
+        typer.echo(
+            f"unit row {eid}: excluded {n['criteria_excluded']} of {n['criteria']} criteria and"
+            f" {n['evidence_excluded']} of {n['evidence']} evidence rows (no stored page text:"
+            f" {n['criteria_without_text']} criteria, {n['evidence_without_text']} evidence rows);"
+            f" {n['criteria_partly']} criteria keep a status with part of their evidence;"
+            f" {n['facts_excluded']} facts excluded",
+            err=True,
+        )
+    scores = unit_rows_mod.withhold_scores(score_rows, hit, {c.id: t for t, c in criteria})
+    return scores, rows, {str(eid) for eid in counts}
 
 
 @app.command(
@@ -8834,6 +8926,14 @@ def mosaic(
             help="With --review-root: rewrite existing entity pages mosaic wrote (others kept).",
         ),
     ] = False,
+    unit_rows: Annotated[
+        Path | None,
+        typer.Option(
+            "--unit-rows",
+            help="Private JSON as for capability-map: these rows show only assessment evidence"
+            " whose stored page (--entity-names-db) names the unit or is listed as checked.",
+        ),
+    ] = None,
 ) -> None:
     """Write one self-contained mosaic HTML page (FE-01) to ``--out``; entity pages (FE-02)."""
     if refresh_own and review_root is None:
@@ -8862,6 +8962,7 @@ def mosaic(
         neutral_ids=neutral_ids,
         knowable_only=knowable_only,
         refresh_own=refresh_own,
+        unit_rows=unit_rows,
     )
 
 
