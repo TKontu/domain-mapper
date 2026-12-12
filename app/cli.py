@@ -49,8 +49,9 @@ transaction per entity. It prints ``ok <id> <status> <confidence> <segments>``,
 ``skipped <id> no-text`` for an entity without chunk text, and
 ``error <id> <ErrorName>: <message>`` for invalid model output or a failed call (the entity stays
 ``unscreened`` and the run exits 1). Spend is capped per run by ``DM_LLM_BUDGET_USD`` (LB-01):
-``LlmBudgetExceeded`` stops screening, leaving that and later entities ``unscreened``; the last
-line is ``screened S skipped K errors E``. ``--rescreen-changed`` (SC-03) also takes screened
+``LlmBudgetExceeded`` stops screening, leaving that and later entities ``unscreened``; they are
+no errors but counted as ``not_done`` and on one stderr line (CAP-701). The last line is
+``screened S skipped K errors E``. ``--rescreen-changed`` (SC-03) also takes screened
 entities whose sampled text or prompt version changed since their last verdict, and prints
 ``unchanged U`` before it.
 
@@ -1447,12 +1448,17 @@ def _not_done(what: str, count: int, ids: Iterable[object], id_kind: str = "") -
     return f"{what} not done: {count} ({id_kind}{' ' if id_kind else ''}{_comma(distinct)})"
 
 
+def _left(not_done: Sequence[object]) -> str:
+    """The end of a count line on stdout: nothing, or `` not_done N`` after a cap stop."""
+    return f" not_done {len(not_done)}" if not_done else ""
+
+
 def _comma(ids: Iterable[object]) -> str:
     return ", ".join(map(str, ids))
 
 
 def _echo_cap_stop(cap: float, spent: float, not_done: str, then: str) -> None:
-    """The one stderr line of a run stopped by its spend cap (CAP-699, CAP-700): what was not
+    """The one stderr line of a run stopped by its spend cap (CAP-699 to CAP-701): what was not
     done and what to do next. The caller closes the run row ``failed`` and exits 1."""
     typer.echo(
         f"error: stopped by the spend cap: cap {cap:.4f} USD, spent {spent:.4f} USD;"
@@ -1487,7 +1493,10 @@ def run_screen(
     With ``jobs`` > 1 (LM-04) up to ``jobs`` ``screen_entity`` calls run on a bounded thread pool,
     prefetched at most ``jobs`` units ahead of the StageRunner; results, output lines and unit
     records stay on the main thread in id order. A budget stop cancels not-yet-started calls;
-    running ones finish and their results are discarded (those entities stay unscreened).
+    running ones finish and their results are stored, as they are paid for.
+
+    CAP-701: ``LlmBudgetExceeded`` stops the run. The refused entity and every later one this run
+    would have sent to the model are ``not_done``, not errors; they are read without a call.
 
     ``rescreen_changed`` (SC-03) reads every entity of the scope and also screens those whose
     current text, or the prompt version, is not that of their last verdict. ``limit`` then counts
@@ -1531,7 +1540,8 @@ def run_screen(
         window: deque[tuple[EntityRef, tuple[str, str, Callable[[], ScreenResult]] | None]] = (
             deque()
         )
-        futures: list[concurrent.futures.Future[ScreenResult]] = []
+        futures: dict[str, concurrent.futures.Future[ScreenResult]] = {}  # those in the window
+        not_done: list[int] = []  # CAP-701: entity ids the spend cap left without a verdict
 
         def call(entity: EntityRef, text: str) -> ScreenResult:
             return screen_entity(
@@ -1574,11 +1584,11 @@ def run_screen(
                         continue
                     sent += 1
                     getter: Callable[[], ScreenResult]
-                    if pool is None:
+                    if pool is None or not_done:  # after a cap stop nothing is submitted
                         getter = functools.partial(call, entity, text)
                     else:
                         future = pool.submit(call, entity, text)
-                        futures.append(future)
+                        futures[str(entity.id)] = future
                         getter = future.result
                     window.append((entity, (str(entity.id), digest, getter)))
 
@@ -1601,12 +1611,12 @@ def run_screen(
         def handle(key: str) -> None:
             nonlocal screened, errors
             entity, getter = current.pop(key)
+            futures.pop(key, None)
             try:
                 result = getter()
             except LlmBudgetExceeded as exc:
                 # The run's budget is spent: stop cleanly, the rest stay unscreened.
-                typer.echo(f"error {entity.id} {type(exc).__name__}: {exc}")
-                errors += 1
+                not_done.append(entity.id)
                 raise _ScreenBudgetStop from exc
             except (ScreenError, LlmError) as exc:
                 # Invalid output or a failed call keeps the entity's status, for a retry.
@@ -1619,24 +1629,39 @@ def run_screen(
             screened += 1
 
         try:
-            try:
+            work = units()
+
+            def run_units(todo: Iterable[tuple[str, str]]) -> None:
                 StageRunner(engine).run(
-                    "screen", units(), handle, run_id=run_id, catch=(ScreenError, LlmError)
+                    "screen", todo, handle, run_id=run_id, catch=(ScreenError, LlmError)
                 )
+
+            try:
+                run_units(work)
             except _ScreenBudgetStop:
-                pass
+                if pool is not None:  # calls in flight end, the others are cancelled
+                    pool.shutdown(wait=True, cancel_futures=True)
+                for key, digest in work:  # the rest, without a further call
+                    ended = futures.pop(key, None)
+                    if (
+                        ended is not None
+                        and not ended.cancelled()
+                        and not isinstance(ended.exception(), LlmBudgetExceeded)
+                    ):
+                        run_units([(key, digest)])
+                    elif not _unit_done(engine, "screen", key, digest):
+                        not_done.append(int(key))
             finally:
                 if pool is not None:
-                    # Not-yet-started calls are cancelled; running ones finish, results dropped.
-                    for future in futures:
-                        future.cancel()
+                    # Not-yet-started calls are cancelled; running ones finish.
                     pool.shutdown(wait=True, cancel_futures=True)
         except SQLAlchemyError:
             raise  # the outer handler closes the run best-effort and prints one line (AB-01)
         except BaseException as exc:
             _close_run_aborting(engine, run_id, exc)
             raise
-        _close_run(engine, run_id, FAILED if errors else FINISHED)
+        _close_run(engine, run_id, FAILED if errors or not_done else FINISHED)
+        spent = _run_spend(llm, engine, run_id) if not_done else 0.0
     except SQLAlchemyError as exc:  # a paged read or write failed: bad setup, URL never echoed
         _exit_database_unavailable(engine, run_id, exc)
     finally:
@@ -1644,8 +1669,16 @@ def run_screen(
 
     if rescreen_changed:
         typer.echo(f"unchanged {unchanged}")
-    typer.echo(f"screened {screened} skipped {skipped} errors {errors}")
-    if errors:
+    typer.echo(f"screened {screened} skipped {skipped} errors {errors}" + _left(not_done))
+    if not_done:
+        _echo_cap_stop(
+            settings.llm_budget_usd,
+            spent,
+            _not_done("entities", len(not_done), not_done),
+            ("they keep their status" if rescreen_changed else "they stay unscreened")
+            + "; the same command screens them",
+        )
+    if errors or not_done:
         raise typer.Exit(1)
 
 
@@ -5579,6 +5612,47 @@ def _with_texts_present(engine: Engine, ids: list[int]) -> list[tuple[int, str]]
     return [(cid, texts[cid]) for cid in ids if cid in texts]
 
 
+def _assess_batch_owed(
+    engine: Engine,
+    pack: ScopePack,
+    entity_id: int,
+    n: int,
+    k: int,
+    embedding_model: str | None,
+    rerank_model: str | None,
+    **hash_kw: Any,
+) -> list[tuple[Any, Any]]:
+    """``(criterion, gate result)`` of each criterion of the entity whose batch unit is not done.
+
+    No model call. ``hash_kw``: the other arguments of :func:`_assess_unit_hash`.
+    """
+    owed: list[tuple[Any, Any]] = []
+    for criterion in (c for t in pack.rubric.topics for c in t.criteria):
+        digest, gated = _assess_unit_hash(
+            engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
+            staged=True, batch=True, **hash_kw,
+        )  # fmt: skip
+        key = f"{entity_id}:{criterion.id}"
+        relabelled = functools.partial(
+            _assessment_labels_changed, engine, pack, entity_id, criterion.id
+        )
+        _reopen_reverted_unit(engine, "assess", key, digest, entity_id, relabelled=relabelled)
+        digest = _done_before_sd04(
+            engine, key, digest, entity_id,
+            functools.partial(
+                lambda c, at: _assess_unit_hash(
+                    engine, pack, c, entity_id, n, k, embedding_model, rerank_model,
+                    staged=True, batch=True, before_sd04=at, **hash_kw,
+                )[0],
+                criterion,
+            ),
+            relabelled=relabelled, formal_terms=pack.scope.formal_documents,
+        )  # fmt: skip
+        if not _unit_done(engine, "assess", key, digest):
+            owed.append((criterion, gated))
+    return owed
+
+
 def _run_assess_batch(
     engine: Engine,
     run_id: int,
@@ -5606,57 +5680,34 @@ def _run_assess_batch(
     partial_support: bool = False,
     entity_identity: bool = False,
     default_models: tuple[str, str] | None = None,
-) -> tuple[int, int]:
+) -> tuple[int, int, list[str]]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
 
     Gated-out criteria are stored with their abstain reason and no call; units already ``done``
     for their (batch) hash are skipped. Prints ``criterion ID skipped|failed`` or ``criterion ID
     status S route KIND assessment N`` per criterion, then ``skipped N``. Returns ``(failed,
-    adjudicated)``: the failed-unit count and the count of stored outcomes whose checks failed or
-    that route ``adjudicate``; a batch ``AssessError``/``LlmError``/``EmbeddingError`` fails every
-    gated-in unit.
+    adjudicated, not_done)``: the failed-unit count, the count of stored outcomes whose checks
+    failed or that route ``adjudicate``, and the ids of the criteria the spend cap left undone; a
+    batch ``AssessError``/``LlmError``/``EmbeddingError`` fails every gated-in unit.
+
+    CAP-701: after ``LlmBudgetExceeded`` the outcomes finished before it are stored, and so are
+    the gated-out criteria. The others are ``not_done``: no unit, no line, not failed.
     """
+    hash_kw: dict[str, Any] = dict(
+        brief=brief, gate_confidence=gate_confidence, calibrate_weak=calibrate_weak,
+        gate_own_service=gate_own_service, calibrate_weak_skip=calibrate_weak_skip,
+        gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
+        quote_vote=quote_vote, temperature=temperature, partial_support=partial_support,
+        entity_identity=entity_identity, default_models=default_models,
+    )  # fmt: skip
     criteria = [c for t in pack.rubric.topics for c in t.criteria]
-    todo: list[Any] = []
-    for criterion in criteria:
-        digest, gated = _assess_unit_hash(
-            engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
-            staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
-            calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
-            calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
-            subject_match=subject_match, conjunct_cap=conjunct_cap, temperature=temperature,
-            quote_vote=quote_vote,
-            partial_support=partial_support, entity_identity=entity_identity,
-            extractor_model=llm.model, verifier_model=verify_llm.model,
-            default_models=default_models,
-        )  # fmt: skip
-        key = f"{entity_id}:{criterion.id}"
-        relabelled = functools.partial(
-            _assessment_labels_changed, engine, pack, entity_id, criterion.id
-        )
-        _reopen_reverted_unit(engine, "assess", key, digest, entity_id, relabelled=relabelled)
-        digest = _done_before_sd04(
-            engine, key, digest, entity_id,
-            functools.partial(
-                lambda c, at: _assess_unit_hash(
-                    engine, pack, c, entity_id, n, k, embedding_model, rerank_model,
-                    staged=True, brief=brief, batch=True, gate_confidence=gate_confidence,
-                    calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
-                    calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
-                    subject_match=subject_match, conjunct_cap=conjunct_cap,
-                    quote_vote=quote_vote,
-                    temperature=temperature, partial_support=partial_support,
-                    entity_identity=entity_identity, before_sd04=at,
-                    extractor_model=llm.model, verifier_model=verify_llm.model,
-                    default_models=default_models,
-                )[0],
-                criterion,
-            ),
-            relabelled=relabelled, formal_terms=pack.scope.formal_documents,
-        )  # fmt: skip
-        if gated.reason is None and not _unit_done(engine, "assess", key, digest):
-            todo.append((criterion, gated))
+    owed = _assess_batch_owed(
+        engine, pack, entity_id, n, k, embedding_model, rerank_model,
+        extractor_model=llm.model, verifier_model=verify_llm.model, **hash_kw,
+    )  # fmt: skip
+    todo = [(criterion, gated) for criterion, gated in owed if gated.reason is None]
+    not_done: list[str] = []
     results: dict[str, Any] = {}
     error: BaseException | None = None
     try:
@@ -5670,21 +5721,26 @@ def _run_assess_batch(
             units.append(assess_staged.BatchUnit(criterion, tuple(ordered), gated.items))
         if units:
             all_ids = [cid for u in units for cid, _ in u.chunks]
-            results = assess_staged.assess_staged_batch(
+            assess_staged.assess_staged_batch(
                 llm, verify_llm, pack.rubric, units, brief, run_id=run_id,
                 headings=chunk_labels(engine, all_ids), calibrate_weak=calibrate_weak,
                 calibrate_weak_skip=calibrate_weak_skip, subject_match=subject_match,
                 partial_support=partial_support,
                 conjunct_cap=conjunct_cap, quote_vote=quote_vote,
                 identity=_entity_identity(engine, entity_id) if entity_identity else None,
+                finished=results,
             )  # fmt: skip
     except _AssessUnitFailed as exc:
         error = exc
+    except LlmBudgetExceeded:
+        not_done = [criterion.id for criterion, _ in todo if criterion.id not in results]
     except (AssessError, LlmError, EmbeddingError) as exc:
         typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
         error = AssessError(f"batch failed: {type(exc).__name__}")
     failed = skipped = adjudicated = 0
     for criterion in criteria:
+        if criterion.id in not_done:
+            continue
         try:
             outcome = _run_assess_unit(
                 engine, run_id, pack, criterion, entity_id, n, k, llm=llm,
@@ -5713,11 +5769,13 @@ def _run_assess_batch(
             f"criterion {criterion.id} status {extraction.status} route {routed.kind} "
             f"assessment {assessment_id} omitted {extraction.omitted}"
         )
-    typer.echo(f"skipped {skipped}")
-    return failed, adjudicated
+    typer.echo(f"skipped {skipped}" + _left(not_done))
+    return failed, adjudicated, not_done
 
 
 ASSESS_ALL_PAGE = 500  # entity ids per briefs page in ``assess --all`` (CV-07-ALL)
+# Arguments of :func:`_run_assess_batch` that are not part of a unit's input hash.
+_NOT_HASHED = frozenset({"llm", "verify_llm", "embedder", "reranker"})
 
 
 def _has_chunks(engine: Engine, entity_id: int) -> bool:
@@ -5758,7 +5816,7 @@ def _iter_brief_pages(engine: Engine) -> Iterator[list[Any]]:
 
 def _run_assess_all(
     engine: Engine, run_id: int, pack: ScopePack, n: int, k: int, limit: int | None, **kw: Any
-) -> tuple[int, int]:
+) -> tuple[int, int, list[int]]:
     """``assess --staged --batch --all``: :func:`_run_assess_batch` per entity with a current
     brief, streamed in entity-id order inside one run (CV-07-ALL).
 
@@ -5766,27 +5824,47 @@ def _run_assess_all(
     without a brief are not visited, but their count prints last as ``entities without brief N``
     (omitted when N is 0). Per entity prints ``entity ID criteria N failed F
     adjudicated A``, at the end ``entities N failed F adjudicated A``; ``limit`` caps the
-    entities processed. Returns the summed ``(failed, adjudicated)``.
+    entities processed. Returns the summed ``(failed, adjudicated)`` and ``not_done``.
+
+    CAP-701: a cap stop in one entity ends the assessing. The later entities are only read, without
+    a model call or an output line, to count what this run would still have done: ``not_done`` has
+    the entity id once per criterion left undone.
     """
     criteria = sum(len(t.criteria) for t in pack.rubric.topics)
-    done = failed = adjudicated = 0
+    visited = done = failed = adjudicated = 0
+    not_done: list[int] = []
+    owed_kw = {key: v for key, v in kw.items() if key not in _NOT_HASHED}
+    models = {"extractor_model": kw["llm"].model, "verifier_model": kw["verify_llm"].model}
     for page in _iter_brief_pages(engine):
         for brief in page:
-            if limit is not None and done >= limit:
+            if limit is not None and visited >= limit:
                 break
             if not _has_chunks(engine, brief.entity_id):
                 typer.echo(f"entity {brief.entity_id} skipped no-chunks")
                 continue
-            f, a = _run_assess_batch(engine, run_id, pack, brief.entity_id, n, k, brief=brief, **kw)
+            visited += 1
+            if not_done:
+                owed = _assess_batch_owed(
+                    engine, pack, brief.entity_id, n, k, brief=brief, **owed_kw, **models
+                )
+                not_done.extend([brief.entity_id] * len(owed))
+                continue
+            f, a, left = _run_assess_batch(
+                engine, run_id, pack, brief.entity_id, n, k, brief=brief, **kw
+            )
             done, failed, adjudicated = done + 1, failed + f, adjudicated + a
-            typer.echo(f"entity {brief.entity_id} criteria {criteria} failed {f} adjudicated {a}")
-        if limit is not None and done >= limit:
+            typer.echo(
+                f"entity {brief.entity_id} criteria {criteria} failed {f} adjudicated {a}"
+                + _left(left)
+            )
+            not_done.extend([brief.entity_id] * len(left))
+        if limit is not None and visited >= limit:
             break
-    typer.echo(f"entities {done} failed {failed} adjudicated {adjudicated}")
+    typer.echo(f"entities {done} failed {failed} adjudicated {adjudicated}" + _left(not_done))
     no_brief = _count_entities_without_brief(engine)
     if no_brief:
         typer.echo(f"entities without brief {no_brief}")
-    return failed, adjudicated
+    return failed, adjudicated, not_done
 
 
 def _count_entities_without_brief(engine: Engine) -> int:
@@ -5795,6 +5873,12 @@ def _count_entities_without_brief(engine: Engine) -> int:
     stmt = select(func.count()).select_from(Entity).where(~has_brief.exists(), not_merged_entity())
     with engine.connect() as conn:
         return int(conn.execute(stmt).scalar_one())
+
+
+_ASSESS_CONTINUE = (
+    "the same command skips the criteria already done and runs the rest, paying again for an"
+    " answer the stop left half-checked"
+)
 
 
 def run_assess(
@@ -5885,8 +5969,9 @@ def run_assess(
     ``temperature`` (CV-10-DT, 0.0..1.0, opt-in) is sent by the extractor and verifier LLMs
     (local and ``--cloud``); unset sends none. It joins the unit hash only when set.
     The extractor and the verifier share one spend counter on every path (LB-04): once their
-    billed calls, failed ones included, reach ``DM_LLM_BUDGET_USD``, neither makes another call
-    and each remaining unit that needs one fails.
+    billed calls, failed ones included, reach ``DM_LLM_BUDGET_USD``, neither makes another call.
+    With ``batch`` the run then stops, says on one stderr line what is not done and exits 1 (run
+    ``failed``, CAP-701); a single criterion fails.
     """
     if cloud and temperature is not None:  # CV-10-DT r322: cloud model returns HTTP 400
         typer.echo(
@@ -6010,7 +6095,7 @@ def run_assess(
         run_id = _open_run(engine, "assess")
         if all_entities:
             try:
-                failed, adjudicated = _run_assess_all(
+                failed, adjudicated, left = _run_assess_all(
                     engine, run_id, pack, n, k, limit, llm=llm, verify_llm=verify_llm,
                     embedder=embedder, embedding_model=embedding_model, reranker=reranker,
                     rerank_model=rerank_model, gate_confidence=gate_level,
@@ -6026,14 +6111,21 @@ def run_assess(
             except BaseException as exc:
                 _close_run_aborting(engine, run_id, exc)
                 raise
-            _close_run(engine, run_id, FAILED if failed else FINISHED)
-            if failed or adjudicated:
+            _close_run(engine, run_id, FAILED if failed or left else FINISHED)
+            if left:
+                _echo_cap_stop(
+                    settings.llm_budget_usd,
+                    _run_spend(llm, engine, run_id),
+                    _not_done("criteria", len(left), left, "entities"),
+                    _ASSESS_CONTINUE,
+                )
+            if failed or adjudicated or left:
                 raise typer.Exit(1)
             return
         assert entity_id is not None
         if batch:
             try:
-                failed, adjudicated = _run_assess_batch(
+                failed, adjudicated, undone = _run_assess_batch(
                     engine, run_id, pack, entity_id, n, k, llm=llm, verify_llm=verify_llm,
                     embedder=embedder, embedding_model=embedding_model, reranker=reranker,
                     rerank_model=rerank_model, brief=brief, gate_confidence=gate_level,
@@ -6049,8 +6141,15 @@ def run_assess(
             except BaseException as exc:
                 _close_run_aborting(engine, run_id, exc)
                 raise
-            _close_run(engine, run_id, FAILED if failed else FINISHED)
-            if failed or adjudicated:
+            _close_run(engine, run_id, FAILED if failed or undone else FINISHED)
+            if undone:
+                _echo_cap_stop(
+                    settings.llm_budget_usd,
+                    _run_spend(llm, engine, run_id),
+                    _not_done("criteria", len(undone), undone),
+                    _ASSESS_CONTINUE,
+                )
+            if failed or adjudicated or undone:
                 raise typer.Exit(1)
             return
         assert criterion is not None
@@ -7366,8 +7465,9 @@ def capability_taxonomy_cmd(
             "--extend",
             help="Keep the labels and assignments of this taxonomy; ask only for items it has not"
             f" considered, in batches of {capability_extend_mod.BATCH_ITEMS}: one call for"
-            " services, one for sectors. Exit 2 if a call failed: run again with --extend on the"
-            " new file, which asks only what is missing. Refused answers are saved: --from-raw.",
+            " services, one for sectors. Exit 2 if a call failed, 1 if the spend cap stopped"
+            " the run: run again with --extend on the new file, which asks only what is missing."
+            " Refused answers are saved: --from-raw.",
         ),
     ] = None,
     reasoning: Annotated[
@@ -7663,6 +7763,7 @@ def _echo_extended(
     calls: int,
     failed: int,
     usd: float,
+    not_done: int = 0,
 ) -> None:
     """Summary line. Each of the ``asked`` items is in at most one of ``assigned`` (has a label)
     and ``without_label`` (fully considered, no label); ``partly`` items lack one answer."""
@@ -7673,7 +7774,7 @@ def _echo_extended(
         f"kept={kept} left_out={ext.left_out} asked={len(asked)}"
         f" assigned={sum(1 for i in asked if i.id in labelled)} without_label={without}"
         f" partly={len(partly)} ambiguous={ambiguous} calls={calls} failed_calls={failed}"
-        f" usd={usd:.4f}"
+        f" usd={usd:.4f}" + (f" not_done={not_done}" if not_done else "")
     )
 
 
@@ -7728,6 +7829,7 @@ def _taxonomy_extend(
     """TAX-696: assign the items taxonomy ``path`` has not considered to its fixed labels.
 
     ``out`` is written after every accepted call, so a later failure keeps what was paid for.
+    A failed call does not stop the others (exit 2); the spend cap does (CAP-701, exit 1).
     """
     if reasoning is not None:
         try:
@@ -7762,6 +7864,8 @@ def _taxonomy_extend(
         typer.echo(f"error: estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}", err=True)
         raise typer.Exit(2)
     usd, ambiguous, failed, accepted = 0.0, 0, 0, 0
+    spend = RunSpend()
+    not_done: list[str] = []  # CAP-701: the calls the spend cap left, the refused one first
 
     def write() -> None:
         _write_extended(
@@ -7772,7 +7876,6 @@ def _taxonomy_extend(
 
     if calls:
         engine = _open_engine(settings)
-        spend = RunSpend()
         try:
             try:  # one client per output limit; the spend counter is shared
                 llms = {
@@ -7787,7 +7890,7 @@ def _taxonomy_extend(
                 raise typer.Exit(2) from None
             run_id = _open_run(engine, capability_extend_mod.EXTEND_PURPOSE)
             try:
-                for call, prompt, limit in zip(calls, prompts, limits, strict=True):
+                for k, (call, prompt, limit) in enumerate(zip(calls, prompts, limits, strict=True)):
                     where = f"batch {call.batch} of {n_batches}, {call.group} call"
                     try:
                         res = llms[limit].complete(
@@ -7796,6 +7899,9 @@ def _taxonomy_extend(
                             run_id=run_id,
                             json_schema=capability_extend_mod.call_schema(call.group),
                         )
+                    except LlmBudgetExceeded:
+                        not_done = [f"batch {c.batch} {c.group}" for c in calls[k:]]
+                        break
                     except LlmError as exc:
                         usd += exc.cost
                         failed += 1
@@ -7831,16 +7937,26 @@ def _taxonomy_extend(
             except BaseException as exc:
                 _close_run_aborting(engine, run_id, exc)
                 raise
-            _close_run(engine, run_id, FAILED if failed else FINISHED)
+            _close_run(engine, run_id, FAILED if failed or not_done else FINISHED)
         finally:
             engine.dispose()
     write()
     _echo_extended(
         ext, verified, ext.ask,
         kept=kept, ambiguous=ambiguous, calls=len(calls), failed=failed, usd=usd,
+        not_done=len(not_done),
     )  # fmt: skip
+    left = sum(1 for i in ext.ask if not ext.considered(i))
+    if not_done:
+        _echo_cap_stop(
+            max_usd,
+            spend.total,
+            _not_done("calls", len(not_done), not_done),
+            f"{left} items not fully considered; ask only what is missing with --extend {out} and"
+            " a new --out",
+        )
+        raise typer.Exit(1)
     if failed:
-        left = sum(1 for i in ext.ask if not ext.considered(i))
         typer.echo(
             f"error: {failed} of {len(calls)} calls failed, {left} items not fully considered;"
             f" ask only what is missing with --extend {out} and a new --out",
@@ -10365,6 +10481,10 @@ def _brief_has_content(engine: Engine, brief: CurrentBrief, digest: SiteDigest, 
     return same_content_as_built(engine, digest, brief.digest_sha256, brief.created_at, cap=own)
 
 
+class _UnderstandCapStop(Exception):
+    """Raised by the handler so StageRunner leaves the entity undone and stops (CAP-701)."""
+
+
 def run_understand(
     scope: Path,
     entity_id: int | None,
@@ -10398,7 +10518,9 @@ def run_understand(
     ``offering`` rows in one transaction. Prints ``entity N brief B items I roles R site_kind K
     abstain A`` per stored entity, ``cost planned P USD actual A USD (basis: ...)``
     (actual from this run's ``llm_call`` rows) and ``understood X skipped Y failed Z``; any
-    failed unit exits 1.
+    failed unit exits 1. CAP-701: the budget refusing a call (``LlmBudgetExceeded``) stops the run
+    (``failed``, exit 1): the refused entity and the later ones this run would have done are
+    ``not_done``, not failed, and one stderr line names them; they are read without a call.
 
     ``verify`` (default on; ``--no-verify`` turns it off) adds the CV-06 blind inventory
     verifier: one call per entity with a nonempty inventory on the local verifier model
@@ -10610,9 +10732,13 @@ def run_understand(
 
         run_id = _open_run(engine, understand_mod.STAGE)
         current: dict[str, SiteDigest] = {}
+        seen = understood = failed = 0
+        not_done: list[int] = []
 
         def units() -> Iterator[tuple[str, str]]:
+            nonlocal seen
             for d in digests():
+                seen += 1
                 current.clear()
                 current[str(d.entity_id)] = d
                 key = str(d.entity_id)
@@ -10632,7 +10758,19 @@ def run_understand(
                         )
                 yield key, input_hash
 
-        def handler(key: str) -> None:
+        def handle(key: str) -> None:
+            nonlocal understood, failed
+            try:
+                understand_one(key)
+            except LlmBudgetExceeded as exc:
+                not_done.append(int(key))
+                raise _UnderstandCapStop(str(exc)) from exc
+            except (UnderstandError, LlmError):
+                failed += 1
+                raise
+            understood += 1
+
+        def understand_one(key: str) -> None:
             d = current[key]
             if d.pages_included == 0:
                 typer.echo(f"entity {d.entity_id} no_pages")
@@ -10695,20 +10833,30 @@ def run_understand(
                 f" proposed_items {u.coverage.get('proposed_items', '-')}"
             )
 
+        work = units()
         try:
-            summary = StageRunner(engine).run(
-                understand_mod.STAGE,
-                units(),
-                handler,
-                run_id=run_id,
-                catch=(UnderstandError, LlmError),
-            )
+            try:
+                StageRunner(engine).run(
+                    understand_mod.STAGE,
+                    work,
+                    handle,
+                    run_id=run_id,
+                    catch=(UnderstandError, LlmError),
+                )
+            except _UnderstandCapStop:
+                # Read the rest without a call: what is already done is skipped, as in a full run.
+                not_done.extend(
+                    int(key)
+                    for key, input_hash in work
+                    if not _unit_done(engine, understand_mod.STAGE, key, input_hash)
+                )
         except SQLAlchemyError:
             raise
         except BaseException as exc:
             _close_run_aborting(engine, run_id, exc)
             raise
-        _close_run(engine, run_id, FAILED if summary.failed else FINISHED)
+        _close_run(engine, run_id, FAILED if failed or not_done else FINISHED)
+        spent = _run_spend(llm, engine, run_id) if not_done else 0.0
         actual = cost_estimate.run_cost(engine, run_id)
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, run_id, exc)
@@ -10716,10 +10864,18 @@ def run_understand(
         engine.dispose()
     typer.echo(f"cost planned {projected:.4f} USD actual {actual:.4f} USD (basis: {basis})")
     typer.echo(
-        f"understood {summary.executed - summary.failed} skipped {summary.skipped}"
-        f" failed {summary.failed}"
+        f"understood {understood} skipped {seen - understood - failed - len(not_done)}"
+        f" failed {failed}" + _left(not_done)
     )
-    if summary.failed:
+    if not_done:
+        _echo_cap_stop(
+            settings.llm_budget_usd,
+            spent,
+            _not_done("entities", len(not_done), not_done),
+            "the same command skips the entities already done and runs the rest, paying again for"
+            " an answer the stop left half-checked",
+        )
+    if failed or not_done:
         raise typer.Exit(1)
 
 

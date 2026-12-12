@@ -1,9 +1,10 @@
-"""CAP-700: a run stopped by its spend cap says so (support-check, silent-audit, attributes)."""
+"""CAP-700, CAP-701: a run stopped by its spend cap says so, keeps its results and stops calling."""
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import threading
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -13,14 +14,20 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
-from adapters.llm import BudgetedLLM, LlmBudgetExceeded, LlmError
+from adapters.llm import BudgetedLLM, LlmBudgetExceeded, LlmError, RunSpend
 from app import cli
-from core import silent_audit
+from core import assess_staged, silent_audit
 from core import support_check as sc
 from core.runs import FAILED, FINISHED, Run
+from tests import test_assess_batch_all as ab
+from tests import test_assess_staged as ast
+from tests import test_capability_extend as ex
 from tests import test_cli_attributes_extract as ax
+from tests import test_screen_cli as sn
 from tests import test_silent_audit as sa_t
 from tests import test_support_check as sc_t
+from tests import test_understand as un
+from tests import test_understand_mapreduce as mr_t
 from tests.test_understand import EXAMPLE_SCOPE, FakeLLM, engine  # noqa: F401
 
 PRICE = 0.03
@@ -128,7 +135,6 @@ def test_support_check_other_error_keeps_exit_0(monkeypatch, tmp_path: Path, eng
     res = _support(_capped(_judge(), 5.0, 1)[0], out)  # only another error: as before
     assert res.exit_code == 0 and _status(engine, sc.STAGE) == [FINISHED]
     assert json.loads(out.read_text())["errors"] == 1
-
 
 
 def test_support_check_error_then_stop_are_told_apart(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
@@ -304,6 +310,320 @@ def test_attributes_other_errors_keep_exit_1_and_finished(engine, batch) -> None
     assert res.exit_code == 1 and priced.calls == 6
     assert "errors 1 skipped 0\n" in res.stdout and _stop_lines(res) == []
     assert _status(engine, STAGE) == [FINISHED]
+
+
+# --- understand (CAP-701) ----------------------------------------------------------------------
+
+
+def _sites(db: Any, n: int) -> list[int]:
+    return [un.seed(db, f"site{i}", {"/": [un.HOME]})[0] for i in range(n)]
+
+
+def _understood(monkeypatch, llm: Any, cap: float, *args: str) -> Any:
+    _cheap_estimate(monkeypatch)
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", str(cap))
+    return un.invoke(llm, *args)
+
+
+def test_understand_cap_stop_then_rerun(monkeypatch, engine) -> None:  # noqa: F811
+    ids = _sites(engine, 4)
+    llm, priced = _capped(FakeLLM(un.response([])), 0.05)
+    res = _understood(monkeypatch, llm, 0.05, "--all")
+    assert res.exit_code == 1, res.output
+    assert priced.calls == 2
+    assert [b.entity_id for b in un.briefs(engine)] == ids[:2]  # kept
+    assert "understood 2 skipped 0 failed 0 not_done 2" in res.stdout
+    (line,) = _stop_lines(res)
+    assert "cap 0.0500 USD, spent 0.0600 USD" in line
+    assert f"entities not done: 2 ({ids[2]}, {ids[3]})" in line
+    assert "the same command" in line
+    assert _status(engine, "understand")[-1] == FAILED
+
+    llm, priced = _capped(FakeLLM(un.response([])), 0.05)
+    res = _understood(monkeypatch, llm, 0.05, "--all")
+    assert res.exit_code == 0, res.output  # the last call reaches the cap, nothing is undone
+    assert priced.calls == 2 and _stop_lines(res) == []
+    assert "understood 2 skipped 2 failed 0\n" in res.stdout
+    assert _status(engine, "understand")[-1] == FINISHED
+
+
+def test_understand_error_and_done_entities_are_told_apart(monkeypatch, engine) -> None:  # noqa: F811
+    ids = _sites(engine, 5)
+    done = _understood(
+        monkeypatch, _capped(FakeLLM(un.response([])), 1)[0], 1, "--entity", str(ids[4])
+    )
+    assert done.exit_code == 0, done.output
+    llm, priced = _capped(FakeLLM(un.response([])), 0.02, 1)  # the first call fails
+    res = _understood(monkeypatch, llm, 0.02, "--all")
+    assert res.exit_code == 1 and priced.calls == 2
+    assert "understood 1 skipped 1 failed 1 not_done 2" in res.stdout
+    (line,) = _stop_lines(res)
+    assert f"entities not done: 2 ({ids[2]}, {ids[3]})" in line
+
+
+def test_understand_map_reduce_cap_stop_keeps_page_notes(monkeypatch, engine) -> None:  # noqa: F811
+    eid, _ = un.seed(engine, "acme", {"/": [un.HOME]})
+    other, _ = un.seed(engine, "beta", {"/": [un.HOME]})
+    fake = mr_t.MRFake(un.response([]))
+    llm, priced = _capped(fake, 0.02)  # the reduce call is refused
+    res = _understood(monkeypatch, llm, 0.02, "--all", "--path", "map-reduce")
+    assert res.exit_code == 1, res.output
+    assert priced.calls == 1
+    assert "understood 0 skipped 0 failed 0 not_done 2" in res.stdout
+    (line,) = _stop_lines(res)
+    assert f"entities not done: 2 ({eid}, {other})" in line
+    llm, _ = _capped(fake, 1)
+    res = _understood(monkeypatch, llm, 1, "--entity", str(eid), "--path", "map-reduce")
+    assert res.exit_code == 0, res.output
+    assert (len(fake.map_prompts), len(fake.reduce_prompts)) == (1, 1)  # the note is not paid again
+
+
+def test_understand_other_errors_go_on(monkeypatch, engine) -> None:  # noqa: F811
+    _sites(engine, 3)
+    fake = un.FakeLLM(un.response([]))
+    llm = Priced(fake, (1,))  # an LlmError that is not the typed stop
+    res = _understood(monkeypatch, llm, 1, "--all")
+    assert res.exit_code == 1 and llm.calls == 3
+    assert "understood 2 skipped 0 failed 1\n" in res.stdout and _stop_lines(res) == []
+
+
+# --- assess --batch and --all (CAP-701) --------------------------------------------------------
+
+BATCH = (*ab.BARE_STAGED, "--batch")
+
+
+class ByEntity(ast.FakeLLM):
+    """Answers a batch call for the criteria and chunk ids its schema allows."""
+
+    def complete(self, prompt: str, **kw: Any) -> Any:
+        entry = kw["json_schema"]["properties"]["answers"]["items"]
+        props = entry["properties"]["quotes"]["items"]["properties"]
+        ids, asked = props["chunk_id"]["enum"], entry["properties"]["criterion_id"]["enum"]
+        answers = ab.good([ids[0], ids[-1]])["answers"]
+        self.parsed = [{"answers": [a for a in answers if a["criterion_id"] in asked]}]
+        return super().complete(prompt, **kw)
+
+
+def _assess(
+    monkeypatch, cap: float, *args: str, fail: tuple[int, ...] = (), llm: Any = None
+) -> Any:
+    """Extractor and verifier behind one counter, as the command builds them; 0.03 USD a call."""
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", str(cap))
+    spend = RunSpend()
+    ext = Priced(llm or ByEntity({}), fail)
+    ver = Priced(ast.FakeLLM(ab.VERDICT))
+    res = ast.invoke(
+        BudgetedLLM(ext, cap, spend=spend), BudgetedLLM(ver, cap, spend=spend), *BATCH, *args
+    )  # type: ignore[arg-type]
+    return res, ext.calls + ver.calls
+
+
+def _cells(db: Any) -> set[tuple[int, str]]:
+    return {(r.entity_id, r.criterion_id) for r in ab.assessments(db)}
+
+
+def test_assess_all_cap_stop_then_rerun(monkeypatch, engine) -> None:  # noqa: F811
+    (a, b, c) = (ab.pages(engine, n)[0] for n in ("alpha", "beta", "gamma"))
+    # alpha: extractor + 2 verifier calls; beta: extractor + 1 verifier call, then the cap
+    res, calls = _assess(monkeypatch, 0.15, "--all")
+    assert res.exit_code == 1, res.output
+    assert calls == 5
+    assert _cells(engine) == {(a, "iso17100"), (a, "public_terms"), (b, "iso17100")}  # all paid
+    assert f"entity {b} criteria 2 failed 0 adjudicated 0 not_done 1" in res.stdout
+    assert f"entity {c} criteria" not in res.stdout
+    assert "entities 2 failed 0 adjudicated 0 not_done 3" in res.stdout
+    assert "LlmBudgetExceeded" not in res.output and "failed\n" not in res.stdout
+    (line,) = _stop_lines(res)
+    assert "cap 0.1500 USD, spent 0.1500 USD" in line
+    assert f"criteria not done: 3 (entities {b}, {c})" in line
+    assert "the same command" in line
+    assert _status(engine, "assess") == [FAILED]
+
+    res, calls = _assess(monkeypatch, 0.15, "--all")
+    assert res.exit_code == 0, res.output
+    assert calls == 5 and _stop_lines(res) == []  # beta's extractor answer is paid again
+    assert "entities 3 failed 0 adjudicated 0\n" in res.stdout
+    assert len(_cells(engine)) == 6
+    assert _status(engine, "assess") == [FAILED, FINISHED]
+
+
+def test_assess_all_count_respects_limit_and_done_units(monkeypatch, engine) -> None:  # noqa: F811
+    (a, b, c, _) = (ab.pages(engine, n)[0] for n in ("alpha", "beta", "gamma", "delta"))
+    assert _assess(monkeypatch, 5, "--entity", str(b))[0].exit_code == 0
+    res, calls = _assess(monkeypatch, 0.03, "--all", "--limit", "3")
+    assert res.exit_code == 1 and calls == 1
+    (line,) = _stop_lines(res)
+    assert f"criteria not done: 4 (entities {a}, {c})" in line
+
+
+def test_assess_batch_cap_stop_then_rerun(monkeypatch, engine) -> None:  # noqa: F811
+    eid, _ = ab.pages(engine, "alpha")
+    res, calls = _assess(monkeypatch, 0.06, "--entity", str(eid))
+    assert res.exit_code == 1 and calls == 2
+    assert _cells(engine) == {(eid, "iso17100")}
+    assert "skipped 0 not_done 1" in res.stdout and "failed" not in res.stdout
+    (line,) = _stop_lines(res)
+    assert "criteria not done: 1 (public_terms)" in line
+    assert _status(engine, "assess") == [FAILED]
+    res, calls = _assess(monkeypatch, 0.06, "--entity", str(eid))
+    assert res.exit_code == 0, res.output
+    assert calls == 2 and "skipped 1\n" in res.stdout and _stop_lines(res) == []
+
+
+def test_assess_batch_refused_vote_makes_no_fallback_call(monkeypatch, engine) -> None:  # noqa: F811
+    """The batch refusal leaves at once: no single-call fallback is even tried."""
+    eid, _ = ab.pages(engine, "alpha")
+    seen: list[str] = []
+
+    class Refusing(ast.FakeLLM):
+        def complete(self, prompt: str, *, purpose: str, **kw: Any) -> Any:
+            seen.append(purpose)
+            raise LlmBudgetExceeded("spent")
+
+    res = ast.invoke(Refusing({}), ast.FakeLLM(ab.VERDICT), *BATCH, "--entity", str(eid))
+    assert res.exit_code == 1 and seen == [assess_staged.BATCH_PURPOSE]
+    assert len(_stop_lines(res)) == 1
+
+
+def test_assess_other_error_still_falls_back_and_goes_on(monkeypatch, engine) -> None:  # noqa: F811
+    (a, b) = (ab.pages(engine, n)[0] for n in ("alpha", "beta"))
+    llm = ab.Combo(
+        ab.FailingLLM(assess_staged.BATCH_PURPOSE, 2, {}),
+        ab.FailingLLM(assess_staged.PURPOSE, 0, {}),
+    )
+    res, _ = _assess(monkeypatch, 5, "--all", llm=llm)
+    assert res.exit_code == 1
+    assert "entities 2 failed 4 adjudicated 0\n" in res.stdout and _stop_lines(res) == []
+
+
+# --- capability-taxonomy --extend (CAP-701) ----------------------------------------------------
+
+
+@pytest.fixture
+def ext(monkeypatch, tmp_path: Path, engine) -> ex._Ext:  # noqa: F811
+    monkeypatch.setattr(ex.ce, "BATCH_ITEMS", 1)
+    return ex._Ext(monkeypatch, tmp_path, engine)
+
+
+def test_extend_cap_stop_then_continue(ext) -> None:
+    ids = ext.write(ex._rows(4))
+    ext.write_base(services={"Testing": []}, sectors={"Energy": []})
+    ext.cost = 0.4
+    res = ext.run("--max-usd", "1.0")  # three calls, then the cap
+    assert res.exit_code == 1, res.output
+    assert len(ext.prompts) == 3
+    assert ext.doc()["considered"] == ids[:1]
+    assert ext.doc()["partly_considered"] == {"services": [ids[1]], "sectors": []}
+    assert ex._summary(res)["failed_calls"] == "0" and ex._summary(res)["not_done"] == "5"
+    (line,) = res.stderr.splitlines()
+    assert STOPPED in line and "cap 1.0000 USD, spent 1.2000 USD" in line
+    assert "calls not done: 5 (batch 2 sectors, batch 3 services, batch 3 sectors," in line
+    assert "3 items not fully considered" in line
+    assert f"--extend {ext.out} and a new --out" in line
+    assert ext.run_status() == [(ex.ce.EXTEND_PURPOSE, "failed")]
+
+    ext.cost = 0.01  # as the line says
+    res = ext.run(base=ext.out, out=ext.dir / "third.json")
+    assert res.exit_code == 0, res.output
+    assert len(ext.prompts) == 3 + 5
+    assert ext.doc(ext.dir / "third.json")["considered"] == ids
+
+
+def test_extend_cap_reached_by_last_call_and_other_errors(ext) -> None:
+    ext.write(ex._rows(2))
+    ext.write_base(services={"Testing": []}, sectors={})
+    ext.cost = 0.6
+    res = ext.run("--max-usd", "1.0")
+    assert res.exit_code == 0 and "not_done" not in res.stdout and _stop_lines(res) == []
+    ext.replies = [ex._fail]  # another error: the other call is still made, exit 2 as before
+    res = ext.run("--max-usd", "1.0", out=ext.dir / "b.json")
+    assert res.exit_code == 2 and "1 of 2 calls failed" in res.stderr
+    assert "not_done" not in res.stdout and _stop_lines(res) == []
+
+
+# --- screen (CAP-701) --------------------------------------------------------------------------
+
+
+def _screen(monkeypatch, llm: Any, cap: float, *args: str) -> Any:
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", str(cap))
+    sn.use_llm(monkeypatch, llm)
+    return sn.invoke(*args)
+
+
+def _to_screen(db: Any, n: int) -> list[int]:
+    return [sn.seed_entity(db, f"E{i}", [[(0, "page text")]]) for i in range(n)]
+
+
+def _answers(n: int) -> dict[str, Any]:
+    return {f"E{i}": sn.answer() for i in range(n)}
+
+
+def test_screen_cap_stop_then_rerun(monkeypatch, engine) -> None:  # noqa: F811
+    ids = _to_screen(engine, 4)
+    no_text = sn.seed_entity(engine, "NoText")
+    llm, priced = _capped(sn.FakeLLM(_answers(4)), 0.05)
+    res = _screen(monkeypatch, llm, 0.05)
+    assert res.exit_code == 1, res.output
+    assert priced.calls == 2
+    assert "screened 2 skipped 1 errors 0 not_done 2" in res.stdout
+    assert "error" not in res.stdout.replace("errors", "")
+    (line,) = _stop_lines(res)
+    assert "cap 0.0500 USD, spent 0.0600 USD" in line
+    assert f"entities not done: 2 ({ids[2]}, {ids[3]})" in line and "unscreened" in line
+    assert str(no_text) not in line.split("(")[1]
+    assert _status(engine, "screen") == [FAILED]
+    res = _screen(monkeypatch, _capped(sn.FakeLLM(_answers(4)), 0.05)[0], 0.05)
+    assert res.exit_code == 0, res.output  # the last call reaches the cap
+    assert "screened 2 skipped 1 errors 0\n" in res.stdout and _stop_lines(res) == []
+    assert _status(engine, "screen") == [FAILED, FINISHED]
+
+
+def test_screen_cap_stop_respects_limit(monkeypatch, engine) -> None:  # noqa: F811
+    ids = _to_screen(engine, 4)
+    res = _screen(monkeypatch, _capped(sn.FakeLLM(_answers(4)), 0.02)[0], 0.02, "--limit", "3")
+    (line,) = _stop_lines(res)
+    assert f"entities not done: 2 ({ids[1]}, {ids[2]})" in line
+
+
+def test_screen_rescreen_cap_stop_keeps_old_verdicts(monkeypatch, engine) -> None:  # noqa: F811
+    ids = _to_screen(engine, 3)
+    assert _screen(monkeypatch, sn.FakeLLM(_answers(3)), 1).exit_code == 0
+    for eid in ids[1:]:
+        sn.add_page(engine, eid, "new", [(0, "other text")])
+    llm, priced = _capped(sn.FakeLLM(_answers(3)), 0.02)
+    res = _screen(monkeypatch, llm, 0.02, "--rescreen-changed")
+    assert res.exit_code == 1 and priced.calls == 1
+    assert "unchanged 1\nscreened 1 skipped 0 errors 0 not_done 1" in res.stdout
+    (line,) = _stop_lines(res)
+    assert f"entities not done: 1 ({ids[2]})" in line and "unscreened" not in line
+
+
+def test_screen_jobs_keeps_paid_answers_behind_the_refused_entity(monkeypatch, engine) -> None:  # noqa: F811
+    """E0's second call is refused while E1, already in flight, gets its answer: E1 is stored."""
+    ids = _to_screen(engine, 6)
+    e1_started, e0_refused = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    class Racing(sn.FakeLLM):
+        def complete(self, prompt: str, **kw: Any) -> Any:
+            name = next(n for n in self.answers if n in prompt)
+            calls.append(name)
+            if name == "E1":
+                e1_started.set()
+                assert e0_refused.wait(5)
+                return super().complete(prompt, **kw)
+            if name == "E0":
+                assert e1_started.wait(5)
+                e0_refused.set()
+            raise LlmBudgetExceeded("spent")
+
+    res = _screen(monkeypatch, Racing(_answers(6)), 1, "--jobs", "2")
+    assert res.exit_code == 1, res.output
+    assert calls.count("E1") == 1 and "E5" not in calls  # nothing is submitted after the stop
+    assert [r[0] for r in sn.result_rows(engine)] == [ids[1]]
+    assert "screened 1 skipped 0 errors 0 not_done 5" in res.stdout
+    (line,) = _stop_lines(res)
+    assert f"({ids[0]}, {ids[2]}, {ids[3]}, {ids[4]}, {ids[5]})" in line
 
 
 # --- shared line -------------------------------------------------------------------------------

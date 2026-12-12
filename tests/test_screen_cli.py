@@ -455,11 +455,11 @@ def test_budget_exceeded_stops_screening_and_keeps_rest_unscreened(engine, monke
 
     assert result.exit_code == 1, result.output
     assert f"ok {first} in_scope" in result.output
-    assert f"error {second} LlmBudgetExceeded:" in result.output
+    assert f"entities not done: 2 ({second}, {third})" in result.output  # CAP-701: no error
     lines = result.output.splitlines()
     assert not [line for line in lines if line.split()[1:2] == [str(third)]]  # never attempted
     assert len(fake.calls) == 1
-    assert "screened 1 skipped 0 errors 1" in result.output
+    assert "screened 1 skipped 0 errors 0 not_done 2" in result.output
     assert entity_status(engine, second) == STATUS_UNSCREENED
     assert entity_status(engine, third) == STATUS_UNSCREENED
 
@@ -590,7 +590,7 @@ def test_budget_stop_records_unit_failed_and_run_failed(engine, monkeypatch) -> 
     result = invoke()
 
     assert result.exit_code == 1, result.output
-    assert "screened 0 skipped 0 errors 1" in result.output
+    assert "screened 0 skipped 0 errors 0 not_done 2" in result.output
     assert [u[:3] for u in _work_units(engine)] == [(str(first), "failed", 1)]
     assert _screen_runs(engine) == [("screen", "failed")]
 
@@ -681,7 +681,7 @@ def test_jobs_1_output_matches_default(engine, monkeypatch, tmp_path) -> None:
     assert fake.peak == 1
 
 
-def test_jobs_budget_exceeded_stops_and_discards(engine, monkeypatch) -> None:
+def test_jobs_budget_exceeded_stops_and_keeps_paid_answers(engine, monkeypatch) -> None:
     import adapters.llm as llm_module
 
     ids = [seed_entity(engine, f"E{i}", [[(0, "page text")]]) for i in range(8)]
@@ -699,10 +699,10 @@ def test_jobs_budget_exceeded_stops_and_discards(engine, monkeypatch) -> None:
     result = invoke("--jobs", "3")
 
     assert result.exit_code == 1, result.output
-    assert "LlmBudgetExceeded" in result.output
+    assert "stopped by the spend cap" in result.output
     assert len(fake.calls) < len(ids)
     screened = [r[0] for r in result_rows(engine)]
-    assert screened == ids[: len(screened)]
+    assert screened == ids[: len(fake.calls)]  # CAP-701: every paid answer is stored
     assert entity_status(engine, ids[-1]) == STATUS_UNSCREENED
     assert _screen_runs(engine) == [("screen", "failed")]
 
