@@ -6959,8 +6959,11 @@ def run_dossier_extract(
 
     The run is refused when the expected cost times ``EXPECTED_COST_MARGIN`` exceeds ``max_usd``;
     the upper bound is only reported. A started run makes no call once its spend reaches
-    ``max_usd`` (extractor and judge together), so it can exceed it by one call. The entities cut
-    off are stored with an error, which ``resume`` runs again.
+    ``max_usd`` (extractor and judge together), so it can exceed it by one call. If that leaves
+    entities undone (CAP-699), the one cut off is stored with an error, the later ones are not
+    started, both files are still written (``cap_stop`` in the report), the run row closes
+    ``failed``, and one stderr line names the entities, which ``resume`` runs; exit 1. Entities in
+    error for another reason do not change exit 0 or ``finished``.
     Each finished entity is also appended to ``outcomes.jsonl``. With ``resume`` the stored
     error-free entities are kept and only the others run; ``items.jsonl`` and ``report.json`` are
     then replaced at the end from that log, so an interruption loses no finished entity.
@@ -7046,6 +7049,7 @@ def run_dossier_extract(
     out.mkdir(parents=True, exist_ok=True)
     log_path = out / "outcomes.jsonl"
     outcomes: list[dossier_extract_mod.OutcomeSummary] = []
+    cut_off: list[int] = []  # entities the spend cap left undone, the interrupted one first
     if loaded or not stored:  # a resumed run with nothing left only rebuilds the two files
         engine = _open_engine(settings)
         try:
@@ -7073,7 +7077,7 @@ def run_dossier_extract(
                         outcome = dossier_extract_mod.run_entity(
                             entity_id, pages, extractor=ext_llm, judge=judge_llm, run_id=run_id,
                             link_terms=terms, input_cap=input_cap, catch=(LlmError,),
-                            pages_per_call=pages_per_call,
+                            stop=(LlmBudgetExceeded,), pages_per_call=pages_per_call,
                         )  # fmt: skip
                     except LlmError as exc:
                         outcome = dossier_extract_mod.EntityOutcome(entity_id, error=str(exc)[:200])
@@ -7097,12 +7101,17 @@ def run_dossier_extract(
                         )
                         + (f" error={outcome.error}" if outcome.error else "")
                     )
-            _close_run(engine, run_id, FINISHED)
+                    if outcome.stopped:
+                        cut_off = [i for i in loaded if i >= entity_id]  # ids run in order
+                        break
+            _close_run(engine, run_id, FAILED if cut_off else FINISHED)
         finally:
             engine.dispose()
     ran = {o.entity_id for o in outcomes}
     if stored:
         final, _ = dossier_extract_mod.read_outcomes(log_path)
+        # an older outcome of an entity the cap kept from re-running is superseded, not current
+        final = {i: s for i, s in final.items() if i in ran or i not in cut_off}
         outcomes = [s.summary for s in final.values()]
         _write_lines_atomic(
             out / "items.jsonl",
@@ -7127,6 +7136,9 @@ def run_dossier_extract(
         "tokens_in": sum(o.tokens_in for o in outcomes),
         "tokens_out": sum(o.tokens_out for o in outcomes),
         "spend_usd": round(spend.total, 4),
+        "cap_stop": {
+            "cap_usd": max_usd, "spend_usd": round(spend.total, 4), "entities_not_done": cut_off,
+        } if cut_off else None,
         "per_entity": [
             {"entity_id": o.entity_id, "proposed": o.proposed, "grounded": o.grounded,
              "accepted": o.accepted, "tokens_in": o.tokens_in, "tokens_out": o.tokens_out,
@@ -7147,6 +7159,16 @@ def run_dossier_extract(
         }
     _write_atomic(out / "report.json", json.dumps(report, indent=2) + "\n")
     typer.echo(json.dumps({k: v for k, v in report.items() if k != "per_entity"}, indent=2))
+    if cut_off:
+        failed = [o.entity_id for o in outcomes if o.entity_id in ran - {*cut_off} and o.error]
+        typer.echo(
+            f"error: stopped by the spend cap: cap {max_usd:.4f} USD, spent {spend.total:.4f} USD;"
+            f" entities not done: {', '.join(map(str, cut_off))};"
+            + (f" in error for other reasons: {', '.join(map(str, failed))};" if failed else "")
+            + " the same command with --resume runs them",
+            err=True,
+        )
+        raise typer.Exit(1)
 
 
 @app.command(

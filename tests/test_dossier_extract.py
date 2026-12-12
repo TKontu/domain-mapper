@@ -1015,17 +1015,12 @@ def test_expected_judge_output_stays_within_the_limit(rs: _Resume) -> None:
     )
 
 
-@pytest.mark.parametrize("pages", [1, 9], ids=["cut before the judge", "cut between groups"])
-def test_cap_stop_then_resume(rs: _Resume, monkeypatch, pages: int) -> None:
-    """The shared counter stops entity 2 midway; it is stored in error and resumed."""
-    from adapters.llm import BudgetedLLM
+# --- CAP-699: a cap stop is visible --------------------------------------------------------------
 
-    path = rs.bundles / "2" / "pages.jsonl"
-    row = json.loads(path.read_text())
-    path.write_text(
-        "".join(json.dumps({**row, "url": f"https://a.example/{n}"}) + "\n" for n in range(pages))
-    )
-    cost = 0.03
+
+def _budgeted(rs: _Resume, monkeypatch, cost: float = 0.03) -> None:
+    """Both fakes cost ``cost`` per call and share the run's real spend cap."""
+    from adapters.llm import BudgetedLLM
 
     class Priced:
         def __init__(self, inner: _ResumeLLM) -> None:
@@ -1040,18 +1035,43 @@ def test_cap_stop_then_resume(rs: _Resume, monkeypatch, pages: int) -> None:
         return BudgetedLLM(Priced(inner), budget_usd, spend=spend)
 
     monkeypatch.setattr(cli, "_make_dossier_llm", make)
+
+
+def _run_statuses(engine) -> list[str]:  # noqa: F811
+    with engine.connect() as conn:
+        return list(conn.execute(sa.text("SELECT status FROM run ORDER BY id")).scalars())
+
+
+@pytest.mark.parametrize("pages", [1, 9], ids=["cut before the judge", "cut between groups"])
+def test_cap_stop_then_resume(rs: _Resume, monkeypatch, engine, pages: int) -> None:  # noqa: F811
+    """The shared counter stops entity 2 midway; it is stored in error and resumed."""
+    path = rs.bundles / "2" / "pages.jsonl"
+    row = json.loads(path.read_text())
+    path.write_text(
+        "".join(json.dumps({**row, "url": f"https://a.example/{n}"}) + "\n" for n in range(pages))
+    )
+    cost = 0.03
+    _budgeted(rs, monkeypatch, cost)
     cap = 0.085
     res = rs.run("--max-usd", str(cap))
-    assert res.exit_code == 0, res.output
+    assert res.exit_code == 1, res.output
     assert _usd(res.output) > cap  # started although the upper bound is above the cap
     # entity 1 costs 0.06, the first call of entity 2 reaches the cap, then no call is made
     assert rs.ext.calls == [1, 2] and rs.judge.calls == [1]
     report = rs.report()
     assert report["estimate_usd"] > cap > report["expected_usd"] > 0
     assert cap < report["spend_usd"] == 0.09 < cap + cost  # over by less than one call
+    assert report["cap_stop"] == {"cap_usd": cap, "spend_usd": 0.09, "entities_not_done": [2, 3]}
+    assert (1, "first 1") in rs.items()
+    assert _run_statuses(engine) == ["failed"]
+    stops = [x for x in res.stderr.splitlines() if "spend cap" in x]
+    assert len(stops) == 1
+    for part in ("0.0850 USD", "0.0900 USD", "not done: 2, 3;", "--resume"):
+        assert part in stops[0]
     stored, _ = dx.read_outcomes(rs.out / "outcomes.jsonl")
     assert stored[1].summary.error is None
-    assert all("run spent 0.0900 USD" in str(stored[n].summary.error) for n in (2, 3))
+    assert "run spent 0.0900 USD" in str(stored[2].summary.error)
+    assert 3 not in stored  # never started: no error outcome of its own
 
     rs.ext.tag = "second"
     res = rs.run("--resume")
@@ -1059,3 +1079,118 @@ def test_cap_stop_then_resume(rs: _Resume, monkeypatch, pages: int) -> None:
     groups = 1 if pages == 1 else 2
     assert rs.ext.calls == [2] * groups + [3] and 1 not in rs.judge.calls
     assert rs.items() == [(1, "first 1")] + [(2, "second 2")] * groups + [(3, "second 3")]
+    assert rs.report()["cap_stop"] is None
+    assert _run_statuses(engine) == ["failed", "finished"]
+
+
+def test_cap_reached_between_entities(rs: _Resume, monkeypatch) -> None:
+    _budgeted(rs, monkeypatch, 0.05)
+    res = rs.run("--max-usd", "0.1")  # exactly the cost of entity 1
+    assert res.exit_code == 1, res.output
+    assert rs.ext.calls == [1] and rs.judge.calls == [1]
+    assert rs.report()["cap_stop"]["entities_not_done"] == [2, 3]
+    assert rs.run("--resume").exit_code == 0
+    assert rs.ext.calls == [2, 3] and len(rs.items()) == 3
+
+
+def test_cap_reached_by_the_last_call_is_a_finished_run(
+    rs: _Resume,
+    monkeypatch,
+    engine,  # noqa: F811
+) -> None:
+    _budgeted(rs, monkeypatch)
+    res = rs.run("--max-usd", "0.17")
+    assert res.exit_code == 0, res.output
+    assert rs.report()["spend_usd"] == 0.18 and rs.report()["cap_stop"] is None
+    assert "spend cap" not in res.stderr and _run_statuses(engine) == ["finished"]
+
+
+def test_other_entity_errors_keep_exit_zero(rs: _Resume, engine) -> None:  # noqa: F811
+    rs.ext.fail = {2}
+    res = rs.run()
+    assert res.exit_code == 0, res.output
+    assert rs.ext.calls == [1, 2, 3] and rs.report()["errors"] == 1
+    assert rs.report()["cap_stop"] is None and _run_statuses(engine) == ["finished"]
+
+
+def test_cap_stop_names_entities_in_error_for_other_reasons(rs: _Resume, monkeypatch) -> None:
+    rs.ext.fail = {1}
+    _budgeted(rs, monkeypatch, 0.05)
+    res = rs.run("--max-usd", "0.1")  # entity 1 fails unbilled, entity 2 spends the cap
+    assert res.exit_code == 1, res.output
+    assert "not done: 3;" in res.stderr and "in error for other reasons: 1;" in res.stderr
+    assert rs.report()["cap_stop"]["entities_not_done"] == [3]
+
+
+def test_cap_stop_of_a_resume_drops_superseded_outcomes(rs: _Resume, monkeypatch) -> None:
+    """An unreached entity whose bundle changed does not show its old items as current."""
+    assert rs.run().exit_code == 0
+    for n in (2, 3):
+        rs.bundle(n, f"New text. Entity offers service{n}.")
+    _budgeted(rs, monkeypatch, 0.05)
+    res = rs.run("--resume", "--max-usd", "0.05")  # entity 2 is cut before its judge call
+    assert rs.ext.calls == [2] and res.exit_code == 1, res.output
+    report = rs.report()
+    assert report["cap_stop"]["entities_not_done"] == [2, 3]
+    assert [e["entity_id"] for e in report["per_entity"]] == [1, 2]
+    assert report["resume"]["kept_entities"] == 1 and report["resume"]["run_entities"] == 1
+    assert rs.items() == [(1, "first 1"), (2, "first 2")]
+    assert rs.run("--resume").exit_code == 0
+    assert rs.ext.calls == [2, 3] and [i for i, _ in rs.items()] == [1, 2, 3]
+
+
+class _CapLLM(FakeLLM):
+    """Answers the first ``allowed`` calls with ``replies``, then refuses like the spend cap."""
+
+    def __init__(self, replies: list[dict[str, object]], *, oversize: int = 10**6) -> None:
+        super().__init__("m", replies)
+        self.allowed, self.oversize, self.refused = len(replies), oversize, 0
+
+    def complete(self, prompt: str, **kw: object) -> LlmResult:  # type: ignore[override]
+        from adapters.llm import LlmBudgetExceeded, LlmError
+
+        if prompt.count("[item ") > self.oversize:
+            self.oversize = 10**6
+            raise LlmError("truncated")
+        if len(self.prompts) >= self.allowed:
+            self.refused += 1
+            raise LlmBudgetExceeded("run spent 1 USD of budget 1 USD")
+        return super().complete(prompt, **kw)  # type: ignore[arg-type]
+
+
+def _run_capped(
+    extractor: FakeLLM, judge: FakeLLM, pages: list[dx.BundlePage], **kw: int
+) -> dx.EntityOutcome:
+    from adapters.llm import LlmBudgetExceeded, LlmError
+
+    return dx.run_entity(
+        1, pages, extractor=extractor, judge=judge, run_id=1, link_terms=(), input_cap=10**5,
+        catch=(LlmError,), stop=(LlmBudgetExceeded,), **kw,
+    )  # fmt: skip
+
+
+def test_cap_in_the_extractor_ends_the_entity() -> None:
+    ext, judge = _CapLLM([_group_reply(1, 1)]), _CapLLM([])
+    out = _run_capped(ext, judge, _five_pages(), pages_per_call=1)
+    assert out.stopped and ext.refused == 1 and judge.refused == 0
+    assert out.grounded == 1 and out.accepted == 0
+    assert out.error is not None and out.error.startswith("extract group 2/5: run spent")
+
+
+@pytest.mark.parametrize("oversize", [10**6, 2], ids=["next batch", "split retry"])
+def test_cap_in_the_judge_ends_the_entity(oversize: int) -> None:
+    reply = _extract_reply()
+    reply["service"] = [
+        {"text": f"S{n}", "quote": "Annual service contracts", "page": 2} for n in range(8)
+    ]
+    accept = {"verdicts": [{"id": n, "verdict": "accept", "reason": ""} for n in (1, 2, 3)]}
+    judge = _CapLLM([accept] if oversize > 3 else [], oversize=oversize)
+    out = _run_capped(FakeLLM("m", [reply]), judge, PAGES, judge_batch=3)
+    assert out.stopped and judge.refused == 1  # no split, no further batch
+    failed = 0 if oversize > 3 else 1  # the refusal itself is not a failed judge call
+    assert out.judge_failures == failed
+    done = 3 if oversize > 3 else 0
+    assert out.accepted == done
+    assert out.error == (
+        f"{9 - done} of 9 grounded item(s) unjudged; judge: run spent 1 USD of budget 1 USD"
+    )
