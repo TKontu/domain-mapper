@@ -7219,15 +7219,7 @@ def capability_taxonomy_cmd(
         _taxonomy_from_raw(from_raw, items, out)
         return
     settings = _load(scope)
-    try:
-        extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
-        model_routing.require_explicit_provider(settings, [extractor])
-    except model_routing.ModelRoutingError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(2) from None
-    if extractor.family == "anthropic":
-        typer.echo("error: capability-taxonomy needs a non-Anthropic extractor model", err=True)
-        raise typer.Exit(2)
+    extractor = _taxonomy_extractor(settings)
     verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
     if not verified:
         typer.echo("error: no verified items", err=True)
@@ -7541,18 +7533,24 @@ def _taxonomy_extend(
         raise typer.Exit(2)
 
 
-def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: int) -> None:
-    """Add ``families`` to taxonomy ``out``: one extractor call, validated mechanically."""
-    settings = _load(scope)
+def _taxonomy_extractor(settings: Settings) -> model_routing.NamedModel:
+    """The extractor of every ``capability-taxonomy`` call; exit 2 if unrouted or Anthropic."""
     try:
         extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
         model_routing.require_explicit_provider(settings, [extractor])
     except model_routing.ModelRoutingError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
-    if extractor.family == "anthropic":
+    if model_routing.is_anthropic(extractor):
         typer.echo("error: capability-taxonomy needs a non-Anthropic extractor model", err=True)
         raise typer.Exit(2)
+    return extractor
+
+
+def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: int) -> None:
+    """Add ``families`` to taxonomy ``out``: one extractor call, validated mechanically."""
+    settings = _load(scope)
+    extractor = _taxonomy_extractor(settings)
     if not out.exists():
         typer.echo(f"error: --families needs an existing taxonomy at {out}", err=True)
         raise typer.Exit(2)

@@ -24,6 +24,7 @@ EXTRACTOR: Final = "extractor"
 JUDGE: Final = "judge"
 JUDGE2: Final = "judge2"
 VERIFIER: Final = "verifier"
+ANTHROPIC_NAMES: Final = frozenset({"anthropic", "claude"})
 ROLE_SETTING: Final = {
     EXTRACTOR: "DM_EXTRACTOR_MODEL",
     JUDGE: "DM_JUDGE_MODEL",
@@ -64,6 +65,13 @@ def family_of(settings: Settings, model: str) -> str:
         if name == model:
             return fam.strip().lower()
     return model_family(model)
+
+
+def is_anthropic(named: NamedModel) -> bool:
+    """Whether ``named`` is an Anthropic model: by family, or by provider or vendor prefix
+    (``anthropic/...``) whatever ``DM_MODEL_FAMILIES`` says. ``claude-*`` has family ``claude``."""
+    names = (named.family, named.provider, *named.model.split("/")[:-1])
+    return any(n.strip().lower() in ANTHROPIC_NAMES for n in names)
 
 
 def role_value(settings: Settings, role: str) -> str | None:
