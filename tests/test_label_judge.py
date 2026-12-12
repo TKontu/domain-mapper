@@ -791,21 +791,24 @@ def test_prompt_v3_differs_from_v2_in_the_service_paragraph_only() -> None:
     assert changed[0][1] == (
         'Label type service: "supported" only if the statement or quote says that the provider'
         " offers its customers a service of the kind the label names: the label itself, a plain"
-        " synonym, or a narrower service that plainly is one of that kind. If the label joins"
-        " several things, one of them is enough. That a label is the closest one at hand, or has"
-        " something to do with the service, is not support: the text must show the activity that"
-        " the label names and, if the label names an object, material or field, that object,"
-        " material or field too. A step, tool or side effect of a service of another kind is not"
-        " support, unless the text offers it as a service of its own. An activity that the"
-        " provider carries out for itself, a method or equipment it only uses, and a general claim"
-        " of competence or experience are not support."
+        " synonym, or a narrower service that plainly is one of that kind. First name to"
+        " yourself the kind of service the text offers, then compare it with the label read as a"
+        " whole. A label that joins several kinds needs only one of them, with the words that"
+        " qualify it. A general word that the text and the label share and that also fits"
+        " services of quite other kinds is not enough. If a specialist would file the service"
+        " under another kind than the label, or the label is merely the closest one at hand or"
+        " has something to do with the service, that is not support. If the label names an"
+        " object, material or field, the text must show it too. A step, tool or side effect of a"
+        " service of another kind is not support, unless the text offers it as a service of its"
+        " own. An activity that the provider carries out for itself, a method or equipment it"
+        " only uses, and a general claim of competence or experience are not support."
     )
 
 
 def test_prompt_version_option_is_sent_recorded_and_bound_to_the_verdict_file(jc: _Cli) -> None:
     _many(jc, 3)
     assert jc.run("--prompt-version", "v3").exit_code == 0
-    assert all("closest one at hand" in p for p in jc.prompts)
+    assert all("or the label is merely" in p for p in jc.prompts)
     assert jc.doc()["judge"]["prompt_version"] == "v3"
     assert json.loads(jc.log.read_text().splitlines()[0])["params"]["prompt_version"] == "v3"
     res = jc.run("--resume")
