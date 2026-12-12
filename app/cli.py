@@ -167,6 +167,7 @@ from core import assess as assess_mod
 from core import assess_staged, cost_estimate, inventory_verify, model_routing, review_site
 from core import attribute_extract as attribute_extract_mod
 from core import capability_extend as capability_extend_mod
+from core import capability_gaps as capability_gaps_mod
 from core import capability_map as capability_map_mod
 from core import cell_flag as cell_flag_mod
 from core import document_owner as document_owner_mod
@@ -7443,7 +7444,8 @@ _FAMILIES_MAX_TOKENS = 16_000
     " --families adds service families to an existing taxonomy (CAPMAP-583, one paid call);"
     " --from-raw re-validates a saved refused answer without a call (TAX-693);"
     " --extend keeps the labels of an existing taxonomy and only assigns new items, with a service"
-    " call and a sector call per batch (TAX-696, TAX-699).",
+    " call and a sector call per batch (TAX-696, TAX-699);"
+    " --fill-gaps asks each provider for items under the labels it has none for (GAP-706).",
 )
 def capability_taxonomy_cmd(
     scope: ScopeOpt,
@@ -7473,11 +7475,30 @@ def capability_taxonomy_cmd(
             " Refused answers are saved: --from-raw.",
         ),
     ] = None,
+    fill_gaps: Annotated[
+        Path | None,
+        typer.Option(
+            "--fill-gaps",
+            help="Taxonomy with a judge record. Asks, per provider (at most"
+            f" {capability_gaps_mod.CALL_ITEMS} items a call), which of its --items support the"
+            " labels it has no item for. --out gets the proposed pairs only, unchecked: give it"
+            " twice as --taxonomy to capability-judge. Exit 2 if a call failed, 1 if the spend cap"
+            " stopped the run; --resume asks the rest.",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="With --fill-gaps: print the estimate only.")
+    ] = False,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume", help="With --fill-gaps: ask only the calls missing in --out."),
+    ] = False,
     reasoning: Annotated[
         Reasoning | None,
         typer.Option(
             "--reasoning",
-            help="Switch the model's reasoning on or off in --extend calls. Default: not sent, so"
+            help="Switch the model's reasoning on or off in --extend and --fill-gaps calls."
+            " Default: not sent, so"
             " the model's own default applies. Refused for a provider whose field is not known.",
         ),
     ] = None,
@@ -7498,10 +7519,19 @@ def capability_taxonomy_cmd(
 
     A refused answer is kept beside ``out``; ``--from-raw`` validates it again for free.
     """
+    if fill_gaps is not None and (families or extend is not None or from_raw is not None):
+        typer.echo(
+            "error: --fill-gaps cannot be combined with --families, --extend or --from-raw",
+            err=True,
+        )
+        raise typer.Exit(2)
+    if fill_gaps is None and (dry_run or resume):
+        typer.echo(f"error: {'--dry-run' if dry_run else '--resume'} needs --fill-gaps", err=True)
+        raise typer.Exit(2)
     if extend is not None and families:
         typer.echo("error: --extend cannot be combined with --families", err=True)
         raise typer.Exit(2)
-    if reasoning is not None and (extend is None or from_raw is not None):
+    if reasoning is not None and fill_gaps is None and (extend is None or from_raw is not None):
         typer.echo("error: --reasoning needs --extend without --from-raw", err=True)
         raise typer.Exit(2)
     if from_raw is not None and families:
@@ -7530,6 +7560,13 @@ def capability_taxonomy_cmd(
     if not verified:
         typer.echo("error: no verified items", err=True)
         raise typer.Exit(2)
+    if fill_gaps is not None:
+        _taxonomy_fill_gaps(
+            settings, extractor, fill_gaps, verified, out,
+            max_usd=max_usd, max_tokens=max_tokens, reasoning=reasoning, dry_run=dry_run,
+            resume=resume,
+        )  # fmt: skip
+        return
     if extend is not None:
         _taxonomy_extend(
             settings, extractor, extend, verified, out,
@@ -7818,6 +7855,16 @@ def _extend_from_raw(path: Path, extend: Path, items: Path, out: Path) -> None:
     )
 
 
+def _check_reasoning(extractor: model_routing.NamedModel, reasoning: Reasoning | None) -> None:
+    """Exit 2 when ``--reasoning`` is given and the provider's request field is not known."""
+    if reasoning is not None:
+        try:
+            reasoning_fields(extractor.provider, reasoning)
+        except ValueError as exc:
+            typer.echo(f"error: --reasoning {reasoning}: {exc}", err=True)
+            raise typer.Exit(2) from None
+
+
 def _taxonomy_extend(
     settings: Settings,
     extractor: model_routing.NamedModel,
@@ -7834,12 +7881,7 @@ def _taxonomy_extend(
     ``out`` is written after every accepted call, so a later failure keeps what was paid for.
     A failed call does not stop the others (exit 2); the spend cap does (CAP-701, exit 1).
     """
-    if reasoning is not None:
-        try:
-            reasoning_fields(extractor.provider, reasoning)
-        except ValueError as exc:
-            typer.echo(f"error: --reasoning {reasoning}: {exc}", err=True)
-            raise typer.Exit(2) from None
+    _check_reasoning(extractor, reasoning)
     base, ext = _load_extension(path, verified, out)
     kept = len(verified) - len(ext.ask)
     calls = capability_extend_mod.plan_calls(ext)
@@ -7965,6 +8007,148 @@ def _taxonomy_extend(
             f" ask only what is missing with --extend {out} and a new --out",
             err=True,
         )
+        raise typer.Exit(2)
+
+
+def _taxonomy_fill_gaps(
+    settings: Settings,
+    extractor: model_routing.NamedModel,
+    path: Path,
+    verified: Sequence[capability_map_mod.Item],
+    out: Path,
+    *,
+    max_usd: float,
+    max_tokens: int | None,
+    reasoning: Reasoning | None,
+    dry_run: bool,
+    resume: bool,
+) -> None:
+    """GAP-706: propose items for the labels of taxonomy ``path`` a provider has no item for.
+
+    ``out`` is written after every accepted call. A failed call does not stop the others (exit 2);
+    the spend cap does (exit 1). ``resume`` asks the calls ``out`` does not have yet.
+    """
+
+    def refuse(why: object) -> NoReturn:
+        typer.echo(f"error: {why}", err=True)
+        raise typer.Exit(2)
+
+    _check_reasoning(extractor, reasoning)
+    if path.resolve() == out.resolve():
+        refuse(f"--fill-gaps {path}: --out must be another file")
+    try:
+        raw = path.read_bytes()
+        base = json.loads(raw)
+        labels, calls, left_out = capability_gaps_mod.plan_gaps(base, verified)
+    except (OSError, ValueError) as exc:  # TaxonomyError is a ValueError
+        refuse(f"--fill-gaps {path}: {exc}")
+    params: dict[str, object] = {
+        "taxonomy": hashlib.sha256(raw).hexdigest(),
+        "items": capability_map_mod.items_digest(verified),
+        "model": extractor.model,
+        "reasoning": reasoning,
+        "prompt_version": capability_gaps_mod.GAPS_PROMPT_VERSION,
+        "items_per_call": capability_gaps_mod.CALL_ITEMS,
+    }
+    found, earlier_usd = capability_gaps_mod.Proposals(labels), 0.0
+    if out.exists():
+        if not resume:
+            refuse(f"{out} exists; use --resume to ask only its missing calls, or a new --out")
+        try:
+            earlier = json.loads(out.read_text(encoding="utf-8"))
+            found, earlier_usd = capability_gaps_mod.resumed(earlier, labels, calls, params)
+        except (OSError, ValueError) as exc:
+            refuse(f"{out}: {exc}")
+    todo = [c for c in calls if c.id not in found.done]
+    prompts = [capability_gaps_mod.gap_prompt(c) for c in todo]
+    limits = [
+        capability_map_mod.taxonomy_max_tokens(len(c.items)) if max_tokens is None else max_tokens
+        for c in todo
+    ]
+    estimate = sum(
+        (estimate_tokens(p) * extractor.rate_in + limit * extractor.rate_out) / 1_000_000
+        for p, limit in zip(prompts, limits, strict=True)
+    )
+    typer.echo(
+        f"estimate: {sum(len(c.items) for c in todo)} items of {len({c.entity_id for c in todo})}"
+        f" providers, {len(todo)} calls, up to {estimate:.4f} USD; model {extractor.model} on"
+        f" provider {extractor.provider}; reasoning {reasoning or 'model default'};"
+        f" output limit {max(limits, default=0)} tokens per call; cap {max_usd:.4f} USD"
+    )
+    if left_out:
+        typer.echo(f"note: {left_out} item ids of the taxonomy are not in --items")
+    if estimate > max_usd:
+        refuse(f"estimate {estimate:.4f} USD exceeds --max-usd {max_usd:.4f}")
+    if dry_run:
+        return
+    spend, failed = RunSpend(), 0
+    not_done: list[str] = []
+
+    def write() -> None:
+        doc = {
+            "prompt_version": base.get("prompt_version"),  # of the run that made the labels
+            "model": extractor.model,  # proposed the pairs
+            "usd": round(earlier_usd + spend.total, 4),  # of every invocation on this file
+            "items": len(verified),
+            **found.groups,
+            "gaps": capability_gaps_mod.gaps_record(found, params),
+        }
+        out.parent.mkdir(parents=True, exist_ok=True)
+        _write_lines_atomic(out, [json.dumps(doc, indent=2) + "\n"])
+
+    if todo:
+        engine = _open_engine(settings)
+        try:
+            try:  # one client per output limit; the spend counter is shared
+                llms = {
+                    limit: _make_dossier_llm(
+                        settings, engine, extractor, budget_usd=max_usd, spend=spend,
+                        max_tokens=limit, reasoning=reasoning,
+                    )
+                    for limit in dict.fromkeys(limits)
+                }  # fmt: skip
+            except (ValueError, LlmError) as exc:
+                refuse(exc)
+            run_id = _open_run(engine, capability_gaps_mod.GAPS_PURPOSE)
+            try:
+                for k, (call, prompt, limit) in enumerate(zip(todo, prompts, limits, strict=True)):
+                    try:
+                        res = llms[limit].complete(
+                            prompt,
+                            purpose=capability_gaps_mod.GAPS_PURPOSE,
+                            run_id=run_id,
+                            json_schema=capability_gaps_mod.ANSWER_SCHEMA,
+                        )
+                        capability_gaps_mod.add_answer(found, call, res.parsed)
+                    except LlmBudgetExceeded:
+                        not_done = [f"provider {c.entity_id} part {c.part}" for c in todo[k:]]
+                        break
+                    except (LlmError, capability_map_mod.TaxonomyError) as exc:
+                        failed += 1
+                        typer.echo(
+                            f"error: provider {call.entity_id} part {call.part}: {exc}", err=True
+                        )
+                    write()  # also after a failed call, which can cost money
+            except BaseException as exc:
+                _close_run_aborting(engine, run_id, exc)
+                raise
+            _close_run(engine, run_id, FAILED if failed or not_done else FINISHED)
+        finally:
+            engine.dispose()
+    write()
+    count = {g: sum(map(len, found.groups[g].values())) for g in found.groups}
+    dropped = " ".join(f"{k}={found.dropped[k]}" for k in capability_gaps_mod.DROPPED)
+    typer.echo(
+        f"providers={len({c.entity_id for c in calls})} proposed={sum(count.values())}"
+        f" ({count['services']} service, {count['sectors']} sector) {dropped} calls={len(todo)}"
+        f" failed_calls={failed} usd={spend.total:.4f}{_left(not_done)}"
+    )
+    again = "the same command with --resume asks only what is missing"
+    if not_done:
+        _echo_cap_stop(max_usd, spend.total, _not_done("calls", len(not_done), not_done), again)
+        raise typer.Exit(1)
+    if failed:
+        typer.echo(f"error: {failed} of {len(todo)} calls failed; {again}", err=True)
         raise typer.Exit(2)
 
 
