@@ -88,6 +88,7 @@ class Item:
     verdict: str = ""
     judge_reason: str = ""
     grounding_method: str = ""
+    sha256: str = ""  # digest of the page version the item was read from
 
 
 def item_id(row: Mapping[str, object]) -> str:
@@ -126,6 +127,7 @@ def load_items(lines: Iterable[str]) -> list[Item]:
                 verdict=str(row.get("verdict") or ""),
                 judge_reason=str(row.get("judge_reason") or ""),
                 grounding_method=str(row.get("grounding_method") or ""),
+                sha256=str(row.get("sha256") or ""),
             ),
         )
     return list(out.values())
