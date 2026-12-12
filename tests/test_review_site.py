@@ -423,6 +423,123 @@ def test_method_page_is_silent_when_the_document_rule_did_not_run(
     assert "held back" not in method and "could not be checked" not in method
 
 
+def _run(model: str = "j/m-1", version: str = "v1", passes: object = 2) -> dict[str, object]:
+    """A judge record of one run, with fields that the page must not show."""
+    return {
+        "model": model,
+        "prompt_version": version,
+        "passes": passes,
+        "seed": 987654,
+        "dropped_labels": ["Dropped label"],
+        "inputs": {"items": "d1gest", "taxonomies": ["d1gest"]},
+        "unjudged_pairs": [["sectors", "Unjudged label", "e1-a"]],
+    }
+
+
+def _two_parts(services: object, sectors: object) -> dict[str, object]:
+    """The record that ``capability-judge --rejudge-sectors`` writes."""
+    wrapped = {"prompt_versions": ["v1"], "taxonomy": "d1gest", "record": services}
+    return {"services": wrapped, "sectors": sectors}
+
+
+def _judged_page(record: object) -> str:
+    report = {"rule": "r1", "model": "l-x", "prompt_version": "v7", "judge": record}
+    return rs.render_method(_columns(), PROVIDERS, report)
+
+
+def _judge_lines(page: str) -> dict[str, str]:
+    found = re.findall(r"<li>(Service|Sector) labels checked by: (.*?)</li>", page)
+    assert len(found) == len(dict(found))
+    return dict(found)
+
+
+ONE = "j/m-1, judging prompt v1, 2 passes"
+TWO = "j/m-2, judging prompt v2, 1 pass"
+
+
+@pytest.mark.parametrize(
+    ("record", "services", "sectors"),
+    [
+        (_run(), ONE, ONE),
+        ({"merged": [_run(), _run()]}, ONE, ONE),
+        ({"merged": [_run(), _run("j/m-2", "v2", 1)]}, f"{ONE}; {TWO}", f"{ONE}; {TWO}"),
+        (_two_parts(_run(), _run("j/m-2", "v2", 1)), ONE, TWO),
+        (_two_parts({"merged": [_run(), _run()]}, _run("j/m-2", "v2", 1)), ONE, TWO),
+        (
+            {"merged": [_two_parts(_run(), _run("j/m-2", "v2", 1)), _run()]},
+            ONE,
+            f"{TWO}; {ONE}",
+        ),
+    ],
+)
+def test_method_page_tells_who_checked_services_and_sectors(
+    record: object, services: str, sectors: str
+) -> None:
+    page = _judged_page(record)
+    assert _judge_lines(page) == {"Service": services, "Sector": sectors}
+    assert "<li>Labels given by: l-x, labelling prompt v7</li>" in page
+    assert "prompt_version" not in page  # it would not say which prompt
+    assert rs._e(rs.JUDGE_NOTE) in page and rs.JUDGE_UNREADABLE not in page
+    for private in ("987654", "d1gest", "Dropped label", "Unjudged label"):
+        assert private not in page
+
+
+def test_method_page_without_a_judge_record_is_unchanged() -> None:
+    report = {"rule": "r1", "model": "l-x", "prompt_version": "v7", "families_prompt_version": "f"}
+    page = rs.render_method(_columns(), PROVIDERS, report)
+    assert (
+        "<h2>Models and versions</h2><ul><li>model: l-x</li><li>prompt_version: v7</li>"
+        "<li>families_prompt_version: f</li></ul><h2>What each conclusion rests on</h2>"
+    ) in page
+    assert "checked by" not in page
+    assert rs.render_method(_columns(), PROVIDERS, {**report, "judge": None}) == page
+
+
+def _nested(depth: int) -> object:
+    record: object = _run()
+    for _ in range(depth):
+        record = {"merged": [record]}
+    return record
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {},
+        [],
+        "v1",
+        1,
+        {"merged": []},
+        {"merged": {"a": _run()}},
+        {"merged": [_run(), {}]},
+        {"merged": [_run(), None]},
+        {"services": None, "sectors": None},
+        {"services": {"prompt_versions": ["v1"]}, "sectors": []},
+        {**_run(), "model": None},
+        {**_run(), "model": " "},
+        {**_run(), "prompt_version": ["v1"]},
+        _run(passes=0),
+        _run(passes=True),
+        _run(passes="2"),
+        _nested(5000),
+    ],
+)
+def test_method_page_does_not_show_a_malformed_record_as_judged(record: object) -> None:
+    page = _judged_page(record)
+    assert _judge_lines(page) == {"Service": rs.JUDGE_UNREADABLE, "Sector": rs.JUDGE_UNREADABLE}
+    assert rs._e(rs.JUDGE_NOTE) not in page and "judging prompt" not in page
+
+
+def test_method_page_keeps_the_readable_part_of_a_judge_record() -> None:
+    page = _judged_page(_two_parts(_run(), {"model": "j/m-2"}))
+    assert _judge_lines(page) == {"Service": ONE, "Sector": rs.JUDGE_UNREADABLE}
+
+
+def test_method_page_escapes_the_judge_record() -> None:
+    page = _judged_page(_two_parts(_run(HOSTILE, HOSTILE), _run(HOSTILE, HOSTILE)))
+    assert rs._e(HOSTILE) in page and HOSTILE not in page
+
+
 def test_method_page_gives_the_number_of_quotes_listed(monkeypatch: pytest.MonkeyPatch) -> None:
     method = rs.render_method(_columns(), PROVIDERS, {"rule": "r1"})
     assert "in full" not in method and f"at most {cm.MAX_QUOTES} quotes" in method

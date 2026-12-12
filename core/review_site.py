@@ -417,14 +417,14 @@ def render_method(
 ) -> str:
     """How the map is built: column rule, sources per group, states, models and fill.
 
-    ``report`` is the taxonomy with the column ``rule``, the number of ``unit_rows`` and the
-    ``pdf_owner`` report of ``fill.json`` (see :func:`documents_note`).
+    ``report`` is the taxonomy (its ``judge`` record: :func:`_model_lines`) with the column
+    ``rule``, the number of ``unit_rows`` and the ``pdf_owner`` report of ``fill.json`` (see
+    :func:`documents_note`).
     """
     groups = Counter(c.group for c in columns)
     counts: Counter[str] = Counter(
         square_state(c.cells.get(p.entity_id)) for c in columns for p in providers
     )
-    meta = {k: report.get(k) for k in ("model", "prompt_version", "families_prompt_version")}
     states = "".join(
         f'<li><span class="sq st-{s}"></span> <b>{_e(STATE_WORDS[s])}</b> ({counts.get(s, 0)}):'
         f" {_e(_STATE_MEANING[s])}</li>"
@@ -444,9 +444,8 @@ def render_method(
         + (f"<p>{_e(UNIT_ROWS_NOTE)}</p>" if report.get("unit_rows") else "")
         + (f"<p>{_e(note)}</p>" if (note := documents_note(report.get("pdf_owner"))) else "")
         + f"<h2>Square states</h2><ul class='legend' style='display:block'>{states}</ul>"
-        "<h2>Models and versions</h2><ul>"
-        + "".join(f"<li>{_e(k)}: {_e(v)}</li>" for k, v in meta.items() if v)
-        + "</ul><h2>What each conclusion rests on</h2><p>Click any square or cell: the drawer"
+        f"<h2>Models and versions</h2>{_model_lines(report)}"
+        "<h2>What each conclusion rests on</h2><p>Click any square or cell: the drawer"
         " shows the value, verbatim quotes, source URL with snapshot date and tier, the rule or"
         " model and version, the judge verdict and the run id. Entity pages list the evidence of"
         f" all columns together: at most {MAX_QUOTES} quotes for a service, sector or fact, as in"
@@ -455,6 +454,56 @@ def render_method(
         " the questions to ask.</p></div>"
     )
     return _page("Method", body, METHOD_ID, href=href, product=product)
+
+
+def _model_lines(report: Mapping[str, object]) -> str:
+    """Models and prompt versions of the labelling and, from the ``judge`` record, of the check.
+
+    A group whose part of the record is malformed is never shown as judged.
+    """
+    meta = {k: report.get(k) for k in ("model", "prompt_version", "families_prompt_version")}
+    record = report.get("judge")
+    if record is None:
+        return (
+            "<ul>" + "".join(f"<li>{_e(k)}: {_e(v)}</li>" for k, v in meta.items() if v) + "</ul>"
+        )
+    prompt = f"labelling prompt {v}" if (v := meta["prompt_version"]) else ""
+    lines = [("Labels given by", ", ".join(str(x) for x in (meta["model"], prompt) if x))]
+    runs = {g: _judge_runs(record, g) for g in ("services", "sectors")}
+    for group, label in (("services", "Service"), ("sectors", "Sector")):
+        lines.append((f"{label} labels checked by", "; ".join(runs[group]) or JUDGE_UNREADABLE))
+    lines.append(("Families prompt", str(meta["families_prompt_version"] or "")))
+    return (
+        "<ul>"
+        + "".join(f"<li>{_e(k)}: {_e(v)}</li>" for k, v in lines if v)
+        + "</ul>"
+        + (f"<p>{_e(JUDGE_NOTE)}</p>" if any(runs.values()) else "")
+    )
+
+
+def _judge_runs(record: object, group: str, depth: int = 0) -> list[str]:
+    """The different judge runs of ``group`` (``services`` or ``sectors``) in words.
+
+    Reads the record of one run, ``merged`` records, and the two parts that ``capability-judge
+    --rejudge-sectors`` writes. Empty if any part that concerns the group is malformed.
+    """
+    if not isinstance(record, Mapping) or depth > _JUDGE_DEPTH:
+        return []
+    if "merged" in record:
+        parts = record["merged"]
+        found = [_judge_runs(p, group, depth + 1) for p in parts] if isinstance(parts, list) else []
+        return list(dict.fromkeys(r for runs in found for r in runs)) if all(found) else []
+    if "services" in record or "sectors" in record:
+        part = record.get(group)
+        if group == "services":  # wraps the record of the earlier run
+            part = part.get("record") if isinstance(part, Mapping) else None
+        return _judge_runs(part, group, depth + 1)
+    model, version, passes = (record.get(k) for k in ("model", "prompt_version", "passes"))
+    if not all(isinstance(x, str) and x.strip() for x in (model, version)):
+        return []
+    if not isinstance(passes, int) or isinstance(passes, bool) or passes < 1:
+        return []
+    return [f"{model}, judging prompt {version}, {passes} pass{'' if passes == 1 else 'es'}"]
 
 
 def documents_note(owner: object) -> str:
@@ -499,6 +548,13 @@ UNIT_ROWS_NOTE: Final = (
     "In services, sectors and profiles, a row declared as named after a legal unit counts only"
     " that unit's pages: pages that name the unit or were checked to describe it."
 )
+# TAX-706: shown when the taxonomy has a judge record.
+JUDGE_NOTE: Final = (
+    "A checked label was judged by another model than the one that gave it, and is kept only if"
+    " every pass supported it. Labelling prompts and judging prompts are numbered separately."
+)
+JUDGE_UNREADABLE: Final = "not known (the record of the check cannot be read)"
+_JUDGE_DEPTH: Final = 20  # nesting of a judge record; real ones have at most three levels
 # PDF-703: shown, with the result, only when the map was built with the document rule (PDF-702).
 DOCUMENTS_NOTE: Final = (
     "In services, sectors and profiles, statements from a stored PDF that does not name the"
