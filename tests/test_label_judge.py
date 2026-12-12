@@ -16,6 +16,8 @@ from adapters.llm import BudgetedLLM, HttpResponse, LlmError, LlmResult, build_n
 from app import cli
 from core import label_judge as lj
 from core import model_routing as mr
+from core.capability_extend import start_extension
+from core.capability_map import TaxonomyError
 from core.config import load_settings
 from tests.test_capability_map import _items, _row
 from tests.test_dossier_extract import _cli_setup
@@ -97,7 +99,10 @@ class _Cli:
 
     def statuses(self) -> list[str]:
         with self.db.connect() as conn:
-            return [str(x) for x in conn.execute(sa.text("SELECT status FROM run ORDER BY id")).scalars()]
+            return [
+                str(x)
+                for x in conn.execute(sa.text("SELECT status FROM run ORDER BY id")).scalars()
+            ]
 
 
 @pytest.fixture
@@ -127,7 +132,10 @@ def test_union_is_judged_twice_and_only_double_support_is_kept(jc: _Cli) -> None
     jc.write(
         rows,
         {"services": {"Testing": [a], "Repair": []}, "sectors": {"Energy": [a, g], "Marine": []}},
-        {"services": {"Testing": [a, b, g], "Repair": []}, "sectors": {"Energy": [], "Marine": [b]}},
+        {
+            "services": {"Testing": [a, b, g], "Repair": []},
+            "sectors": {"Energy": [], "Marine": [b]},
+        },
     )
     seen: dict[Entry, int] = {}
 
@@ -349,23 +357,82 @@ def test_bad_inputs_are_refused(jc: _Cli) -> None:
     assert jc.run().exit_code == 2 and jc.calls == [] and jc.statuses() == []
 
 
-def test_service_item_with_two_supported_labels_keeps_one(jc: _Cli) -> None:
-    """capability-map refuses a service item under two labels, so one pair is set aside."""
-    rows = [_row(1, "service", "alpha"), _row(2, "service", "beta")]
-    a, b = (i.id for i in _items(*rows))
+def _two_labels(jc: _Cli) -> tuple[str, str, str]:
+    """Items a, b (entity 1) and c (entity 2); a has both service labels, b and c one each."""
+    rows = [_row(1, "service", "alpha"), _row(1, "service", "beta"), _row(2, "service", "gamma")]
+    a, b, c = (i.id for i in _items(*rows))
     jc.write(
         rows,
-        {"services": {"Repair": [b], "Testing": [a]}, "sectors": {}},
-        {"services": {"Repair": [a], "Testing": [b]}, "sectors": {}},
+        {"services": {"Repair": [b], "Testing": [a, c]}, "sectors": {}},
+        {"services": {"Repair": [a, c], "Testing": [b, c]}, "sectors": {}},
     )
-    jc.judge = lambda e: "not supported" if e == ("service", "Repair", "beta") else "supported"
+    no = {("service", "Testing", "beta")}
+    jc.judge = lambda e: "not supported" if e in no else "supported"
+    return a, b, c
+
+
+def _map(jc: _Cli, taxonomy: Path):  # noqa: ANN202
+    (jc.dir / "export.jsonl").write_text("")
+    args = ["capability-map", "--items", str(jc.items), "--taxonomy", str(taxonomy)]
+    args += ["--export", str(jc.dir / "export.jsonl"), "--out", str(jc.dir / "map")]
+    return CliRunner().invoke(cli.app, args)
+
+
+def test_every_supported_service_label_is_written(jc: _Cli) -> None:
+    """TAX-702: an item supported under two service labels is written under both."""
+    a, b, c = _two_labels(jc)
     res = jc.run()
     assert res.exit_code == 0, res.output
     doc = jc.doc()
-    assert doc["services"] == {"Repair": [], "Testing": [a, b]}  # a: label of the first file
-    judged = doc["judge"]
-    assert judged["set_aside_pairs"] == [["services", "Repair", a]]
-    assert (judged["kept"], judged["rejected"], judged["set_aside"]) == (2, 1, 1)
+    assert doc["services"] == {"Repair": sorted([a, b]) + [c], "Testing": sorted([a, c])}
+    assert (doc["judge"]["pairs"], doc["judge"]["kept"], doc["judge"]["rejected"]) == (6, 5, 1)
+    assert not any("set_aside" in k for k in doc["judge"]) and "set_aside" not in res.stdout
+
+
+def test_resume_on_a_complete_verdict_file_writes_without_a_call(jc: _Cli) -> None:
+    _two_labels(jc)
+    assert jc.run().exit_code == 0
+    first, verdicts = jc.doc(), jc.log.read_bytes()
+    jc.out.unlink()
+    jc.calls, jc.made = [], []
+    assert jc.run("--resume").exit_code == 0
+    assert jc.doc() == {**first, "usd": 0.0} and jc.log.read_bytes() == verdicts
+    assert jc.calls == [] and jc.made == [] and len(jc.statuses()) == 1
+
+
+def test_map_shows_an_item_under_every_judged_service_label(jc: _Cli) -> None:
+    """TAX-702: one cell per label and provider, however many of its items support it."""
+    a, _, _ = _two_labels(jc)
+    assert jc.run().exit_code == 0
+    res = _map(jc, jc.out)
+    assert res.exit_code == 0, res.output
+    services = json.loads((jc.dir / "map" / "fill.json").read_text())["after"]["groups"]["services"]
+    assert services == {"columns": 2, "cells": 4, "filled": 4, "pct": 100.0}
+    matrix = (jc.dir / "map" / "pages" / "capability-matrix.html").read_text()
+    data = json.loads(matrix.split('id="cap-data">', 1)[1].split("</script>", 1)[0])
+    cols = {c["label"]: n for n, c in enumerate(data["cols"])}
+    quotes = {
+        label: [q["quote"] for q in data["cells"][f"1:{n}"]["d"]["quotes"]]
+        for label, n in cols.items()
+    }
+    assert sorted(quotes["Repair"]) == ["quote alpha", "quote beta"]
+    assert quotes["Testing"] == ["quote alpha"]
+    assert data["cells"][f"1:{cols['Testing']}"]["d"]["item"] == a
+
+
+def test_several_service_labels_are_refused_without_the_judge_record(jc: _Cli) -> None:
+    """An unjudged file keeps the one-label rule, and so does the base of ``--extend``."""
+    _two_labels(jc)
+    assert jc.run().exit_code == 0
+    with pytest.raises(TaxonomyError, match="more than one"):
+        start_extension(jc.doc(), _items(*map(json.loads, jc.items.read_text().splitlines())))
+    doc = jc.doc()
+    del doc["judge"]
+    plain = jc.dir / "plain.json"
+    plain.write_text(json.dumps(doc))
+    res = _map(jc, plain)
+    assert res.exit_code == 2 and "more than one" in res.stderr
+    assert not (jc.dir / "map").exists()
 
 
 def test_capability_map_accepts_the_output(jc: _Cli) -> None:

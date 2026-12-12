@@ -4,8 +4,9 @@ Pure helpers, no I/O beyond what callers pass in:
 
 * item ids and loading of accepted dossier items (``items.jsonl`` of ``dossier-extract``);
 * the service/sector taxonomy prompt and its mechanical validation (unknown item ids are
-  rejected, labels deduplicated, a service item belongs to at most one service); a few service
-  references to items of another kind are dropped and counted first (TAX-693);
+  rejected, labels deduplicated, a service item belongs to at most one service unless each of its
+  labels was judged, TAX-702); a few service references to items of another kind are dropped and
+  counted first (TAX-693);
 * the capability-map grid: column groups services / sectors / company facts / accreditation.
   Services and sectors (LM r583) are kept when at least ``MIN_PROVIDERS`` (2) providers offer
   them and are sorted by provider count, descending, ties by label; facts and accreditation keep
@@ -318,14 +319,21 @@ def _groups(raw: object, known: set[str], *, exclusive: bool, name: str) -> dict
     return {k: v for k, v in out.items() if v}
 
 
-def validate_taxonomy(parsed: object, items: Sequence[Item]) -> dict[str, dict[str, list[str]]]:
-    """``{"services": {label: [ids]}, "sectors": {...}}``; raise :class:`TaxonomyError`."""
+def validate_taxonomy(
+    parsed: object, items: Sequence[Item], *, several_services: bool = False
+) -> dict[str, dict[str, list[str]]]:
+    """``{"services": {label: [ids]}, "sectors": {...}}``; raise :class:`TaxonomyError`.
+
+    ``several_services`` allows a service item under more than one service label.
+    """
     if not isinstance(parsed, Mapping):
         raise TaxonomyError("response is not an object")
     known = {i.id for i in items}
     services_known = {i.id for i in items if i.kind == "service"}
     return {
-        "services": _groups(parsed.get("services"), services_known, exclusive=True, name="services")
+        "services": _groups(
+            parsed.get("services"), services_known, exclusive=not several_services, name="services"
+        )
         if services_known or parsed.get("services")
         else {},
         "sectors": _groups(parsed.get("sectors", []), known, exclusive=False, name="sectors"),
