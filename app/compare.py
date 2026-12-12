@@ -11,7 +11,18 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Any
 
-from app.mosaic import _STYLE, _cell, _e, _hidden_mark, _ratio, _release_mark
+from app.mosaic import (
+    _STYLE,
+    _WHY_STYLE,
+    _cell,
+    _counts,
+    _e,
+    _hidden_mark,
+    _ratio,
+    _release_mark,
+    _state,
+    _why,
+)
 from core.scope_pack import ScopePack
 
 MIN_ENTITIES = 2
@@ -44,6 +55,7 @@ def render_compare(
     release: Mapping[str, str] | None = None,
     hidden: Collection[str] = (),
     only_differences: bool = False,
+    unit_ids: Collection[str] = (),
 ) -> str:
     """Return the comparison page as one HTML string; production caller is ``landscape compare``.
 
@@ -51,13 +63,18 @@ def render_compare(
     ``data-differs="true"`` when its statuses are not all equal, a missing export line counting as
     its own value; ``only_differences`` omits the other criterion rows. Raises
     :class:`CompareError` for a bad selection or an entity without a scores line.
+    ``unit_ids`` (UNIT-701) are the declared unit rows, whose lines went through the unit-row
+    rule: their cells are those of the mosaic, with the reason, and a withheld topic score says so.
     """
     _check_selection(entities)
     topic_scores: dict[str, dict[str, Mapping[str, Any]]] = {}
+    unit_lines: dict[str, Mapping[str, Any]] = {}
     for line in scores_lines:
         entity = str(line.get("entity_id"))
         if entity in entities:
             topic_scores[entity] = {str(t.get("topic_id")): t for t in line.get("topics") or []}
+            if entity in unit_ids:
+                unit_lines[entity] = line
     missing = [e for e in entities if e not in topic_scores]
     if missing:
         raise CompareError(f"entity id not in scores file: {', '.join(missing)}")
@@ -73,7 +90,7 @@ def render_compare(
         "<!DOCTYPE html>",
         '<html><head><meta charset="utf-8">',
         f"<title>Compare {_e(pack.scope.id)}</title>",
-        f"<style>{_STYLE}</style></head><body>",
+        f"<style>{_STYLE}{_WHY_STYLE if unit_lines else ''}</style></head><body>",
         f"<h1>{_e(pack.scope.id)} {_e(pack.scope.version)}</h1>",
         "<table><thead><tr><th>criterion</th>",
         *(f'<th data-entity="{_e(entity)}">{_e(entity)}</th>' for entity in entities),
@@ -87,9 +104,10 @@ def render_compare(
         )
         for entity in entities:
             ts = topic_scores[entity].get(topic.id, {})
+            withheld = _counts(ts) if ts.get("unit_withheld") else ""
             out.append(
                 f'<td class="topic"{attrs}>{_ratio(ts.get("score"))} / '
-                f"{_ratio(ts.get('coverage'))}{mark}</td>"
+                f"{_ratio(ts.get('coverage'))}{withheld}{mark}</td>"
             )
         out.append("</tr>")
         for c in topic.criteria:
@@ -106,7 +124,12 @@ def render_compare(
                 f'<th data-criterion="{_e(c.id)}"{release_attr}>{_e(c.id)}{release_text}'
                 f'<div class="pop">{_e(c.question)}</div></th>'
             )
-            out.extend(_NOT_ASSESSED if row is None else _cell(row, scale) for row in rows)
+            for entity, cell in zip(entities, rows, strict=True):
+                if entity in unit_lines:
+                    why = _why(unit_lines[entity], topic, c, cell)
+                    out.append(_cell(cell, scale, why, _state(why, cell)))
+                else:
+                    out.append(_NOT_ASSESSED if cell is None else _cell(cell, scale))
             out.append("</tr>")
     out.append("</tbody></table></body></html>\n")
     return "\n".join(out)

@@ -14,12 +14,16 @@ UNIT-699: the same page rule holds for the stored rubric assessments of these ro
 (:func:`filter_assessments`, :func:`withhold_scores`), applied when pages are rendered; the stored
 rows and the export file are not changed.
 
-Pure helpers; the caller reads the page text. Production callers: ``landscape capability-map
---unit-rows`` and ``landscape mosaic --unit-rows``.
+UNIT-701: ``mosaic`` marks the pages it renders under the rule with a digest of the declaration
+(:func:`page_marker`), so that ``capability-map`` can tell when it is given other pages.
+
+Pure helpers; the caller reads the page text. Production callers: ``landscape capability-map``,
+``landscape mosaic`` and ``landscape compare``, each with ``--unit-rows``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -46,6 +50,7 @@ UNIT_REASON_WORDS: Final[Mapping[str, str]] = {
     " the status may rest on it",
 }
 """Why a declared row's criterion shows no status, or a status with a reservation."""
+_MARKER_NAME: Final = "landscape-unit-rows"
 _RATIONALE_HIDDEN: Final = "not shown: it was written from pages not tied to the unit"
 
 
@@ -132,6 +137,28 @@ def load_unit_rows(raw: str, known: Collection[int]) -> dict[int, UnitRow]:
             raise UnitRowsError(f"entity {eid}: 'pages' must be a list of http(s) URLs")
         out[eid] = UnitRow(tuple(names), frozenset(map(url_key, pages)))
     return out
+
+
+def declaration_digest(units: Mapping[int, UnitRow]) -> str:
+    """Digest of what ``units`` declares, blind to the order, case and spacing the rule ignores."""
+    doc = {
+        str(eid): [sorted({_fold(n) for n in unit.names}), sorted(unit.pages)]
+        for eid, unit in units.items()
+    }
+    raw = json.dumps(doc, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def page_marker(digest: str) -> str:
+    """The ``<head>`` tag of a page rendered under the declaration with this digest."""
+    return f'<meta name="{_MARKER_NAME}" content="{digest}">'
+
+
+def marked_digest(page_html: str) -> str | None:
+    """The digest of :func:`page_marker` in the head of ``page_html``; ``None`` without one."""
+    head = page_html.partition("</head>")[0]
+    found = re.search(rf'<meta name="{_MARKER_NAME}" content="([0-9a-f]{{64}})">', head)
+    return found[1] if found else None
 
 
 def filter_items(
