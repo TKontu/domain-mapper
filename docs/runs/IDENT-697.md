@@ -2,15 +2,15 @@
 
 Follow-up of the SPLIT-697 premise check. Base 0ca3e94. Aggregates only (D-003), 0 USD, no model call.
 **Result: both names match exactly one active company in the open Finnish register, and using the two
-identifiers would fill 11 more cells. They are not adopted: the stored pages of both providers describe
+identifiers would fill 11 more cells. They were not adopted in this run: the stored pages of both providers describe
 the international group, not the Finnish unit, so it must first be settled which of the two the row
-stands for.**
+stands for; the recommendation is the unit (below).**
 
 ## Lookup
 
 PRH open data YTJ v3 (CC BY 4.0), name query, one request per name, 2026-12-12. Each returned one company,
 active, whose current name equals the stored provider name (case and spaces folded). An earlier check had
-marked both `ambiguous`, because it searched by web domain, and the domain belongs to the group.
+marked both `ambiguous`, because it searched by web domain, and the pages of that domain describe the group.
 
 ## What the identifiers would fill (what-if on a private store copy, confidence medium)
 
@@ -33,16 +33,17 @@ marked both `ambiguous`, because it searched by web domain, and the domain belon
 | Stored page snapshots | 36 | 48 |
 | On the group's international site | 34 | 48 |
 | Naming the Finnish unit | 0 | 3 |
-| Filled service and sector cells taken from these pages | 9 | 21 |
+| Filled service and sector cells taken from these pages | 8 | 20 |
 
 The accreditation cells of these rows already belong to the Finnish unit (register entries by name),
-while **30 of the 202 filled service and sector cells of the map describe the group**. Adding facts of the
+while **28 of the 202 filled service and sector cells of the map describe the group**. Adding facts of the
 unit would make the mixed rows look more complete without making them right. This problem is in the
 current map and does not depend on the identifiers.
 
 Recommendation: the row stands for the legal unit it is named after. Adopt the two identifiers, and keep
 service and sector cells only from pages that name the unit or belong to its own site (for provider 2 these
-are few; for provider 1 none is stored, so its own site must be crawled). The alternative, a row for the
+are few; for provider 1 there are none: the two stored pages of its own domain describe the group too, so other
+pages of the unit must be found). The alternative, a row for the
 whole group, would need the group's name and would drop the unit's accreditation cells.
 
 ## Residuals
