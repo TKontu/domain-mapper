@@ -154,7 +154,6 @@ def test_missing_store_or_file_exits_2(tmp_path: Path) -> None:
         (units, "--entity-names-db"),
         ([*units, *db, str(tmp_path / "no.db")], "cannot read page text"),
         ([*db, str(tmp_path / "s.db"), "--unit-rows", str(tmp_path / "no.json")], "unit rows"),
-        ([*db, str(tmp_path / "s.db")], "--unit-rows"),
     ):
         res = _compare(tmp_path, *extra, declare=False)
         assert res.exit_code == 2 and message in res.output

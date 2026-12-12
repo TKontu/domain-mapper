@@ -4133,6 +4133,7 @@ def run_mosaic(
     knowable_only: bool = False,
     refresh_own: bool = False,
     unit_rows: Path | None = None,
+    accepted_documents: Path | None = None,
 ) -> None:
     """Write the FE-01 mosaic page for ``scores`` and ``export`` JSON Lines to ``out``.
 
@@ -4168,7 +4169,11 @@ def run_mosaic(
     (:func:`core.unit_rows.filter_assessments`), and no topic score that rested on other evidence.
     A bad declaration or store exits 2 before anything is written. The mosaic and the pages of the
     declared rows carry the digest of the declaration (UNIT-701).
+    With ``entity_names_db`` the document rule of ``capability-map`` holds for the evidence
+    (PDF-705, :func:`_apply_page_rules`; ``accepted_documents`` as there), and an entity without
+    facts in the export shows its stored ones (EXPORT-706, :func:`_facts_outside_export`).
     """
+    _need_store_for_documents(accepted_documents, entity_names_db)
     known_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED, STATUS_MERGED}
     for st in statuses or []:
         if st not in known_statuses:
@@ -4213,8 +4218,10 @@ def run_mosaic(
             lines = (line for line in lines if line.get("entity_status") in keep)
         return lines
 
-    listed = entity_dir is not None or knowable_only or unit_rows is not None
+    rules = unit_rows is not None or entity_names_db is not None
+    listed = entity_dir is not None or knowable_only or rules
     declared: set[str] = set()
+    held: set[str] = set()
     unit_digest: str | None = None
     try:
         if not listed:
@@ -4231,17 +4238,25 @@ def run_mosaic(
         else:
             score_rows = list(score_lines())
             export_rows: list[Mapping[str, Any]] = list(_iter_jsonl(export))
-            if unit_rows is not None:
+            if rules:
                 known = {str(r.get("entity_id")) for r in export_rows}
                 known |= {str(r.get("entity_id")) for r in _iter_jsonl(scores)}
     except ValueError as exc:  # includes json.JSONDecodeError
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from None
-    if unit_rows is not None:
+    if rules:
         ids = {int(e) for e in known if e.isdecimal()}
-        score_rows, export_rows, declared, unit_digest = _apply_unit_assessments(
-            unit_rows, entity_names_db, pack, score_rows, export_rows, ids
+        exported = export_rows
+        score_rows, export_rows, declared, unit_digest, held = _apply_page_rules(
+            unit_rows, accepted_documents, entity_names_db, pack, score_rows, export_rows, ids
         )
+        if entity_names_db is not None:
+            on_page = sorted({unit_rows_mod.row_entity(r) for r in score_rows} - {-1})
+            facts = _facts_outside_export(
+                entity_names_db, on_page, exported, {int(e) for e in declared}
+            )
+            # first, because `export` writes empty facts on the rows of such an entity
+            export_rows = [*facts, *export_rows]
     report: dict[str, Any] | None = None
     if knowable_only:
         pack, hidden, split = apply_knowable_only(pack, score_rows, export_rows, hidden)
@@ -4296,6 +4311,12 @@ def run_mosaic(
                         typer.echo(
                             f"warning: unit row {entity}: existing page kept; it may still show"
                             " evidence about the group (see --refresh-own)",
+                            err=True,
+                        )
+                    if entity in held:
+                        typer.echo(
+                            f"warning: entity {entity}: existing page kept; it may still show"
+                            " evidence from a held-back document (see --refresh-own)",
                             err=True,
                         )
                     continue
@@ -4364,6 +4385,7 @@ def run_compare(
     only_differences: bool = False,
     unit_rows: Path | None = None,
     entity_names_db: Path | None = None,
+    accepted_documents: Path | None = None,
 ) -> None:
     """Write the FE-08 page comparing 2 to 4 ``entities`` to ``out``.
 
@@ -4372,16 +4394,16 @@ def run_compare(
     bad pack exits 2; a malformed JSON line exits 1.
     ``unit_rows`` (UNIT-701) applies the unit-row rule of :func:`run_mosaic` to the selected
     entities, with page text from ``entity_names_db``; entities keep their ids as column heads.
+    With ``entity_names_db`` the document rule holds as in :func:`run_mosaic` (PDF-705). The page
+    has no facts, so stored facts are not read.
     """
-    if entity_names_db is not None and unit_rows is None:
-        typer.echo("error: --entity-names-db is read only with --unit-rows", err=True)
-        raise typer.Exit(2)
+    _need_store_for_documents(accepted_documents, entity_names_db)
     pack = _load_page_pack(scope, gate_report, hide_experimental)
     release, hidden = _load_page_inputs(scores, export, gate_report, hide_experimental)
     score_rows: Iterable[Mapping[str, Any]] = _iter_jsonl(scores)
     export_rows: Iterable[Mapping[str, Any]] = _iter_jsonl(export)
-    unit_ids: set[str] = set()
-    if unit_rows is not None:
+    reason_ids: set[str] = set()
+    if unit_rows is not None or entity_names_db is not None:
         known: set[str] = set()
 
         def selected(lines: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
@@ -4396,9 +4418,11 @@ def run_compare(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(1) from None
         ids = {int(e) for e in known if e.isdecimal()}
-        score_rows, export_rows, unit_ids, _ = _apply_unit_assessments(
-            unit_rows, entity_names_db, pack, score_rows, export_rows, ids, report=entities
-        )
+        score_rows, export_rows, declared, _, held = _apply_page_rules(
+            unit_rows, accepted_documents, entity_names_db, pack, score_rows, export_rows, ids,
+            report=entities,
+        )  # fmt: skip
+        reason_ids = declared | held
     try:
         page = render_compare(
             pack,
@@ -4408,7 +4432,7 @@ def run_compare(
             release=release,
             hidden=hidden,
             only_differences=only_differences,
-            unit_ids=unit_ids,
+            reason_ids=reason_ids,
         )
     except ValueError as exc:  # CompareError, or a malformed line (json.JSONDecodeError)
         typer.echo(f"error: {exc}", err=True)
@@ -8598,23 +8622,35 @@ _PAGE_COLUMNS: Final = {
 }
 
 
-def _hold_unnamed_pdfs(
+def _need_store_for_documents(declared: Path | None, db: Path | None) -> None:
+    if declared is not None and db is None:
+        typer.echo("error: --accepted-documents needs --entity-names-db", err=True)
+        raise typer.Exit(2)
+
+
+type _CitedTypes = Callable[[str, str | None, int | None], Collection[str]]
+type _CitedText = Callable[[str, str | None, int | None], str | None]
+type _Accepted = Mapping[int, Collection[str]]
+
+
+def _with_documents[T](
     declared: Path | None,
     db: Path,
     names: Mapping[str, tuple[str, str]],
     ids: Collection[int],
-    verified: Sequence[capability_map_mod.Item],
-) -> tuple[
-    list[capability_map_mod.Item], dict[str, object], dict[int, list[capability_map_mod.Item]]
-]:
-    """PDF-702: ``verified`` without items from stored PDFs that do not name the provider.
+    apply: Callable[
+        [Mapping[int, document_owner_mod.ProviderNames], _Accepted, _CitedTypes, _CitedText], T
+    ],
+) -> tuple[T | None, str, _Accepted]:
+    """``apply(names, accepted, content_types, page_text)`` for the document rule (PDF-702).
 
-    Also returns the ``pdf_owner`` report (without its list of documents) and the held items per
-    provider. ``names`` are (name, domain) of the store; ``declared`` the accepted documents; exit
-    2 when they or the store cannot be read. A store without the page tables checks nothing: with
-    a declaration that is an error, else a warning, and every item is counted as not checked.
+    ``names`` are (name, domain) of the store, ``declared`` the accepted documents; exit 2 when
+    they or the store cannot be read. The readers take the address, sha256 and snapshot id of a
+    citation, as :func:`_cited_text`. A store without the page tables checks nothing: with a
+    declaration that is an error, else the result is ``None`` with the reason. Also returns the
+    accepted addresses.
     """
-    accepted: dict[int, frozenset[str]] = {}
+    accepted: _Accepted = {}
     if declared is not None:
         try:
             accepted = document_owner_mod.load_accepted(declared.read_text(encoding="utf-8"), ids)
@@ -8639,14 +8675,7 @@ def _hold_unnamed_pdfs(
                 if declared is not None:
                     typer.echo(f"error: accepted documents: {reason}", err=True)
                     raise typer.Exit(2)
-                typer.echo(
-                    f"warning: {reason}: no cited PDF was checked for naming the provider;"
-                    f" {len(verified)} items are not checked",
-                    err=True,
-                )
-                unchecked = Counter(i.entity_id for i in verified)
-                entities = {str(e): {"items_not_checked": n} for e, n in sorted(unchecked.items())}
-                return list(verified), {"not_run": reason, "entities": entities}, {}
+                return None, reason, accepted
             legal: dict[int, list[str]] = {}
             if {"entity_id", "legal_name", "confidence"} <= columns("entity_identifier"):
                 for eid, name, confidence in con.execute(
@@ -8655,43 +8684,96 @@ def _hold_unnamed_pdfs(
                 ):  # a low-confidence identifier can be another company's
                     if confidence in capability_map_mod.CHECKABLE_CONFIDENCE:
                         legal.setdefault(int(eid), []).append(str(name))
-            kept, counts, held = document_owner_mod.filter_items(
-                verified,
+
+            def content_types(url: str, sha256: str | None, snapshot_id: int | None) -> set[str]:
+                key, value = ("id", snapshot_id) if snapshot_id is not None else ("sha256", sha256)
+                return {
+                    str(kind)
+                    for (kind,) in con.execute(
+                        "SELECT DISTINCT content_type FROM snapshot"
+                        f" WHERE (final_url = :u OR url = :u) AND {key} = :v",
+                        {"u": url, "v": value},
+                    )
+                }
+
+            result = apply(
                 {
                     e: document_owner_mod.provider_names(*names[str(e)], legal.get(e, []))
                     for e in ids
                     if str(e) in names
                 },
                 accepted,
-                lambda item: {
-                    str(kind)
-                    for (kind,) in con.execute(
-                        "SELECT DISTINCT content_type FROM snapshot"
-                        " WHERE (final_url = :u OR url = :u) AND sha256 = :h",
-                        {"u": item.url, "h": item.sha256},
-                    )
-                },
-                lambda item: _cited_text(con, item.url, item.sha256, None),
+                content_types,
+                lambda url, sha256, snapshot_id: _cited_text(con, url, sha256, snapshot_id),
             )
+            return result, "", accepted
         finally:
             con.close()
     except sqlite3.Error as exc:
         typer.echo(f"error: cannot read page text: {exc}", err=True)
         raise typer.Exit(2) from None
-    for eid, n in counts.items():
-        typer.echo(
-            f"documents of entity {eid}: held back {n['pdfs_held']} of {n['pdfs']} PDFs and"
-            f" {n['items_held']} of {n['items_on_pdfs']} items on PDFs (text does not name the"
-            f" provider); accepted by declaration: {n['items_accepted_by_declaration']} items;"
-            f" not checked: {n['items_not_checked']} items",
-            err=True,
-        )
-    cited = {(i.entity_id, unit_rows_mod.url_key(i.url)) for i in verified}
+
+
+def _document_line(eid: int, n: Mapping[str, int], what: str) -> str:
+    """The stderr line of one provider under the document rule; ``what`` is what was judged."""
+    return (
+        f"documents of entity {eid}: held back {n['pdfs_held']} of {n['pdfs']} PDFs and"
+        f" {n['items_held']} of {n['items_on_pdfs']} {what} on PDFs (text does not name the"
+        f" provider); accepted by declaration: {n['items_accepted_by_declaration']} {what};"
+        f" not checked: {n['items_not_checked']} {what}"
+    )
+
+
+def _unused_documents(accepted: _Accepted, cited: Collection[tuple[int, str]], what: str) -> None:
     for eid, urls in sorted(accepted.items()):
         if unused := sum(1 for url in urls if (eid, url) not in cited):
             typer.echo(
-                f"warning: entity {eid}: {unused} accepted document(s) cited by no item", err=True
+                f"warning: entity {eid}: {unused} accepted document(s) cited by no {what}", err=True
             )
+
+
+def _hold_unnamed_pdfs(
+    declared: Path | None,
+    db: Path,
+    names: Mapping[str, tuple[str, str]],
+    ids: Collection[int],
+    verified: Sequence[capability_map_mod.Item],
+) -> tuple[
+    list[capability_map_mod.Item], dict[str, object], dict[int, list[capability_map_mod.Item]]
+]:
+    """PDF-702: ``verified`` without items from stored PDFs that do not name the provider.
+
+    Also returns the ``pdf_owner`` report (without its list of documents) and the held items per
+    provider. Arguments and errors are those of :func:`_with_documents`; when the store checks
+    nothing, a warning says so and every item is counted as not checked.
+    """
+    found, reason, accepted = _with_documents(
+        declared,
+        db,
+        names,
+        ids,
+        lambda owners, accepted, content_types, page_text: document_owner_mod.filter_items(
+            verified,
+            owners,
+            accepted,
+            lambda item: content_types(item.url, item.sha256, None),
+            lambda item: page_text(item.url, item.sha256, None),
+        ),
+    )
+    if found is None:
+        typer.echo(
+            f"warning: {reason}: no cited PDF was checked for naming the provider;"
+            f" {len(verified)} items are not checked",
+            err=True,
+        )
+        unchecked = Counter(i.entity_id for i in verified)
+        entities = {str(e): {"items_not_checked": n} for e, n in sorted(unchecked.items())}
+        return list(verified), {"not_run": reason, "entities": entities}, {}
+    kept, counts, held = found
+    for eid, n in counts.items():
+        typer.echo(_document_line(eid, n, "items"), err=True)
+    cited = {(i.entity_id, unit_rows_mod.url_key(i.url)) for i in verified}
+    _unused_documents(accepted, cited, "item")
     by_entity: dict[int, list[capability_map_mod.Item]] = {}
     for item in held:
         by_entity.setdefault(item.entity_id, []).append(item)
@@ -8777,6 +8859,72 @@ def _apply_unit_assessments(
     return scores, rows, {str(eid) for eid in counts}, digest
 
 
+def _apply_page_rules(
+    unit_rows: Path | None,
+    documents: Path | None,
+    db: Path | None,
+    pack: ScopePack,
+    score_rows: Sequence[Mapping[str, Any]],
+    export_rows: Sequence[Mapping[str, Any]],
+    ids: Collection[int],
+    report: Collection[str] | None = None,
+) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], set[str], str | None, set[str]]:
+    """Scores and export rows of ``mosaic`` and ``compare`` under the unit rule and, after it, the
+    document rule (PDF-705), so that an evidence row is removed and counted once.
+
+    Also returns the declared entity ids, the digest of their declaration, and the ids that lost
+    evidence to the document rule. That rule needs ``db``, reads only the entities of
+    ``score_rows`` and writes its counts to stderr; ``ids`` are those a declaration may name.
+    """
+    scores, rows = list(score_rows), list(export_rows)
+    declared: set[str] = set()
+    digest: str | None = None
+    if unit_rows is not None:
+        scores, rows, declared, digest = _apply_unit_assessments(
+            unit_rows, db, pack, scores, rows, ids, report
+        )
+    if db is None:
+        return scores, rows, declared, digest, set()
+    criteria = [(t.id, c) for t in pack.rubric.topics for c in t.criteria]
+    presence = {c.id for _, c in criteria if c.answer == PRESENCE}
+    on_page = {unit_rows_mod.row_entity(r) for r in scores} - {-1}
+    found, reason, accepted = _with_documents(
+        documents,
+        db,
+        _private_entity_names(db, []),  # only to look for them in the text; not shown here
+        ids,
+        lambda owners, accepted, content_types, page_text: document_owner_mod.filter_assessments(
+            rows, on_page, owners, accepted, content_types, page_text, presence
+        ),
+    )
+    cited = [
+        (eid, unit_rows_mod.url_key(str(ev.get("url") or "")))
+        for r in rows
+        if (eid := unit_rows_mod.row_entity(r)) in on_page
+        for ev in r.get("evidence") or []
+    ]
+    if found is None:
+        typer.echo(
+            f"warning: {reason}: no cited PDF was checked for naming the provider;"
+            f" {len(cited)} evidence rows are not checked",
+            err=True,
+        )
+        return scores, rows, declared, digest, set()
+    rows, counts, hit = found
+    for eid, n in counts.items():
+        typer.echo(
+            f"{_document_line(eid, n, 'evidence rows')}; {n['criteria_excluded']} criteria"
+            f" left without evidence, {n['criteria_partly']} with part of it",
+            err=True,
+        )
+    _unused_documents(
+        {e: urls for e, urls in accepted.items() if e in on_page}, set(cited), "evidence row"
+    )
+    topic_of = {c.id: t for t, c in criteria}
+    scores = unit_rows_mod.withhold_scores(scores, hit, topic_of, "document_withheld")
+    return scores, rows, declared, digest, {str(eid) for eid in hit}
+
+
 def _stored_facts(db: Path, ids: Sequence[int]) -> dict[int, dict[str, Any]]:
     """EXPORT-705: current facts of ``ids`` from sqlite ``db``, as ``export`` writes them.
 
@@ -8807,7 +8955,8 @@ def _facts_outside_export(
     ``export`` writes facts only on assessment rows, so an entity without any has its stored facts
     nowhere else. An entity with facts in the export keeps exactly those; when the store has other
     values for it, a warning says so and nothing is merged. Entities in ``units`` (declared unit
-    rows) get only what :func:`core.unit_rows.filter_assessments` keeps: register facts.
+    rows) get only register facts (:func:`core.unit_rows.filter_facts`); ``rows`` are the export
+    rows before that rule. The result has no criterion and no status: it is no assessment.
     """
 
     def shown(facts: Mapping[str, Any]) -> dict[str, tuple[object, object, object]]:
@@ -8820,22 +8969,19 @@ def _facts_outside_export(
         if isinstance(row.get("facts"), Mapping):
             for key, fact in row["facts"].items():  # the first one is shown, as in fact_columns
                 if isinstance(fact, Mapping):
-                    exported.setdefault(int(row["entity_id"]), {}).setdefault(key, fact)
+                    exported.setdefault(unit_rows_mod.row_entity(row), {}).setdefault(key, fact)
     stored = _stored_facts(db, ids)
     differ = sum(1 for e, f in stored.items() if e in exported and shown(f) != shown(exported[e]))
     if differ:
         typer.echo(
             f"warning: stored facts of {differ} provider(s) differ from the export;"
-            " the map shows those of the export",
+            " those of the export are shown",
             err=True,
         )
     missing = [{"entity_id": e, "facts": f} for e, f in sorted(stored.items()) if e not in exported]
-    rule = {e: unit_rows_mod.UnitRow((), frozenset()) for e in units}
-    kept, counts, _ = unit_rows_mod.filter_assessments(missing, rule, lambda url, sid: None, ())
-    added: list[Mapping[str, Any]] = [
-        {"entity_id": r["entity_id"], "facts": r["facts"]} for r in kept if r["facts"]
-    ]
-    left_out = sum(n["facts_excluded"] for n in counts.values())
+    kept, counts = unit_rows_mod.filter_facts(missing, units)
+    added = [r for r in kept if r["facts"]]
+    left_out = sum(counts.values())
     if missing:
         typer.echo(
             f"stored facts: {sum(len(r['facts']) for r in added)} added for {len(added)}"
@@ -8895,9 +9041,7 @@ def capability_map_cmd(
     ] = None,
 ) -> None:
     """Grid ``capability-map.html``, profiled entity pages and ``fill.json`` under ``--out``."""
-    if accepted_documents is not None and entity_names_db is None:
-        typer.echo("error: --accepted-documents needs --entity-names-db", err=True)
-        raise typer.Exit(2)
+    _need_store_for_documents(accepted_documents, entity_names_db)
     verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
     tax = json.loads(taxonomy.read_text(encoding="utf-8"))
     try:  # re-validate: the file may be stale against the items
@@ -8992,6 +9136,11 @@ def capability_map_cmd(
     stored_facts: list[Mapping[str, Any]] = []
     if entity_names_db is not None:  # EXPORT-705: `export` has no row without an assessment
         stored_facts = _facts_outside_export(entity_names_db, ids, rows, unit_counts)
+    rows, facts_left_out = unit_rows_mod.filter_facts(rows, unit_counts)
+    for eid, n in facts_left_out.items():
+        typer.echo(
+            f"unit row {eid}: {n} fact(s) of the export left out (not from a register)", err=True
+        )
     columns = (
         capability_map_mod.service_columns(groups, verified, "services")
         + capability_map_mod.service_columns(groups, verified, "sectors")
@@ -9843,7 +9992,9 @@ def mosaic(
         Path | None,
         typer.Option(
             "--entity-names-db",
-            help="Private review: sqlite entity store for display names (gitignored output only).",
+            help="Private review: sqlite entity store for display names (gitignored output only),"
+            " facts that the export lacks, and the text of cited PDFs: one that does not name the"
+            " provider is held back as evidence.",
         ),
     ] = None,
     neutral_ids: Annotated[
@@ -9866,6 +10017,14 @@ def mosaic(
             "--unit-rows",
             help="Private JSON as for capability-map: these rows show only assessment evidence"
             " whose stored page (--entity-names-db) names the unit or is listed as checked.",
+        ),
+    ] = None,
+    accepted_documents: Annotated[
+        Path | None,
+        typer.Option(
+            "--accepted-documents",
+            help="Private JSON as for capability-map: stored PDFs that count as evidence although"
+            " their text does not name the provider (--entity-names-db).",
         ),
     ] = None,
 ) -> None:
@@ -9897,6 +10056,7 @@ def mosaic(
         knowable_only=knowable_only,
         refresh_own=refresh_own,
         unit_rows=unit_rows,
+        accepted_documents=accepted_documents,
     )
 
 
@@ -9933,14 +10093,24 @@ def compare(
     entity_names_db: Annotated[
         Path | None,
         typer.Option(
-            "--entity-names-db", help="sqlite entity store with the page text for --unit-rows."
+            "--entity-names-db",
+            help="sqlite entity store with the page text for --unit-rows and of cited PDFs: one"
+            " that does not name the provider is held back as evidence.",
+        ),
+    ] = None,
+    accepted_documents: Annotated[
+        Path | None,
+        typer.Option(
+            "--accepted-documents",
+            help="Private JSON as for capability-map: stored PDFs that count as evidence although"
+            " their text does not name the provider (--entity-names-db).",
         ),
     ] = None,
 ) -> None:
     """Write one self-contained comparison HTML page (FE-08) to ``--out``."""
     run_compare(
         scope, scores, export, entity or [], out, gate_report, hide_experimental, only_differences,
-        unit_rows, entity_names_db,
+        unit_rows, entity_names_db, accepted_documents,
     )  # fmt: skip
 
 

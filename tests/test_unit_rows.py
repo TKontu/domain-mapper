@@ -221,7 +221,7 @@ def test_cli_applies_the_rule_to_cells_profile_and_dossier_section(
     # "Catering" and "Retail" lose the unit and fall under the 2-provider rule
     assert fill["after"]["groups"]["services"]["columns"] == 0
     assert fill["after"]["groups"]["sectors"]["columns"] == 0
-    assert fill["after"]["groups"]["facts"]["filled"] == 1  # facts of the row stay
+    assert fill["after"]["groups"]["facts"]["filled"] == 0  # EXPORT-706: not from a register
     assert "named after a legal unit" in (out / "pages" / "method.html").read_text()
 
 

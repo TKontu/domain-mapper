@@ -25,7 +25,11 @@ Which names count (:func:`provider_names`): stored names are often page titles (
 The bare label is not a name: labels can be common words, and no stored PDF of the measured scope
 needed it (docs/runs/PDF-702.md). One word or abbreviation of fewer than four letters is refused.
 
-Pure helpers; the caller reads the store. Production caller: ``landscape capability-map``.
+PDF-705: the same rule holds for the evidence of the stored rubric assessments
+(:func:`filter_assessments`), applied when pages are rendered.
+
+Pure helpers; the caller reads the store. Production callers: ``landscape capability-map``,
+``landscape mosaic`` and ``landscape compare``, each with ``--entity-names-db``.
 """
 
 from __future__ import annotations
@@ -33,16 +37,43 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal
+from functools import partial
+from typing import Any, Final, Literal
 
 from core.capability_map import Item, safe_url
 from core.tender_match import LEGAL_FORMS
-from core.unit_rows import declared_entries, names_in, url_key
+from core.unit_rows import (
+    PARTLY_GROUP_EVIDENCE,
+    declared_entries,
+    names_in,
+    row_entity,
+    url_key,
+    with_reservation,
+    without_status,
+)
 
 PDF_TYPES: Final = frozenset({"application/pdf", "application/x-pdf"})
 _MIN_LETTERS: Final = 4  # of a whole name; three-letter words and abbreviations mean many things
 _TITLE_SEPARATOR: Final = re.compile(r"\s+[-–—:]\s+|\s*\|\s*")
 _SECOND_LEVELS: Final = frozenset({"ac", "co", "com", "edu", "gov", "net", "org"})
+
+DOCUMENT_EVIDENCE: Final = "document_evidence"
+PARTLY_DOCUMENT_EVIDENCE: Final = "document_partly_evidence"
+GROUP_AND_DOCUMENT: Final = "unit_group_and_document_evidence"
+PARTLY_GROUP_AND_DOCUMENT: Final = "unit_partly_group_and_document_evidence"
+DOCUMENT_REASON_WORDS: Final[Mapping[str, str]] = {
+    DOCUMENT_EVIDENCE: "the stored evidence is from a document that does not name the provider",
+    PARTLY_DOCUMENT_EVIDENCE: "some stored evidence is from a document that does not name the"
+    " provider; the status may rest on it",
+    GROUP_AND_DOCUMENT: "the stored evidence is partly about the group, not the unit, and"
+    " otherwise from a document that does not name the provider",
+    PARTLY_GROUP_AND_DOCUMENT: "some stored evidence is about the group, not the unit, or from a"
+    " document that does not name the provider; the status may rest on it",
+}
+"""Why a criterion shows no status, or a status with a reservation, under the document rule."""
+_RATIONALE_HIDDEN: Final = (
+    "not shown: it was written with a document that does not name the provider"
+)
 
 Verdict = Literal["web", "named", "accepted", "held", "unchecked_pdf", "not_stored"]
 
@@ -162,6 +193,31 @@ def is_pdf(content_types: Iterable[str]) -> bool:
     return any(t.partition(";")[0].strip().lower() in PDF_TYPES for t in content_types)
 
 
+def _judge(
+    entity_id: int,
+    url: str,
+    names: Mapping[int, ProviderNames],
+    accepted: Mapping[int, Collection[str]],
+    content_types: Callable[[], Collection[str]],
+    page_text: Callable[[], str | None],
+) -> Verdict:
+    """The document rule for one cited page version; the text is read only for a PDF."""
+    types = content_types()
+    if not types:
+        return "not_stored"
+    if not is_pdf(types):
+        return "web"
+    if url_key(url) in accepted.get(entity_id, ()):
+        return "accepted"
+    own = names.get(entity_id)
+    if own is None or not (own.names or own.domain):
+        return "unchecked_pdf"
+    text = page_text()
+    if not text or not text.strip():
+        return "unchecked_pdf"
+    return "named" if own.named_in(text) else "held"
+
+
 def filter_items(
     items: Sequence[Item],
     names: Mapping[int, ProviderNames],
@@ -176,23 +232,6 @@ def filter_items(
     version, the text only for a PDF that is not declared, and one text is held at a time. A
     provider has counts when an item of it cites a PDF or a version that is not stored.
     """
-
-    def judge(item: Item) -> Verdict:
-        types = content_types(item)
-        if not types:
-            return "not_stored"
-        if not is_pdf(types):
-            return "web"
-        if url_key(item.url) in accepted.get(item.entity_id, ()):
-            return "accepted"
-        own = names.get(item.entity_id)
-        if own is None or not (own.names or own.domain):
-            return "unchecked_pdf"
-        text = page_text(item)
-        if not text or not text.strip():
-            return "unchecked_pdf"
-        return "named" if own.named_in(text) else "held"
-
     verdicts: dict[tuple[int, str, str], Verdict] = {}
     by_entity: dict[int, list[tuple[str, Verdict]]] = {}
     kept: list[Item] = []
@@ -200,12 +239,87 @@ def filter_items(
     for item in items:
         key = (item.entity_id, item.url, item.sha256)
         if key not in verdicts:
-            verdicts[key] = judge(item)
+            verdicts[key] = _judge(
+                item.entity_id, item.url, names, accepted,
+                partial(content_types, item), partial(page_text, item),
+            )  # fmt: skip
         verdict = verdicts[key]
         if verdict != "web":
             by_entity.setdefault(item.entity_id, []).append((url_key(item.url), verdict))
         (held if verdict == "held" else kept).append(item)
     return kept, {eid: _counts(found) for eid, found in sorted(by_entity.items())}, held
+
+
+def filter_assessments(
+    rows: Iterable[Mapping[str, Any]],
+    ids: Collection[int],
+    names: Mapping[int, ProviderNames],
+    accepted: Mapping[int, Collection[str]],
+    content_types: Callable[[str, str | None, int | None], Collection[str]],
+    page_text: Callable[[str, str | None, int | None], str | None],
+    presence: Collection[str],
+) -> tuple[list[Mapping[str, Any]], dict[int, dict[str, int]], dict[int, set[str]]]:
+    """Export ``rows`` in which the entities of ``ids`` show no evidence from a held-back document.
+
+    The readers take the address, sha256 and snapshot id of an evidence row and are asked at most
+    once per page version, one text at a time. Evidence of the ``registry`` tier always counts, as
+    in :func:`core.unit_rows.filter_assessments`, whose treatment of a criterion without, or with
+    part of, its evidence is used here too. A criterion that had no evidence is not affected.
+
+    Run it on the output of the unit rule: evidence which that rule removed is not seen here, so
+    none is counted twice, and a criterion that lost evidence to both gets a reason that says so.
+    Returns the counts per entity as :func:`filter_items`, an item being an evidence row, plus the
+    criteria left without evidence or with part of it; and the criteria for
+    :func:`core.unit_rows.withhold_scores`. Input rows are not modified.
+    """
+    out: list[Mapping[str, Any]] = []
+    verdicts: dict[tuple[int, str, str | None, int | None], Verdict] = {}
+    by_entity: dict[int, list[tuple[str, Verdict]]] = {}
+    lost: dict[int, set[str]] = {}
+    partly: dict[int, set[str]] = {}
+
+    def verdict(eid: int, ev: Mapping[str, Any]) -> Verdict:
+        if ev.get("source_tier") == "registry":
+            return "web"
+        cited = (str(ev.get("url") or ""), ev.get("sha256"), ev.get("snapshot_id"))
+        if (eid, *cited) not in verdicts:
+            verdicts[eid, *cited] = _judge(
+                eid, cited[0], names, accepted,
+                partial(content_types, *cited), partial(page_text, *cited),
+            )  # fmt: skip
+        return verdicts[eid, *cited]
+
+    def counts_for(eid: int, ev: Mapping[str, Any]) -> bool:
+        return verdict(eid, ev) != "held"
+
+    for row in rows:
+        eid = row_entity(row)
+        evidence = list(row.get("evidence") or []) if eid in ids else []
+        found = [(url_key(str(ev.get("url") or "")), verdict(eid, ev)) for ev in evidence]
+        if checked := [f for f in found if f[1] != "web"]:
+            by_entity.setdefault(eid, []).extend(checked)
+        held = sum(1 for _, v in found if v == "held")
+        if held:
+            group = row.get("unit_reason") == PARTLY_GROUP_EVIDENCE
+            if held == len(found):
+                reason = GROUP_AND_DOCUMENT if group else DOCUMENT_EVIDENCE
+                row = without_status(row, presence, reason, DOCUMENT_REASON_WORDS[reason])
+            else:
+                reason = PARTLY_GROUP_AND_DOCUMENT if group else PARTLY_DOCUMENT_EVIDENCE
+                row = with_reservation(row, partial(counts_for, eid), reason, _RATIONALE_HIDDEN)
+            criteria = lost if held == len(found) else partly
+            criteria.setdefault(eid, set()).add(str(row.get("criterion_id")))
+        out.append(row)
+    counts = {
+        eid: {
+            **_counts(found),
+            "criteria_excluded": len(lost.get(eid, ())),
+            "criteria_partly": len(partly.get(eid, ())),
+        }
+        for eid, found in sorted(by_entity.items())
+    }
+    hit = {eid: lost.get(eid, set()) | partly.get(eid, set()) for eid in {*lost, *partly}}
+    return out, counts, hit
 
 
 def _counts(found: Sequence[tuple[str, Verdict]]) -> dict[str, int]:

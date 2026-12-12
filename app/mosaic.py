@@ -43,6 +43,7 @@ from core.cell_state import (
     register_note,
     row_cell_state,
 )
+from core.document_owner import DOCUMENT_REASON_WORDS
 from core.eval_thresholds import UNGATED
 from core.knowable import Knowable, knowable_columns
 from core.scope_pack import (
@@ -55,7 +56,7 @@ from core.scope_pack import (
 )
 from core.screen_store import STATUS_INSUFFICIENT_TEXT, STATUS_OUT_OF_SCOPE
 from core.support_check import UNVERIFIED
-from core.unit_rows import UNIT_REASON_WORDS, page_marker
+from core.unit_rows import UNIT_REASON_WORDS, WITHHELD_WORDS, page_marker
 
 _STYLE = """
 body{font-family:sans-serif;font-size:13px;margin:1em}
@@ -107,8 +108,9 @@ class _Why:
     def text(self) -> str:
         """Words shown in the cell; empty when it has a status."""
         if self.reason is not None:
-            # UNIT-699: reasons of unit rows are given at render time, never stored
-            return {**ABSTAIN_WORDS, **UNIT_REASON_WORDS}.get(self.reason, self.reason)
+            # UNIT-699, PDF-705: reasons of these rules are given at render time, never stored
+            words = {**ABSTAIN_WORDS, **UNIT_REASON_WORDS, **DOCUMENT_REASON_WORDS}
+            return words.get(self.reason, self.reason)
         if self.kind == "withheld":
             return "unverified: reason not recorded"
         if self.kind == "silent_not_recorded":
@@ -201,10 +203,10 @@ def _ratio(value: object) -> str:
 def _counts(ts: Mapping[str, Any]) -> str:
     """Return `` (scored/applicable)`` for a topic line, or "" when either count is missing.
 
-    UNIT-699: a topic whose figures rested on evidence about the group says so instead.
+    UNIT-699, PDF-705: a topic whose figures rested on evidence that does not count says so instead.
     """
-    if ts.get("unit_withheld"):
-        return " (not shown: based on evidence not tied to the unit)"
+    if withheld := [words for mark, words in WITHHELD_WORDS.items() if ts.get(mark)]:
+        return f" (not shown: based on {' and '.join(withheld)})"
     scored, applicable = ts.get("scored"), ts.get("applicable")
     if not isinstance(scored, int) or not isinstance(applicable, int):
         return ""

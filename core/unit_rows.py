@@ -24,6 +24,10 @@ on the checked list. Inflected names are declared, not guessed: ``"forms": ["Acm
 lists accepted names whose last word carries an ending (:func:`_is_form`). The rule's version is
 part of the digest.
 
+EXPORT-706: of the facts of a declared row only register values count, in all three commands and
+for exported and stored facts alike (:func:`filter_facts`). The rule of :mod:`core.document_owner`
+for assessments shares :func:`without_status`, :func:`with_reservation` and :func:`withhold_scores`.
+
 Pure helpers; the caller reads the page text. Production callers: ``landscape capability-map``,
 ``landscape mosaic`` and ``landscape compare``, each with ``--unit-rows``.
 """
@@ -68,6 +72,11 @@ UNIT_REASON_WORDS: Final[Mapping[str, str]] = {
     " the status may rest on it",
 }
 """Why a declared row's criterion shows no status, or a status with a reservation."""
+WITHHELD_WORDS: Final[Mapping[str, str]] = {
+    "unit_withheld": "evidence not tied to the unit",
+    "document_withheld": "a document that does not name the provider",
+}
+"""Marks of a topic whose figures are withheld (:func:`withhold_scores`): what they rested on."""
 _MARKER_NAME: Final = "landscape-unit-rows"
 _RATIONALE_HIDDEN: Final = "not shown: it was written from pages not tied to the unit"
 
@@ -320,6 +329,69 @@ def _counts(pages: Sequence[Sequence[bool | None]]) -> dict[str, int]:
     }
 
 
+def row_entity(row: Mapping[str, Any]) -> int:
+    """The entity id of an export or scores line; -1 when it has none."""
+    raw = str(row.get("entity_id"))
+    return int(raw) if re.fullmatch(r"[0-9]+", raw) else -1
+
+
+def without_status(
+    row: Mapping[str, Any], presence: Collection[str], reason: str, words: str
+) -> dict[str, Any]:
+    """Export ``row`` as not stated for ``reason``, without what was written from its evidence."""
+    gone = ("publish", "unit_reason")  # nothing is left to publish, withhold or doubt
+    return {
+        **{k: v for k, v in row.items() if k not in gone},
+        "status": PRESENCE_NOT_STATED if str(row.get("criterion_id")) in presence else SILENT,
+        "basis": None, "evidence": [], "origin": None, "abstain_reason": reason,
+        "confidence": None, "rationale": words, "receipt": None,
+    }  # fmt: skip
+
+
+def with_reservation(
+    row: Mapping[str, Any], keeps: Callable[[Mapping[str, Any]], object], reason: str, words: str
+) -> dict[str, Any]:
+    """Export ``row`` with only the evidence that ``keeps`` accepts, its status under ``reason``."""
+    new = {
+        **row,
+        "evidence": [ev for ev in row.get("evidence") or [] if keeps(ev)],
+        "confidence": None, "rationale": words, "receipt": None, "unit_reason": reason,
+    }  # fmt: skip
+    origin = row.get("origin")
+    if isinstance(origin, Mapping):
+        kept = [ev for ev in origin.get("evidence") or [] if keeps(ev)]
+        new["origin"] = {**origin, "evidence": kept}
+    return new
+
+
+def _register_facts(facts: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        k: f
+        for k, f in facts.items()
+        if isinstance(f, Mapping) and f.get("source_tier") == "registry"
+    }
+
+
+def filter_facts(
+    rows: Iterable[Mapping[str, Any]], units: Collection[int]
+) -> tuple[list[Mapping[str, Any]], dict[int, int]]:
+    """``rows`` in which declared rows have only register facts, and the facts left out per row.
+
+    Nothing else of a row changes; input rows are not modified.
+    """
+    out: list[Mapping[str, Any]] = []
+    left_out: dict[int, int] = {}
+    for row in rows:
+        eid, facts = row_entity(row), row.get("facts")
+        if eid in units and isinstance(facts, Mapping):
+            kept = _register_facts(facts)
+            # every export row of an entity repeats the same facts
+            left_out[eid] = max(left_out.get(eid, 0), len(facts) - len(kept))
+            row = {**row, "facts": kept}
+        out.append(row)
+    return out, {eid: n for eid, n in sorted(left_out.items()) if n}
+
+
 def filter_assessments(
     rows: Iterable[Mapping[str, Any]],
     units: Mapping[int, UnitRow],
@@ -357,8 +429,7 @@ def filter_assessments(
         return verdicts[key]
 
     for row in rows:
-        raw_id = str(row.get("entity_id"))
-        eid = int(raw_id) if re.fullmatch(r"[0-9]+", raw_id) else -1
+        eid = row_entity(row)
         if eid not in units:
             out.append(row)
             continue
@@ -378,33 +449,18 @@ def filter_assessments(
                     no_text = all(v is None for v in found)
                     reason = NO_PAGE_TEXT if no_text else GROUP_EVIDENCE
                     n["criteria_without_text"] += no_text
-                new |= {
-                    "status": PRESENCE_NOT_STATED if criterion in presence else SILENT,
-                    "basis": None, "evidence": [], "origin": None, "abstain_reason": reason,
-                    "rationale": UNIT_REASON_WORDS[reason],
-                }  # fmt: skip
-                new.pop("publish", None)  # nothing is left to publish or withhold
+                new = without_status(row, presence, reason, UNIT_REASON_WORDS[reason])
                 n["criteria_excluded"] += 1
                 hit[eid].add(criterion)
         elif not all(found):
-            new |= {
-                "evidence": [ev for ev, v in zip(evidence, found, strict=True) if v],
-                "confidence": None, "rationale": _RATIONALE_HIDDEN, "receipt": None,
-                "unit_reason": PARTLY_GROUP_EVIDENCE,
-            }  # fmt: skip
-            origin = row.get("origin")
-            if isinstance(origin, Mapping):
-                kept = [ev for ev in origin.get("evidence") or [] if verdict(eid, ev)]
-                new["origin"] = {**origin, "evidence": kept}
+            new = with_reservation(
+                row, partial(verdict, eid), PARTLY_GROUP_EVIDENCE, _RATIONALE_HIDDEN
+            )
             n["criteria_partly"] += 1
             hit[eid].add(criterion)
         facts = row.get("facts")
         if isinstance(facts, Mapping):
-            kept_facts = {
-                k: f
-                for k, f in facts.items()
-                if isinstance(f, Mapping) and f.get("source_tier") == "registry"
-            }
+            kept_facts = _register_facts(facts)
             # every export row of an entity repeats the same facts
             n["facts_excluded"] = max(n["facts_excluded"], len(facts) - len(kept_facts))
             new["facts"] = kept_facts
@@ -416,11 +472,13 @@ def withhold_scores(
     lines: Iterable[Mapping[str, Any]],
     hit: Mapping[int, Collection[str]],
     topic_of: Mapping[str, str],
+    mark: str = "unit_withheld",
 ) -> list[Mapping[str, Any]]:
     """Scores ``lines`` without the figures of topics that have a criterion in ``hit``.
 
     The figures were computed from the stored assessments, removed evidence included. They are
-    withheld, not recomputed: such a topic keeps its id and gets ``unit_withheld``.
+    withheld, not recomputed: such a topic keeps its id, gets ``mark`` (one of
+    :data:`WITHHELD_WORDS`) and keeps the mark of another rule.
     """
     topics = {str(eid): {topic_of.get(c) for c in ids} for eid, ids in hit.items()}
     out: list[Mapping[str, Any]] = []
@@ -430,7 +488,10 @@ def withhold_scores(
             line = {
                 **line,
                 "topics": [
-                    {"topic_id": t.get("topic_id"), "unit_withheld": True}
+                    {
+                        "topic_id": t.get("topic_id"),
+                        **{k: True for k in WITHHELD_WORDS if k == mark or t.get(k)},
+                    }
                     if t.get("topic_id") in gone
                     else t
                     for t in line.get("topics") or []
