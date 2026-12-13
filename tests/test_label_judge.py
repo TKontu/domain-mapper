@@ -11,15 +11,24 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
-from adapters.llm import BudgetedLLM, HttpResponse, LlmError, LlmResult, build_named_llm
+from adapters.llm import (
+    BudgetedLLM,
+    HttpResponse,
+    LlmError,
+    LlmResult,
+    OpenAICompatibleLLM,
+    build_named_llm,
+)
 from app import cli
 from core import label_judge as lj
 from core import model_routing as mr
 from core.capability_extend import start_extension
 from core.capability_map import TaxonomyError
 from core.config import load_settings
+from core.runs import Run
 from tests.test_capability_map import _items, _row
 from tests.test_dossier_extract import _cli_setup
 from tests.test_named_judges import _env
@@ -229,6 +238,38 @@ def test_check_answer_refuses(text: str) -> None:
 def test_check_answer_orders_by_entry_number() -> None:
     text = _answer({"2": "unclear", "1": "supported"})
     assert lj.check_answer(text, 2) == ["supported", "unclear"]
+
+
+def _fenced_through_adapter(db, inner: str) -> LlmResult:  # noqa: ANN001
+    """``inner`` in a code fence as the model's answer, read by the real adapter."""
+    reply = {
+        "choices": [{"message": {"content": f"```json\n{inner}\n```"}}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+    }
+    with Session(db) as session, session.begin():
+        run = Run(stage=lj.JUDGE_PURPOSE)
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    llm = OpenAICompatibleLLM(
+        "https://judge.example/v1",
+        "judge-1",
+        db=db,
+        transport=lambda url, **kw: HttpResponse(200, json.dumps(reply).encode()),
+    )
+    return llm.complete("p", purpose=lj.JUDGE_PURPOSE, run_id=run_id, json_schema=lj.ANSWER_SCHEMA)
+
+
+def test_fenced_answer_reaches_the_verdicts(engine) -> None:  # noqa: ANN001, F811
+    res = _fenced_through_adapter(engine, _answer({"2": "unclear", "1": "supported"}))
+    assert lj.check_answer(res.text, 2) == ["supported", "unclear"]
+
+
+def test_repeated_entry_inside_a_fence_is_refused(engine) -> None:  # noqa: ANN001, F811
+    inner = '{"verdicts": {"1": "supported", "1": "unclear"}}'
+    res = _fenced_through_adapter(engine, inner)
+    with pytest.raises(lj.LabelJudgeError, match="answered twice"):
+        lj.check_answer(res.text, 1)
 
 
 def test_failed_batch_is_repeated_once(jc: _Cli) -> None:

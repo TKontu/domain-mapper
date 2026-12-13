@@ -25,6 +25,7 @@ from adapters.llm import (
     AnthropicLLM,
     HttpResponse,
     LlmError,
+    LlmResult,
     HTTP_RETRY_DELAY_SECONDS,
     HTTP_RETRY_STATUSES,
     HTTP_RETRIES,
@@ -280,6 +281,87 @@ class OpenAITests(LlmAdapterTestCase):
 
         with self.assertRaises(LlmSchemaError):
             llm.complete(PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA)
+
+    def structured(self, content: str, **kwargs: Any) -> LlmResult:
+        return self.openai(
+            FakeTransport(json_response(openai_payload(content))), **kwargs
+        ).complete(PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA)
+
+    def test_one_fence_around_the_whole_answer_is_accepted(self) -> None:
+        plain = '{"status": "in"}'
+        ticks = json.dumps({"status": "a ``` b\n```\n"})
+        for answer, inner in (
+            (f"```json\n{plain}\n```", plain),
+            (f"```JSON\n{plain}\n```", plain),
+            (f"```\n{plain}\n```", plain),
+            (f" \n```json\r\n{plain}\n```\n\n", plain),
+            ('```json\n{\n  "status": "in"\n}\n```', '{\n  "status": "in"\n}'),
+            (f"```json\n{ticks}\n```", ticks),
+        ):
+            with self.subTest(answer=answer):
+                result = self.structured(answer)
+                self.assertEqual(result.text, inner)
+                self.assertEqual(result.parsed, json.loads(inner))
+
+    def test_anything_looser_than_one_fence_is_refused(self) -> None:
+        obj = '{"status": "private"}'
+        fence = f"```json\n{obj}\n```"
+        for answer in (
+            f"Here it is:\n{fence}",
+            f"{fence}\nDone.",
+            f"{fence}\n{fence}",
+            f"```\n{fence}\n```",
+            f"```json\n{obj}",
+            f"{obj}\n```",
+            f"```json\n{obj}```",
+            f"```json {obj}\n```",
+            f"```python\n{obj}\n```",
+            f"```json5\n{obj}\n```",
+            f"~~~json\n{obj}\n~~~",
+            '```json\n["private"]\n```',
+            "```json\nprivate\n```",
+            '```json\n{"status": "private\n```',
+            "```json\n\n```",
+        ):
+            with self.subTest(answer=answer):
+                with self.assertRaises(LlmSchemaError) as caught:
+                    self.structured(answer)
+                self.assertNotIn("private", str(caught.exception))
+
+    def test_fenced_answer_cut_at_the_cap_is_refused(self) -> None:
+        body = openai_payload('```json\n{"status": "in"}\n```')
+        body["choices"][0]["finish_reason"] = "length"
+        with self.assertRaisesRegex(LlmSchemaError, "length"):
+            self.openai(FakeTransport(json_response(body))).complete(
+                PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA
+            )
+
+    def test_text_without_a_fence_or_a_schema_is_unchanged(self) -> None:
+        padded = ' \n{"status": "```"}\n '
+        self.assertEqual(self.structured(padded).text, padded)
+        fenced = '```json\n{"status": "in"}\n```'
+        result = self.openai(FakeTransport(json_response(openai_payload(fenced)))).complete(
+            PROMPT, purpose="profile", run_id=self.run_id
+        )
+        self.assertEqual(result.text, fenced)
+
+    def test_a_fence_changes_neither_request_nor_call_record(self) -> None:
+        bodies = []
+        for content in ('{"status": "in"}', '```json\n{"status": "in"}\n```'):
+            transport = FakeTransport(json_response(openai_payload(content)))
+            self.openai(transport).complete(
+                PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA
+            )
+            bodies.append(transport.calls[0].body)
+        self.assertEqual(bodies[0], bodies[1])
+        skip = {"id", "latency_ms", "created_at"}
+        plain, fenced = (
+            {c.name: getattr(r, c.name) for c in LlmCall.__table__.columns if c.name not in skip}
+            for r in self.rows()
+        )
+        self.assertEqual(plain, fenced)
+        self.assertEqual(fenced["prompt_hash"], hash_prompt(PROMPT))
+        self.assertEqual(fenced["status"], OK)
 
     def test_missing_content_raises_prompt_free_error(self) -> None:
         payload = {"choices": [{"message": {"role": "assistant", "content": None}}]}
