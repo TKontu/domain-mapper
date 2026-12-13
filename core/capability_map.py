@@ -68,6 +68,10 @@ GROUP_LABELS: Final = {
 TURNAROUND_KEY: Final = "facts:site_turnaround"
 PRICE_KEY: Final = "facts:site_price"
 NOT_DISCLOSED: Final = "not_disclosed"  # cell state (GRID-716): searched, nothing found; a blank
+# OPFACT-721: cell states of core.operator_statements, and the detail key of what the operator said
+OPERATOR: Final = "operator"  # the value rests only on the operator's statement
+NOT_OFFERED: Final = "not_offered"  # the operator says that the provider does not offer it
+OPERATOR_DETAIL: Final = "operator"
 SITE_COLUMN_KEYS: Final = frozenset({TURNAROUND_KEY, PRICE_KEY})
 CHECKABLE_CONFIDENCE: Final = frozenset({"high", "medium"})
 PROFILE_MARKER: Final = "<!-- capability-profile -->"
@@ -809,15 +813,20 @@ def assign_families(
 def fill_counts(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, int]:
     """The three counts of the map's cells: value or listed; checked, not listed; blank.
 
-    'Not disclosed' is a part of blank: see :func:`not_disclosed_count`.
+    'Not disclosed' is a part of blank: see :func:`not_disclosed_count`. Cells that rest only on
+    an operator statement are in none of the three: they have counts of their own, which are there
+    only when such a cell is.
     """
     cells = [c.cells.get(p.entity_id) for c in columns for p in providers]
     blank = sum(1 for c in cells if c is None or c.state == NOT_DISCLOSED)
     absent = sum(1 for c in cells if c is not None and c.state == "not_listed")
+    states = [c.state for c in cells if c is not None]
+    said = {"operator_statement": states.count(OPERATOR), "not_offered": states.count(NOT_OFFERED)}
     return {
-        "value_or_listed": len(cells) - blank - absent,
+        "value_or_listed": len(cells) - blank - absent - sum(said.values()),
         "checked_not_listed": absent,
         "blank": blank,
+        **{k: n for k, n in said.items() if n},
     }
 
 
@@ -832,7 +841,8 @@ def fill(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, 
 
     ``filled`` and ``pct`` are the figure of earlier rounds, kept to compare with them: every
     non-blank cell, so "checked, not listed" is in it. ``not_disclosed`` is there only when such a
-    cell is, and is a part of ``blank``.
+    cell is, and is a part of ``blank``; so are the counts of operator statements, which are apart
+    from ``value_or_listed``.
     """
 
     def rate(cols: Sequence[Column]) -> dict[str, object]:
@@ -938,6 +948,8 @@ _CSS = (
     "th.family{background:#f4f4ff;cursor:pointer;white-space:nowrap}"
     "td.famsum{background:#e8f4e8;text-align:center}.famhidden{display:none}"
 )
+# only on a map with operator statements
+_OPERATOR_CSS = "td.operator{background:#e4dcf3}td.not_offered{background:#f3dcdc}"
 _JS = """
 function capFilter(){
   var q=document.getElementById('rs-q'),term=(q&&q.value||'').toLowerCase().trim();
@@ -991,7 +1003,25 @@ def square_state(cell: Cell | None) -> str:
         "inferred": "inferred",
         "na": "na",
         "unverified": "unverified",
+        OPERATOR: OPERATOR,
+        NOT_OFFERED: NOT_OFFERED,
     }.get(cell.state, "offers")
+
+
+def operator_note(cell: Cell) -> str:
+    """What the operator says about a cell that has evidence; empty without such a statement."""
+    said = cell.detail.get(OPERATOR_DETAIL)
+    return str(said.get("note") or "") if isinstance(said, Mapping) else ""
+
+
+def has_operator(columns: Iterable[Column], entity_id: int | None = None) -> bool:
+    """Whether a cell (of ``entity_id``) has an operator statement."""
+    return any(
+        OPERATOR_DETAIL in cell.detail
+        for c in columns
+        for e, cell in c.cells.items()
+        if entity_id is None or e == entity_id
+    )
 
 
 def _attr(values: Iterable[str]) -> str:
@@ -1016,6 +1046,8 @@ def provider_facets(columns: Sequence[Column]) -> dict[str, dict[int, set[str]]]
     facets: dict[str, dict[int, set[str]]] = {k: {} for k in FILTERS}
     for c in columns:
         for eid, cell in c.cells.items():
+            if cell.state == NOT_OFFERED:
+                continue
             if c.group == "services":
                 facets["service"].setdefault(eid, set()).add(c.label)
             elif c.group == "sectors":
@@ -1036,9 +1068,10 @@ def render_map(
     by_group = [(g, cs) for g, cs in by_group if cs]
     facets = provider_facets(columns)
     index = {id(c): i for i, c in enumerate(columns)}
+    css = _CSS + (_OPERATOR_CSS if has_operator(columns) else "")
     out = [
         "<!doctype html><html><head><meta charset='utf-8'>",
-        f"<title>{html.escape(title)}</title><style>{_CSS}</style></head><body>",
+        f"<title>{html.escape(title)}</title><style>{css}</style></head><body>",
         f"<h1>{html.escape(title)}</h1>",
         '<div class="filters">',
     ]
@@ -1107,14 +1140,19 @@ def render_map(
                     text = html.escape(cell.text)
                     if safe_url(cell.href):
                         text = f'<a href="{html.escape(cell.href, quote=True)}">{text}</a>'
-                    css = "blank" if cell.state == NOT_DISCLOSED else cell.state
+                    if note := operator_note(cell):
+                        text += f" · {html.escape(note)}"
+                    state = "blank" if cell.state == NOT_DISCLOSED else cell.state
                     out.append(
-                        f'<td class="{_e(css)} k"{mark}{k} data-s="{square_state(cell)}"'
+                        f'<td class="{_e(state)} k"{mark}{k} data-s="{square_state(cell)}"'
                         f' title="{html.escape(cell.title, quote=True)}">{text}</td>'
                     )
                 if fid:
-                    n = sum(1 for c in cs if p.entity_id in c.cells)
-                    out.append(f'<td class="famsum famhidden"{mark}>{n or ""}</td>')
+                    states = [c.cells[p.entity_id].state for c in cs if p.entity_id in c.cells]
+                    said = states.count(OPERATOR)
+                    n = len(states) - said - states.count(NOT_OFFERED)
+                    shown = " + ".join([str(n)] * bool(n) + [f"{said} operator"] * bool(said))
+                    out.append(f'<td class="famsum famhidden"{mark}>{shown}</td>')
         out.append("</tr>")
     out.append(f"</tbody></table><script>{_JS}</script></body></html>")
     return "\n".join(out)

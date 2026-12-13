@@ -124,6 +124,28 @@ send no request there, robots.txt included:
 
 A domain cannot be in both lists. Do not use `--page-service` to get around a refusal.
 
+**Facts that the operator states:** `landscape capability-map --operator-statements FILE` shows them on
+the map as "operator statement" with their date, never as evidence found by a model. FILE is private
+JSON Lines, one statement per row; `scopes/_example/operator-statements.jsonl` is an invented example.
+
+| Field | Content |
+| --- | --- |
+| `entity_id`, `column` | provider on the map; key or label of a column |
+| `answer` | `Y`, `N` or `?` |
+| `verbatim`, `date` | the operator's own words; `YYYY-MM-DD` |
+| `receipt`, `sha256` | the file the words came in, seen from the folder of FILE, and its digest |
+| `value`, `unit`, `detail` | optional; a fact column (turnaround, price) needs `value` with `Y` |
+
+| Answer | Empty cell | Cell with evidence |
+| --- | --- | --- |
+| `Y` | filled with the statement | evidence stays, marked as confirmed; another value is a conflict |
+| `N` | "not offered" | evidence stays, both are shown, listed as a conflict in `fill.json` |
+| `?` | no change | no change |
+
+Register and accreditation columns take no statement. Statements do not decide which columns the map
+has, and `fill.json` gives the totals with and without them. A bad row, a changed receipt or a
+contradiction ends the command with exit 2 before anything is written.
+
 Embeddings and reranking default to HTTP services (`DM_EMBEDDING_URL`, `DM_RERANKER_URL`). To
 run them in-process on CPU instead, install the optional extra with `uv sync --extra embed` and
 set `DM_EMBED_BACKEND=local` (EQ-03 rank 3). The default install and the gate do not need it.

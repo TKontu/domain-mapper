@@ -211,6 +211,7 @@ from core import document_owner as document_owner_mod
 from core import dossier_extract as dossier_extract_mod
 from core import entity_merge as entity_merge_mod
 from core import label_judge as label_judge_mod
+from core import operator_statements as operator_statements_mod
 from core import presence_extract as presence_extract_module
 from core import scope_lines as scope_lines_mod
 from core import screen as screen_mod
@@ -10789,12 +10790,34 @@ def capability_map_cmd(
             " (needs --entity-names-db). It still counts as blank.",
         ),
     ] = None,
+    operator_statements: Annotated[
+        Path | None,
+        typer.Option(
+            "--operator-statements",
+            help="Private JSON Lines, one statement of the operator per row: entity_id, column (key"
+            " or label), answer (Y, N or ?), verbatim, date, receipt (file, seen from this file's"
+            " folder), sha256 of the receipt; optional value, unit, detail. Shown apart from the"
+            " evidence, which it never replaces; it does not decide which columns are shown.",
+        ),
+    ] = None,
 ) -> None:
     """Grid ``capability-map.html``, profiled entity pages and ``fill.json`` under ``--out``."""
     _need_store_for_documents(accepted_documents, entity_names_db)
     if site_search is not None and (site_columns is None or entity_names_db is None):
         typer.echo("error: --site-search needs --site-columns and --entity-names-db", err=True)
         raise typer.Exit(2)
+    said: list[operator_statements_mod.Statement] = []
+    if operator_statements is not None:  # OPFACT-721
+        if not _git_ignored(out):
+            typer.echo(
+                f"error: operator statements need a gitignored output; {out} is not", err=True
+            )
+            raise typer.Exit(2)
+        try:
+            said = operator_statements_mod.load_statements(operator_statements)
+        except operator_statements_mod.OperatorStatementsError as exc:
+            typer.echo(f"error: --operator-statements: {exc}", err=True)
+            raise typer.Exit(2) from None
     register_scope = _load_scope_lines(scope_lines, scope_columns)
     verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
     tax = json.loads(taxonomy.read_text(encoding="utf-8"))
@@ -10927,6 +10950,16 @@ def capability_map_cmd(
         site_report["search"] = _mark_site_search(
             site_search, entity_names_db, unit_rows, kept, ids
         )
+    evidence = kept  # the columns without the operator's statements
+    operator_report: dict[str, object] | None = None
+    if operator_statements is not None:  # last, so that no rule above sees a statement
+        try:
+            kept, operator_report = operator_statements_mod.apply_statements(
+                columns, evidence, said, set(ids)
+            )
+        except operator_statements_mod.OperatorStatementsError as exc:
+            typer.echo(f"error: --operator-statements: {exc}", err=True)
+            raise typer.Exit(2) from None
     # providers that lost items to the unit rule or the PDF rule
     section_items: dict[int, list[dict[str, object]]] = {e: [] for e in {*unit_counts, *held}}
     if section_items:  # raw rows of the items that count, for a pre-rendered dossier section
@@ -11027,7 +11060,7 @@ def capability_map_cmd(
         "rule": rule,
         "columns_considered": len(columns),
         "columns_excluded": {
-            g: sum(1 for c in columns if c.group == g and c not in kept)
+            g: sum(1 for c in columns if c.group == g and c not in evidence)
             for g in capability_map_mod.GROUPS
         },
         "after": capability_map_mod.fill(kept, providers),
@@ -11039,6 +11072,10 @@ def capability_map_cmd(
         report["scope_lines"] = {**scope_report, "scope_group_cells": dict(states)}
         without = [c for c in kept if c.group != capability_map_mod.SCOPE_GROUP]
         report["after_without_scope_group"] = capability_map_mod.fill(without, providers)["overall"]
+    if operator_report is not None:
+        without_said = capability_map_mod.fill(evidence, providers)
+        report["after_without_operator_statements"] = without_said
+        report["operator_statements"] = operator_report
     if site_report is not None:
         report["site_columns"] = site_report
     if unit_counts:
