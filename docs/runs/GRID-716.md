@@ -1,8 +1,55 @@
-# GRID-716: 'not disclosed' after a full search (second test and build, round 718 / A1)
+# GRID-716: 'not disclosed' after a full search
 
-Base 9d4d1b1. Aggregates only (D-003). Test statements, answers and readings are LLM-built, no expert.
+Rounds 717 to 720; this reading: round 720 / A3, base 928ba8c. Aggregates only (D-003). Statements, answers and readings are LLM-built, no expert.
 
-**Result: the free local qwen model passed a clean second test, at the limit. The recorded search and the state 'not disclosed' are built. The full search has not run, so no cell says 'not disclosed' and the served map is unchanged.**
+**Result: the search has run and is read. 21 empty cells of 14 providers can now say 'not disclosed' (13 price, 8 turnaround). It found no value for any empty cell. All 21 cells were read by hand against the stored text and none is wrong.**
+**The map is rendered on copies without the sites barred by SITE-719. It is not deployed, and the originals are not purged yet.**
+
+## The search
+18 of 18 providers finished, 36 records, about 1.3 hours on one leased card, 0.8425 USD. The run store agrees: 1.415 USD for the whole item, rounds 717 and 718 included. No call was made in round 720.
+
+- **61 statements proposed, 36 accepted, 0 new values:** all 36 are in 4 cells that already show a value. So nothing had to be read against the reading rule.
+- **One of the 18 is now a barred site:** its 2 records, 1 outcome and 12 stored answers (all empty) were dropped from the copies before anything was read. Its text had gone to the models in the hour of the ruling, before the private pack had the entry.
+
+| Columns searched | Cells |
+| --- | ---: |
+| 'Not disclosed' | 21 |
+| Blank: a stated time or price that the code cannot check (months, minutes, "next working day") | 7 |
+| Value already shown | 4 |
+| Blank: thin crawl, see below | 2 |
+| Dropped: barred site | 2 |
+| Sum | 36 |
+
+**The thin crawl.** One provider with 5 stored pages: every linked page is stored, but the parser kept only the cookie notice of the start page and the contact page. So its site was not fully read, and both cells stay blank (planner decision r718). The record alone would have allowed the state.
+
+## The reading by hand
+- **Sample of 10 cells: 0 wrong** (95% Wilson interval 0-28%). The other 11 were read too, though the rule did not ask for it: 0 of 21 (0-15%).
+- **Two cells were close calls,** read as not clear by the rule "unsure = not clear": a hedged time that depends on the customer's problem, and advice on how soon a sample should be analysed.
+- **What the parser had not stored** was checked as well, because of the thin crawl: the visible text of the stored HTML of all 14 providers gave 28 more pattern hits, none a price or time of the provider. Not covered: 29 pages without a raw file in the shared store, and PDFs.
+- The reading finds only what a wide word pattern finds.
+
+## The map, before and after
+Counts: value or listed / checked, not listed / blank, and the sum. 'Not disclosed' is inside blank.
+
+| | Comparable map | Whole map | 'Not disclosed' | Rows |
+| --- | --- | --- | ---: | ---: |
+| Round 716 | 303 / 15 / 832 of 1,150 | 344 / 134 / 1,063 of 1,541 | 0 | 23 |
+| After the purge alone | 290 / 15 / 773 of 1,078 | 331 / 134 / 987 of 1,452 | 0 | 22 |
+| After purge and search | 290 / 15 / 773 of 1,078 | 331 / 134 / 987 of 1,452 | 21 | 22 |
+
+- **Purge:** 13 cells lost, 5 changed from "offers" to "accredited", one sector column gone. The same as CRAWL-718 measured, file for file.
+- **Search:** 21 blank cells get the state; no other cell changes.
+- **One row is missing:** the second barred provider has no fact left, and the map drops a provider without any. See SITE-719.
+
+## Left open
+- **The state trusts the parser:** it checks that a page has stored text, not that this is the page's own text. A code check is needed before the next search.
+- Seven cells stay blank because a stated time or price cannot be checked by code; some are real answers, such as "next working day".
+- The state for a whole column (point 4 of the ruling) is not built: no column is empty for every provider.
+- Deployment is a separate decision, after the purge.
+
+Private, in `.agent-runs/720/live/grid/`: `sample.md`, `rawcheck.txt`, `map-purged`, `map-search`.
+
+# Round 718 / A1, base 9d4d1b1: the second model test and the build
 
 ## Second test of the local model
 A new set and a corrected rule, both hashed before the first answer; one run, no prompt change. 56 calls in the call size of the search (6 passages, 12,000 characters).
@@ -33,16 +80,9 @@ The correction: a real provider-column pair counts as found if any listed entry 
 **Both cells were wrong in principle.** The reading of the sample showed that all 10 stored pages are documents on other sites, mostly an accreditation register; the provider's own site was never stored. The code now refuses the state there. The stored answers were run through the final code again (no new call): both cells are blank, with that reason.
 So the final code has shown a refusal on real data, and the positive state only in tests and before this change. The first provider of the full search should be looked at before the rest is trusted.
 
-## The full search (not started)
-18 providers, 4.14 million characters, 234 extractor and 437 confirming calls, on the store of TEXT-717. Expected 1.23 USD, judge included; about 1.5 to 2.5 hours on one leased card.
-TEXT-717 adds one provider to those of the first dry run: its 2 pages without text only repeat searched text. Five stay out: two have no empty cell, the one of the trial has no stored page of its own site, one states prices only on a page that the unit rule excludes, and one site answered 39 addresses with its start page, so it was never fully read and must not get the state before a new crawl.
-With twice the measured output and 8 judge calls per provider the cost would be 2.96 USD. The script therefore stops at 2.90 USD for GRID-716 as a whole, round 717 included; finished providers then count and the others stay blank.
-
-## Left open
-- The full search, the reading of new values and the sample of 10 cells (`search.sh`, `after.md`).
-- **Thin crawls:** the rule asks for all stored text, not for a complete crawl. Two of the 18 providers have fewer than 10 stored pages.
-- The state for a whole column (point 4 of the ruling) is not built: no column is empty for every provider.
-- Stated times without a number ("a few weeks") are no value by rule, but they do stop the state, since the code cannot check them.
+## The plan of the full search
+18 providers, 4.14 million characters, 234 extractor and 437 confirming calls, expected 1.23 USD, with a stop at 2.90 USD for the whole item.
+Five map providers stayed out: two have no empty cell, one has no stored page of its own site, one states prices only on a page that the unit rule excludes, and one site answered 39 addresses with its start page, so it was never fully read.
 
 Cost of round 718: 0.066 USD, in the spend ledger. Private, in `.agent-runs/718/live/grid/`: `decision-rule.md`, `testset.jsonl`, `test-qwen.jsonl`, `reading-test.md`, the trial and its replay.
 
