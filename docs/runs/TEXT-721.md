@@ -51,4 +51,4 @@ Nothing stored was changed. In the store of the map (1,484 snapshots, 6,559 chun
 
 ## Left open
 - A new site search of the refused providers. Headings in the heading path are not seen by `check_pages` and the site search.
-- The limits (40 characters, 5 links, 20 words) were chosen on the same 590 pages; no other crawl was tried. The dossier text uses the same menu rule and changes with it.
+- The limits (40 characters, 5 links, 20 words) were chosen on the same 590 pages; no other crawl was tried. The dossier text uses the same menu rule and changes with it. A PDF titled as a formal document whose short sections are merged is now recognised as one (a known miss before); its test was changed.
