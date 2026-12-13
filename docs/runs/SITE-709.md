@@ -1,5 +1,7 @@
 # SITE-709: stored pages of an excluded domain reach no model and no embedding service (round 709 / A2)
 
+> Replaced: by the ruling of 2026-12-13 stored pages of an excluded site stay in use and `site-purge` is gone, see SITE-721.md.
+
 Base dde1db3. Aggregates only (D-003), 0 USD, no model call, no site opened.
 **Result, on a copy of a real store with fake models: 89 prompts and 558 embedding inputs carried text found only on excluded pages
 without the exclusion, none with it. A pack that excludes nothing has the same output, prompts and keys; only `index` has a new required option.**
