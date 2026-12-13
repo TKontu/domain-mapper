@@ -77,6 +77,9 @@ PRs touching `docs/decisions.md`, `ARCHITECTURE.md`, `.agent/config.toml`, `.cla
 - Respect each source's terms recorded in the scope pack's source catalogue; never automate a
   source whose terms bar automated access. The verification gate runs offline; live crawls and
   paid APIs run only when an item assigns them.
+- Every run with an `llm=` lease starts through `python3 scripts/llm_run.py` instead of `gq run`: it
+  unloads its own model when it ends. Never call the gateway's unload address without a model id:
+  that unloads the models of every project (`.agent/supervisor.md`, "Local LLM runs").
 - Before pushing, run `python3 scripts/leak_check.py` (private scope ids in outgoing diffs; a
   "skipped" result is not a pass); `python3 scripts/install_hooks.py` installs it as a pre-push hook.
 

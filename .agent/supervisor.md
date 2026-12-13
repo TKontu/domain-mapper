@@ -56,6 +56,31 @@ python3 $L cleanup           # dry run; --go acts
   tab whose pane reports a parent dir: it is attributed to the record's lane worktree. Any tab that
   cannot be attributed is never closed. The round carries every held lane with its reason.
 
+### Local LLM runs
+
+Every run that holds an `llm=<model-id>` lease, in a lane, a private script or by hand, starts
+through `scripts/llm_run.py`. It takes the arguments of `gq run` and stands in for it:
+
+```sh
+python3 scripts/llm_run.py -c llm=<model-id> -e 40m -n "<what>" -- bash run_sweep.sh
+```
+
+- When the command ends (success, failure, SIGINT, SIGTERM), it unloads each `llm=` model of the
+  lease before gq releases it, and returns the command's exit code (128 + N after signal N).
+- It leaves the model loaded, and says so, when another lease holds the same model (its last holder
+  unloads), when the broker does not answer, or when the lease is gone. A failed unload prints
+  `NOT unloaded` with the manual step; a run is not done until that step is.
+- The gateway address and key come from the environment or the `.env` of this or the main checkout.
+- SIGKILL cannot be caught. After a killed run, check `gq status`; when no lease holds the model:
+
+```sh
+python3 scripts/llm_run.py --unload <model-id>   # your own model's exact id, never empty
+```
+
+Never call the gateway's unload address yourself: **without a model id it unloads the models of
+every project on the box**, and an unset shell variable is enough for that. The helper refuses an
+empty or malformed id and a model that someone holds a lease on.
+
 ## The no-endless-wait bound
 
 | Trigger | Default | Response |
