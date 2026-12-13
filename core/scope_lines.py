@@ -12,7 +12,9 @@ Pure rules, no model call and no I/O beyond what callers pass in:
 * :func:`apply_scope` links lines to map columns by a private word rule (:class:`ColumnRule`): a
   service column that is already on the map, or a column of the separate group ``scope``. An
   existing cell keeps its value and quotes and only gets the register receipt; an empty one is
-  marked as a register cell.
+  marked as a register cell;
+* :func:`load_link_check` reads from the same private file how its links were checked, for the
+  method page of the review site.
 
 Table rules: a table starts at a row of known column titles; a row that spans the table, or a line
 at the left table edge above the titles, is the field of the rows after it; an empty object cell
@@ -475,12 +477,14 @@ class ColumnRule:
         return any(p.search(t) for p in self.any for t in texts)
 
 
+_LINKS_CHECKED: Final = "links_checked"
+_FILE_KEYS: Final = {"columns", _LINKS_CHECKED}
 _RULE_KEYS: Final = frozenset({"label", "group", "any", "not", "in", "where"})
 
 
 def load_column_rules(text: str) -> list[ColumnRule]:
     """The private column rules; :class:`ScopeLinesError` when malformed."""
-    raw = _object(text, "scope columns", {"columns"}).get("columns")
+    raw = _object(text, "scope columns", _FILE_KEYS).get("columns")
     if not isinstance(raw, list):
         raise ScopeLinesError("scope columns: columns must be a list")
     rules: list[ColumnRule] = []
@@ -503,6 +507,59 @@ def load_column_rules(text: str) -> list[ColumnRule]:
     if len(set(names)) != len(names):
         raise ScopeLinesError("scope columns: a label is used twice")
     return rules
+
+
+@dataclass(frozen=True)
+class LinkCheck:
+    """PAGE-715: how the links that the column rules make were checked, as their file records it.
+
+    ``judges``: LLM judges that each judged the links, counting only judges that the maker of the
+    file holds to be qualified. ``expert``: a domain expert has read them. ``links`` and
+    ``not_supported``: how many links were judged and how many of them found wrong, or both None.
+    """
+
+    judges: int
+    expert: bool
+    links: int | None = None
+    not_supported: int | None = None
+
+
+def load_link_check(text: str) -> LinkCheck | None:
+    """The optional ``links_checked`` of the column rules file; None when it is absent.
+
+    :class:`ScopeLinesError` when malformed, so that no page states a check from a broken record.
+    """
+    whole = _object(text, "scope columns", _FILE_KEYS)
+    if _LINKS_CHECKED not in whole:
+        return None
+    raw = whole[_LINKS_CHECKED]
+    figures = {"links", "not_supported"}
+    if not isinstance(raw, dict) or set(raw) not in (
+        {"judges", "expert"},
+        {"judges", "expert", *figures},
+    ):
+        raise ScopeLinesError(
+            f"scope columns: {_LINKS_CHECKED} must be an object with judges and expert, and"
+            " optionally both links and not_supported"
+        )
+    if not isinstance(raw["expert"], bool):
+        raise ScopeLinesError(f"scope columns: {_LINKS_CHECKED}: expert must be true or false")
+    if any(type(raw[k]) is not int or raw[k] < 0 for k in {"judges", *figures} & set(raw)):
+        raise ScopeLinesError(
+            f"scope columns: {_LINKS_CHECKED}: judges, links and not_supported must be whole"
+            " numbers, not negative"
+        )
+    if not raw["judges"] and not raw["expert"]:
+        raise ScopeLinesError(
+            f"scope columns: {_LINKS_CHECKED}: without a judge or an expert there is no check;"
+            " leave the field out"
+        )
+    if "links" in raw and not raw["not_supported"] <= raw["links"] > 0:
+        raise ScopeLinesError(
+            f"scope columns: {_LINKS_CHECKED}: links must be at least 1 and not_supported at most"
+            " links"
+        )
+    return LinkCheck(**raw)
 
 
 def _address(line: Mapping[str, Any]) -> str:

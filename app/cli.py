@@ -9768,8 +9768,18 @@ def _facts_outside_export(
 
 def _load_scope_lines(
     lines: Path | None, rules: Path | None
-) -> tuple[scope_lines_mod.ScopeFile, list[scope_lines_mod.ColumnRule]] | None:
-    """SCOPE-707: both files of the register's scope documents, or neither; exit 2 otherwise."""
+) -> (
+    tuple[
+        scope_lines_mod.ScopeFile,
+        list[scope_lines_mod.ColumnRule],
+        scope_lines_mod.LinkCheck | None,
+    ]
+    | None
+):
+    """SCOPE-707: both files of the register's scope documents, or neither; exit 2 otherwise.
+
+    The last value is how the links were checked, None when the rules file does not say.
+    """
     if lines is None and rules is None:
         return None
     if lines is None or rules is None:
@@ -9778,7 +9788,12 @@ def _load_scope_lines(
     try:
         with lines.open(encoding="utf-8") as rows:
             found = scope_lines_mod.load_scope_file(rows)
-        return found, scope_lines_mod.load_column_rules(rules.read_text(encoding="utf-8"))
+        text = rules.read_text(encoding="utf-8")
+        return (
+            found,
+            scope_lines_mod.load_column_rules(text),
+            scope_lines_mod.load_link_check(text),
+        )
     except (OSError, UnicodeDecodeError, scope_lines_mod.ScopeLinesError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
@@ -10295,7 +10310,9 @@ def capability_map_cmd(
             "--scope-columns",
             help='Private JSON {"columns": [{"label", "group": "services"|"scope", "any": [terms],'
             ' "not": [terms], "in": [fields], "where": {field: [terms]}}]}: which words of a line'
-            " support which column.",
+            ' support which column. Optional beside "columns": "links_checked": {"judges": number'
+            ' of LLM judges, "expert": true|false, "links": number, "not_supported": number},'
+            " which the method page states (the two figures together or not at all).",
         ),
     ] = None,
     site_columns: Annotated[
@@ -10417,7 +10434,7 @@ def capability_map_cmd(
     )
     scope_report: dict[str, object] | None = None
     if register_scope is not None:
-        scope_file, rules = register_scope
+        scope_file, rules, _ = register_scope
         shown = set(ids)
         on_map = scope_lines_mod.ScopeFile(
             {e: p for e, p in scope_file.providers.items() if e in shown},
@@ -10502,17 +10519,19 @@ def capability_map_cmd(
         rule += f"; turnaround time/service price >= {capability_map_mod.MIN_PROVIDERS} providers"
     if scope_report is not None:
         rule += f"; accredited capabilities >= {capability_map_mod.MIN_PROVIDERS} accredited"
+    method_report: dict[str, object] = {
+        **tax, "rule": rule, "unit_rows": len(unit_counts), "pdf_owner": pdf_owner,
+    }  # fmt: skip
+    method_report.pop("link_check", None)  # only the rules file may state a check of the links
+    if register_scope is not None:  # PAGE-715
+        method_report["link_check"] = register_scope[2]
     site_pages = {
         capability_map_mod.MAP_PAGE_ID: review_site.render_cards(kept, served),
         review_site.MATRIX_ID: review_site.matrix_page(
             capability_map_mod.render_map(kept, served, title="Matrix"), kept, served
         ),
         review_site.COMPARE_ID: review_site.render_compare(kept, served),
-        review_site.METHOD_ID: review_site.render_method(
-            kept,
-            served,
-            {**tax, "rule": rule, "unit_rows": len(unit_counts), "pdf_owner": pdf_owner},
-        ),
+        review_site.METHOD_ID: review_site.render_method(kept, served, method_report),
     }
     for page_id, text in site_pages.items():
         (pages_out / f"{page_id}.html").write_text(text, encoding="utf-8")

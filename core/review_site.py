@@ -48,6 +48,7 @@ from core.capability_map import (
     safe_url,
     square_state,
 )
+from core.scope_lines import LinkCheck
 
 _HERE: Final = Path(__file__).parent
 PRODUCT: Final = "Provider landscape"
@@ -423,8 +424,10 @@ def render_method(
 
     ``report`` is the taxonomy (its ``judge`` record: :func:`_model_lines`) with the column
     ``rule``, the number of ``unit_rows`` and the ``pdf_owner`` report of ``fill.json`` (see
-    :func:`documents_note`).
+    :func:`documents_note`). A map made with --scope-lines also has ``link_check``, None when the
+    rule file records no check (see :func:`link_check_note`).
     """
+    check = report.get("link_check", _NO_LINKS)
     groups = Counter(c.group for c in columns)
     counts: Counter[str] = Counter(
         square_state(c.cells.get(p.entity_id)) for c in columns for p in providers
@@ -445,6 +448,7 @@ def render_method(
             if g != SCOPE_GROUP or groups.get(g)  # only a map made with --scope-lines has it
         )
         + (f"<li>{_e(SITE_COLUMNS_NOTE)}</li>" if _has_site_columns(columns) else "")
+        + (f"<li>{_e(link_check_note(check))}</li>" if check is not _NO_LINKS else "")
         + f"</ul><p>Selection rule: {_e(report.get('rule', ''))}.</p>"
         + f"<p>{_e(STATEMENTS_NOTE)}</p>"
         + (f"<p>{_e(UNIT_ROWS_NOTE)}</p>" if report.get("unit_rows") else "")
@@ -562,6 +566,28 @@ SITE_COLUMNS_NOTE: Final = (
     " site, quoted verbatim and accepted by a judge model of another family. Only a stated time or"
     " amount counts; a blank cell does not mean that the provider discloses none."
 )
+# PAGE-715: shown only when the map was built with --scope-lines, whose rules link lines to columns.
+LINK_CHECK_LABEL: Final = "Check of the links between accredited scope lines and columns"
+_NO_LINKS: Final = object()  # no ``link_check`` in the report: the map has no such links
+
+
+def link_check_note(check: object) -> str:
+    """How the links were checked, in words; every statement and figure comes from the record."""
+    if not isinstance(check, LinkCheck):
+        return f"{LINK_CHECK_LABEL}: the file with the linking rules records no check."
+    judged = {
+        0: "no LLM judge checked them",
+        1: "one LLM judge checked them; no qualified second judge confirmed them",
+    }.get(check.judges, f"{check.judges} LLM judges each checked them")
+    expert = "An expert has read them" if check.expert else "No expert has read them"
+    figures = (
+        f" Links judged: {check.links}, of which not supported: {check.not_supported}."
+        if check.links is not None
+        else ""
+    )
+    return f"{LINK_CHECK_LABEL}: {judged}. {expert}.{figures}"
+
+
 # MAP-702: what the count in hover titles, drill-down and entity pages means.
 STATEMENTS_NOTE: Final = (
     "The number of statements given for a service or sector is the number of different quotes"
