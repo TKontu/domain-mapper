@@ -352,6 +352,159 @@ def test_sample_never_exceeds_max_chars_and_is_repeatable(engine, max_chars: int
     assert load_entity_text(engine, entity_id, max_chars=max_chars) == text
 
 
+# --- SCREEN-713: notices in any language and repeated text take no room -----------
+
+NOTICE_EN = (
+    "We use cookies to personalise content and ads, to provide social media features and to "
+    "measure our traffic. We also share information about your use of our site with our social "
+    "media and advertising partners."
+)
+NOTICE_FI = (
+    "Käytämme evästeitä sisällön ja mainosten räätälöimiseen, sosiaalisen median ominaisuuksien "
+    "tukemiseen ja kävijämäärämme mittaamiseen. Lisäksi jaamme kumppaneillemme tietoja siitä, "
+    "miten käytät sivustoamme."
+)
+NOTICE_SV = (
+    "Vi använder cookies för att förbättra din upplevelse, anpassa annonser och mäta vår trafik. "
+    "Genom att klicka på Acceptera alla samtycker du till att vi delar information med partners."
+)
+NOTICE_DE = (
+    "Wir verwenden Cookies, um Inhalte und Anzeigen zu personalisieren und die Zugriffe auf "
+    "unsere Website zu messen. Ihre Einwilligung können Sie in den Einstellungen widerrufen."
+)
+CATEGORY_EN = (
+    "These cookies let the site offer more functions. They may be set by us or by third party "
+    "providers. If you do not allow them, personalised parts may not work."
+)
+CATEGORY_FI = (
+    "Nämä evästeet ovat tarpeellisia sivuston toiminnan kannalta. Voit estää ne selaimesi "
+    "asetuksista, mutta osa sivuston osista ei sen jälkeen välttämättä toimi."
+)
+PLACEHOLDER = "[Cross-domain consent[#CONSENT_DOMAINS_COUNT#]](#)"
+LISTING_EN = "- Necessary 40\n" + "\n".join(
+    f"  - id_{i}Pending\n  - Maximum Storage Duration: {i} daysType: HTTP Cookie" for i in range(60)
+)
+LISTING_FI = "- Välttämätön 40\n" + "\n".join(
+    f"  - id_{i}Odottaa\n  - Säilytyksen enimmäiskesto: {i} päivääTyyppi: HTTP-eväste"
+    for i in range(60)
+)
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        NOTICE_EN,
+        NOTICE_FI,
+        NOTICE_SV,
+        NOTICE_DE,
+        CATEGORY_EN,
+        CATEGORY_FI,
+        PLACEHOLDER,
+        LISTING_EN,
+        LISTING_FI,
+    ],
+)
+def test_site_notice_is_skipped_in_several_languages(engine, notice: str) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, f"{notice}\n\nWe repair bicycles.")]])
+    assert load_entity_text(engine, entity_id) == "We repair bicycles."
+
+
+def test_page_that_opens_with_a_long_notice_shows_its_own_text(engine) -> None:
+    # The notice is cut over more chunks than one batch, as a long cookie list is when stored.
+    entity_id = add_entity(engine)
+    pages = []
+    for page in range(8):
+        listing = [(i, LISTING_EN.replace("id_", f"p{page}c{i}_")) for i in range(12)]
+        pages.append([(99, f"Service {page}: we repair bicycles."), *listing])
+    add_chunks(engine, entity_id, pages)
+    assert load_entity_text(engine, entity_id) == "\n\n".join(
+        f"Service {page}: we repair bicycles." for page in range(8)
+    )
+
+
+def test_paragraph_repeated_on_many_pages_is_sampled_once(engine) -> None:
+    entity_id = add_entity(engine)
+    menu = "Our workshop is open every weekday. " * 20
+    add_chunks(engine, entity_id, [[(0, f"{menu}\n\nPage {n}.")] for n in range(6)])
+    text = load_entity_text(engine, entity_id)
+    assert text.count(menu.strip()) == 1
+    assert all(f"Page {n}." in text for n in range(6))
+
+
+def test_repeat_is_found_across_case_and_spacing(engine) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, "Spare  parts")], [(0, "SPARE parts\n\nWheels")]])
+    assert load_entity_text(engine, entity_id) == "Spare  parts\n\nWheels"
+
+
+def test_repeat_is_dropped_only_when_the_first_copy_is_in_the_sample(engine) -> None:
+    # Page one holds the paragraph far down, beyond its share; page two opens with it.
+    entity_id = add_entity(engine)
+    shared = "We repair bicycles in two towns."
+    add_chunks(
+        engine,
+        entity_id,
+        [[(0, "a" * 5000 + f"\n\n{shared}")], [(0, f"{shared}\n\n" + "b" * 5000)]],
+    )
+    assert shared in load_entity_text(engine, entity_id, max_chars=2000)
+
+
+def test_every_page_still_gets_its_turn_after_notices_and_repeats(engine) -> None:
+    entity_id = add_entity(engine)
+    pages = [
+        [(0, f"{NOTICE_FI}\n\nSame footer."), (1, LISTING_FI), (2, f"{letter} " * 10_000)]
+        for letter in "abcdefgh"
+    ]
+    add_chunks(engine, entity_id, pages)
+    text = load_entity_text(engine, entity_id)
+    assert len(text) <= DEFAULT_MAX_CHARS
+    assert all(text.count(letter + " ") > 300 for letter in "abcdefgh")
+
+
+@pytest.mark.parametrize("notice", [NOTICE_EN, NOTICE_FI, LISTING_EN])
+def test_nothing_but_notices_still_yields_text(engine, notice: str) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, notice)], [(0, notice)]])
+    assert load_entity_text(engine, entity_id) == notice[:DEFAULT_MAX_CHARS]
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "We advise web shops on cookie consent, analytics and privacy policies.",
+        "We test cookie banners, cookie consent and privacy settings for web shops.",
+        "Our bakery sells oat cookies, chocolate cookies and gift cookies in every size.",
+        "Autamme yrityksiä evästeiden ja tietosuojan kanssa sekä suunnittelemme verkkokauppoja.",
+        "Vi hjälper företag med cookies, samtycke och integritetspolicy.",
+        "Our crawler test lab checks that a site works when the browser blocks cookies. "
+        + "The team measures load time, repairs broken forms and trains the staff. " * 12,
+    ],
+)
+def test_prose_that_mentions_cookies_is_kept(engine, prose: str) -> None:
+    entity_id = add_entity(engine)
+    add_chunks(engine, entity_id, [[(0, prose.strip())]])
+    add_chunks(engine, entity_id, [[(0, "Other page.")]], ["other"])
+    assert prose.strip() in load_entity_text(engine, entity_id)
+
+
+@pytest.mark.parametrize("max_chars", [1, 2, 3, 40, 499, 500, 501, 502, 503, 1003, 8000])
+def test_bound_and_repeatability_hold_with_notices_and_repeats(engine, max_chars: int) -> None:
+    entity_id = add_entity(engine)
+    page = f"{NOTICE_SV}\n\nSame header.\n\n"
+    add_chunks(
+        engine,
+        entity_id,
+        [
+            [(0, page + letter * size), (1, LISTING_FI)]
+            for letter, size in zip("abcd", (7, 900, 3, 9000), strict=True)
+        ],
+    )
+    text = load_entity_text(engine, entity_id, max_chars=max_chars)
+    assert 0 < len(text) <= max_chars
+    assert load_entity_text(engine, entity_id, max_chars=max_chars) == text
+
+
 def test_load_entity_text_empty_without_chunks(engine) -> None:
     entity_id = add_entity(engine)
     assert load_entity_text(engine, entity_id) == ""
