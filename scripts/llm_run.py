@@ -6,7 +6,7 @@ Stands in for ``gq run`` and takes the same arguments; every run with an ``llm=`
     scripts/llm_run.py -c llm=<model-id> -e 40m -n "what" -- CMD...
     scripts/llm_run.py --unload <model-id>        # by hand, after a run that could not do it
 
-It becomes ``gq run ... -- llm_run.py --inside ... -- CMD``, so the unload happens inside the lease:
+It runs ``gq run ... -- llm_run.py --inside ... -- CMD``, so the unload happens inside the lease:
 the inner part runs CMD, waits for it to end (success, failure, or a signal, which goes to CMD and
 its children first), unloads each leased model and returns CMD's exit code (128 + N for signal N).
 
@@ -14,6 +14,13 @@ The gateway address without a model id unloads the models of EVERY project. ``un
 only place that builds the address and it refuses an id that is empty or malformed. A model is left
 loaded, and the run says so, when another lease holds it (the last holder unloads), when the broker
 cannot tell, or when our own lease is gone. A failed unload never changes the exit code.
+
+gq tries to release the lease once. The outer part waits for gq and the inner part, then asks the
+broker to release this run's own lease, again and again for RELEASE_FOR_S at most (GQ-723); asking
+for a lease that has ended changes nothing. If that fails, or a signal ends it, the run prints
+``NOT released`` with the manual command and still returns CMD's exit code. The inner part tells the
+outer one the lease id, its pid (signals go straight to it, once) and the exit code through a
+temporary file.
 
 DM_LLM_GATEWAY_URL and DM_LLM_GATEWAY_API_KEY come from the environment, else from ``.env`` of this
 checkout or of the main checkout; neither value is ever printed or put in argv. GQ_URL is gq's own
@@ -23,6 +30,7 @@ setting; GQ_BIN names another gq. SIGKILL cannot be caught: see .agent/superviso
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -30,12 +38,14 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_GQ = "/work/gpuqueue/bin/gq"
@@ -46,6 +56,10 @@ UNLOAD_TIMEOUT_S = 20.0
 BROKER_TIMEOUT_S = 10.0
 # After a signal: how long the command's children may take to end once the command itself has.
 CHILDREN_WAIT_S = 30.0
+# The release after gq's own try: how long in all, and the pause between two tries.
+RELEASE_FOR_S = 120.0
+RELEASE_PAUSE_S = 3.0
+RELEASE_REASON = "llm_run"
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+-]*")
 LLM_CLAIM = re.compile(r"llm(?:#\d+)?=(.*)", re.DOTALL)
 FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
@@ -196,6 +210,108 @@ def unload(model: str, lease: str | None) -> bool:
     return True
 
 
+class Stopped(BaseException):
+    """A signal during the release; not an Exception, so that no retry swallows it."""
+
+
+def release(lease: str | None, once: bool = False) -> bool:
+    """Ask the broker to end our own lease until it has; False when it did not within the limit."""
+    if not lease:
+        return True
+    broker = os.environ.get("GQ_URL", DEFAULT_BROKER).rstrip("/")
+    url = f"{broker}/leases/{urllib.parse.quote(lease, safe='')}?reason={RELEASE_REASON}"
+    deadline = time.monotonic() + RELEASE_FOR_S
+    while True:
+        timeout = min(BROKER_TIMEOUT_S, max(deadline - time.monotonic(), 0.1))
+        try:
+            with OPENER.open(
+                urllib.request.Request(url, method="DELETE"), timeout=timeout
+            ) as reply:
+                ended = json.loads(reply.read())
+            if ended.get("end_reason") == RELEASE_REASON:  # else it had ended before we asked
+                say(f"released {lease}")
+            return True
+        except urllib.error.HTTPError as error:
+            if error.code == 404:  # the broker does not know it: nothing is held
+                return True
+        except Exception:  # noqa: BLE001, S110  down, slow or unreadable: try again
+            pass
+        if once or time.monotonic() + RELEASE_PAUSE_S >= deadline:
+            return False
+        time.sleep(RELEASE_PAUSE_S)
+
+
+def catch_signals(handler: Callable[[int, object], None]) -> None:
+    for signum in FORWARDED:
+        if signum != signal.SIGHUP or signal.getsignal(signum) != signal.SIG_IGN:  # keep nohup
+            signal.signal(signum, handler)
+
+
+def told(report: IO[bytes]) -> dict[str, Any]:
+    """What the inner part has written so far: lease and pid at its start, code at its end."""
+    facts: dict[str, Any] = {}
+    for line in os.pread(report.fileno(), 65536, 0).splitlines(keepends=True):
+        if line.endswith(b"\n"):
+            facts.update(json.loads(line))
+    return facts
+
+
+def run_leased(gq: list[str], inner: list[str], env: dict[str, str]) -> int:
+    """Run ``gq -- inner``, see that the lease is released, return the command's exit code.
+
+    gq gets its own session, so a Ctrl-C reaches the command once, through us. Both parts hold a
+    shared lock on the report while they live: each can tell whether the other one is still there.
+    """
+    process: subprocess.Popen[bytes] | None = None
+    missed: list[int] = []
+    releasing = stopped = False
+
+    def forward(signum: int, _frame: object) -> None:
+        nonlocal stopped
+        facts = told(report)
+        if releasing or "code" in facts:  # the command is over: only the release is left
+            first, stopped = not stopped, True
+            if releasing and first:
+                raise Stopped
+        elif "pid" in facts:
+            try:
+                os.kill(facts["pid"], signum)
+            except ProcessLookupError:
+                pass
+        elif process is None:
+            missed.append(signum)
+        else:  # queued or just starting; gq passes on only these two and would die of the others
+            known = signum in (signal.SIGINT, signal.SIGTERM)
+            process.send_signal(signum if known else signal.SIGTERM)
+
+    with tempfile.NamedTemporaryFile(prefix="llm_run-") as report:
+        fcntl.flock(report, fcntl.LOCK_SH)
+        catch_signals(forward)
+        process = subprocess.Popen(
+            [*gq, "--", *inner[:2], f"--inside={report.name}", *inner[2:]],
+            env=env,
+            start_new_session=True,
+        )
+        for signum in missed:
+            forward(signum, None)
+        code = process.wait()
+        fcntl.flock(report, fcntl.LOCK_EX)  # the inner part outlives a gq that was killed
+        facts = told(report)
+        released = False
+        try:
+            releasing = True
+            released = release(facts.get("lease"), once=stopped)
+        except Stopped:
+            pass
+        catch_signals(lambda *_: None)  # nothing is left to stop
+        if not released and facts.get("lease"):
+            say(
+                f"NOT released: {facts['lease']}. By hand: gq release {shlex.quote(facts['lease'])}"
+            )
+    code = int(facts.get("code", code))  # gq's own code changes when its release is refused
+    return 128 - code if code < 0 else code
+
+
 def group_alive(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
@@ -210,7 +326,7 @@ def run_command(cmd: list[str]) -> int:
     """Run ``cmd`` to its end, passing signals on to it and its children; return its exit code.
 
     Its own session: a script's children get the signal too (a shell dies at once and would leave
-    them running, to load the model again), and a Ctrl-C arrives once, through gq and this handler.
+    them running, to load the model again), and a Ctrl-C arrives once, through this handler.
     """
     child: subprocess.Popen[bytes] | None = None
     received: list[int] = []
@@ -226,9 +342,7 @@ def run_command(cmd: list[str]) -> int:
         except (ProcessLookupError, PermissionError):
             pass
 
-    for signum in FORWARDED:
-        if signum != signal.SIGHUP or signal.getsignal(signum) != signal.SIG_IGN:  # keep nohup
-            signal.signal(signum, forward)
+    catch_signals(forward)
     try:
         started = subprocess.Popen(cmd, start_new_session=True)
     except OSError as error:
@@ -247,13 +361,32 @@ def run_command(cmd: list[str]) -> int:
     return 128 - code if code < 0 else code
 
 
-def inside(models: list[str], cmd: list[str]) -> int:
+def inside(report_path: str, models: list[str], cmd: list[str]) -> int:
+    """The part inside the lease; it does not start CMD when the outer part is gone."""
     lease = os.environ.get("GQ_LEASE") or ""
     try:
-        return run_command(cmd)
+        report = open(report_path, "ab", buffering=0)  # noqa: SIM115  locked until we exit
+        fcntl.flock(report, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(report, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fcntl.flock(report, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        else:
+            raise ProcessLookupError
+        report.write(json.dumps({"lease": lease, "pid": os.getpid()}).encode() + b"\n")
+    except OSError as error:
+        say(f"not started: the waiting llm_run is gone or unreachable ({type(error).__name__})")
+        return 1
+    try:
+        code = run_command(cmd)
     finally:
         for model in models:
             unload(model, lease)
+    try:
+        report.write(json.dumps({"code": code}).encode() + b"\n")
+    except OSError:  # then gq's exit code counts
+        pass
+    return code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -266,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--priority", "-p", type=int, default=0)
     ap.add_argument("--no-cuda-env", action="store_true")
     ap.add_argument("--unload", metavar="MODEL_ID", help="only unload this model, if nobody has it")
-    ap.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--inside", metavar="REPORT", help=argparse.SUPPRESS)
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
@@ -277,7 +410,7 @@ def main(argv: list[str] | None = None) -> int:
         if not cmd or not args.claim or not (args.est or args.inside):
             raise ValueError("give -c CLAIM, -e ESTIMATE and a command after --")
         if args.inside:
-            return inside(models, cmd)
+            return inside(args.inside, models, cmd)
         for model in models:  # a run that could not unload its model does not start
             unload_url(setting(URL_NAME) or "", model)
     except ValueError as error:
@@ -287,11 +420,11 @@ def main(argv: list[str] | None = None) -> int:
     gq = [os.environ.get("GQ_BIN") or DEFAULT_GQ, "run", *claims, f"--est={args.est}"]
     gq += [f"--note={args.note}", f"--priority={args.priority}"]
     gq += ["--no-cuda-env"] if args.no_cuda_env else []
-    me = [sys.executable, str(Path(__file__).resolve()), "--inside", *claims]
+    inner = [sys.executable, str(Path(__file__).resolve()), *claims, "--", *cmd]
     # An outer lease is not ours: gq sets GQ_LEASE anew, or runs without one if the broker is down.
     env = {name: value for name, value in os.environ.items() if name != "GQ_LEASE"}
     try:
-        os.execve(gq[0], [*gq, "--", *me, "--", *cmd], env)
+        return run_leased(gq, inner, env)
     except OSError as error:
         say(f"cannot start gq: {error.strerror}")
         return 127
