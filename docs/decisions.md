@@ -320,3 +320,21 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
 - **Operator's choice:** merge as is, or name (a), (b) alone or (c) alone. Open: whether employees (5 of 23) and revenue (2 of 23),
   also found on own sites, get the same treatment.
 - **Carried in:** `todo.md` GRID-707 row.
+
+## Op 2026-12-13 Next fill work: accredited links, award notices, certificate databases (operator, relayed by the loop manager; drafted by planner, operator-owned per D-002)
+
+- **The proposal above is decided:** the operator merged PR #1333 as it stood, so 'price and turnaround as columns,
+  "not disclosed" only after a search' is in force. Its heading and status line still say PROPOSAL because this file is append-only.
+- **Ruling, in this order:**
+  1. Fix the links between accredited scope lines and columns that failed the independent check (SCOPE-708: 16% not
+     supported) until they pass, so that the accreditation columns count cleanly.
+  2. Add public procurement award notices, national and EU-wide, as an authoritative source for the sectors and services
+     a provider has actually delivered.
+  3. Add public certificate databases for management-system certificates.
+- **Conditions:** public sources only; each source's terms and robots rules are respected; a paid step is estimated first
+  and stays under 6 USD; local compute only under a `gq` lease.
+- **Precision bar:** every new column needs at least 70% of its cells read as clearly supported.
+- **Known limits, for planning:** in SCOPE-708 (verdicts LLM-built, limit 5%) one rule was clearly wrong and most other refusals
+  were split passes that a second judge accepted, so (1) also needs a less noisy judge. An earlier award-notice run over four
+  countries matched 0 of 200 awards (TEDM1-585), so (2) starts with the matching of winners to providers.
+- **Carried in:** `todo.md` rows added when round 712 is reconciled.
