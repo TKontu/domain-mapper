@@ -17,7 +17,7 @@ Pure HTML builders (static HTML, inline CSS/JS, no external resources):
 * :func:`render_compare` and :func:`render_method` built from the same data, and
   :func:`capabilities_section`, the per-provider evidence list inserted into entity pages.
 
-Square states: offers/listed, inferred, not stated, n/a, unverified (:data:`STATES`). Every
+Square states: offers/listed, inferred, not stated, n/a, unverified (:data:`STATE_WORDS`). Every
 state word is derived from the cell, never from a model score.
 
 Production caller: ``landscape capability-map`` (``app/cli.py``).
@@ -75,7 +75,6 @@ SITE_MARK: Final = "<!-- review-site -->"
 CAPS_MARKER: Final = "<!-- capability-evidence -->"
 FLAG_ACTION: Final = "/api/flag"
 
-STATES: Final = ("offers", "inferred", "not_stated", "na", "unverified")
 STATE_WORDS: Final[Mapping[str, str]] = {
     "offers": "Offers / listed",
     "inferred": "Inferred",
