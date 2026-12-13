@@ -20,22 +20,26 @@ Errors: :class:`DocumentSkippedError` carries a ``reason`` a new attempt would n
 (``not_pdf``, ``not_html``, ``too_large``, ``redirect_refused``, ``private_address``);
 :class:`~adapters.fetcher.TransientFetchError` is a transport failure worth one retry.
 
-:class:`PageFetcher` is the same client for HTML pages (``landscape crawl --direct``): the site sees
-the crawler's own user agent, which the page service replaces with a browser's. No script is run,
-and the bytes are kept as sent.
+:class:`PageFetcher` is the same client for HTML pages, the default of every page fetch: the site
+sees the crawler's own user agent, which the page service replaces with a browser's. No script is
+run, and the bytes are kept as sent. A charset that only the page itself names is added to the
+``content_type``, because the parser reads it there.
 
-Memory bound: one body of at most ``max_bytes``. Production caller: ``landscape crawl``
-(:mod:`app.cli`) with ``crawl.max_documents`` above 0.
+Memory bound: one body of at most ``max_bytes``. Production callers: ``landscape crawl``
+and ``landscape dossier-sources`` (:mod:`app.cli`).
 """
 
 from __future__ import annotations
 
+import codecs
 import http.client
 import ipaddress
+import re
 import socket
 import ssl
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Final
 from urllib.parse import quote, urldefrag, urljoin, urlsplit
 
@@ -54,6 +58,8 @@ _READ_TIMEOUT_S: Final = 30.0
 _TOTAL_TIMEOUT_S: Final = 120.0
 _BLOCK_BYTES: Final = 64 * 1024
 _MAGIC_WINDOW: Final = 1024
+_META_WINDOW: Final = 4096  # HTML asks for the charset in the first 1024 bytes; sites are later
+_META_CHARSET: Final = re.compile(rb"""<meta[^>]{0,200}?charset\s*=\s*["']?([\w.:-]{1,40})""", re.I)
 _REDIRECT_STATUSES: Final = frozenset({301, 302, 303, 307, 308})
 _PDF_TYPES: Final = frozenset(
     {"application/pdf", "application/x-pdf", "application/octet-stream", "binary/octet-stream", ""}
@@ -226,6 +232,19 @@ class PageFetcher(DocumentFetcher):
 
     def _check_start(self, start: bytes) -> None:
         """A page has no fixed first bytes."""
+
+    def _get(self, url: str, deadline: float) -> FetchResult | str:
+        result = super()._get(url, deadline)
+        if isinstance(result, str) or "charset" in result.content_type.lower():
+            return result
+        named = _META_CHARSET.search(result.body_bytes[:_META_WINDOW])
+        try:
+            charset = codecs.lookup(named[1].decode("ascii")).name if named else ""
+        except LookupError:  # an unknown name: read as UTF-8, like a page that names none
+            charset = ""
+        if not charset or charset.startswith("utf-16"):  # HTML: such a page was readable as ASCII
+            return result
+        return replace(result, content_type=f"{result.content_type}; charset={charset}")
 
 
 def _conforms() -> Fetcher:

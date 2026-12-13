@@ -103,6 +103,15 @@ accepts `--scope PATH --layer TEXT --limit N --dry-run`. With `--dry-run` it pri
 plan and settings (never the API key) and exits 0; without it, a stage exits 1 with "not
 implemented yet". A missing scope directory or an invalid `DM_*` setting exits 2.
 
+**How web pages are fetched:** `landscape crawl` (entities, `--url` and documents) and
+`landscape dossier-sources` send a plain GET that names this client as `research-crawler/1.0`, the
+same name that is looked up in robots.txt. No script is run, so a page built by scripts gives little
+text. `--page-service "REASON"` is the exception: the page service (`FIRECRAWL_URL`) runs scripts but
+sends a browser's user agent, so the site is not told who reads it. The reason is required and
+printed on stderr (for `dossier-sources` also kept in `report.json`). A site that refuses the named
+client (403, 429, a challenge) is left out, not asked again through the page service. `--direct` is
+the default now and has no effect.
+
 Embeddings and reranking default to HTTP services (`DM_EMBEDDING_URL`, `DM_RERANKER_URL`). To
 run them in-process on CPU instead, install the optional extra with `uv sync --extra embed` and
 set `DM_EMBED_BACKEND=local` (EQ-03 rank 3). The default install and the gate do not need it.

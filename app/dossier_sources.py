@@ -387,7 +387,8 @@ class LiveWeb:
         self._check(url)
         return list(self._sitemaps.get(f"https://{entity.primary_domain}", []))
 
-    def _admit(self, url: str) -> bool:
+    def admit(self, url: str) -> bool:
+        """Whether ``url`` may be requested; if so, wait for its host's turn first."""
         if self._excluded.refuse(url):
             self._echo(f"skipped {url} excluded")
             return False
@@ -398,7 +399,7 @@ class LiveWeb:
         return True
 
     def get(self, url: str) -> bytes | None:
-        if not self._admit(url):
+        if not self.admit(url):
             return None
         try:
             status, body = self._get(url, MAX_SITEMAP_BYTES)
@@ -416,7 +417,7 @@ class LiveWeb:
         return body
 
     def page(self, url: str) -> Page | None:
-        if not self._admit(url):
+        if not self.admit(url):
             return None
         try:
             fetched = (self._pdf if is_pdf_url(url) else self._html)(url)

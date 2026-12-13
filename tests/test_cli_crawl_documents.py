@@ -246,11 +246,17 @@ class DocumentCrawlTest(unittest.TestCase):
         self.assertEqual(self.state.scrapes, [])
         self.assertEqual(self.crawl_run_ids(), [])
 
-    def test_direct_pages_name_the_client_and_need_no_page_service(self) -> None:
-        del os.environ["FIRECRAWL_URL"]
+    def direct(self, *args: str, scope: str | None = None):
+        """``landscape crawl`` as a user calls it: no page service asked for, none configured."""
+        os.environ.pop("FIRECRAWL_URL", None)
+        return self.runner.invoke(
+            cli.app, ["crawl", "--scope", scope or str(self.plain_scope), *args]
+        )
+
+    def test_pages_name_the_client_by_default_and_need_no_page_service(self) -> None:
         entity = self.seed([(SCOPE_ID, "a.example.com")])[0]
         scope = self.scope_with_crawl("crawl: {max_pages: 5, discover_links: true}")
-        result = self.crawl("--entity-scheme", "http", "--direct", scope=scope)
+        result = self.direct("--entity-scheme", "http", scope=scope)
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(self.state.scrapes, [])
         # robots.txt is asked for the link and for the redirect target before either is requested.
@@ -261,7 +267,46 @@ class DocumentCrawlTest(unittest.TestCase):
         self.assertIn(f"skipped {A}/about not_html", result.output)
         self.assertEqual(self.snapshots(), [(entity, f"{A}/")])
 
-    def test_direct_is_for_entities_only(self) -> None:
-        result = self.crawl("--direct", "--url", f"{A}/")
-        self.assertEqual(result.exit_code, 2, result.output)
+    def test_url_targets_name_the_client_by_default(self) -> None:
+        for extra in ((), ("--direct",)):  # --direct is the default now and changes nothing
+            self.docs.fetched.clear()
+            result = self.direct(*extra, "--url", f"{A}/", "--url", f"{A}/to-page")
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(self.docs.fetched, [f"{A}/", f"{A}/to-page"])
+            self.assertIn(f"skipped {A}/to-page redirect_refused", result.output)
+            self.assertNotIn("page service", result.output)
+        self.assertEqual(self.docs.agents, {cli.USER_AGENT})
+        self.assertEqual(self.snapshots(), [(None, f"{A}/")] * 2)
+
+    def test_page_service_needs_a_reason_and_prints_it(self) -> None:
+        args = ["crawl", "--scope", str(self.plain_scope), "--url", f"{A}/"]
+        for bad in (["--page-service", " "], ["--page-service", "scripts", "--direct"]):
+            result = self.runner.invoke(cli.app, [*args, *bad])
+            self.assertEqual(result.exit_code, 2, result.output)
+            self.assertIn("--page-service", result.output)
+        self.assertEqual(self.state.scrapes, [])
+        result = self.runner.invoke(cli.app, [*args, "--page-service", "built by scripts"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("page service (does not name this client): built by scripts", result.stderr)
+        self.assertEqual((self.state.scrapes, self.docs.fetched), ([f"{A}/"], []))
+
+    def test_dossier_pages_name_the_client_by_default(self) -> None:
+        del os.environ["FIRECRAWL_URL"]
+        robots = (200, entity_tests.ROBOTS_DISALLOW_BLOCKED, None)
+        with mock.patch.object(cli, "get_robots", lambda url, **_: robots):
+            web = cli._live_dossier_web(cli.ExcludedDomains())
+            page = web.page(f"{A}/")
+            assert page is not None
+            self.assertEqual(page.url, f"{A}/")
+            self.assertIsNone(web.page(f"{A}/to-page"))  # robots.txt forbids the redirect target
+        self.assertEqual(self.docs.fetched, [f"{A}/", f"{A}/to-page"])
+        self.assertEqual(self.docs.agents, {cli.USER_AGENT})
+
+    def test_the_client_name_is_generic_and_the_one_asked_of_robots(self) -> None:
+        self.assertRegex(cli.USER_AGENT, r"^research-crawler/1\.0 \([^@:/]+\)$")
+        self.assertNotRegex(cli.USER_AGENT.lower(), "domain|mapper")
+        named = b"User-agent: research-crawler\nDisallow: /\n\nUser-agent: *\nAllow: /\n"
+        with mock.patch.object(cli, "get_robots", lambda url, **_: (200, named, None)):
+            result = self.direct("--url", f"{A}/")
+        self.assertIn(f"skipped {A}/ robots", result.output)
         self.assertEqual(self.docs.fetched, [])

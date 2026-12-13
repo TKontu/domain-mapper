@@ -183,10 +183,10 @@ def test_cli_run_exits_0_after_a_successful_retry(
     monkeypatch.chdir(tmp_path)  # no stray .env
     runner = CliRunner()
 
-    result = runner.invoke(app, ["crawl", "--scope", EXAMPLE_SCOPE, "--url", URL])
+    result = runner.invoke(app, ["crawl", "--scope", EXAMPLE_SCOPE, "--page-service", "offline fake", "--url", URL])
 
     assert result.exit_code == 0, result.output
-    lines = result.output.splitlines()
+    lines = result.stdout.splitlines()
     assert lines[0] == f"retry {URL} TransientFetchError: HTTP 503"
     assert lines[1].startswith(f"ok {URL} snapshot=")
     assert fetcher.calls == [URL, URL]

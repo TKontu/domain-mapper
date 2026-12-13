@@ -533,12 +533,24 @@ DirectOpt = Annotated[
     bool,
     typer.Option(
         "--direct",
-        help="Fetch entity pages with a plain GET that names this client, not with the page "
-        "service, which sends a browser's user agent. Scripts are not run.",
+        help="No effect: a plain GET that names this client is the default (CRAWL-718). Accepted "
+        "so that older commands still run.",
+    ),
+]
+PageServiceOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--page-service",
+        metavar="REASON",
+        help="Exception: fetch pages with the page service (FIRECRAWL_URL), for this reason. It "
+        "runs scripts but sends a browser's user agent, so the site is not told who reads it. "
+        "The reason is printed.",
     ),
 ]
 
-USER_AGENT = "domain-mapper/0.1 (polite research crawler)"
+USER_AGENT = "research-crawler/1.0 (automated page reader, follows robots.txt)"
+"""Sent with every page, document, sitemap and robots.txt request; the part before ``/`` is the
+product token looked up in robots.txt. Generic: names no project, person or contact."""
 CRAWL_MIN_INTERVAL_S = 1.0
 """Minimum spacing between requests to one host; a robots ``Crawl-delay`` can only raise it."""
 CRAWL_RETRY_BACKOFF_S = 5.0
@@ -600,17 +612,16 @@ def run_crawl(
     dry_run: bool,
     urls: list[str],
     entity_scheme: EntityScheme | None = None,
-    direct: bool = False,
+    page_service: str | None = None,
 ) -> None:
     """Crawl ``urls`` or, without them, one homepage per entity of ``scope``'s id.
 
     ``entity_scheme`` selects the entity URL scheme (default ``https``) and exits 2 when combined
-    with ``urls``. ``direct`` (entities only, too) fetches the pages without the page service.
+    with ``urls``. Pages are fetched with a GET that names this client; ``page_service`` is the
+    reason to use the page service instead (:func:`_page_fetcher`).
     One line per URL; exit 1 if any failed, 2 on bad setup.
     """
-    if urls and direct:
-        typer.echo("error: --direct cannot be combined with --url", err=True)
-        raise typer.Exit(2)
+    _check_page_service(page_service)
     if urls and entity_scheme is not None:
         typer.echo("error: --entity-scheme cannot be combined with --url", err=True)
         raise typer.Exit(2)
@@ -626,9 +637,9 @@ def run_crawl(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(1) from None
         with _excluded_domains(pack) as excluded:
-            _crawl_urls(settings, urls, excluded)
+            _crawl_urls(settings, urls, excluded, page_service)
         return
-    _crawl_entities(scope, settings, limit, scheme, direct)
+    _crawl_entities(scope, settings, limit, scheme, page_service)
 
 
 def _pack_exclusions(pack: ScopePack) -> ExcludedDomains:
@@ -733,6 +744,26 @@ def _make_fetcher() -> FirecrawlFetcher:
         raise typer.Exit(2) from None
 
 
+def _check_page_service(reason: str | None) -> None:
+    """Exit 2 for a ``--page-service`` without a reason."""
+    if reason is not None and not reason.strip():
+        typer.echo("error: --page-service needs a reason", err=True)
+        raise typer.Exit(2)
+
+
+def _page_fetcher(page_service: str | None, admit: Callable[[str], bool]) -> Fetcher:
+    """What fetches web pages: a plain GET that sends :data:`USER_AGENT` (CRAWL-718).
+
+    ``admit(url)`` decides on each redirect target: robots.txt, then the host's turn. Only with
+    ``page_service``, the caller's reason, is it the page service, which sends a browser's user
+    agent; the reason is printed on stderr, as a ``run`` row has no field for it."""
+    if page_service is None:
+        return PageFetcher(user_agent=USER_AGENT, accept_redirect=admit)
+    fetcher = _make_fetcher()
+    typer.echo(f"page service (does not name this client): {page_service.strip()}", err=True)
+    return fetcher
+
+
 def _mineru_timeout_s() -> float:
     """``MINERU_TIMEOUT_S`` (positive finite seconds), default 600 (LR-04).
 
@@ -770,17 +801,23 @@ def _open_engine(settings: Settings) -> Engine:
     return engine
 
 
-def _crawl_urls(settings: Settings, urls: list[str], excluded: ExcludedDomains) -> None:
+def _crawl_urls(
+    settings: Settings,
+    urls: list[str],
+    excluded: ExcludedDomains,
+    page_service: str | None = None,
+) -> None:
     """Crawl explicit URLs with ``entity_id`` None; exit 1 if any failed, 2 on a database error."""
-    fetcher = _make_fetcher()
+    fetcher = _page_fetcher(page_service, lambda url: crawler.admit(url))
     engine = _open_engine(settings)
     run_id: int | None = None
     try:
         run_id = _open_run(engine, "crawl")
+        crawler = _Crawler(engine, fetcher, run_id=run_id, excluded=excluded)
         try:
-            failed = _crawl_targets(
-                engine, fetcher, ((url, None) for url in urls), run_id=run_id, excluded=excluded
-            )
+            for url in urls:
+                crawler.crawl(url, None)
+            failed = crawler.failed
         except SQLAlchemyError:
             raise  # closed best-effort below
         except BaseException as exc:
@@ -802,7 +839,7 @@ def _crawl_entities(
     settings: Settings,
     limit: int | None,
     scheme: str = "https",
-    direct: bool = False,
+    page_service: str | None = None,
 ) -> None:
     """Crawl each entity of the scope pack id in id order, at most ``limit``, per its policy."""
     try:
@@ -811,7 +848,7 @@ def _crawl_entities(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from None
     with _excluded_domains(pack) as excluded:
-        _crawl_pack_entities(pack, settings, limit, scheme, excluded, direct)
+        _crawl_pack_entities(pack, settings, limit, scheme, excluded, page_service)
 
 
 def _crawl_pack_entities(
@@ -820,7 +857,7 @@ def _crawl_pack_entities(
     limit: int | None,
     scheme: str,
     excluded: ExcludedDomains,
-    direct: bool = False,
+    page_service: str | None = None,
 ) -> None:
     """:func:`_crawl_entities` for a loaded pack and its excluded domains."""
     policy = pack.scope.crawl
@@ -838,16 +875,11 @@ def _crawl_pack_entities(
         except StopIteration:
             typer.echo("entities 0")  # no work: no run row
             return
-        # Built only once there is work: no entities needs no fetcher endpoint. The fetcher is
-        # built before the run row opens, so a missing FIRECRAWL_URL exits 2 with no run row
-        # (CR-14); the run row is opened before the crawler is constructed, so the snapshots the
-        # crawler writes carry the run id (CR-15).
-        # Direct pages: a redirect is asked of robots.txt and waits its turn like a link.
-        fetcher: Fetcher = (
-            PageFetcher(user_agent=USER_AGENT, accept_redirect=lambda url: crawler.admit(url))
-            if direct
-            else _make_fetcher()
-        )
+        # Built only once there is work. The fetcher is built before the run row opens, so a page
+        # service without FIRECRAWL_URL exits 2 with no run row (CR-14); the run row is opened
+        # before the crawler is constructed, so the snapshots the crawler writes carry the run id
+        # (CR-15).
+        fetcher = _page_fetcher(page_service, lambda url: crawler.admit(url))
         document_parser: MineruParser | None = None
         if policy.max_documents:
             try:
@@ -1136,20 +1168,6 @@ def _crawl_entity(
 def _homepage(entity: EntityRef, scheme: str = "https") -> str:
     """The homepage URL crawled first for every entity."""
     return f"{scheme}://{entity.primary_domain}/"
-
-
-def _crawl_targets(
-    engine: Engine,
-    fetcher: Fetcher,
-    targets: Iterable[tuple[str, int | None]],
-    run_id: int | None = None,
-    excluded: ExcludedDomains | None = None,
-) -> bool:
-    """Fetch ``(url, entity_id)`` targets sequentially; return whether any failed."""
-    crawler = _Crawler(engine, fetcher, run_id=run_id, excluded=excluded)
-    for url, entity_id in targets:
-        crawler.crawl(url, entity_id)
-    return crawler.failed
 
 
 class _ParserByType:
@@ -7374,9 +7392,13 @@ def _register(stage: str) -> None:
             dry_run: DryRunOpt = False,
             url: UrlOpt = None,
             entity_scheme: EntitySchemeOpt = None,
+            page_service: PageServiceOpt = None,
             direct: DirectOpt = False,
         ) -> None:
-            run_crawl(scope, layer, limit, dry_run, list(url or []), entity_scheme, direct)
+            if direct and page_service is not None:
+                typer.echo("error: --direct cannot be combined with --page-service", err=True)
+                raise typer.Exit(2)
+            run_crawl(scope, layer, limit, dry_run, list(url or []), entity_scheme, page_service)
 
         app.command(
             name=stage,
@@ -7470,6 +7492,7 @@ def dossier_sources_cmd(
     input_cap: Annotated[int, typer.Option("--input-cap", help="Max input tokens.")] = 100_000,
     output_tokens: Annotated[int, typer.Option("--output-tokens")] = 8_000,
     prompt_overhead: Annotated[int, typer.Option("--prompt-overhead")] = 2_000,
+    page_service: PageServiceOpt = None,
 ) -> None:
     """Write bundles under ``--out`` and print the totals; exit 2 on bad setup."""
     run_dossier_sources(
@@ -7482,6 +7505,7 @@ def dossier_sources_cmd(
         input_cap=input_cap,
         output_tokens=output_tokens,
         prompt_overhead=prompt_overhead,
+        page_service=page_service,
     )
 
 
@@ -7497,11 +7521,14 @@ def run_dossier_sources(
     output_tokens: int,
     prompt_overhead: int,
     web: dossier_sources.Web | None = None,
+    page_service: str | None = None,
 ) -> None:
     """DOSSIER-1: stream each entity's bundle to ``out``; write ``report.json``; spend 0.
 
-    ``web`` replaces the live web (tests). Entities stream one at a time.
+    ``web`` replaces the live web (tests). Entities stream one at a time. ``page_service`` is the
+    reason to fetch live pages with the page service; it is kept in the report.
     """
+    _check_page_service(page_service)
     try:
         pack = load_scope_pack(scope)
     except ScopePackError as exc:
@@ -7511,7 +7538,7 @@ def run_dossier_sources(
     terms = tuple(filter(None, map(fold_link_term, pack.scope.crawl.priority_links)))
     excluded = _pack_exclusions(pack)
     if live and web is None:
-        web = _live_dossier_web(excluded)
+        web = _live_dossier_web(excluded, page_service)
     sitemaps = getattr(web, "sitemaps", None)
     engine = _open_engine(settings)
     out.mkdir(parents=True, exist_ok=True)
@@ -7547,6 +7574,8 @@ def run_dossier_sources(
         output_tokens=output_tokens,
         prompt_overhead=prompt_overhead,
     )
+    if live and page_service is not None:
+        summary["page_service"] = page_service.strip()
     (out / "report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     typer.echo(json.dumps(summary, indent=2))
 
@@ -10913,12 +10942,15 @@ def capability_map_cmd(
     typer.echo(json.dumps(report, indent=2))
 
 
-def _live_dossier_web(excluded: ExcludedDomains) -> dossier_sources.LiveWeb:
-    """The live :class:`app.dossier_sources.LiveWeb`: Firecrawl for HTML, direct GET for PDFs.
+def _live_dossier_web(
+    excluded: ExcludedDomains, page_service: str | None = None
+) -> dossier_sources.LiveWeb:
+    """The live :class:`app.dossier_sources.LiveWeb`: direct GETs that name this client; HTML
+    through the page service only for the reason ``page_service``.
 
     No redirect to an ``excluded`` domain is followed or, for HTML, used (SITE-707).
     """
-    fetcher = _make_fetcher()
+    fetcher = _page_fetcher(page_service, lambda url: web.admit(url))
     parser = _ParserByType(None)
     limiter = HostRateLimiter(CRAWL_MIN_INTERVAL_S, time.monotonic, time.sleep)
 
@@ -10950,7 +10982,7 @@ def _live_dossier_web(excluded: ExcludedDomains) -> dossier_sources.LiveWeb:
         )
         return parsed(url, documents, "pdf")
 
-    return dossier_sources.LiveWeb(
+    web = dossier_sources.LiveWeb(
         user_agent=USER_AGENT,
         wait=limiter.wait,
         set_interval=limiter.set_interval,
@@ -10961,6 +10993,7 @@ def _live_dossier_web(excluded: ExcludedDomains) -> dossier_sources.LiveWeb:
         get_robots=lambda url: get_robots(url, user_agent=USER_AGENT, timeout_s=_ROBOTS_TIMEOUT_S),
         excluded=excluded,
     )
+    return web
 
 
 @app.command(name="resolve", help="Group unresolved candidates by normalised domain.")

@@ -1,11 +1,12 @@
 """A local stand-in for the Firecrawl scrape API, for tests and live harnesses.
 
-``landscape crawl`` builds :class:`adapters.firecrawl.FirecrawlFetcher` from
+``landscape crawl --page-service REASON`` builds :class:`adapters.firecrawl.FirecrawlFetcher` from
 ``FIRECRAWL_URL``; point that variable at this server to exercise the crawl stage,
 including its one-retry path, end to end over real loopback sockets::
 
     python -m adapters.fake_firecrawl_server --port 3002 --fail-first 408
-    FIRECRAWL_URL=http://127.0.0.1:3002 landscape crawl --url http://127.0.0.1:3002/
+    FIRECRAWL_URL=http://127.0.0.1:3002 landscape crawl --scope scopes/_example \\
+        --page-service "local fake" --url http://127.0.0.1:3002/
 
 Endpoints (bound to ``127.0.0.1`` only):
 

@@ -154,7 +154,7 @@ class EntityCrawlCliTest(unittest.TestCase):
         return ids
 
     def crawl(self, *extra: str, scope: str | None = None):
-        return self.runner.invoke(app, ["crawl", "--scope", scope or str(self.plain_scope), *extra])
+        return self.runner.invoke(app, ["crawl", "--scope", scope or str(self.plain_scope), "--page-service", "offline fake", *extra])
 
     def scope_with_crawl(self, body: str) -> str:
         """Copy the no-crawl pack into a fresh directory and append a ``crawl`` section."""

@@ -33,7 +33,7 @@ def test_blanket_star() -> None:
 
 
 def test_ua_specific_blanket() -> None:
-    text = "User-agent: domain-mapper\nDisallow: /\n\nUser-agent: *\nAllow: /\n"
+    text = "User-agent: research-crawler\nDisallow: /\n\nUser-agent: *\nAllow: /\n"
     assert rd.classify(URL, _fetch(200, text)).category == "blanket"
 
 
