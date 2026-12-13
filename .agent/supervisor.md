@@ -71,6 +71,12 @@ python3 scripts/llm_run.py -c llm=<model-id> -e 40m -n "<what>" -- bash run_swee
   unloads), when the broker does not answer, or when the lease is gone. A failed unload prints
   `NOT unloaded` with the manual step; a run is not done until that step is.
 - The gateway address and key come from the environment or the `.env` of this or the main checkout.
+- **No idle lease:** when the model server is down, or the run is only waiting (for another service,
+  a decision, a retry much later), stop the run so that its lease is released, and start it again
+  under a new lease when it can work. Calls that failed in an outage are not answers: the resumed run
+  asks them again.
+- The release at the end fails while the broker is down. After every run check `gq status`; if your
+  own lease is still there and its process is gone, run `gq release <id>`.
 - SIGKILL cannot be caught. After a killed run, check `gq status`; when no lease holds the model:
 
 ```sh

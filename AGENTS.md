@@ -80,6 +80,8 @@ PRs touching `docs/decisions.md`, `ARCHITECTURE.md`, `.agent/config.toml`, `.cla
 - Every run with an `llm=` lease starts through `python3 scripts/llm_run.py` instead of `gq run`: it
   unloads its own model when it ends. Never call the gateway's unload address without a model id:
   that unloads the models of every project (`.agent/supervisor.md`, "Local LLM runs").
+- Never hold a `gq` lease idle: when the model server is down or the run is only waiting, release the
+  lease (`gq release <id>`) and take a new one to resume.
 - Before pushing, run `python3 scripts/leak_check.py` (private scope ids in outgoing diffs; a
   "skipped" result is not a pass); `python3 scripts/install_hooks.py` installs it as a pre-push hook.
 
