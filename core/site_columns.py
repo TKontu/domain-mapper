@@ -23,6 +23,11 @@ a confirming model of a third family. What was read and answered is stored per p
 (:func:`search_record`); ``capability-map --site-search`` derives the state from that record alone
 (:func:`search_gap`), and a cell stays blank when any part of it is missing.
 
+GRID-720, the stored text must be the page's own: :func:`check_pages` compares the stored text of
+each page with the visible text of its raw file, and the state is refused for a page stored as a
+notice only or far shorter than its raw page. ``site-columns --check-pages`` adds the check to
+older records.
+
 Production callers: ``landscape site-columns`` (extraction) and ``landscape capability-map``.
 """
 
@@ -32,11 +37,13 @@ import hashlib
 import json
 import os
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from functools import lru_cache
+from html.parser import HTMLParser
 from threading import Lock
 from typing import Any, BinaryIO, Final
 
@@ -63,6 +70,8 @@ from core.dossier_extract import (
     apply_verdicts,
 )
 from core.grounding import VERBATIM_TIER_METHODS, ground_and_locate
+from core.page_boilerplate import is_page_boilerplate
+from core.site_notice import is_site_notice
 from core.unit_rows import url_key
 
 EXTRACT_PURPOSE: Final = "site_columns_extract"
@@ -614,6 +623,179 @@ class _LoggedLLM:
         return new
 
 
+# --- stored text against the raw page ---------------------------------------------------------
+
+PAGE_OK: Final = "ok"
+NOTICE_ONLY: Final = "notice only"
+FAR_SHORTER: Final = "far shorter than the raw page"
+RAW_MISSING: Final = "raw file missing"
+NOT_CHECKABLE: Final = "not checkable"
+PAGE_CHECKS: Final = (PAGE_OK, NOTICE_ONLY, FAR_SHORTER, RAW_MISSING, NOT_CHECKABLE)
+# Limits chosen on 590 raw pages before it was known whose pages they refuse: docs/runs/GRID-720.md
+MIN_LOST_SHARE: Final = 0.5  # of the page's own visible text
+MIN_LOST_CHARS: Final = 200
+MIN_NOTICE_SHARE: Final = 0.5  # of the page's stored text
+SAME_PAGE_SHARE: Final = 0.95  # of the visible text: one page under two addresses
+PIECE_WORDS: Final = 10
+
+_HIDDEN_TAGS: Final = frozenset({"script", "style", "noscript", "svg", "template", "head"})
+_VOID_TAGS: Final = frozenset(
+    "area base br col embed hr img input link meta param source track wbr".split()
+)
+_INLINE_TAGS: Final = frozenset(
+    "a abbr b bdi bdo big cite code data del dfn em font i ins kbd mark q s samp small span strong"
+    " sub sup time tt u var wbr".split()
+)
+_LINK_TARGET: Final = re.compile(r"\]\([^)\n]*\)")
+_NO_WORD: Final = re.compile(r"[\W_]+")
+
+
+class _VisibleText(HTMLParser):
+    """Collect the text outside :data:`_HIDDEN_TAGS`, with a NUL at every block boundary."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._open: list[str] = []
+        self._hidden: int | None = None  # depth of the hidden element
+
+    def _boundary(self, tag: str) -> None:
+        if self._hidden is None and tag not in _INLINE_TAGS:
+            self.parts.append("\0")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._boundary(tag)
+        if tag not in _VOID_TAGS:
+            self._open.append(tag)
+            if self._hidden is None and tag in _HIDDEN_TAGS:
+                self._hidden = len(self._open) - 1
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._boundary(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        for at in range(len(self._open) - 1, -1, -1):
+            if self._open[at] == tag:  # also ends a hidden element left open inside this one
+                del self._open[at:]
+                if self._hidden is not None and at <= self._hidden:
+                    self._hidden = None
+                break
+        self._boundary(tag)
+
+    def handle_data(self, data: str) -> None:
+        if self._hidden is None:
+            self.parts.append(data.replace("\0", " "))
+
+
+def visible_blocks(raw_html: str) -> list[str]:
+    """The visible text of a page, one entry per block element, without empty ones."""
+    reader = _VisibleText()
+    reader.feed(raw_html)
+    reader.close()
+    return [b for b in (" ".join(x.split()) for x in "".join(reader.parts).split("\0")) if b]
+
+
+def _plain(text: str) -> str:
+    """``text`` as lower-case words only, so that Markdown and HTML compare."""
+    return _NO_WORD.sub(" ", text).lower().strip()
+
+
+def _is_notice(paragraph: str) -> bool:
+    return is_site_notice(paragraph) or is_page_boilerplate(paragraph)
+
+
+def _lost_chars(block: str, stored: str) -> int:
+    """Characters of ``block`` in pieces of :data:`PIECE_WORDS` words that ``stored`` has not."""
+    words = block.split()
+    pieces = (" ".join(words[i : i + PIECE_WORDS]) for i in range(0, len(words), PIECE_WORDS))
+    return sum(len(p) for p in pieces if p not in stored)
+
+
+def _page_check(own: int, lost: int, stored: int, notice: int) -> str:
+    mostly_lost = lost >= MIN_LOST_SHARE * own  # also when the page has no text of its own
+    if stored and notice >= MIN_NOTICE_SHARE * stored and mostly_lost:
+        return NOTICE_ONLY
+    if mostly_lost and lost >= MIN_LOST_CHARS:
+        return FAR_SHORTER
+    return PAGE_OK
+
+
+def check_pages(
+    pages: Sequence[dict[str, object]],
+    text: Iterable[BundlePage],
+    raw_html: Callable[[str, str], tuple[str, str]],
+) -> None:
+    """Set ``text_check`` (one of :data:`PAGE_CHECKS`) on one provider's ``pages``.
+
+    ``text`` are all stored passages of these pages, repeats included. ``raw_html`` gives for an
+    address and digest the raw page and ``""``, or ``""`` and why there is none to compare with.
+
+    Only text that a page has alone can count as lost: a block that another page shows too is a
+    menu, header or footer, which the parser drops on purpose, and so is a notice. Two addresses
+    with the same text (:data:`SAME_PAGE_SHARE`) are one page here, else a page stored badly twice
+    would excuse itself. A piece of text that is stored with any page of the provider is not lost. A
+    checked page also gets ``own_chars`` and ``lost_chars``.
+
+    Scale: one raw page at a time; of each only a number per block is kept. The pages of a provider
+    are compared pairwise, which suits the crawl's page cap.
+    """
+    plain: list[str] = []
+    sizes: dict[tuple[str, str], list[int]] = {}  # stored characters, and those in notices
+    for passage in text:
+        linkless = _LINK_TARGET.sub("] ", passage.text)
+        plain.append(_plain(linkless))
+        size = sizes.setdefault((passage.url, passage.sha256), [0, 0])
+        for paragraph in linkless.split("\n\n"):
+            chars = len(_plain(paragraph))
+            size[0] += chars
+            size[1] += chars if _is_notice(paragraph) else 0
+    stored = "\n".join(plain)
+    shown: dict[int, dict[int, tuple[int, int]]] = {}  # page: block: characters, and those lost
+    for n, page in enumerate(pages):
+        html, why = raw_html(str(page["url"]), str(page["sha256"]))
+        if why:
+            page["text_check"] = why
+            continue
+        blocks = {_plain(b) for b in visible_blocks(html) if not _is_notice(b)} - {""}
+        shown[n] = {hash(b): (len(b), _lost_chars(b, stored)) for b in blocks}
+
+    def same(a: Mapping[int, tuple[int, int]], b: Mapping[int, tuple[int, int]]) -> bool:
+        both = sum(a[k][0] for k in a.keys() & b.keys())
+        either = sum(v[0] for v in a.values()) + sum(v[0] for v in b.values()) - both
+        return both >= SAME_PAGE_SHARE * either
+
+    for n, blocks_of in shown.items():
+        own = set(blocks_of)
+        for other, theirs in shown.items():
+            if other != n and not same(blocks_of, theirs):
+                own -= theirs.keys()
+        chars = sum(blocks_of[k][0] for k in own)
+        lost = sum(blocks_of[k][1] for k in own)
+        page = pages[n]
+        size = sizes.get((str(page["url"]), str(page["sha256"])), [0, 0])
+        page["text_check"] = _page_check(chars, lost, *size)
+        page["own_chars"], page["lost_chars"] = chars, lost
+
+
+def _page_check_gap(pages: Sequence[Mapping[str, Any]]) -> str:
+    """Why the checks of :func:`check_pages` do not show that the text read is the pages' own."""
+    checks = [p.get("text_check") for p in pages]
+    if not all(c in PAGE_CHECKS for c in checks):
+        return "stored text not checked against the raw pages (site-columns --check-pages)"
+    if n := checks.count(NOTICE_ONLY):
+        return f"{n} of {len(pages)} pages stored as a cookie or consent notice only"
+    if n := checks.count(FAR_SHORTER):
+        return f"{n} of {len(pages)} pages stored far shorter than the raw page"
+    if not any(p.get("own_site") is True and p["text_check"] == PAGE_OK for p in pages):
+        return "no page of the provider's own site could be checked against its raw file"
+    return ""
+
+
+def count_checks(pages: Iterable[Mapping[str, object]]) -> dict[str, int]:
+    """How many ``pages`` have each outcome of :func:`check_pages`."""
+    return dict(sorted(Counter(str(p["text_check"]) for p in pages if "text_check" in p).items()))
+
+
 # --- search record ----------------------------------------------------------------------------
 
 
@@ -632,7 +814,8 @@ def search_record(
 
     ``pages`` are all stored own pages, each with its address, digest, date and ``read``: whether
     the text of its newest version was among what was asked, or only ``repeats`` it; ``own_site``:
-    whether it is on the provider's own domain, not for example on a register's. ``text`` is what
+    whether it is on the provider's own domain, not for example on a register's; and the outcome of
+    :func:`check_pages`, counted in ``page_checks``. ``text`` is what
     there was to ask: their :func:`distinct_passages`. ``unit`` is, for a declared unit row,
     the digest of its declaration and how many of the pages count for the unit.
     """
@@ -645,6 +828,7 @@ def search_record(
         "chars": sum(len(p.text) for p in text),
         "text_sha256": text_digest(text),
         "pages": [dict(p) for p in pages],
+        "page_checks": count_checks(pages),
         "passes": [
             {"role": p.role, "model": p.model, "calls": p.calls, "answered": p.answered,
              "chars": p.chars, **p.columns[column]}
@@ -723,7 +907,7 @@ def search_gap(
         return "stored pages are newer than the search"
     if record.get("text_sha256") != text_now:
         return "the stored text is not the one that was searched"
-    return ""
+    return _page_check_gap(pages)
 
 
 def not_disclosed_cell(record: Mapping[str, Any]) -> Cell:
@@ -734,6 +918,13 @@ def not_disclosed_cell(record: Mapping[str, Any]) -> Cell:
         f"all stored text of {len(record['pages'])} own pages was put to two models ({models});"
         " neither found a statement that the judge accepted"
     )
+    checks = count_checks(record["pages"])
+    if unseen := checks.get(RAW_MISSING, 0) + checks.get(NOT_CHECKABLE, 0):
+        why += (
+            f"; the stored text of {unseen} of them could not be compared with the raw page"
+            f" ({checks.get(RAW_MISSING, 0)} without a raw file, {checks.get(NOT_CHECKABLE, 0)}"
+            " PDF or otherwise not comparable)"
+        )
     detail = {"rule": "full search of the provider's stored own pages", "check_date": day,
               "judge_model": record["judge_model"], "why": why}  # fmt: skip
     return Cell(f"not disclosed (searched {day})", f"searched {day}: {why}", "", NOT_DISCLOSED,

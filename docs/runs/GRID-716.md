@@ -42,7 +42,7 @@ Counts: value or listed / checked, not listed / blank, and the sum. 'Not disclos
 - **One row is missing:** the second barred provider has no fact left, and the map drops a provider without any. See SITE-719.
 
 ## Left open
-- **The state trusts the parser:** it checks that a page has stored text, not that this is the page's own text. A code check is needed before the next search.
+- **The state trusted the parser;** closed by GRID-720: each page's stored text is now compared with its raw file. With that check 13 of the 21 cells keep the state and the thin crawl is refused by rule, see `GRID-720.md`.
 - Seven cells stay blank because a stated time or price cannot be checked by code; some are real answers, such as "next working day".
 - The state for a whole column (point 4 of the ruling) is not built: no column is empty for every provider.
 - Deployment is a separate decision, after the purge.

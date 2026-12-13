@@ -112,7 +112,8 @@ def _record(**more: Any) -> dict[str, Any]:
     return {
         "entity_id": 1, "kind": "price", "searched_utc": f"{DAY}T10:00:00+00:00",
         "prompt_version": "v2", "judge_model": "j", "chars": 50, "text_sha256": "t",
-        "pages": [{"url": OTHER, "sha256": "b1", "retrieved_utc": "2026-01-01", "read": True, "own_site": True}],
+        "pages": [{"url": OTHER, "sha256": "b1", "retrieved_utc": "2026-01-01", "read": True, "own_site": True,
+                   "text_check": "ok"}],
         "passes": [{"role": "extractor", "model": "e", **one},
                    {"role": "confirmer", "model": "c", **one}],
         "unit_rule": {"declaration": None, "pages": None}, **more,
@@ -170,6 +171,115 @@ def test_newer_pages_and_another_unit_declaration_give_no_state() -> None:
     assert "unit" in sc.search_gap(none_read, pages_now=NOW, text_now="t", declaration="d")
 
 
+# --- the stored text against the raw page (GRID-720) -------------------------------------------
+
+MENU = "<nav><a href='/a'>Our laboratory services for industry</a></nav>"
+COOKIES = (
+    "We use cookies to personalise content and ads, to provide social media features and to analyse"
+    " our traffic. We share information with our advertising partners. You can accept or reject"
+    " these cookies in the settings."
+)
+LONG = " ".join(f"Sentence {n} tells what the laboratory does for customer number {n}."
+                for n in range(8))  # fmt: skip
+
+
+def _checked(**pages: tuple[str, str]) -> dict[str, dict[str, Any]]:
+    """Name: (raw body, stored text) to the checked pages, by name."""
+    rows: list[dict[str, Any]] = [{"url": n, "sha256": n, "own_site": True} for n in pages]
+    text = [BundlePage(n, "2026-01-01", n, t) for n, (_, t) in pages.items() if t]
+    sc.check_pages(
+        rows, text, lambda url, _: (f"<html><body>{MENU}{pages[url][0]}</body></html>", "")
+    )
+    return {r["url"]: r for r in rows}
+
+
+def test_visible_text_leaves_out_what_no_reader_sees() -> None:
+    hidden = "".join(f"<{t}>hidden {t}</{t}>" for t in ("script", "style", "noscript", "template"))
+    raw = (
+        f"<html><head><title>Title</title></head><body>{hidden}<svg><text>hidden</text></svg>"
+        "<!-- hidden --><p>One <b>bold</b>\n word</p><footer>Foot &amp; note</footer>"
+        "<div><svg><path></div><p>after an open svg</p></body></html>"
+    )
+    assert sc.visible_blocks(raw) == ["One bold word", "Foot & note", "after an open svg"]
+
+
+def test_a_page_with_its_own_text_stored_is_ok_without_its_menu() -> None:
+    got = _checked(a=(f"<h1>Tests</h1><p>{LONG}</p>", f"# Tests\n\n{LONG}"),
+                   b=("<p>About us, see <a href='/x'>the list</a>.</p>",
+                      "About us, see [the list](/x)."))  # fmt: skip
+    assert [p["text_check"] for p in got.values()] == ["ok", "ok"]
+    assert [p["lost_chars"] for p in got.values()] == [0, 0]
+    assert got["b"]["own_chars"] == len("about us see the list")
+
+
+def test_a_page_stored_as_its_notice_only() -> None:
+    raw = f"<div>{COOKIES}</div><form><p>{LONG}</p></form>"
+    got = _checked(a=(raw, COOKIES), b=(f"<p>{LONG[:80]}</p>", LONG[:80]))
+    assert got["a"]["text_check"] == "notice only" and got["b"]["text_check"] == "ok"
+    # the same page under a second address must not excuse the first
+    twice = _checked(a=(raw, COOKIES), b=(raw, COOKIES), c=("<p>About us</p>", "About us"))
+    assert [p["text_check"] for p in twice.values()] == ["notice only", "notice only", "ok"]
+    # a site built by script: the raw page has no text but the notice and the menu
+    shell = _checked(a=(f"<p>{COOKIES}</p>", COOKIES), b=("<p>About us</p>", "About us"))
+    assert shell["a"]["text_check"] == "notice only"
+    # a notice stored with every page is no fault when the page's own text is there
+    both = _checked(a=(f"<p>{COOKIES}</p><p>We test oil.</p>", f"{COOKIES}\n\nWe test oil."),
+                    b=("<p>About us</p>", "About us"))  # fmt: skip
+    assert both["a"]["text_check"] == "ok"
+
+
+def test_a_page_stored_far_shorter_than_its_raw_page() -> None:
+    other = ("<p>About us</p>", "About us")
+    lost = _checked(a=(f"<h1>Tests</h1><aside>{LONG}</aside>", "# Tests"), b=other)
+    assert lost["a"]["text_check"] == "far shorter than the raw page"
+    assert lost["a"]["lost_chars"] >= sc.MIN_LOST_CHARS
+    little = _checked(a=("<h1>Tests</h1><aside>Call us on a weekday</aside>", "# Tests"), b=other)
+    assert little["a"]["text_check"] == "ok"  # under the least size
+    half = _checked(a=(f"<p>{LONG.replace('Sentence', 'Stored')} {LONG}</p><p>{LONG[:150]} x</p>",
+                       LONG.replace("Sentence", "Stored") + " " + LONG), b=other)  # fmt: skip
+    assert half["a"]["text_check"] == "ok"  # most is stored
+    # lost here, but stored with another page: it was searched
+    kept = _checked(a=(f"<aside>{LONG}</aside>", ""), b=(f"<p>{LONG}</p><p>B</p>", f"{LONG}\n\nB"))
+    assert kept["a"]["text_check"] == "ok"
+    # on both pages and stored with neither: a menu or footer
+    foot = f"<footer>{LONG}</footer>"
+    shared = _checked(a=(f"<p>{LONG[::-1]}</p>{foot}", LONG[::-1]), b=(f"<p>B</p>{foot}", "B"))
+    assert [p["text_check"] for p in shared.values()] == ["ok", "ok"]
+
+
+@pytest.mark.parametrize(
+    ("check", "told"),
+    [
+        ("notice only", "notice only"), ("far shorter than the raw page", "far shorter"),
+        (None, "--check-pages"), ("fine", "--check-pages"), ("", "--check-pages"),
+    ],
+)  # fmt: skip
+def test_the_state_is_refused_when_a_page_is_not_stored_as_it_is(check: object, told: str) -> None:
+    record = _record()
+    record["pages"].append({**record["pages"][0], "url": LISTED, "text_check": check})
+    assert told in sc.search_gap(record, pages_now=NOW, text_now="t", declaration=None)
+    if check is None:
+        del record["pages"][1]["text_check"]  # as a record of before the check
+        assert told in sc.search_gap(record, pages_now=NOW, text_now="t", declaration=None)
+
+
+def test_pages_that_cannot_be_compared_are_told_but_do_not_refuse_alone() -> None:
+    record = _record()
+    page = record["pages"][0]
+    plain = sc.not_disclosed_cell(record).title
+    assert "could not be compared" not in plain
+    record["pages"] += [{**page, "text_check": c} for c in
+                        ("raw file missing", "not checkable", "not checkable")]  # fmt: skip
+    assert sc.search_gap(record, pages_now=NOW, text_now="t", declaration=None) == ""
+    cell = sc.not_disclosed_cell(record)
+    assert "3 of them could not be compared with the raw page (1 without a raw file, 2" in cell.title
+    assert "3 of them could not be compared" in str(cell.detail)
+    # but when none of the provider's own site was compared, nothing is known about the text
+    for left in (record["pages"][1:], [{**page, "own_site": False}, *record["pages"][1:]]):
+        gap = sc.search_gap({**record, "pages": left}, pages_now=(), text_now="t", declaration=None)
+        assert "own site could be checked" in gap
+
+
 # --- counts and pages -------------------------------------------------------------------------
 
 
@@ -215,7 +325,7 @@ def _dated(store: Path) -> None:
 
 def _cee(**more: object) -> dict[str, Any]:
     page = {"url": "https://cee.example/", "sha256": "c1", "retrieved_utc": "2026-01-01",
-            "read": True, "own_site": True}  # fmt: skip
+            "read": True, "own_site": True, "text_check": "ok"}  # fmt: skip
     text = sc.text_digest([_page("We print")])
     return _record(**{"entity_id": 3, "text_sha256": text, "pages": [page], **more})
 
@@ -329,6 +439,7 @@ def _run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fakes: dict[str, FakeL
     monkeypatch.setenv("DM_VERIFIER_MODEL", "gateway/c0.qwen3.8-27b")
     monkeypatch.setenv("DM_MODEL_FAMILIES", "c0.qwen3.8-27b=qwen")
     monkeypatch.setattr(sc, "SEARCH_WORKERS", 1)
+    monkeypatch.setenv("RAW_STORE_DIR", str(tmp_path / "raw"))
     store = tmp_path / "s.db"
     if not store.exists():
         _store(store)
@@ -354,6 +465,11 @@ def test_cli_search_asks_all_text_once_and_writes_the_record(
     assert res.exit_code == 0, res.output
     assert "2 confirmer calls" in res.output and not (tmp_path / "o").exists()
     fakes = _fakes([EMPTY, EMPTY], [PRICE, EMPTY], [_verdicts("reject")])
+    sha = FilesystemBlobStore(tmp_path / "raw").put(f"<p>{TEXT}</p><p>About Acme Oy</p>".encode())
+    con = sqlite3.connect(tmp_path / "s.db")
+    con.execute("UPDATE snapshot SET sha256 = ? WHERE id = 1", (sha,))
+    con.commit()
+    con.close()
     res = _run(tmp_path, monkeypatch, fakes, "--live", *units)
     assert res.exit_code == 0, res.output
     assert fakes["deepseek-v4-flash"].prompts[0].count("Acme Oy") == 1  # the repeat is not sent
@@ -365,6 +481,7 @@ def test_cli_search_asks_all_text_once_and_writes_the_record(
     assert [p["model"] for p in one["passes"]] == ["deepseek-v4-flash", "c0.qwen3.8-27b"]
     assert one["passes"][1]["rejected"] == 1 and one["judge_model"] == "kimi-k2"
     assert one["unit_rule"]["pages"] == 2 and len(one["pages"]) == 2
+    assert one["page_checks"] == {"ok": 1, "raw file missing": 1}
     now = {(unit_rows.url_key(p["url"]), p["sha256"]) for p in one["pages"]}
     declaration = one["unit_rule"]["declaration"]
     text = sc.text_digest([_page("About Acme Oy"), _page(TEXT)])
@@ -380,15 +497,16 @@ def test_cli_search_reads_a_page_that_only_repeats_a_searched_one_if_declared(
     monkeypatch, tmp_path: Path, engine  # noqa: F811
 ) -> None:  # fmt: skip
     _cli_setup(monkeypatch, engine)
-    monkeypatch.setenv("RAW_STORE_DIR", str(tmp_path / "raw"))
-    blobs = FilesystemBlobStore(tmp_path / "raw")
 
     def ask(name: str, body: str | None, *extra: str) -> dict[str, Any]:
         run = tmp_path / name
         run.mkdir()
+        blobs = FilesystemBlobStore(run / "raw")  # where _run points RAW_STORE_DIR
+        start = blobs.put(b"<p>Beta prints maps.</p>")
         sha = "gone" if body is None else blobs.put(body.encode())
         con = sqlite3.connect(_store(run / "s.db"))
         con.execute("UPDATE snapshot SET sha256 = ? WHERE id = 4", (sha,))
+        con.execute("UPDATE snapshot SET sha256 = ? WHERE id = 3", (start,))
         con.execute("UPDATE chunk SET text = 'Beta prints maps.' WHERE snapshot_id = 3")
         con.commit()
         con.close()
@@ -412,6 +530,58 @@ def test_cli_search_reads_a_page_that_only_repeats_a_searched_one_if_declared(
     assert "not read" in gap(ask("more", more, *declared))  # text stored nowhere else
     assert "not read" in gap(ask("empty", "<html><body></body></html>", *declared))
     assert "not read" in gap(ask("gone", None, *declared))
+
+
+def test_cli_check_pages_adds_the_check_to_stored_records_without_a_model(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _cli_setup(monkeypatch, engine)
+    monkeypatch.setattr(cli, "_git_ignored", lambda p: True)
+    monkeypatch.setattr(cli, "_make_dossier_llm", None)  # any model call fails
+    monkeypatch.setenv("RAW_STORE_DIR", str(tmp_path / "raw"))
+    blobs = FilesystemBlobStore(tmp_path / "raw")
+    shas = [blobs.put(f"<form><p>{LONG}</p></form><p>{COOKIES}</p>".encode()),
+            blobs.put(b"<p>About Acme Oy</p>"), blobs.put(b"%PDF-1.7"), "0" * 64]  # fmt: skip
+    con = sqlite3.connect(_store(tmp_path / "s.db"))
+    con.executemany("UPDATE snapshot SET sha256 = ? WHERE id = ?", zip(shas, (1, 2, 3, 4)))
+    con.execute("UPDATE snapshot SET entity_id = 1")
+    con.execute("UPDATE snapshot SET content_type = 'application/pdf' WHERE id = 3")
+    con.execute("DELETE FROM chunk WHERE snapshot_id = 1")
+    con.execute("INSERT INTO chunk (snapshot_id, seq, text) VALUES (1, 0, ?)", (COOKIES,))
+    con.commit()
+    pages = cli._own_pages(con, 1)
+    text = sc.text_digest(cli._page_passages(con, 1, cli.ExcludedDomains([]), cli.Counter()))
+    con.close()
+    old = [_record(pages=pages, text_sha256=text), _record(kind="turnaround", pages=pages)]
+    source = tmp_path / "old.jsonl"
+    source.write_text("\n".join(map(json.dumps, old)))
+    before = source.read_bytes()
+
+    def check(out: str, *extra: str) -> Any:
+        return CliRunner().invoke(
+            cli.app, ["site-columns", "--scope", str(EXAMPLE_SCOPE), "--store",
+                      str(tmp_path / "s.db"), "--out", str(tmp_path / out), "--check-pages",
+                      str(source), *extra],
+        )  # fmt: skip
+
+    res = check("new")
+    assert res.exit_code == 0, res.output
+    price, stale = [
+        json.loads(x) for x in (tmp_path / "new" / "search.jsonl").read_text().splitlines()
+    ]
+    got = {p["url"]: p["text_check"] for p in price["pages"]}
+    assert got == {"https://acme.example/p": "notice only", "https://acme.example/p/2": "ok",
+                   "https://beta.example/p": "not checkable",
+                   "https://beta.example/p/scan": "raw file missing"}  # fmt: skip
+    assert price["page_checks"] == {v: 1 for v in got.values()}
+    for key in ("passes", "searched_utc", "text_sha256", "chars", "unit_rule"):
+        assert price[key] == old[0][key]
+    # a record of another text than the store has now stays unchecked
+    assert stale["page_checks"] == {} and "text_check" not in stale["pages"][0]
+    assert "changed since the search" in res.output
+    assert source.read_bytes() == before
+    assert check("new").exit_code == 2  # it is not written over
+    assert check("other", "--live").exit_code == 2 and not (tmp_path / "other").exists()
 
 
 def test_cli_search_tells_the_own_site_from_pages_about_the_provider(
