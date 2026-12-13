@@ -10,7 +10,7 @@ from unittest import mock
 import pytest
 
 from adapters import document_fetcher
-from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
+from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError, PageFetcher
 from adapters.fetcher import Fetcher, TransientFetchError
 
 PDF = b"%PDF-1.7\n\x00\xff\xfe binary \x80 body"
@@ -173,3 +173,23 @@ def test_non_public_addresses(address: str) -> None:
 
 def test_public_address_passes() -> None:
     document_fetcher._check_public("93.184.216.34")
+
+
+def test_a_page_is_fetched_with_the_user_agent_and_keeps_its_type() -> None:
+    client = PageFetcher(user_agent="agent/1", accept_redirect=lambda url: True, max_bytes=1000)
+    assert isinstance(client, Fetcher)
+    result = client.fetch(f"{HOST}/html.pdf")
+    assert (result.status, result.content_type) == (200, "text/html")
+    assert result.body_bytes == b"<html>not found</html>"
+    assert _Handler.seen == [("/html.pdf", "agent/1")]
+
+
+def test_a_page_fetch_skips_other_types_and_oversized_bodies() -> None:
+    def skipped(path: str, max_bytes: int) -> str:
+        client = PageFetcher(user_agent="a", accept_redirect=lambda url: True, max_bytes=max_bytes)
+        with pytest.raises(DocumentSkippedError) as caught:
+            client.fetch(HOST + path)
+        return caught.value.reason
+
+    assert skipped("/a.pdf", 1000) == "not_html"
+    assert skipped("/html.pdf", 5) == "too_large"

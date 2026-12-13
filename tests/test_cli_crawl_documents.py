@@ -32,6 +32,7 @@ A = "http://a.example.com"
 
 class _Docs(ThreadingHTTPServer):
     fetched: list[str]
+    agents: set[str | None]
     parses = 0
     broken = False
     same_body = False  # every PDF has the same bytes
@@ -45,6 +46,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         self.server.fetched.append(f"http://{self.headers['Host']}{self.path}")
+        self.server.agents.add(self.headers["User-Agent"])
         if self.path == "/off.pdf":
             self.send_response(302)
             self.send_header("Location", "http://other.invalid/x.pdf")
@@ -53,10 +55,18 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", "/blocked/x.pdf")
             self.end_headers()
+        elif self.path == "/to-page":
+            self.send_response(302)
+            self.send_header("Location", "/blocked/page")
+            self.end_headers()
+        elif self.path == "/":
+            self._send(anchors("/about", "/to-page", "/blocked/page").encode(), "text/html")
         elif self.path == "/html.pdf":
             self._send(b"<html>gone</html>", "text/html")
         else:
-            self._send(PDF + (b"" if self.server.same_body else self.path.encode()), "application/pdf")
+            self._send(
+                PDF + (b"" if self.server.same_body else self.path.encode()), "application/pdf"
+            )
 
     def do_POST(self) -> None:  # noqa: N802
         self.rfile.read(int(self.headers["Content-Length"]))
@@ -94,6 +104,7 @@ class DocumentCrawlTest(unittest.TestCase):
         entity_tests.EntityCrawlCliTest.setUp(self)  # type: ignore[arg-type]
         self.docs = _Docs(("127.0.0.1", 0), _Handler)
         self.docs.fetched = []
+        self.docs.agents = set()
         threading.Thread(target=self.docs.serve_forever, daemon=True).start()
         self.addCleanup(self.docs.server_close)
         self.addCleanup(self.docs.shutdown)
@@ -234,3 +245,23 @@ class DocumentCrawlTest(unittest.TestCase):
             self.assertNotIn("hidden", result.output)
         self.assertEqual(self.state.scrapes, [])
         self.assertEqual(self.crawl_run_ids(), [])
+
+    def test_direct_pages_name_the_client_and_need_no_page_service(self) -> None:
+        del os.environ["FIRECRAWL_URL"]
+        entity = self.seed([(SCOPE_ID, "a.example.com")])[0]
+        scope = self.scope_with_crawl("crawl: {max_pages: 5, discover_links: true}")
+        result = self.crawl("--entity-scheme", "http", "--direct", scope=scope)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.state.scrapes, [])
+        # robots.txt is asked for the link and for the redirect target before either is requested.
+        self.assertEqual(self.docs.fetched, [f"{A}/", f"{A}/about", f"{A}/to-page"])
+        self.assertEqual(self.docs.agents, {cli.USER_AGENT})
+        self.assertIn(f"skipped {A}/to-page redirect_refused", result.output)
+        self.assertIn(f"skipped {A}/blocked/page robots", result.output)
+        self.assertIn(f"skipped {A}/about not_html", result.output)
+        self.assertEqual(self.snapshots(), [(entity, f"{A}/")])
+
+    def test_direct_is_for_entities_only(self) -> None:
+        result = self.crawl("--direct", "--url", f"{A}/")
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertEqual(self.docs.fetched, [])
