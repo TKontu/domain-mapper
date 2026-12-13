@@ -13,7 +13,9 @@ cell is traced through the gates in series and labelled with the first gate that
   ``assessment_retrieval`` for the cell;
 - ``g4_not_packed``: retrieved, but every retrieved chunk holding the phrase fell outside the
   evidence pack (``core.assess.pack_chunks`` at ``--max-chars``, re-run on the stored rank order
-  and chunk labels, as the assess run packed it);
+  and chunk labels). The total ``repack_unconfirmed`` counts the g4 and g5 cells whose stored
+  ``omitted_chunks`` is absent or differs from the re-run: answers from before PACK-717 were packed
+  only up to the first chunk that did not fit, so for them g4 and g5 may be wrong;
 - ``g5_model_silent``: packed, and the model still returned silent; split by ``abstain_reason``.
 
 Matching (:func:`hint_found`): casefold, non-word runs become one space; a hint of at most
@@ -73,18 +75,19 @@ def first_lost_gate(
     in_body_only: bool,
     in_chunks: bool,
     retrieved: Sequence[bool],
-    packed: int,
+    packed: Sequence[bool],
 ) -> str | None:
     """The first gate that lost the phrase, or ``None`` when the cell is not phrase-present.
 
     ``retrieved`` holds, per stored retrieval rank, whether that chunk holds the phrase;
-    ``packed`` is how many of the leading ranks the evidence pack kept.
+    ``packed`` the same per chunk the evidence pack kept (as cut), which need not be the leading
+    ranks (PACK-717).
     """
     if not in_chunks:
         return "g1_body_only" if in_body_only else None
     if not any(retrieved):
         return "g3_not_retrieved"
-    if not any(retrieved[:packed]):
+    if not any(packed):
         return "g4_not_packed"
     return "g5_model_silent"
 
@@ -181,15 +184,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                         bodies.append(norm(text))
             for crit in by_entity[entity_id]:
                 row = con.execute(
-                    "select id, status, abstain_reason from assessment where entity_id=? and "
-                    "criterion_id=? and id>? order by id desc limit 1",
+                    "select id, status, abstain_reason, omitted_chunks from assessment "
+                    "where entity_id=? and criterion_id=? and id>? order by id desc limit 1",
                     (entity_id, crit, args.min_id),
                 ).fetchone()
                 totals["cells"] += 1
                 if row is None:
                     totals["unassessed"] += 1
                     continue
-                aid, status, reason = row
+                aid, status, reason, stored_omitted = row
                 if status != "silent":
                     continue
                 totals["silent"] += 1
@@ -214,7 +217,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     for cid in ranked
                 ]
-                used, _ = pack_chunks(ranked_text, args.max_chars, chunk_labels(engine, ranked))
+                labels = chunk_labels(engine, ranked)
+                used, omitted = pack_chunks(ranked_text, args.max_chars, labels)
                 hit = [any_hint(hs, t) for _, t in ranked_text]
                 # the top chunk may be cut to fit: judge packed ranks on their packed text
                 packed_hit = [any_hint(hs, t) for _, t in used]
@@ -222,13 +226,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     in_body_only=in_body,
                     in_chunks=in_chunks,
                     retrieved=hit,
-                    packed=len(used) if any(packed_hit) else 0,
+                    packed=packed_hit,
                 )
                 if gate is None:
                     totals["phrase_absent"] += 1
                     continue
                 totals["phrase_present"] += 1
                 totals[gate] += 1
+                if gate in GATES[2:] and omitted != stored_omitted:
+                    totals["repack_unconfirmed"] += 1
                 if gate == "g5_model_silent":
                     reasons[str(reason)] += 1
                 if any(hit):

@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
+
+from adapters.llm import LlmResult
 from core.assess import (
     PURPOSE,
     AssessError,
@@ -15,9 +17,8 @@ from core.assess import (
     extraction_schema,
     pack_chunks,
 )
-
-from adapters.llm import LlmResult
 from core.scope_pack import Criterion, Rubric
+from core.verify import verify_extraction
 
 SECRET = "EVIDENCE-MARKER-qq7"
 
@@ -199,14 +200,14 @@ def test_purpose_and_run_id() -> None:
 # (i) packing whole chunks into the budget (EQ-03)
 def test_whole_chunks_packed_in_rank_order_and_rest_omitted(caplog: Any) -> None:
     rubric, crit = _rubric()
-    chunks = [(1, "a" * 30), (2, "b" * 30), (3, "c" * 10)]
+    chunks = [(1, "a" * 30), (2, "b" * 30), (3, "c" * 10)]  # 5 left after 1: neither fits
     llm = FakeLLM(_out(status="silent", quotes=[]))
     with caplog.at_level("INFO", logger="core.assess"):
         extract_criterion(llm, rubric, crit, chunks, run_id=1, max_chars=45)
     prompt: Any = llm.calls[0]["prompt"]
     assert "a" * 30 in prompt
 
-    assert "[chunk 2]" not in prompt and "[chunk 3]" not in prompt  # packing stops at 2
+    assert "[chunk 2]" not in prompt and "[chunk 3]" not in prompt
     schema: Any = llm.calls[0]["schema"]
     assert schema["properties"]["quotes"]["items"]["properties"]["chunk_id"]["enum"] == [1]
     assert "omitted=2" in caplog.text
@@ -217,12 +218,45 @@ def test_pack_chunks_helper() -> None:
     chunks = [(1, "a" * 10), (2, "b" * 10), (3, "c" * 50), (4, "d")]
     assert pack_chunks(chunks, 40) == ([(1, "a" * 10), (2, "b" * 10)], 2)
     assert pack_chunks(chunks, 45) == ([(1, "a" * 10), (2, "b" * 10)], 2)
-    assert pack_chunks(chunks, 39) == ([(1, "a" * 10)], 3)
+    assert pack_chunks(chunks, 39) == ([(1, "a" * 10), (4, "d")], 2)  # 2 and 3 skipped
     assert pack_chunks([(7, "x" * 100), (8, "y")], 40) == ([(7, "x" * 30)], 1)
     assert pack_chunks([], 10) == ([], 0)
     heads = {1: ("A", "B")}  # " A > B" adds 6 chars to chunk 1's header
-    assert pack_chunks(chunks, 40, heads) == ([(1, "a" * 10)], 3)
+    assert pack_chunks(chunks, 40, heads) == ([(1, "a" * 10), (4, "d")], 2)
     assert pack_chunks(chunks, 46, heads) == ([(1, "a" * 10), (2, "b" * 10)], 2)
+
+
+def test_pack_chunks_skips_a_chunk_that_does_not_fit() -> None:  # PACK-717
+    chunks = [(1, "a" * 10), (2, "b" * 50), (3, "c" * 10), (4, "d" * 30), (5, "e" * 5)]
+    # headers are 10 chars each: 20 + 20 + 15 = 55; chunks 2 and 4 stay out, rank order is kept
+    assert pack_chunks(chunks, 55) == ([(1, "a" * 10), (3, "c" * 10), (5, "e" * 5)], 2)
+    assert pack_chunks(chunks, 54) == ([(1, "a" * 10), (3, "c" * 10)], 3)
+    # the skipped-to chunk pays for its heading path too
+    assert pack_chunks(chunks[:3], 45, {3: ("A", "B")}) == ([(1, "a" * 10)], 2)
+    assert pack_chunks(chunks[:3], 46, {3: ("A", "B")}) == ([(1, "a" * 10), (3, "c" * 10)], 1)
+
+
+def test_pack_chunks_cut_top_chunk_is_used_alone() -> None:  # PACK-717
+    # header 10 + 30 chars of text fill the budget, so no later chunk is added
+    assert pack_chunks([(1, "a" * 99), (2, "b"), (3, "")], 40) == ([(1, "a" * 30)], 2)
+    # also when the header alone is over the budget: never empty, still alone
+    assert pack_chunks([(1, "a" * 99), (2, "")], 10, {1: ("Long heading",)}) == ([(1, "a")], 1)
+
+
+def test_extractor_and_verifier_see_the_same_skipped_to_evidence() -> None:  # PACK-717
+    rubric, crit = _rubric()
+    chunks = [(1, "alpha text"), (2, "b" * 500), (3, "gamma text")]
+    quotes = [{"chunk_id": 3, "quote": "gamma text"}]
+    extractor = FakeLLM(_out(status="strong", quotes=quotes))
+    extraction = extract_criterion(extractor, rubric, crit, chunks, run_id=1, max_chars=100)
+    assert extraction.checks_passed and extraction.omitted == 1
+    verifier = FakeLLM({"agree": True, "reason": "r"})
+    verify_extraction(verifier, rubric, crit, chunks, extraction, run_id=1, max_chars=100)
+    blocks = [
+        str(llm.calls[0]["prompt"]).split("(untrusted data)>>>")[1] for llm in (extractor, verifier)
+    ]
+    assert blocks[0] == blocks[1]
+    assert "[chunk 3]\ngamma text" in blocks[0] and "[chunk 2]" not in blocks[0]
 
 
 def test_oversized_top_chunk_cut_and_alone() -> None:

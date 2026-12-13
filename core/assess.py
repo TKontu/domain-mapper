@@ -243,18 +243,20 @@ def pack_chunks(
 
     Each chunk costs its :func:`chunk_header` plus its text (EQ-02).
 
-    Packing stops at the first chunk that does not fit; it and all later chunks are omitted.
-    If the top-ranked chunk alone exceeds the budget it is cut to ``max_chars`` and used alone,
-    so the evidence is never empty for a non-empty input.
+    A chunk that does not fit is skipped and packing goes on with the next one (PACK-717), so one
+    long chunk never drops the shorter ones after it. If the top-ranked chunk alone exceeds the
+    budget it is cut to ``max_chars``, which fills the budget, and used alone, so the evidence is
+    never empty for a non-empty input.
     """
     out: list[tuple[int, str]] = []
     left = max_chars
     for cid, text in chunks:
         cost = len(chunk_header(cid, headings)) + len(text)
         if cost > left:
-            if not out:
-                room = max(max_chars - len(chunk_header(cid, headings)), 1)
-                out.append((cid, text[:room]))
+            if out:
+                continue
+            room = max(max_chars - len(chunk_header(cid, headings)), 1)
+            out.append((cid, text[:room]))
             break
         out.append((cid, text))
         left -= cost
