@@ -42,7 +42,7 @@ Both columns: the raw files parsed again on a copy, repeats removed. The old par
 - **Parse time:** 12.3 to 14.0 s for all pages (+14%), median per page +13%. 2 pages take over 1.5 times as long (at most 2.1, 15 and 28 ms more): a page with a result list in a form is read twice. Time grows in line with the number of unclosed tags: 8,000 unclosed list items with links in a form take 0.2 s (a first version took 180 s).
 
 ## What it means for stored data
-Nothing stored was changed. In the store of the map (1,484 snapshots, 6,559 chunks, all embedded):
+Nothing stored was changed. In the store of the map (1,484 snapshots, 6,559 chunks; corrected in round 723: none has a vector, see REPARSE-722.md):
 - 1,006 HTML snapshots can be parsed again; 334 have no raw file and 144 are not HTML. At least one stored chunk would change on 739.
 - **Chunk ids do not survive:** `rechunk` writes new rows, and refuses a provider whose chunks an answer cites. That holds for 19 of 37 providers, 16 of the 17 here. The copy was parsed with the normal command after its citations were deleted; a live store needs the answers made again, or a step that moves citations.
 - **Quotes mostly do:** 136 of 138 quotes on these pages are still in the new text; 75 sit in a chunk whose text is unchanged.
