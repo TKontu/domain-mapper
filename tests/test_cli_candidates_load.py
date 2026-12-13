@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
+import click
 import sqlalchemy as sa
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -81,7 +82,8 @@ class CandidatesLoadCliTest(unittest.TestCase):
         for args in (["--list", path], ["--list", path, "--apply"]):
             res = self.runner.invoke(app, ["candidates-load", *args])
             self.assertEqual(res.exit_code, 2)
-            self.assertIn("Missing option '--scope'", res.stderr)
+            # GitHub Actions makes the message coloured
+            self.assertIn("Missing option '--scope'", click.unstyle(res.stderr))
         self.assertEqual(len(self.rows()), 1)
 
     def test_dry_run_counts_and_writes_nothing(self) -> None:
