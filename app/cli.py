@@ -2922,8 +2922,9 @@ def run_tender_match(
     ``outside_window``; notices from before November 2023 have no winner fields, so they are only
     counted on stderr. Each other award is matched by :func:`core.tender_match.match_award` against
     the scope's entities: a checkable (high/medium) identifier first (the award's TED
-    ``winner-identifier`` values, TMID-587), then the normalized name; an ambiguous name is reported
-    and not stored. That field also lists losing bidders, so :func:`_judge_awards` reads each
+    ``winner-identifier`` values, TMID-587), then the name with its legal form; an ambiguous name
+    (also one whose legal form only one side states, TENDER-716) is counted, reported on stderr and
+    not stored. That field also lists losing bidders, so :func:`_judge_awards` reads each
     unresolved matched notice's file (in a dry run too) and counts the matches ``won``, ``lost`` or
     ``not_known`` (TENDER-714). With ``--apply`` each matched award is stored once per ``(entity,
     notice)`` as a ``third_party`` row with the notice URL and fetch UTC under one run row, so a
