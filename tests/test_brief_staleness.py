@@ -1,10 +1,13 @@
-"""BO-10: a brief built against a different pack offering list does not silently gate pairs."""
+"""BO-10, BO-15, ASSESS-719: a stale brief neither closes nor opens an inventory question.
+
+The pair is deferred: no model call, no answer row, until ``landscape understand`` rebuilt it."""
 
 from __future__ import annotations
 
 import json
 from typing import Any
 
+import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
@@ -13,11 +16,13 @@ from core import assess_staged
 from core.assess import SILENT
 from core.digest import DEFAULT_CAP, build_digest
 from core.brief_store import BriefInput, record_entity_brief
+from core.runs import WorkUnit
 from core.understand import offering_hash
 from tests.test_assess_staged import (
     BARE_STAGED,
     ISO,
     PACK,
+    TERMS,
     FakeLLM,
     brief,
     invoke,
@@ -27,6 +32,7 @@ from tests.test_assess_staged import (
 from tests.test_cli_assess import assessments, engine, seed  # noqa: F401
 
 CURRENT = offering_hash(PACK.rubric.offerings)
+DEFERRED = "deferred: profile is stale, rebuild it with landscape understand"
 
 
 def _store(
@@ -62,11 +68,15 @@ def test_brief_stale_states() -> None:
     assert assess_staged.brief_stale(stale, CURRENT) is True
 
 
-def test_gate_stale_skips_not_in_inventory_only() -> None:
-    assert assess_staged.gate(ISO, brief(), stale=True) == assess_staged.GateResult(None)
+def test_gate_stale_defers_missing_offering_only() -> None:
+    deferred = assess_staged.gate(ISO, brief(), stale=True)
+    assert deferred == assess_staged.GateResult(None, deferred=True)
+    assert assess_staged.gate_ceiling(PACK.rubric, ISO, brief(), deferred) is None
     assert assess_staged.gate(ISO, brief()) == assess_staged.GateResult("not_in_inventory")
     weak = brief(item(confidence="low"))
     assert assess_staged.gate(ISO, weak, stale=True).reason == "weak_delivery_evidence"
+    assert assess_staged.gate(ISO, brief(item()), stale=True).items == (item(),)
+    assert assess_staged.gate(TERMS, brief(), stale=True) == assess_staged.GateResult(None)
 
 
 def _run_cli(
@@ -83,14 +93,16 @@ def _run_cli(
     return result, llm.prompts
 
 
-def test_cli_stale_brief_not_gated_and_warns_once(engine) -> None:  # noqa: F811
-    cli._STALE_WARNED.clear()
+def _units(db: sa.Engine) -> int:
+    with Session(db) as session:
+        return session.scalar(sa.select(sa.func.count()).select_from(WorkUnit)) or 0
+
+
+def test_cli_stale_brief_defers_and_warns_once(engine) -> None:  # noqa: F811
     result, prompts = _run_cli(engine, "f" * 64)
-    assert len(prompts) == 1  # not gated: the model is asked
-    [row] = assessments(engine)
-    assert row.abstain_reason != "not_in_inventory"
-    assert result.output.count("stale") == 1
-    assert "landscape understand" in result.output
+    assert prompts == [] and assessments(engine) == [] and _units(engine) == 0
+    assert result.output.count("warning: entity") == 1
+    assert f"{DEFERRED} 1" in result.output
 
 
 def test_cli_fresh_brief_gate_unchanged(engine) -> None:  # noqa: F811
@@ -121,15 +133,62 @@ def test_digest_stale_states() -> None:
     assert assess_staged.brief_stale(b, CURRENT, "e" * 64) is True  # mismatch beats unknown
 
 
-def test_cli_digest_stale_brief_not_gated_and_warns_once(engine) -> None:  # noqa: F811
+def test_cli_digest_stale_brief_defers_and_warns_once(engine) -> None:  # noqa: F811
     # brief built on digest X; current chunks give digest Y
     result, prompts = _run_cli(engine, CURRENT, "d" * 64)
-    assert len(prompts) == 1  # not gated: the model is asked
-    [row] = assessments(engine)
-    assert row.abstain_reason != "not_in_inventory"
+    assert prompts == [] and assessments(engine) == [] and _units(engine) == 0
     assert result.output.count("digest mismatch") == 1
     assert result.output.count("warning: entity") == 1
-    assert "landscape understand" in result.output
+    assert f"{DEFERRED} 1" in result.output
+
+
+def test_cli_deferred_keeps_the_earlier_answer_and_asks_after_rebuild(engine) -> None:  # noqa: F811
+    """The gate ceiling would ask a closed question, so it must not ask a deferred one either."""
+    from tests.test_assess_staged import offering as delivered
+
+    cli._STALE_WARNED.clear()
+    cli._DIGEST_SHA.clear()
+    eid, ids = seed(engine, "acme", ["We deliver certified translation under ISO 17100 ourselves."])
+    llm = FakeLLM({"status": SILENT, "quotes": [], "rationale": "None."})
+    ver = FakeLLM({"status": SILENT, "self_quotes": [], "reason": "None."})
+    args = ("--entity", str(eid), "--criterion", "iso17100", *BARE_STAGED, "--gate-ceiling")
+    _store(engine, eid, [], CURRENT)
+    assert invoke(llm, ver, *args).exit_code == 0
+    [earlier] = assessments(engine)
+    asked, units = len(llm.prompts), _units(engine)
+
+    _store(engine, eid, [], "f" * 64)
+    result = invoke(llm, ver, *args)
+    assert result.exit_code == 0 and f"{DEFERRED} 1" in result.output
+    assert len(llm.prompts) == asked and _units(engine) == units
+    assert [r.id for r in assessments(engine)] == [earlier.id]
+
+    _store(engine, eid, [delivered(ids[0])], CURRENT)  # landscape understand
+    result = invoke(llm, ver, *args)
+    assert result.exit_code == 0 and DEFERRED not in result.output
+    assert len(llm.prompts) == asked + 1
+    assert len(assessments(engine)) == 2
+
+
+@pytest.mark.parametrize("scope", ["entity", "all"])
+def test_cli_batch_defers_and_counts(engine, scope) -> None:  # noqa: F811
+    cli._STALE_WARNED.clear()
+    cli._DIGEST_SHA.clear()
+    eid, _ = seed(engine, "acme", ["We deliver certified translation under ISO 17100 ourselves."])
+    _store(engine, eid, [], "f" * 64)
+    silent = {"status": SILENT, "quotes": [], "rationale": "None."}
+    llm = FakeLLM({"results": []}, silent)  # the batch falls back to a single call
+    which = ("--entity", str(eid)) if scope == "entity" else ("--all",)
+    result = invoke(llm, FakeLLM({"status": SILENT}), *which, "--batch", *BARE_STAGED)
+    assert f"criterion iso17100 {DEFERRED}" in result.output
+    assert not [p for p in llm.prompts if "iso17100" in p]
+    assert "iso17100" not in {r.criterion_id for r in assessments(engine)}
+    stored = {c.id for t in PACK.rubric.topics for c in t.criteria if not c.requires}
+    assert {r.criterion_id for r in assessments(engine)} == stored
+    deferred = sum(1 for t in PACK.rubric.topics for c in t.criteria if c.requires)
+    assert f"skipped 0 deferred {deferred}" in result.output
+    if scope == "all":
+        assert f"entities 1 failed 0 adjudicated 0 deferred {deferred}" in result.output
 
 
 def test_cli_digest_changed_chunks_detected(engine, monkeypatch) -> None:  # noqa: F811
