@@ -380,3 +380,19 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
 - **Alternative 2:** the 41 accredited cells are left out of the counts until a second judge qualifies.
 - **Effect on fill:** none under the proposed ruling.
 - **Carried in:** `todo.md` SCOPE-715 and PAGE-715 rows.
+
+## Op 2026-12-13 Data already held stays in use; site terms only stop new crawls (operator, relayed by the loop manager; drafted by planner, operator-owned per D-002)
+
+- **Replaces** 'Op 2026-12-12 Site terms that bar data collection are honoured' and the loop manager's relay of 2026-12-13 (round 719) that
+  applied it to two more sites. Both stay above because this file is append-only.
+- **Reason:** the system is internal, and its data is never published or shared.
+- **Ruling:**
+  1. Page data that is already held from a site whose terms bar use stays in use, also in models, items and map cells. Nothing more is purged.
+  2. Such a site is not crawled again. An exclusion in the scope pack stops requests only; it is not a ban on use.
+  3. What was purged on 2026-12-12 and 2026-12-13 is restored from what is still held (older stores, raw files, history of the private
+     pack), without a new crawl. What cannot be recovered is reported.
+  4. The code that kept stored pages of excluded domains from models (PR #1335, #1339) is changed accordingly.
+- **Unchanged:** a site that refused the client (403) is not crawled again and the refusal is not worked around; the crawler identifies
+  itself honestly; no login or paywall is circumvented; the general sourcing rule of 2026-12-13; the conditions for person-level registers.
+- **Planner note, not part of the ruling:** should the system or its data ever be published or shared, this ruling no longer has its reason and needs a new decision.
+- **Carried in:** `todo.md` rows SITE-721 (code) and SITE-722 (data); the open part of SITE-719 is cancelled.
