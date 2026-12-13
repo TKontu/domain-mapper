@@ -107,6 +107,7 @@ from typing import Annotated, Any, Final, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
 import typer
+from pydantic import ValidationError
 from sqlalchemy import func, inspect, select, update
 from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
@@ -115,6 +116,15 @@ from sqlalchemy.orm import Session, aliased
 from adapters.accreditation_csv import CsvAccreditationRegister
 from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
 from adapters.business_csv import CsvBusinessRegister
+from adapters.certificate_search import TIMEOUT_S as CERTIFICATE_TIMEOUT_S
+from adapters.certificate_search import USER_AGENT as CERTIFICATE_USER_AGENT
+from adapters.certificate_search import (
+    CertificateSearch,
+    CertificateSearchError,
+    SearchSpec,
+    name_relation,
+    query_text,
+)
 from adapters.ch_api import OGL_NOTICE, ChApiRegister
 from adapters.crawl_policy import (
     ExcludedDomains,
@@ -406,6 +416,7 @@ from core.source_tier import (
     labels_changed,
 )
 from core.tender_match import (
+    LEGAL_FORMS,
     AwardMatch,
     MatchEntity,
     in_window,
@@ -13164,6 +13175,243 @@ def entity_merge(
     typer.echo(f"conflicts {len(plan.conflicts)}")
     if out is not None:
         _write_atomic(out, json.dumps(plan.as_dict(), indent=2) + "\n")
+
+
+# --- certificate-lookup (CERT-715) ------------------------------------------------------------
+
+CERTIFICATE_ADAPTER: Final = "certificate_search"
+
+
+def _certificate_transports(
+    spec: SearchSpec,
+) -> tuple[
+    PostTransport,
+    Callable[[str], tuple[int, bytes]],
+    Callable[[str], tuple[int, bytes, str | None]],
+]:
+    """POST, GET and robots.txt transports for one certificate source (tests replace this)."""
+    agent, timeout = CERTIFICATE_USER_AGENT, CERTIFICATE_TIMEOUT_S
+    return (
+        make_post_transport(max_bytes=spec.max_bytes, timeout_s=timeout),
+        functools.partial(
+            get_capped, user_agent=agent, timeout_s=timeout, limit=spec.max_bytes + 1,
+            accept_redirect=lambda _url: False,
+        ),
+        functools.partial(get_robots, user_agent=agent, timeout_s=timeout),
+    )  # fmt: skip
+
+
+def _certificate_sources(pack: ScopePack, wanted: list[str]) -> dict[str, SearchSpec]:
+    """The pack's certificate sources (only ``wanted`` when given); a bad one raises."""
+    declared = {s.id: s for s in pack.sources.sources if s.adapter == CERTIFICATE_ADAPTER}
+    unknown = sorted(set(wanted) - set(declared))
+    if unknown:
+        raise ScopePackError(
+            "sources.yaml", f"no {CERTIFICATE_ADAPTER} source {', '.join(unknown)}"
+        )
+    specs: dict[str, SearchSpec] = {}
+    for source_id, source in declared.items():
+        if wanted and source_id not in wanted:
+            continue
+        if not (source.access or "").strip() or not (source.licence or "").strip():
+            raise ScopePackError(
+                "sources.yaml", f"source {source_id!r}: access and licence required"
+            )
+        try:
+            specs[source_id] = SearchSpec.model_validate(source.params)
+        except ValidationError as exc:
+            problem = "; ".join(
+                f"{'.'.join(map(str, e['loc'])) or 'params'}: {e['msg']}" for e in exc.errors()
+            )
+            raise ScopePackError("sources.yaml", f"source {source_id!r}: {problem}") from None
+    return specs
+
+
+def _certificate_names(
+    engine: Engine, scope_id: str, names_file: Path | None
+) -> dict[int, list[str]]:
+    """Entity id -> the names to ask: legal names, the stored name, then ``names_file`` rows.
+
+    A legal name counts only with a checkable identifier, a stored name only when it is not a
+    page title. Names that fold alike are kept once.
+    """
+    refs = list(iter_entities(engine, scope_id))
+    idents = identifiers_many(engine, [r.id for r in refs])
+    names: dict[int, list[str]] = {}
+    for ref in refs:
+        legal = [i.legal_name for i in idents.get(ref.id, ()) if checkable(i.confidence)]
+        names[ref.id] = [n for n in legal if n]
+        if not is_title_form(ref.name):
+            names[ref.id].append(ref.name)
+    if names_file is not None:
+        with names_file.open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                names[int(row["entity_id"])].append(row["name"].strip())
+    for entity_id, found in names.items():
+        by_fold = {normalise_supplier(n): n for n in reversed(found) if normalise_supplier(n)}
+        names[entity_id] = list(reversed(by_fold.values()))
+    return names
+
+
+def run_certificate_lookup(
+    scope: Path,
+    live: bool,
+    out: Path | None,
+    entity_ids: list[int],
+    source_ids: list[str],
+    names_file: Path | None,
+) -> None:
+    """Ask the pack's certificate databases for its entities, one receipt per lookup (CERT-715).
+
+    Every ``certificate_search`` source is asked for every name of every selected entity. A dry
+    run (the default) sends nothing and prints the number of lookups. ``--live`` writes
+    ``receipts.jsonl`` and ``answers/<sha256>.json`` under ``out``, which must be git-ignored and
+    hold no earlier receipts. Nothing is written to the database.
+
+    A listed holder is a ``match`` only when its folded name equals a name of that entity and of
+    no other entity of the scope; names that contain one another, or that differ only in legal
+    form, are ``ambiguous``. An empty answer is ``not found in this source``, never "has none",
+    and an answer that was cut without a match is ``inconclusive``. A failing source gets one
+    ``failed`` receipt and no further request; the other sources still run and the command exits
+    1. Bounds: one open source at a time, requests per source as in
+    :mod:`adapters.certificate_search`.
+    """
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    try:
+        specs = _certificate_sources(pack, source_ids)
+    except ScopePackError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    if not specs:
+        typer.echo(f"no source uses adapter {CERTIFICATE_ADAPTER}")
+        return
+    if live:
+        if out is None:
+            typer.echo("error: --live needs --out", err=True)
+            raise typer.Exit(2)
+        _require_ignored_path(out, "--out")
+        if (out / "receipts.jsonl").exists():
+            typer.echo("error: --out already holds receipts", err=True)
+            raise typer.Exit(2)
+    engine = _open_engine(settings)
+    try:
+        names = _certificate_names(engine, pack.scope.id, names_file)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    except (OSError, KeyError, ValueError, AttributeError) as exc:
+        typer.echo(f"error: --names cannot be used ({type(exc).__name__})", err=True)
+        raise typer.Exit(2) from None
+    finally:
+        engine.dispose()
+    unknown = sorted(set(entity_ids) - set(names))
+    if unknown:
+        typer.echo(f"error: no entity {', '.join(map(str, unknown))}", err=True)
+        raise typer.Exit(2)
+    owners: dict[str, set[int]] = {}
+    for entity_id, found in names.items():
+        for name in found:
+            owners.setdefault(normalise_supplier(name), set()).add(entity_id)
+    lookups: list[tuple[int, str, str]] = []
+    for entity_id in sorted(set(entity_ids) or names):
+        queries_of = [(n, query_text(n, LEGAL_FORMS)) for n in names[entity_id]]
+        usable = [(n, q) for n, q in queries_of if len(q) >= 3]
+        if not usable:
+            typer.echo(f"entity {entity_id} skipped no-name")
+        lookups += [(entity_id, name, query) for name, query in usable]
+    if not live or out is None:
+        for source_id, spec in specs.items():
+            queries = len({q for _, _, q in lookups}) if spec.kind == "search" else 1
+            typer.echo(
+                f"dry run: source {source_id} would_look_up {len(lookups)} queries {queries}"
+                f" max_requests {spec.max_requests}"
+            )
+        return
+    (out / "answers").mkdir(parents=True, exist_ok=True)
+    failed = False
+    with (out / "receipts.jsonl").open("x", encoding="utf-8") as receipts:
+        for source_id, spec in specs.items():
+            post, get, robots = _certificate_transports(spec)
+            source = CertificateSearch(name=source_id, spec=spec, post=post, get=get, robots=robots)
+            counts: Counter[str] = Counter()
+            for entity_id, name, query in lookups:
+                receipt: dict[str, Any] = {
+                    "source": source_id, "entity_id": entity_id, "name": name, "query": query,
+                    "url": spec.url,
+                }  # fmt: skip
+                try:
+                    answer = source.lookup(query)
+                except CertificateSearchError as exc:
+                    failed = True
+                    receipt |= {
+                        "fetched_utc": datetime.now(UTC).isoformat(), "outcome": "failed",
+                        "error": str(exc), "results": [],
+                    }  # fmt: skip
+                    counts["failed"] += 1
+                    receipts.write(json.dumps(receipt, ensure_ascii=False) + "\n")
+                    typer.echo(f"error: {exc}", err=True)
+                    break
+                results: list[dict[str, Any]] = []
+                for certificate in answer.certificates:
+                    relations = {
+                        name_relation(certificate.holder, n, normalise_supplier, LEGAL_FORMS)
+                        for n in names[entity_id]
+                    }
+                    if relations == {"other"}:
+                        continue
+                    sole = owners.get(normalise_supplier(certificate.holder)) == {entity_id}
+                    relation = "match" if "match" in relations and sole else "ambiguous"
+                    results.append({"relation": relation, **dataclasses.asdict(certificate)})
+                kinds = {r["relation"] for r in results}
+                if "match" in kinds:
+                    outcome = "found"
+                elif kinds:
+                    outcome = "ambiguous"
+                elif answer.complete:
+                    outcome = "not found in this source"
+                else:
+                    outcome = "inconclusive: more hits than the source shows"
+                counts[outcome.partition(":")[0]] += 1
+                (out / "answers" / f"{answer.sha256}.json").write_bytes(answer.stored)
+                receipt |= {
+                    "fetched_utc": answer.fetched_utc.isoformat(), "status": answer.status,
+                    "sha256": answer.sha256, "raw_sha256": answer.raw_sha256,
+                    "complete": answer.complete, "outcome": outcome, "results": results,
+                    "other_hits": len(answer.certificates) - len(results),
+                }  # fmt: skip
+                receipts.write(json.dumps(receipt, ensure_ascii=False) + "\n")
+                receipts.flush()
+            line = " ".join(f"{k.replace(' ', '_')} {v}" for k, v in sorted(counts.items()))
+            typer.echo(f"source {source_id} requests {source.requests} {line}")
+    if failed:
+        raise typer.Exit(1)
+
+
+@app.command(
+    name="certificate-lookup",
+    help="Look the scope's entities up in its public certificate databases, one receipt per"
+    " lookup (dry run by default; a dry run sends nothing).",
+)
+def certificate_lookup(
+    scope: ScopeOpt,
+    live: Annotated[bool, typer.Option("--live", help="Send the requests.")] = False,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Git-ignored directory for receipts and answers (--live)."),
+    ] = None,
+    entity: Annotated[
+        list[int] | None, typer.Option("--entity", help="Only this entity id (repeatable).")
+    ] = None,
+    source: Annotated[
+        list[str] | None, typer.Option("--source", help="Only this source id (repeatable).")
+    ] = None,
+    names: Annotated[
+        Path | None,
+        typer.Option("--names", help="CSV entity_id,name with more legal or trade names."),
+    ] = None,
+) -> None:
+    """Print lookups per source; with --live, ask and store the receipts."""
+    run_certificate_lookup(scope, live, out, entity or [], source or [], names)
 
 
 def main() -> None:
