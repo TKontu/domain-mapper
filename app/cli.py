@@ -618,12 +618,27 @@ def _hide_excluded_pages(
     """Until ``stack`` closes, read ``engine`` without the stored pages of the pack's excluded
     domains (SITE-708), of ``entity_id`` or of every entity; closing says how many there were.
 
-    Used by every command that sends page text to a model or embedding service (SITE-709), except
-    ``capability-*``. No query for a pack that excludes nothing."""
+    Used by every command that sends page text to a model or embedding service (SITE-709);
+    ``capability-*`` read items files, see :func:`_refuse_excluded_items`. No query for a pack
+    that excludes nothing."""
     excluded = stack.enter_context(_excluded_domains(pack))
     if excluded:
         ids = excluded_snapshots(engine, excluded.refuse, entity_id)
         stack.enter_context(hide_snapshots(ids))
+
+
+def _refuse_excluded_items(scope: Path, items: Iterable[capability_map_mod.Item]) -> None:
+    """Exit 2, before any call, if an item was read from an excluded domain (SITE-710).
+
+    Refused and not left out: the label files name items by id, and their checks need every one."""
+    excluded = _pack_exclusions(_load_pack_or_exit(scope))
+    if found := sum(excluded.matches(i.url) for i in items):
+        typer.echo(
+            f"error: {found} item(s) of --items are from an excluded domain; remove them, and"
+            " their labels, with landscape site-purge --file",
+            err=True,
+        )
+        raise typer.Exit(2)
 
 
 def _echo_withheld(withheld: Withheld) -> None:
@@ -1807,6 +1822,7 @@ def _run_index_unit(
     model: str,
     batch_size: int,
     limit: int | None,
+    scope_id: str,
 ) -> tuple[EmbedStats, int]:
     """RT-01: run ``embed_pending_chunks`` as one :class:`core.runs.StageRunner` unit.
 
@@ -1822,7 +1838,9 @@ def _run_index_unit(
     def units() -> Iterator[tuple[str, str]]:
         with engine.connect() as conn:
             n, top = conn.execute(
-                select(func.count(ChunkRow.id), func.max(ChunkRow.id)).where(pending_chunks(model))
+                select(func.count(ChunkRow.id), func.max(ChunkRow.id)).where(
+                    pending_chunks(model, scope_id)
+                )
             ).one()
         # Pending chunks never match a done unit (a model switch can recreate an old pending
         # state); with none pending the hash is stable so an unchanged rerun skips.
@@ -1833,7 +1851,7 @@ def _run_index_unit(
     def handle(_key: str) -> None:
         nonlocal stats
         stats = embed_pending_chunks(
-            engine, embedder, model=model, batch_size=batch_size, limit=limit
+            engine, embedder, model=model, batch_size=batch_size, limit=limit, scope_id=scope_id
         )
 
     summary = StageRunner(engine).run("index", units(), handle, run_id=run_id, catch=())
@@ -1843,8 +1861,9 @@ def _run_index_unit(
 def run_index(scope: Path, model: str, batch_size: int, limit: int | None) -> None:
     """Embed pending chunks via the configured embedding service inside a ``run`` row (IX-02).
 
-    Chunks of pages on a domain that ``scope``'s pack excludes are left out (SITE-709); every other
-    chunk of the store is embedded, whichever scope its entity is in.
+    Chunks of pages on a domain that ``scope``'s pack excludes are left out (SITE-709), and so are
+    those of other scopes' entities, whose packs may exclude other domains (SITE-710): one stderr
+    line counts them. Pages without an entity are embedded with any pack.
 
     Prints ``embedded <n> batches <m>`` on success; ``EmbeddingError``/``EmbedStoreError`` print
     ``error <ErrorName>: <message>`` on stderr with the run ``failed`` and exit 1. The embedder is
@@ -1877,7 +1896,15 @@ def run_index(scope: Path, model: str, batch_size: int, limit: int | None) -> No
             raise typer.Exit(2) from None
         run_id = _open_run(engine, "index")
         try:
-            stats, skipped = _run_index_unit(engine, run_id, embedder, model, batch_size, limit)
+            stats, skipped = _run_index_unit(
+                engine, run_id, embedder, model, batch_size, limit, pack.scope.id
+            )
+            with engine.connect() as conn:
+                left = conn.scalar(
+                    select(func.count(ChunkRow.id)).where(
+                        pending_chunks(model, pack.scope.id, other_scopes=True)
+                    )
+                )
         except (EmbeddingError, EmbedStoreError) as exc:
             typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
             _close_run(engine, run_id, FAILED)
@@ -1892,6 +1919,11 @@ def run_index(scope: Path, model: str, batch_size: int, limit: int | None) -> No
         typer.echo(f"embedded {stats.embedded} batches {stats.batches}")
         if skipped:
             typer.echo(f"skipped {skipped}")
+        if left:
+            typer.echo(
+                f"{left} chunk(s) of other scopes not embedded: run index with their packs",
+                err=True,
+            )
     except SQLAlchemyError as exc:  # URL never echoed; a failed close stays silent (AB-01)
         _exit_database_unavailable(engine, run_id, exc)
     finally:
@@ -7804,6 +7836,7 @@ def capability_taxonomy_cmd(
     if not verified:
         typer.echo("error: no verified items", err=True)
         raise typer.Exit(2)
+    _refuse_excluded_items(scope, verified)
     if fill_gaps is not None:
         _taxonomy_fill_gaps(
             settings, extractor, fill_gaps, verified, out,
@@ -8686,6 +8719,7 @@ def run_capability_judge(
         except ValueError as exc:
             refuse(f"{path}: cannot be read: {exc}")
     verified = capability_map_mod.load_items(items_raw.decode("utf-8").splitlines())
+    _refuse_excluded_items(scope, verified)
     by_id = {i.id: i for i in verified}
     try:
         if rejudge:
@@ -10990,6 +11024,13 @@ def site_purge_cmd(
             f"store {entry['path']}: {len(entry['snapshots'])} pages,"
             f" {sum(entry['delete'].values())} rows, {sum(entry['rewrite'].values())} rewritten"
         )
+        if names := entry.get("names"):
+            typer.echo(
+                f"  names: {len(names.get('put_back', ()))} put back,"
+                f" {len(names.get('changed_since', ()))} changed since and left,"
+                f" {len(names.get('unknown_page', ()))} from an unknown page and left,"
+                f" {names.get('old_names', 0)} old names corrected"
+            )
     for entry in listed["raw"]:
         typer.echo(
             f"raw {entry['path']}: {len(entry['delete'])} files, {len(entry['kept'])} kept"

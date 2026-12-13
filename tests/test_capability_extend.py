@@ -729,3 +729,15 @@ def test_reasoning_needs_a_live_extend_run(ext: _Ext) -> None:
         res = CliRunner().invoke(cli.app, [*args, *extra])
         assert res.exit_code == 2 and "--reasoning" in res.stderr
     assert ext.prompts == [] and not ext.out.exists()
+
+
+@pytest.mark.parametrize("mode", ["new", "extend", "fill-gaps"])
+def test_items_of_an_excluded_domain_are_refused(ext: _Ext, mode: str) -> None:
+    """SITE-710: every mode that sends item text; the pack excludes ``barred.example``."""
+    ext.write([*_rows(1), {**_row(2, "service", "B"), "url": "https://barred.example/x"}])
+    ext.write_base(services={"Testing": []}, sectors={})
+    args = ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--items", str(ext.items)]
+    args += ["--out", str(ext.out)]
+    res = CliRunner().invoke(cli.app, args + ([] if mode == "new" else [f"--{mode}", str(ext.base)]))
+    assert res.exit_code == 2 and "1 item(s)" in res.stderr and "site-purge" in res.stderr
+    assert ext.prompts == [] and ext.run_status() == [] and not ext.out.exists()

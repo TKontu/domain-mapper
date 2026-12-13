@@ -11,6 +11,8 @@ script re-matches with three methods and reports how many cells move:
 - ``embed`` (optional): max cosine between a hint and a chunk window from a local multilingual
   sentence-embedding model on CPU reaches a threshold fixed before the run.
 
+Chunks of pages on a domain the pack excludes are not read (SITE-710).
+
 Read-only on the database; network-free once the model is cached. Unwired by design: an offline
 audit tool (RV-01, docs/runs/RV-01.md), not part of the production matching path.
 
@@ -135,7 +137,7 @@ def summarize(rows: Iterable[dict[str, object]], methods: Sequence[str]) -> dict
 
 def _load(
     db: Path, pack: Path, cells: Path
-) -> tuple[list[tuple[int, str, str]], dict[str, list[str]]]:
+) -> tuple[list[tuple[int, str, str]], dict[str, list[str]], list[str]]:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from core.scope_pack import load_scope_pack
 
@@ -153,14 +155,27 @@ def _load(
             (int(eid_s), cid),
         ).fetchone()
         out.append((int(eid_s), cid, row[0] if row else "missing"))
-    return out, hints
+    return out, hints, [e.domain for e in p.scope.excluded_domains]
+
+
+_ALLOWED = " and not is_excluded(s.url) and not is_excluded(s.final_url)"
+
+
+def exclude(con: sqlite3.Connection, domains: Sequence[str]) -> None:
+    """Let the chunk queries on ``con`` leave out pages on ``domains`` and their subdomains."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from adapters.crawl_policy import ExcludedDomains
+
+    excluded = ExcludedDomains(domains)
+    con.create_function("is_excluded", 1, lambda u: int(excluded.matches(u or "")))
 
 
 def _retrieved_chunks(con: sqlite3.Connection, eid: int, cid: str) -> list[str]:
     q = (
         "select c.text from assessment_retrieval r join chunk c on c.id=r.chunk_id"
+        " left join snapshot s on s.id=c.snapshot_id"
         " where r.assessment_id=(select max(id) from assessment"
-        " where entity_id=? and criterion_id=?) order by r.rank"
+        " where entity_id=? and criterion_id=?)" + _ALLOWED + " order by r.rank"
     )
     return [r[0] for r in con.execute(q, (eid, cid))]
 
@@ -168,7 +183,7 @@ def _retrieved_chunks(con: sqlite3.Connection, eid: int, cid: str) -> list[str]:
 def _entity_chunks(con: sqlite3.Connection, eid: int) -> list[str]:
     q = (
         "select c.text from chunk c join snapshot s on s.id=c.snapshot_id"
-        " where s.entity_id=? order by c.id"
+        " where s.entity_id=?" + _ALLOWED + " order by c.id"
     )
     return [r[0] for r in con.execute(q, (eid,))]
 
@@ -189,8 +204,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--threshold", type=float, default=0.70)
     a = ap.parse_args(argv)
 
-    cells, hints = _load(a.db, a.pack, a.cells)
+    cells, hints, barred = _load(a.db, a.pack, a.cells)
     con = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
+    exclude(con, barred)
     forms = make_normalizer(tuple(a.langs.split(",")))
     model = None
     if a.embed:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -260,6 +261,33 @@ def test_entity_names(engine, plain: Path, raw: FilesystemBlobStore) -> None:  #
         assert list(s.scalars(sa.select(EntityNameOrigin.entity_id))) == [eid]
 
 
+def test_name_put_back_by_the_purge_is_derived_again(
+    engine,  # noqa: F811
+    plain: Path,
+    raw: FilesystemBlobStore,
+    tmp_path: Path,
+) -> None:
+    """SITE-710: taken from the barred page, put back, then taken from the entity's own page."""
+    eid, _ = seed(engine, "acme", {})
+    with Session(engine) as s, s.begin():
+        s.get_one(Entity, eid).name = "Home | Services"
+    put(engine, raw, eid, BARRED, named("Barred Ltd"))
+
+    def name() -> str:
+        with Session(engine) as s:
+            return s.get_one(Entity, eid).name
+
+    run("entity-names", "--apply", scope=plain)
+    assert name() == "Barred Ltd"
+    put(engine, raw, eid, "https://acme.example/", named("Acme Ltd"))
+    store, targets = engine.url.database, tmp_path / "targets.json"
+    run("site-purge", "--list", targets, "--store", store)
+    run("site-purge", "--list", targets, "--go")
+    assert name() == "Home | Services"
+    run("entity-names", "--apply")
+    assert name() == "Acme Ltd"
+
+
 # --- index, rechunk ---------------------------------------------------------------------------
 
 
@@ -277,6 +305,26 @@ def test_index_leaves_barred_chunks_out(engine, plain: Path) -> None:  # noqa: F
     assert embed()[1] == [] == embed()[1]
     # the finished unit of the run without them does not stop a pack that uses the pages
     assert embed(scope=plain)[1] == [SECRET]
+
+
+def test_index_embeds_only_the_scope_it_is_given(engine, plain: Path) -> None:  # noqa: F811
+    """SITE-710: another scope's pack may exclude other domains, so its chunks are left to it."""
+    mixed(engine)
+    other, _ = seed(engine, "other", {"/": ["Text of the other scope."]})
+    unowned = fetch(engine, None, "https://unowned.example/", ["Text of no entity."])
+    with Session(engine) as s, s.begin():
+        s.get_one(Entity, other).scope_id = "elsewhere"
+    result, texts = embed()
+    assert texts == [OWN, "Text of no entity."] and unowned
+    assert "1 chunk(s) of other scopes not embedded" in result.stderr
+    assert embed()[1] == []
+    scope = plain / "scope.yaml"
+    text = scope.read_text(encoding="utf-8")
+    scope.write_text(re.sub(r"(?m)^id: .*$", "id: elsewhere", text), encoding="utf-8")
+    result, texts = embed(scope=plain)
+    assert texts == ["Text of the other scope."]
+    assert "2 chunk(s)" not in result.stderr  # the barred one, pending for the first scope
+    assert "1 chunk(s) of other scopes not embedded" in result.stderr
 
 
 def test_index_without_scope_is_refused(engine) -> None:  # noqa: F811

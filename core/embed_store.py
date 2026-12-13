@@ -10,6 +10,9 @@ Semantics:
   of texts and vectors.
 * Chunks of snapshots hidden by :func:`core.snapshot_store.hide_snapshots` (SITE-709) are not
   pending: they are neither embedded nor counted.
+* With ``scope_id`` (SITE-710) chunks of pages that belong to an entity of another scope are not
+  pending either: that scope's pack may exclude domains which the caller does not know of. Pages
+  without an entity belong to no scope and are embedded.
 * ``limit`` caps the total chunks embedded (None = all).
 * The embedder must return one vector per text, and every vector in a run must
   share one non-zero dimension of finite floats; otherwise
@@ -32,7 +35,8 @@ from sqlalchemy.orm import Session
 
 from adapters.embedding import Embedder
 from core.chunk_store import ChunkRow
-from core.snapshot_store import not_hidden
+from core.entity_store import Entity
+from core.snapshot_store import SnapshotRow, not_hidden
 
 DEFAULT_BATCH_SIZE: Final = 64
 
@@ -41,12 +45,25 @@ class EmbedStoreError(RuntimeError):
     """The embedder's output cannot be stored; names chunk ids, never text."""
 
 
-def pending_chunks(model: str) -> sa.ColumnElement[bool]:
-    """Whether a chunk lacks a ``model`` embedding and its snapshot is not hidden."""
-    return sa.and_(
-        sa.or_(ChunkRow.embedding_model.is_(None), ChunkRow.embedding_model != model),
-        *not_hidden(ChunkRow.snapshot_id),
+def _of_other_scopes(scope_id: str) -> sa.ColumnElement[bool]:
+    """Whether a chunk's page belongs to an entity of another scope than ``scope_id``."""
+    return ChunkRow.snapshot_id.in_(
+        sa.select(SnapshotRow.id)
+        .join(Entity, Entity.id == SnapshotRow.entity_id)
+        .where(Entity.scope_id != scope_id)
     )
+
+
+def pending_chunks(
+    model: str, scope_id: str | None = None, *, other_scopes: bool = False
+) -> sa.ColumnElement[bool]:
+    """Whether a chunk lacks a ``model`` embedding, its snapshot is not hidden and it is not of
+    another scope than ``scope_id``; with ``other_scopes``, only those of another scope."""
+    clauses = [sa.or_(ChunkRow.embedding_model.is_(None), ChunkRow.embedding_model != model)]
+    if scope_id is not None:
+        other = _of_other_scopes(scope_id)
+        clauses.append(other if other_scopes else ~other)
+    return sa.and_(*clauses, *not_hidden(ChunkRow.snapshot_id))
 
 
 @dataclass(frozen=True)
@@ -62,6 +79,7 @@ def embed_pending_chunks(
     model: str,
     batch_size: int = DEFAULT_BATCH_SIZE,
     limit: int | None = None,
+    scope_id: str | None = None,
 ) -> EmbedStats:
     """Embed chunks lacking a ``model`` embedding; return counts."""
     if batch_size < 1:
@@ -75,7 +93,7 @@ def embed_pending_chunks(
     batches = 0
     last_id = 0
     dim: int | None = None
-    pending = pending_chunks(model)
+    pending = pending_chunks(model, scope_id)
     while limit is None or embedded < limit:
         size = batch_size if limit is None else min(batch_size, limit - embedded)
         with Session(engine) as session, session.begin():
