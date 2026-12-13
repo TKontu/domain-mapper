@@ -396,3 +396,26 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   itself honestly; no login or paywall is circumvented; the general sourcing rule of 2026-12-13; the conditions for person-level registers.
 - **Planner note, not part of the ruling:** should the system or its data ever be published or shared, this ruling no longer has its reason and needs a new decision.
 - **Carried in:** `todo.md` rows SITE-721 (code) and SITE-722 (data); the open part of SITE-719 is cancelled.
+
+## LM r721 Reserved questions are asked only where the profile lists the offering (2026-12-13, loop manager under Op r471; drafted by planner, operator-owned per D-002)
+
+- **Context:** a question with `requires` is reserved for providers with a certain offering. The gate ceiling of D-013 still asks it when
+  the profile does not list that offering, and caps the level. Measured in docs/runs/ASSESS-720.md (all readings by an LLM).
+- **Ruling:** option B of ASSESS-720. A reserved question is asked only where the profile lists the offering, even if weakly; the cap stays
+  for that case. Where the offering is not listed the question is closed.
+- **Reason:** of the 5 stored answers given under the cap 0 were read as right, and in the replay all 6 known wrong answers come back under
+  the present rule.
+- **How:** inside the rule. `--no-gate-ceiling` does not become the default, since that flag is in the input hash of every question.
+- **Standing capped answers** are retired when their pairs run again.
+- **Known cost:** an offering that the profile missed is no longer found by asking.
+- **Carried in:** `todo.md` ASSESS-721 row.
+
+## Op 2026-12-13 A local model is unloaded when its run ends (operator, relayed by the loop manager; drafted by planner, operator-owned per D-002)
+
+- **Context:** several projects share the local GPUs. A model that stays loaded after a run looks like a reserved card.
+- **Ruling:** every local LLM run unloads its own model when it ends, after success, failure or interrupt. For each `llm=<id>` claim of the
+  run: POST `<gateway base>/api/models/unload/<id>`.
+- **Never** call the unload address without a model id: it unloads the models of other projects.
+- **How:** one shared helper, used by every run and lane with an `llm=` claim, tested with a fake server; the rule goes into the agent or
+  lane documents. Until it lands, such a run unloads its model by hand before it reports done.
+- **Carried in:** `todo.md` LLMUNLOAD-721 row.
