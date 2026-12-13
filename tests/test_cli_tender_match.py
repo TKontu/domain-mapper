@@ -42,11 +42,11 @@ def _notice(nid: str, winner: str | None, published: str) -> dict[str, object]:
 
 
 NOTICES = [
-    _notice("100001-2026", "Beta Words Oy", "2026-03-04"),  # name -> 2
+    _notice("100001-2026", "BETA-WORDS", "2026-03-04"),  # name -> 2
     _notice("100002-2025", "Alpha Lingua Ltd", "2025-06-01"),  # ambiguous 1/4
     _notice("100003-2025", "Nobody GmbH", "2025-01-02"),  # unmatched
     _notice("100004-2020", "Beta Words AB", "2020-01-01"),  # older than 5 years
-    _notice("100005-2024", "DELTA PHRASE OYJ", "2024-05-01"),  # name -> 3
+    _notice("100005-2024", "DELTA PHRASE", "2024-05-01"),  # name -> 3
     _notice("100006-2026", None, "2026-02-02"),  # no winner: unmatched
 ]
 
@@ -150,6 +150,20 @@ def test_apply_stores_and_rerun_stores_nothing_new(engine, calls):  # noqa: F811
     assert len(stored(engine)) == 2
 
 
+def test_name_without_the_same_legal_form_is_counted_not_credited(engine, monkeypatch):  # noqa: F811
+    """TENDER-716: entity 2 "Beta Words (fictional)" states no form, so a form is ambiguous."""
+    with engine.begin() as conn:
+        conn.execute(sa.text("UPDATE entity SET name = 'Delta Phrase Oy' WHERE id = 3"))
+    stated = _notice("100010-2026", "Beta Words Oy", "2026-03-04")
+    sister = _notice("100011-2026", "Delta Phrase AB", "2026-03-04")
+    _fake_with(monkeypatch, [stated, sister])
+    result = run("--apply")
+    assert result.exit_code == 0, result.output
+    assert "ambiguous 100010-2026: entities 2\n" in result.stderr
+    assert "matched_by_name 0 ambiguous 1 unmatched 1 " in result.stdout
+    assert stored(engine) == []
+
+
 def test_limit_is_passed_to_ted(engine, calls):  # noqa: F811
     assert run("--limit", "3").exit_code == 0
     assert calls[0]["limit"] == 3
@@ -183,7 +197,7 @@ def _fake_with(monkeypatch: pytest.MonkeyPatch, notices: list[dict[str, object]]
 
 
 def test_duplicate_award_is_counted_once(engine, monkeypatch):  # noqa: F811
-    dup = _notice("100001-2026", "Beta Words Oy", "2026-03-04")
+    dup = _notice("100001-2026", "BETA-WORDS", "2026-03-04")
     _fake_with(monkeypatch, [NOTICES[0], dup])
     result = run()
     assert result.exit_code == 0, result.output
