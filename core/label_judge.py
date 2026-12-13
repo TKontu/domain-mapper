@@ -35,26 +35,9 @@ from core.capability_map import COUNT_GROUPS, Item, _prompt_field
 
 JUDGE_PURPOSE: Final = "label_judge"
 # PV-01: bump on any prompt-template change. v1 = TAX-700's wording; v2 = the sector paragraph says
-# what is no evidence of a served sector (TAX-704); v3 = v2 with a strict service paragraph
-# (GAP-707). PROMPT_VERSION is the default; a stored v2 verdict file resumes with v2 only.
+# what is no evidence of a served sector (TAX-704). v3, a strict service paragraph (GAP-707), was
+# removed when it missed its rule on fresh pairs (GAP-708); do not use that number again.
 PROMPT_VERSION: Final = "v2"
-SERVICE_RULE: Final[Mapping[str, str]] = {
-    "v2": 'Label type service: "supported" if the statement or quote says the provider offers'
-    " something that belongs under that service label.",
-    "v3": 'Label type service: "supported" only if the statement or quote says that the provider'
-    " offers its customers a service of the kind the label names: the label itself, a plain"
-    " synonym, or a narrower service that plainly is one of that kind. First name to yourself"
-    " the kind of service the text offers, then compare it with the label read as a whole. A"
-    " label that joins several kinds needs only one of them, with the words that qualify it. A"
-    " general word that the text and the label share and that also fits services of quite"
-    " other kinds is not enough. If a specialist would file the service under another kind"
-    " than the label, or the label is merely the closest one at hand or has something to do"
-    " with the service, that is not support. If the label names an object, material or field,"
-    " the text must show it too. A step, tool or side effect of a service of another kind is"
-    " not support, unless the text offers it as a service of its own. An activity that the"
-    " provider carries out for itself, a method or equipment it only uses, and a general claim"
-    " of competence or experience are not support.",
-}
 PASSES: Final = 2
 BATCH_PAIRS: Final = 20
 SEED: Final = 701
@@ -283,15 +266,14 @@ def plan(pairs: Sequence[Pair], *, seed: int, batch_pairs: int) -> list[Batch]:
     return out
 
 
-def judge_prompt(
-    pairs: Sequence[Pair], items: Mapping[str, Item], version: str = PROMPT_VERSION
-) -> str:
+def judge_prompt(pairs: Sequence[Pair], items: Mapping[str, Item]) -> str:
     """One prompt for ``pairs``, numbered from 1; it never says which run gave a label."""
     parts = [
         "You check whether a label fits a statement about a service provider. Each entry has a"
         " label type, a label, a statement and the verbatim quote from the provider's web page"
         " behind the statement.",
-        SERVICE_RULE[version],
+        'Label type service: "supported" if the statement or quote says the provider offers'
+        " something that belongs under that service label.",
         'Label type sector: "supported" if the statement or quote names that sector, or names'
         " customers, products or uses that plainly belong to it, as served by the provider."
         " Guessing the sector only from the type of service is not support."
