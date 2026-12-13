@@ -27,12 +27,22 @@ The declarative base is ``core.runs.Base`` (reused, not duplicated), so
 chunk tables. Schema migrations remain a separate item. The module is
 **unwired by design**: the Crawl row's CLI ``crawl`` stage is the production
 caller.
+
+Hidden snapshots (SITE-708): inside :func:`hide_snapshots` every reader that selects pages through
+:func:`latest_snapshot_ids` or :func:`not_hidden` reads the store as if the given snapshots were
+not in it. ``landscape screen``, ``understand`` and ``assess`` hide the pages of the domains their
+pack excludes (:func:`excluded_snapshots`). Outside it every statement is as before. The setting
+belongs to the calling thread; a thread it starts does not have it, so read the store before.
 """
 
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy import Dialect, Engine
@@ -135,6 +145,61 @@ def record_snapshot(
     return snapshot_id
 
 
+# Hidden snapshot ids by entity id; see the module docstring.
+_HIDDEN: ContextVar[Mapping[int | None, frozenset[int]] | None] = ContextVar(
+    "hidden_snapshots", default=None
+)
+
+
+def excluded_snapshots(
+    engine: Engine, excluded: Callable[[str], bool], entity_id: int | None = None
+) -> dict[int | None, frozenset[int]]:
+    """Ids by entity of the snapshots whose ``final_url`` or ``url`` is ``excluded`` (SITE-708).
+
+    Streams the addresses of the store, or of ``entity_id``; no page text is read."""
+    stmt = sa.select(
+        SnapshotRow.id, SnapshotRow.entity_id, SnapshotRow.url, SnapshotRow.final_url
+    ).execution_options(yield_per=1000)
+    if entity_id is not None:
+        stmt = stmt.where(SnapshotRow.entity_id == entity_id)
+    found: dict[int | None, set[int]] = {}
+    with engine.connect() as conn:
+        for snapshot_id, owner, url, final_url in conn.execute(stmt):
+            if excluded(final_url) or excluded(url):
+                found.setdefault(owner, set()).add(snapshot_id)
+    return {owner: frozenset(ids) for owner, ids in found.items()}
+
+
+@contextmanager
+def hide_snapshots(ids: Mapping[int | None, frozenset[int]]) -> Iterator[None]:
+    """Read the store without the snapshots ``ids`` (by entity) until the context ends."""
+    token = _HIDDEN.set(ids)
+    try:
+        yield
+    finally:
+        _HIDDEN.reset(token)
+
+
+def hidden_snapshots(entity_id: int | None = None) -> frozenset[int]:
+    """The snapshots hidden now: those of ``entity_id``, or all without one."""
+    hidden = _HIDDEN.get() or {}
+    if entity_id is not None:
+        return hidden.get(entity_id, frozenset())
+    return frozenset().union(*hidden.values())
+
+
+def not_hidden(column: Any, entity_id: int | None = None) -> tuple[sa.ColumnElement[bool], ...]:
+    """``where`` clauses that leave hidden snapshots out of ``column``; none when none is hidden.
+
+    The ids are written into the SQL text, so that they do not count as bound parameters, of which
+    a database allows only some ten thousand."""
+    ids = sorted(hidden_snapshots(entity_id))
+    if not ids:
+        return ()
+    listed = sa.bindparam(None, ids, sa.Integer, expanding=True, literal_execute=True)
+    return (column.not_in(listed),)
+
+
 def _not_known_empty(row: type[SnapshotRow]) -> sa.ColumnElement[bool]:
     """Whether ``row`` parsed to chunks or its count is unknown; never SQL NULL."""
     return sa.or_(row.parsed_chunks.is_(None), row.parsed_chunks != 0)
@@ -145,7 +210,9 @@ def _fetched_by(row: type[SnapshotRow], as_of: datetime | None) -> sa.ColumnElem
     return sa.true() if as_of is None else row.fetched_at <= as_of
 
 
-def _page_has_text(of: type[SnapshotRow], as_of: datetime | None) -> sa.ColumnElement[bool]:
+def _page_has_text(
+    of: type[SnapshotRow], as_of: datetime | None, entity_id: int | None
+) -> sa.ColumnElement[bool]:
     """Whether a snapshot of ``of``'s page is not known to be empty and still has a chunk."""
     other = aliased(SnapshotRow)
     return (
@@ -155,6 +222,7 @@ def _page_has_text(of: type[SnapshotRow], as_of: datetime | None) -> sa.ColumnEl
             other.entity_id.is_not_distinct_from(of.entity_id),
             _not_known_empty(other),
             _fetched_by(other, as_of),
+            *not_hidden(other.id, entity_id),
             sa.exists().where(_CHUNK.c.snapshot_id == other.id).correlate(other),
         )
         .correlate(of)
@@ -171,7 +239,8 @@ def latest_snapshot_ids(
     chunks (``parsed_chunks`` 0) is passed over when another snapshot of the page has text. One
     whose chunks the boilerplate strip deleted is not, and NULL (unknown) is not. With
     ``entity_id`` given, only that entity's snapshots are selected. With ``as_of`` (SD-04)
-    snapshots fetched later are ignored: what was current at that time. One portable SQL
+    snapshots fetched later are ignored: what was current at that time. Snapshots hidden by
+    :func:`hide_snapshots` are ignored as if they were not stored. One portable SQL
     statement (NOT EXISTS), one id per page.
     """
     newer = aliased(SnapshotRow)
@@ -182,13 +251,15 @@ def latest_snapshot_ids(
             newer.fetched_at > SnapshotRow.fetched_at,
             sa.and_(newer.fetched_at == SnapshotRow.fetched_at, newer.id > SnapshotRow.id),
         ),
-        sa.or_(_not_known_empty(newer), ~_page_has_text(newer, as_of)),
+        sa.or_(_not_known_empty(newer), ~_page_has_text(newer, as_of, entity_id)),
         _fetched_by(newer, as_of),
+        *not_hidden(newer.id, entity_id),
     )
     stmt = sa.select(SnapshotRow.id).where(
         ~beaten,
-        sa.or_(_not_known_empty(SnapshotRow), ~_page_has_text(SnapshotRow, as_of)),
+        sa.or_(_not_known_empty(SnapshotRow), ~_page_has_text(SnapshotRow, as_of, entity_id)),
         _fetched_by(SnapshotRow, as_of),
+        *not_hidden(SnapshotRow.id, entity_id),
     )
     if entity_id is not None:
         stmt = stmt.where(SnapshotRow.entity_id == entity_id)
