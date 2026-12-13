@@ -5702,7 +5702,12 @@ def _assess_unit_hash(
     if staged and gate_own_service:  # CV-10: hash unchanged when the flag is off
         parts.append(["gate_own_service", "cv10-gos-v1"])
     if staged and gate_ceiling:  # CV-10 Proposal 1: hash unchanged when the flag is off
-        parts.append(["gate_ceiling", assess_staged.GATE_CEILING_VERSION])
+        # ASSESS-721: a closed pair gets its own version, so an answer of the old rule is replaced
+        closed = gated.reason == assess_staged.NOT_IN_INVENTORY
+        version = (
+            assess_staged.GATE_CLOSED_VERSION if closed else assess_staged.GATE_CEILING_VERSION
+        )
+        parts.append(["gate_ceiling", version])
         ceiling = assess_staged.gate_ceiling(pack.rubric, criterion, brief, gated)
         if ceiling is not None:  # run the extractor; the cap is applied after routing
             gated = assess_staged.GateResult(None, ceiling.items, ceiling)
@@ -6462,13 +6467,15 @@ def run_assess(
     get no CALIBRATE_WEAK text; the hash covers the list only when set. ``gate_own_service``
     (CV-10) needs ``--staged``: the gate accepts own-service-marked offerings (stored markers).
     ``gate_ceiling`` (CV-10 Proposal 1, opt-in; removed or made default at CV-11) needs
-    ``--staged``: a soft gate failure (:func:`core.assess_staged.gate_ceiling`) runs the extractor
-    and the stored status is capped, keeping the gate reason. ``subject_match`` (CV-10 Proposal 2,
-    opt-in; same lifecycle) needs ``--staged`` and is not combined with ``--calibrate-weak``
-    (exit 2): the extractor returns ``subject_match`` and ``adjacent``/``none`` is stored silent
-    (``subject_not_direct``). ``conjunct_cap`` (CV-10 r288, opt-in; same lifecycle) needs
-    ``--staged``: for a criterion with ``partial_cap`` the verifier also reports coverage and a
-    ``partial`` answer caps the status (:func:`core.assess_staged.conjunct_capped`).
+    ``--staged``: a soft gate failure (:func:`core.assess_staged.gate_ceiling`: the required
+    offering is listed, but weak or only mentioned) runs the extractor and the stored status is
+    capped, keeping the gate reason; an offering not listed closes the question (ASSESS-721).
+    ``subject_match`` (CV-10 Proposal 2, opt-in; same lifecycle) needs ``--staged`` and is not
+    combined with ``--calibrate-weak`` (exit 2): the extractor returns ``subject_match`` and
+    ``adjacent``/``none`` is stored silent (``subject_not_direct``). ``conjunct_cap`` (CV-10 r288,
+    opt-in; same lifecycle) needs ``--staged``: for a criterion with ``partial_cap`` the verifier
+    also reports coverage and a ``partial`` answer caps the status
+    (:func:`core.assess_staged.conjunct_capped`).
     ``quote_vote`` N (CV-10 r288; same lifecycle) needs ``--staged`` when N != 1: N extractor
     samples (with ``--batch``: N calls per batch, SA-09), majority status (ties lower;
     :func:`core.assess_staged.vote`).
@@ -11225,8 +11232,8 @@ def assess(
         bool | None,
         typer.Option(
             "--gate-ceiling/--no-gate-ceiling",
-            help="With --staged: a soft gate failure caps the status instead of abstaining "
-            "(CV-10).",
+            help="With --staged: a required offering listed but weak or only mentioned caps the "
+            "status instead of abstaining; one not listed abstains either way (CV-10).",
         ),
     ] = None,
     subject_match: Annotated[
