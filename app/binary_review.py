@@ -34,7 +34,7 @@ from core.binary_review import (
     sample_strata,
     silent_label,
 )
-from core.chunk_store import ChunkRow
+from core.chunk_store import ChunkRow, present_chunk
 from core.entity_store import Entity
 from core.scope_pack import PRESENCE_NOT_STATED, load_scope_pack
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
@@ -80,7 +80,7 @@ def build_rows(
                 text = " ".join(
                     conn.execute(
                         sa.select(ChunkRow.text)
-                        .where(ChunkRow.snapshot_id == sid)
+                        .where(ChunkRow.snapshot_id == sid, present_chunk())
                         .order_by(ChunkRow.seq)
                     ).scalars()
                 )

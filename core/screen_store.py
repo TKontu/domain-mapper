@@ -32,7 +32,7 @@ from sqlalchemy import Dialect, Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 from sqlalchemy.types import TypeDecorator
 
-from core.chunk_store import ChunkRow
+from core.chunk_store import ChunkRow, present_chunk
 from core.entity_store import STATUS_UNSCREENED, Entity
 from core.links import is_deferred_link
 from core.page_boilerplate import is_code_text, is_page_boilerplate
@@ -310,7 +310,7 @@ class _PageText:
     def _read_batch(self) -> None:
         stmt = (
             sa.select(ChunkRow.seq, ChunkRow.text)
-            .where(ChunkRow.snapshot_id == self._snapshot_id)
+            .where(ChunkRow.snapshot_id == self._snapshot_id, present_chunk())
             .order_by(ChunkRow.seq)
             .limit(_CHUNK_BATCH)
         )

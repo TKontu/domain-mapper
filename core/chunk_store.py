@@ -30,7 +30,8 @@ The declarative base is ``core.runs.Base`` (reused, not duplicated), so
 Schema migrations remain a separate item (residual below). The nullable
 ``embedding`` (JSON list of floats) and ``embedding_model`` columns belong to the
 Index stage (IX-01, ``core.embed_store``); :func:`store_chunks` writes them NULL,
-so re-chunking a snapshot invalidates its embeddings.
+so it drops a snapshot's embeddings; :func:`core.rechunk.rechunk_keeping_answers` keeps those of
+unchanged chunks, and old chunks that a citation needs (:func:`present_chunk`).
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ from typing import Final
 
 import sqlalchemy as sa
 from sqlalchemy import Engine
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
 
 from core.chunking import Chunk
 from core.language import detect_language
@@ -70,6 +71,25 @@ class ChunkRow(Base):
     embedding_model: Mapped[str | None] = mapped_column(sa.String(255))
 
 
+def present_chunk(row: type[ChunkRow] = ChunkRow) -> sa.ColumnElement[bool]:
+    """Whether ``row`` belongs to the last parse of its page, not to an earlier one (REPARSE-722).
+
+    ``landscape rechunk --keep-answers`` keeps an old chunk that a citation still needs after the
+    chunks of the new parse, so its ``seq`` is at least the snapshot's ``parsed_chunks``. A parse
+    numbers its chunks from 0 and writes that count with them; the boilerplate strip changes
+    neither. A snapshot with an unknown count (NULL) was never parsed that way: all are present.
+    """
+    page = aliased(SnapshotRow)
+    old = sa.exists().where(page.id == row.snapshot_id, page.parsed_chunks <= row.seq)
+    return ~old.correlate(row)
+
+
+PRESENT_CHUNK_SQL: Final = (
+    "NOT EXISTS (SELECT 1 FROM snapshot p WHERE p.id = c.snapshot_id AND p.parsed_chunks <= c.seq)"
+)
+""":func:`present_chunk` for readers in plain SQL; the chunk table is ``c`` there."""
+
+
 def store_chunks(
     engine: Engine,
     snapshot_id: int,
@@ -86,7 +106,7 @@ def store_chunks(
         session.execute(sa.delete(ChunkRow).where(ChunkRow.snapshot_id == snapshot_id))
         batch: list[ChunkRow] = []
         for chunk in chunks:
-            batch.append(_row(snapshot_id, chunk))
+            batch.append(chunk_row(snapshot_id, chunk))
             if len(batch) >= batch_size:
                 written += _flush(session, batch)
                 batch.clear()
@@ -100,7 +120,8 @@ def store_chunks(
     return written
 
 
-def _row(snapshot_id: int, chunk: Chunk) -> ChunkRow:
+def chunk_row(snapshot_id: int, chunk: Chunk) -> ChunkRow:
+    """The new row of one parsed ``chunk``, without a vector."""
     return ChunkRow(
         snapshot_id=snapshot_id,
         seq=chunk.seq,

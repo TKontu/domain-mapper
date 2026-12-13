@@ -8,9 +8,15 @@ least :data:`LONG_TEXT_WORDS` words the heading path is not looked at: a menu or
 stands under the title of each page, and is the same text all the same (TEXT-721). Pages counted are
 the entity's latest snapshot per URL that has chunks or an HTML media type (so a page emptied by
 an earlier pass still counts). PDF documents are not pages here (SO-01): they carry no site menu,
-so counting them would lower the share of one that is on every page. A chunk referenced by
-``evidence.chunk_id`` or ``assessment_retrieval.chunk_id`` is never deleted. Fewer than
+so counting them would lower the share of one that is on every page. A chunk that something stored
+refers to (:func:`cited_chunk_ids`) is never deleted, and an old chunk kept by ``rechunk
+--keep-answers`` is not read here at all: it must not be the one copy that stays. Fewer than
 ``min_pages`` pages strip nothing.
+
+Places that hold chunk ids (REPARSE-722): ``evidence.chunk_id``, ``assessment_retrieval.chunk_id``,
+``market_presence.evidence_id``, and inside JSON text ``entity_brief.roles_json``,
+``offering.markers_json`` and ``offering.verifier_json``. None is a foreign key.
+``page_note.notes_json`` holds places on its page, not ids.
 
 Section-level fingerprints (EQ-04; ported from the operator's TKontu/raappa
 ``src/services/extraction/domain_dedup.py``): pages are also grouped by URL path prefix (the first
@@ -26,15 +32,15 @@ chunks on one page arrive together and a page is counted once without holding a 
 texts are streamed in two passes and never held. Deletes flush in batches of
 :data:`DELETE_BATCH_SIZE` ids while the second pass streams; no list of all doomed ids is held.
 
-Production caller: ``_crawl_entity`` in ``app/cli.py``.
+Production callers: ``_crawl_entity`` in ``app/cli.py`` and :mod:`core.rechunk`.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
-from typing import Final
+from collections.abc import Iterable, Iterator
+from typing import Any, Final
 from urllib.parse import urlsplit
 
 import sqlalchemy as sa
@@ -42,7 +48,10 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from core.assessment_store import AssessmentRetrievalRow, EvidenceRow
-from core.chunk_store import ChunkRow
+from core.brief_store import EntityBriefRow, OfferingRow
+from core.chunk_store import ChunkRow, present_chunk
+from core.entity_store import Entity
+from core.presence_store import MarketPresenceRow
 from core.snapshot_store import SnapshotRow
 
 DEFAULT_MIN_SHARE: Final = 0.5
@@ -53,6 +62,64 @@ LONG_TEXT_WORDS: Final = 20
 DELETE_BATCH_SIZE: Final = 500
 STREAM_BATCH_SIZE: Final = 1000
 _CHUNKABLE_TYPES: Final = ("text/html", "application/xhtml+xml")  # adapters/html_parser.py
+JSON_CITATIONS: Final[tuple[sa.orm.InstrumentedAttribute[str], ...]] = (
+    EntityBriefRow.roles_json,
+    OfferingRow.markers_json,
+    OfferingRow.verifier_json,
+)
+"""Text columns with a JSON value that cites chunks: objects with ``chunk_id`` and ``quote``."""
+
+
+def merged_entity_ids(session: Session, entity_id: int) -> list[int]:
+    """``entity_id`` and every entity merged into it: a merge moves pages, not old profiles."""
+    ids = [entity_id]
+    for found in ids:  # grows while it is read: a source can have sources of its own
+        stmt = sa.select(Entity.id).where(Entity.merged_into == found).order_by(Entity.id)
+        ids += [i for i in session.scalars(stmt) if i not in ids]
+    return ids
+
+
+def json_citations(value: object) -> Iterator[dict[str, Any]]:
+    """Every object in the JSON ``value`` that has an integer ``chunk_id``."""
+    if isinstance(value, dict):
+        if isinstance(value.get("chunk_id"), int):
+            yield value
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            yield from json_citations(item)
+
+
+def json_citation_rows(
+    session: Session, entity_id: int
+) -> Iterator[tuple[sa.orm.InstrumentedAttribute[str], int, Any]]:
+    """``(column, row id, parsed value)`` of each :data:`JSON_CITATIONS` text of the entity.
+
+    Text that is not JSON cites nothing, as for its readers."""
+    owners = merged_entity_ids(session, entity_id)
+    for column in JSON_CITATIONS:
+        table = column.class_
+        stmt = sa.select(table.id, column).where(table.entity_id.in_(owners)).order_by(table.id)
+        for row_id, raw in session.execute(stmt).all():
+            try:
+                yield column, row_id, json.loads(raw)
+            except ValueError:
+                continue
+
+
+def cited_chunk_ids(session: Session, entity_id: int, ids: Iterable[int]) -> set[int]:
+    """Those of the entity's chunk ``ids`` that something stored refers to (module docstring)."""
+    wanted = set(ids)
+    found: set[int] = set()
+    for column in (
+        EvidenceRow.chunk_id,
+        AssessmentRetrievalRow.chunk_id,
+        MarketPresenceRow.evidence_id,
+    ):
+        found.update(i for i in session.scalars(sa.select(column).where(column.in_(wanted))) if i)
+    for _, _, value in json_citation_rows(session, entity_id):
+        found.update(c["chunk_id"] for c in json_citations(value) if c["chunk_id"] in wanted)
+    return found
 
 
 def _norm(text: str) -> str:
@@ -103,7 +170,7 @@ def _page_ids(session: Session, entity_id: int) -> dict[int, str]:
 def _stream(session: Session, page_ids: list[int]) -> Iterator[tuple[int, int, bytes]]:
     stmt = (
         sa.select(ChunkRow.id, ChunkRow.snapshot_id, ChunkRow.text, ChunkRow.heading_path)
-        .where(ChunkRow.snapshot_id.in_(page_ids))
+        .where(ChunkRow.snapshot_id.in_(page_ids), present_chunk())
         .order_by(ChunkRow.snapshot_id, ChunkRow.id)
         .execution_options(yield_per=STREAM_BATCH_SIZE)
     )
@@ -111,17 +178,8 @@ def _stream(session: Session, page_ids: list[int]) -> Iterator[tuple[int, int, b
         yield chunk_id, snapshot_id, _digest(text, heading_path)
 
 
-def _delete(session: Session, ids: list[int]) -> int:
-    referenced = set(
-        session.scalars(sa.select(EvidenceRow.chunk_id).where(EvidenceRow.chunk_id.in_(ids)))
-    )
-    referenced.update(
-        session.scalars(
-            sa.select(AssessmentRetrievalRow.chunk_id).where(
-                AssessmentRetrievalRow.chunk_id.in_(ids)
-            )
-        )
-    )
+def _delete(session: Session, entity_id: int, ids: list[int]) -> int:
+    referenced = cited_chunk_ids(session, entity_id, ids)
     doomed = [i for i in ids if i not in referenced]
     if doomed:
         session.execute(sa.delete(ChunkRow).where(ChunkRow.id.in_(doomed)))
@@ -142,61 +200,81 @@ def strip_entity_boilerplate(
     Entity-wide repeats go first; then per URL path-prefix group (module docstring).
     """
     with Session(engine) as session, session.begin():
-        pages = _page_ids(session, entity_id)
-        if len(pages) < max(min_pages, 1):
-            return 0
-        page_ids = list(pages)
-        prefix_of = {pid: path_prefix(url, path_depth) for pid, url in pages.items()}
-        del pages
-        group_size: dict[str, int] = {}
-        for prefix in prefix_of.values():
-            group_size[prefix] = group_size.get(prefix, 0) + 1
-        # Per key: (lowest chunk id, last page id seen, distinct page count). _stream groups
-        # chunks by page, so a page differing from the last one seen is a new page for the key.
-        seen: dict[tuple[bytes, str], tuple[int, int, int]] = {}
-        for chunk_id, snapshot_id, digest in _stream(session, page_ids):
-            key = (digest, prefix_of[snapshot_id])
-            prev = seen.get(key)
-            if prev is None:
-                seen[key] = (chunk_id, snapshot_id, 1)
-            else:
-                low, last, count = prev
-                seen[key] = (
-                    min(low, chunk_id),
-                    snapshot_id,
-                    count + (snapshot_id != last),
-                )
-        # Entity-wide: groups are disjoint, so page counts add up across prefixes.
-        totals: dict[bytes, tuple[int, int]] = {}
-        for (digest, _), (first, _last, on) in seen.items():
-            low, count = totals.get(digest, (first, 0))
-            totals[digest] = (min(low, first), count + on)
-        threshold = min_share * len(page_ids)
-        keep = {d: first for d, (first, count) in totals.items() if count >= threshold}
-        del totals
-        section_keep = {
-            key: first
-            for key, (first, _last, on) in seen.items()
-            if key[0] not in keep
-            and group_size[key[1]] >= max(min_pages, 1)
-            and on >= max(section_floor, min_share * group_size[key[1]])
-        }
-        del seen
-        if not keep and not section_keep:
-            return 0
-        # Deletes flush while the stream is open: only already-streamed ids are deleted, and an
-        # owner (lowest chunk id per key) is never deleted, so later rows' fate is unchanged.
-        removed = 0
-        batch: list[int] = []
-        for chunk_id, snapshot_id, digest in _stream(session, page_ids):
-            owner = keep.get(digest)
-            if owner is None:
-                owner = section_keep.get((digest, prefix_of[snapshot_id]))
-            if owner is not None and owner != chunk_id:
-                batch.append(chunk_id)
-                if len(batch) >= DELETE_BATCH_SIZE:
-                    removed += _delete(session, batch)
-                    batch = []
-        if batch:
-            removed += _delete(session, batch)
-        return removed
+        return strip_in_session(
+            session,
+            entity_id,
+            min_share=min_share,
+            min_pages=min_pages,
+            section_floor=section_floor,
+            path_depth=path_depth,
+        )
+
+
+def strip_in_session(
+    session: Session,
+    entity_id: int,
+    *,
+    min_share: float = DEFAULT_MIN_SHARE,
+    min_pages: int = DEFAULT_MIN_PAGES,
+    section_floor: int = DEFAULT_SECTION_FLOOR,
+    path_depth: int = DEFAULT_PATH_DEPTH,
+) -> int:
+    """:func:`strip_entity_boilerplate` inside the caller's transaction."""
+    pages = _page_ids(session, entity_id)
+    if len(pages) < max(min_pages, 1):
+        return 0
+    page_ids = list(pages)
+    prefix_of = {pid: path_prefix(url, path_depth) for pid, url in pages.items()}
+    del pages
+    group_size: dict[str, int] = {}
+    for prefix in prefix_of.values():
+        group_size[prefix] = group_size.get(prefix, 0) + 1
+    # Per key: (lowest chunk id, last page id seen, distinct page count). _stream groups
+    # chunks by page, so a page differing from the last one seen is a new page for the key.
+    seen: dict[tuple[bytes, str], tuple[int, int, int]] = {}
+    for chunk_id, snapshot_id, digest in _stream(session, page_ids):
+        key = (digest, prefix_of[snapshot_id])
+        prev = seen.get(key)
+        if prev is None:
+            seen[key] = (chunk_id, snapshot_id, 1)
+        else:
+            low, last, count = prev
+            seen[key] = (
+                min(low, chunk_id),
+                snapshot_id,
+                count + (snapshot_id != last),
+            )
+    # Entity-wide: groups are disjoint, so page counts add up across prefixes.
+    totals: dict[bytes, tuple[int, int]] = {}
+    for (digest, _), (first, _last, on) in seen.items():
+        low, count = totals.get(digest, (first, 0))
+        totals[digest] = (min(low, first), count + on)
+    threshold = min_share * len(page_ids)
+    keep = {d: first for d, (first, count) in totals.items() if count >= threshold}
+    del totals
+    section_keep = {
+        key: first
+        for key, (first, _last, on) in seen.items()
+        if key[0] not in keep
+        and group_size[key[1]] >= max(min_pages, 1)
+        and on >= max(section_floor, min_share * group_size[key[1]])
+    }
+    del seen
+    if not keep and not section_keep:
+        return 0
+    # Deletes flush while the stream is open: only already-streamed ids are deleted, and an
+    # owner (lowest chunk id per key) is never deleted, so later rows' fate is unchanged.
+    removed = 0
+    batch: list[int] = []
+    for chunk_id, snapshot_id, digest in _stream(session, page_ids):
+        owner = keep.get(digest)
+        if owner is None:
+            owner = section_keep.get((digest, prefix_of[snapshot_id]))
+        if owner is not None and owner != chunk_id:
+            batch.append(chunk_id)
+            if len(batch) >= DELETE_BATCH_SIZE:
+                removed += _delete(session, entity_id, batch)
+                batch = []
+    if batch:
+        removed += _delete(session, entity_id, batch)
+    return removed

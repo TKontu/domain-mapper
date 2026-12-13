@@ -32,7 +32,7 @@ from sqlalchemy.engine import Connection
 
 from core.assessment_store import AssessmentRetrievalRow, AssessmentRow, not_merged
 from core.binary_review import GATED_REASONS, hint_present, norm
-from core.chunk_store import ChunkRow
+from core.chunk_store import ChunkRow, present_chunk
 from core.runs import Run
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 
@@ -98,7 +98,9 @@ def _entity_pages(
         ).one()
         texts = list(
             conn.execute(
-                sa.select(ChunkRow.text).where(ChunkRow.snapshot_id == sid).order_by(ChunkRow.seq)
+                sa.select(ChunkRow.text)
+                .where(ChunkRow.snapshot_id == sid, present_chunk())
+                .order_by(ChunkRow.seq)
             ).scalars()
         )
         pages.count += 1

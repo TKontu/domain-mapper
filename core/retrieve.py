@@ -66,7 +66,7 @@ from sqlalchemy.orm import Session
 
 from adapters.embedding import Embedder, Reranker
 from core.assess import ChunkLabel, ChunkNeighbours
-from core.chunk_store import ChunkRow
+from core.chunk_store import ChunkRow, present_chunk
 from core.keyword_search import KeywordHit, search_chunks
 from core.links import names_deferred_subject
 from core.scope_pack import Criterion
@@ -260,9 +260,10 @@ def chunk_neighbours(engine: Engine, ids: Sequence[int]) -> dict[int, ChunkNeigh
             sa.and_(
                 near.snapshot_id == base.snapshot_id,
                 near.seq.in_([base.seq - 1, base.seq + 1]),
+                present_chunk(near),
             ),
         )
-        .where(base.id.in_(ids))
+        .where(base.id.in_(ids), present_chunk(base))
     )
     found: dict[int, dict[str, tuple[int, str]]] = {}
     with Session(engine) as session:

@@ -47,7 +47,7 @@ from core.assess import (
     _neutralise,
     format_evidence,
 )
-from core.chunk_store import ChunkRow
+from core.chunk_store import ChunkRow, present_chunk
 from core.scope_pack import Offering
 from core.snapshot_store import SnapshotRow
 
@@ -193,7 +193,9 @@ def chunk_context(
                 s: (nid, t)
                 for nid, s, t in session.execute(
                     sa.select(ChunkRow.id, ChunkRow.seq, ChunkRow.text).where(
-                        ChunkRow.snapshot_id == sid, ChunkRow.seq.in_([seq - 1, seq + 1])
+                        ChunkRow.snapshot_id == sid,
+                        ChunkRow.seq.in_([seq - 1, seq + 1]),
+                        present_chunk(),
                     )
                 )
             }

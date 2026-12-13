@@ -43,7 +43,7 @@ import sqlalchemy as sa
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, aliased
 
-from core.chunk_store import ChunkRow
+from core.chunk_store import ChunkRow, present_chunk
 from core.links import is_deferred_link
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 
@@ -163,7 +163,7 @@ def _pages(
         ChunkRow.embedding,
     ).where(ChunkRow.embedding_model == model)
     # EQ-03 rank 2: only chunks of the latest snapshot per page (and entity, if given).
-    stmt = stmt.where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)))
+    stmt = stmt.where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)), present_chunk())
     if with_url:  # aliased, so the subquery above does not correlate to this join
         page_of = aliased(SnapshotRow)
         stmt = stmt.add_columns(page_of.final_url).join(page_of, page_of.id == ChunkRow.snapshot_id)

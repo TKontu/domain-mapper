@@ -34,6 +34,8 @@ PDFs go to the parser service when ``MINERU_URL`` is set) with the current chunk
 :func:`~core.rechunk.rechunk_entity`, then strips boilerplate, printing
 ``entity <id> snapshots S chunks_before B chunks_after A stripped K`` per entity and a total line;
 an entity with referenced chunks is refused and a missing blob is reported (exit 1 for either).
+With ``--keep-answers`` (REPARSE-722) none is refused: unchanged chunks keep id and vector, and
+citations move to the new chunk with their quote (:func:`~core.rechunk.rechunk_keeping_answers`).
 
 ``web-search`` (DS-01) runs one query against SearXNG (``SEARXNG_URL``) and prints
 ``<rank>\t<url>\t<title>`` per result. With ``--save`` (DS-02) each result is also written as one
@@ -260,7 +262,7 @@ from core.brief_store import CurrentBrief, EntityBriefRow, current_briefs
 from core.candidate_list import CandidateListError, load_candidate_list
 from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.cell_state import cell_state, row_cell_state
-from core.chunk_store import ChunkRow
+from core.chunk_store import PRESENT_CHUNK_SQL, ChunkRow, present_chunk
 from core.chunking import Chunk
 from core.claim_check import (
     CONFIRMED,
@@ -367,7 +369,7 @@ from core.publish import PublishError, build_bundle
 from core.recall import MAX_LIMIT as RECALL_MAX_LIMIT
 from core.recall import RecallError, recall_candidates, validate_request
 from core.recapture import iter_candidate_observations, recapture_estimates
-from core.rechunk import rechunk_entity
+from core.rechunk import RechunkResult, rechunk_entity, rechunk_keeping_answers
 from core.resolve import ApplySummary, apply_resolution, group_candidates, normalize_domain
 from core.retrieve import _with_texts, chunk_labels, chunk_neighbours, retrieve_evidence
 from core.runs import (
@@ -3510,7 +3512,25 @@ def run_presences(scope: Path, entity_id: int) -> None:
     typer.echo(f"layers: {', '.join(layers)}")
 
 
-def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> None:
+def _kept_answer_counts(r: RechunkResult) -> dict[str, int]:
+    """Counts of one ``rechunk --keep-answers`` entity, as printed (REPARSE-722)."""
+    return {
+        "citations_in_place": r.citations_in_place,
+        "citations_moved": r.citations_moved,
+        "citations_kept": len(r.citations_kept),
+        "retrieval_in_place": r.retrieval_in_place,
+        "retrieval_moved": r.retrieval_moved,
+        "retrieval_kept": r.retrieval_kept,
+        "old_chunks_kept": r.kept_chunks,
+        "chunks_unchanged": r.unchanged,
+        "vectors_reused": r.vectors_reused,
+        "to_embed": r.to_embed,
+    }
+
+
+def run_rechunk(
+    scope: Path, entity_ids: list[int] | None, dry_run: bool, keep_answers: bool = False
+) -> None:
     """Re-chunk stored snapshots of the scope's entities (or ``--entity`` ids) from raw blobs.
 
     Per entity: ``entity <id> refused: N referenced chunks``, or ``entity <id> snapshot <sid>
@@ -3519,6 +3539,11 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
     writes`` first and writes nothing (``stripped`` is 0). Exit 1 if any entity was refused or any
     blob was missing. With ``MINERU_URL`` set, stored PDFs are parsed by that service (SO-01), also
     in a dry run; without it they are parse errors and keep their chunks.
+
+    ``keep_answers`` (REPARSE-722) uses :func:`~core.rechunk.rechunk_keeping_answers`: no entity is
+    refused, each citation left on an old chunk is listed, and each counts line and the total are
+    followed by one with citations, retrieval rows, vectors and chunks to embed. Its dry run does
+    the same work and rolls it back, so it prints exact counts.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -3546,6 +3571,8 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
 
     failed = False
     totals = [0, 0, 0, 0, 0]
+    kept_totals: Counter[str] = Counter()
+    rechunk_one = rechunk_keeping_answers if keep_answers else rechunk_entity
     if dry_run:
         typer.echo("dry-run: no writes")
     try:
@@ -3560,7 +3587,7 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
         else:
             ids = (entity.id for entity in iter_entities(engine, pack.scope.id))
         for entity_id in ids:
-            r = rechunk_entity(engine, entity_id, read_raw=read_raw, chunk=chunk, dry_run=dry_run)
+            r = rechunk_one(engine, entity_id, read_raw=read_raw, chunk=chunk, dry_run=dry_run)
             totals[0] += 1
             if r.refused:
                 typer.echo(f"entity {entity_id} refused: {r.refused} referenced chunks")
@@ -3575,6 +3602,12 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
                 f"entity {entity_id} snapshots {r.snapshots} chunks_before {r.chunks_before} "
                 f"chunks_after {r.chunks_after} stripped {r.stripped}"
             )
+            if keep_answers:
+                for kept in r.citations_kept:
+                    typer.echo(f"entity {entity_id} citation kept on old chunk: {kept}")
+                counts = _kept_answer_counts(r)
+                kept_totals.update(counts)
+                typer.echo(f"entity {entity_id} " + " ".join(f"{k} {v}" for k, v in counts.items()))
             for i, v in enumerate(
                 (r.snapshots, r.chunks_before, r.chunks_after, r.stripped), start=1
             ):
@@ -3587,6 +3620,8 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
         f"total entities {totals[0]} snapshots {totals[1]} chunks_before {totals[2]} "
         f"chunks_after {totals[3]} stripped {totals[4]}"
     )
+    if keep_answers:
+        typer.echo("total " + " ".join(f"{k} {v}" for k, v in kept_totals.items()))
     if failed:
         raise typer.Exit(1)
 
@@ -3791,7 +3826,7 @@ def _run_presence_extract_units(
                 n, top = conn.execute(
                     select(func.count(ChunkRow.id), func.max(ChunkRow.id))
                     .join(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id)
-                    .where(SnapshotRow.entity_id == entity_id)
+                    .where(SnapshotRow.entity_id == entity_id, present_chunk())
                 ).one()
             key = f"{pack.scope.id}\0{presence_type}\0{terms}\0{n}\0{top}\0{markers}"
             digest = hashlib.sha256(key.encode()).hexdigest()
@@ -6290,7 +6325,7 @@ def _has_chunks(engine: Engine, entity_id: int) -> bool:
     stmt = select(
         select(ChunkRow.id)
         .join(SnapshotRow, ChunkRow.snapshot_id == SnapshotRow.id)
-        .where(SnapshotRow.entity_id == entity_id)
+        .where(SnapshotRow.entity_id == entity_id, present_chunk())
         .exists()
     )
     with engine.connect() as conn:
@@ -7072,7 +7107,7 @@ def _chunk_fingerprints(
     stmt = (
         select(page.entity_id, page.final_url, ChunkRow.seq, ChunkRow.heading_path, ChunkRow.text)
         .join(ChunkRow, ChunkRow.snapshot_id == page.id)
-        .where(page.id.in_(current))
+        .where(page.id.in_(current), present_chunk())
         .order_by(page.entity_id, page.final_url, ChunkRow.seq)
         .execution_options(yield_per=500)
     )
@@ -9291,6 +9326,13 @@ def _screen_statuses(db: Path) -> dict[int, tuple[str, str]]:
     return {int(i): (str(d or ""), str(s or "")) for i, d, s in rows}
 
 
+def _present_chunk_sql(con: sqlite3.Connection) -> str:
+    """:data:`PRESENT_CHUNK_SQL`, or a true value for a store from before ``parsed_chunks``, which
+    cannot hold kept old chunks."""
+    columns = {row[1] for row in con.execute("PRAGMA table_info(snapshot)")}
+    return PRESENT_CHUNK_SQL if "parsed_chunks" in columns else "1"
+
+
 def _snapshot_text(con: sqlite3.Connection, snapshot_id: int | None) -> str | None:
     """Text of one snapshot; overlap of chunks is skipped within one document page.
 
@@ -9299,7 +9341,8 @@ def _snapshot_text(con: sqlite3.Connection, snapshot_id: int | None) -> str | No
     parts: list[str] = []
     end, last = 0, None
     for body, start, stop, page in con.execute(
-        "SELECT text, char_start, char_end, page FROM chunk WHERE snapshot_id = ? ORDER BY seq",
+        "SELECT text, char_start, char_end, page FROM chunk c WHERE snapshot_id = ?"
+        f" AND {_present_chunk_sql(con)} ORDER BY seq",
         (snapshot_id,),
     ):
         if page != last:
@@ -9330,7 +9373,8 @@ def _cited_text(
     (same,) = con.execute(
         "SELECT MIN(s.id) FROM snapshot s"
         " WHERE (s.final_url = :u OR s.url = :u) AND s.sha256 = :h"
-        " AND EXISTS (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id)",
+        " AND EXISTS (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id"
+        f" AND {_present_chunk_sql(con)})",
         {"u": url, "h": sha256},
     ).fetchone()
     return _snapshot_text(con, same)
@@ -9987,13 +10031,15 @@ def _newest_pages(con: sqlite3.Connection, entity_id: int) -> Iterator[tuple[int
     and dated by the later one. A page whose newest content has no text gives its older one.
     """
     done: set[str] = set()
+    present = _present_chunk_sql(con)
     for url, sha, fetched in con.execute(_OWN_PAGES_SQL, (entity_id, _SOURCE_KIND)).fetchall():
         key = unit_rows_mod.url_key(url)
         if key in done:
             continue
         (with_text,) = con.execute(
             "SELECT MIN(s.id) FROM snapshot s WHERE COALESCE(s.final_url, s.url) = ?"
-            " AND s.sha256 = ? AND EXISTS (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id)",
+            " AND s.sha256 = ? AND EXISTS"
+            f" (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id AND {present})",
             (url, sha),
         ).fetchone()
         if with_text is not None:
@@ -10008,7 +10054,9 @@ def _page_passages(
     for sid, url, sha, fetched in _newest_pages(con, entity_id):
         seen["pages"] += 1
         for (text,) in con.execute(
-            "SELECT text FROM chunk WHERE snapshot_id = ? ORDER BY seq", (sid,)
+            "SELECT text FROM chunk c WHERE snapshot_id = ?"
+            f" AND {_present_chunk_sql(con)} ORDER BY seq",
+            (sid,),
         ):
             seen["passages"] += 1
             seen["chars"] += len(text)
@@ -11511,9 +11559,17 @@ def rechunk(
         list[int] | None, typer.Option("--entity", help="Entity id (repeatable).")
     ] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Print the plan only.")] = False,
+    keep_answers: Annotated[
+        bool,
+        typer.Option(
+            "--keep-answers",
+            help="Also re-chunk entities with answers: citations move to the new chunk that holds "
+            "their quote, unchanged chunks keep their vector.",
+        ),
+    ] = False,
 ) -> None:
     """Re-chunk each entity's snapshots with the current chunker, then strip boilerplate."""
-    run_rechunk(scope, entity_ids, dry_run)
+    run_rechunk(scope, entity_ids, dry_run, keep_answers)
 
 
 @app.command(name="entity-names", help="Replace title-form entity names from page metadata.")
