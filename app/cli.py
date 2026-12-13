@@ -116,7 +116,6 @@ from sqlalchemy.orm import Session, aliased
 from adapters.accreditation_csv import CsvAccreditationRegister
 from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
 from adapters.business_csv import CsvBusinessRegister
-from adapters.certificate_search import ADAPTER as CERTIFICATE_ADAPTER
 from adapters.certificate_search import TIMEOUT_S as CERTIFICATE_TIMEOUT_S
 from adapters.certificate_search import USER_AGENT as CERTIFICATE_USER_AGENT
 from adapters.certificate_search import (
@@ -417,6 +416,7 @@ from core.source_tier import (
     labels_changed,
 )
 from core.tender_match import (
+    LEGAL_FORMS,
     AwardMatch,
     MatchEntity,
     in_window,
@@ -13179,6 +13179,8 @@ def entity_merge(
 
 # --- certificate-lookup (CERT-715) ------------------------------------------------------------
 
+CERTIFICATE_ADAPTER: Final = "certificate_search"
+
 
 def _certificate_transports(
     spec: SearchSpec,
@@ -13312,7 +13314,8 @@ def run_certificate_lookup(
             owners.setdefault(normalise_supplier(name), set()).add(entity_id)
     lookups: list[tuple[int, str, str]] = []
     for entity_id in sorted(set(entity_ids) or names):
-        usable = [(n, query_text(n)) for n in names[entity_id] if len(query_text(n)) >= 3]
+        queries_of = [(n, query_text(n, LEGAL_FORMS)) for n in names[entity_id]]
+        usable = [(n, q) for n, q in queries_of if len(q) >= 3]
         if not usable:
             typer.echo(f"entity {entity_id} skipped no-name")
         lookups += [(entity_id, name, query) for name, query in usable]
@@ -13351,7 +13354,7 @@ def run_certificate_lookup(
                 results: list[dict[str, Any]] = []
                 for certificate in answer.certificates:
                     relations = {
-                        name_relation(certificate.holder, n, normalise_supplier)
+                        name_relation(certificate.holder, n, normalise_supplier, LEGAL_FORMS)
                         for n in names[entity_id]
                     }
                     if relations == {"other"}:

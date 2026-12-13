@@ -1,7 +1,7 @@
 """Search a public certificate database by holder name, politely and with receipts (CERT-715).
 
 The database is declared in the private scope pack, never here: a ``sources.yaml`` entry with
-adapter :data:`ADAPTER` whose ``params`` are a :class:`SearchSpec`. Two kinds are known:
+adapter ``certificate_search`` whose ``params`` are a :class:`SearchSpec`. Two kinds are known:
 
 * ``search``: one JSON ``POST`` per query; the name goes into ``query_field`` next to the fixed
   ``body``. ``page_size`` is the most hits the site shows; an answer that may have been cut
@@ -37,7 +37,7 @@ import hashlib
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.client import HTTPException
@@ -50,9 +50,7 @@ from adapters.crawl_policy import RobotsFetch, RobotsPolicy
 from adapters.fetcher import FetchError
 from adapters.firecrawl import Transport
 from adapters.registers import RegisterError
-from core.tender_match import LEGAL_FORMS
 
-ADAPTER: Final = "certificate_search"
 USER_AGENT: Final = "certificate-lookup/1.0 (automated)"
 MIN_DELAY_S: Final = 2.0
 MAX_REQUESTS: Final = 80
@@ -137,12 +135,12 @@ class SearchAnswer:
     complete: bool
 
 
-def query_text(name: str) -> str:
+def query_text(name: str, legal_forms: Collection[str]) -> str:
     """``name`` as typed into a search field: no bracketed part, no outer legal form."""
     words = re.sub(r"\([^)]*\)", " ", name).split()
 
     def form(word: str) -> bool:
-        return re.sub(r"[^\w]+", "", word).casefold() in LEGAL_FORMS
+        return re.sub(r"[^\w]+", "", word).casefold() in legal_forms
 
     while len(words) > 1 and form(words[-1]):
         words.pop()
@@ -151,13 +149,15 @@ def query_text(name: str) -> str:
     return " ".join(words).strip(" ,;")
 
 
-def _legal_forms(name: str) -> set[str]:
+def _forms(name: str, legal_forms: Collection[str]) -> set[str]:
     words = re.sub(r"[^\w]+", " ", re.sub(r"\([^)]*\)", " ", name)).casefold().split()
     ends = {words[0], words[-1]} if len(words) > 1 else set()
-    return {"ltd" if w == "limited" else w for w in ends & LEGAL_FORMS}
+    return {"ltd" if w == "limited" else w for w in ends if w in legal_forms}
 
 
-def name_relation(holder: str, name: str, fold: Callable[[str], str]) -> Relation:
+def name_relation(
+    holder: str, name: str, fold: Callable[[str], str], legal_forms: Collection[str]
+) -> Relation:
     """``match`` when both fold to the same name, ``near`` when one's words include the other's.
 
     The fold drops the legal form, so two stated and different forms (``X Ltd``, ``X Oy``) are
@@ -167,7 +167,7 @@ def name_relation(holder: str, name: str, fold: Callable[[str], str]) -> Relatio
     if not a or not b:
         return "other"
     if a == b:
-        forms = _legal_forms(holder), _legal_forms(name)
+        forms = _forms(holder, legal_forms), _forms(name, legal_forms)
         return "match" if not all(forms) or forms[0] & forms[1] else "near"
     left, right = set(a.split()), set(b.split())
     return "near" if left <= right or right <= left else "other"

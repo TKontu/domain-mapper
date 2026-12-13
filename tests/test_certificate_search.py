@@ -19,7 +19,7 @@ from adapters.certificate_search import (
     query_text,
 )
 from adapters.fetcher import FetchError
-from core.tender_match import normalise_supplier
+from core.tender_match import LEGAL_FORMS, normalise_supplier
 
 URL = "https://certs.example/api/search"
 SEARCH = {
@@ -264,10 +264,10 @@ def test_bad_declaration_is_refused(change: dict[str, object]) -> None:
     ],
 )
 def test_name_relation(holder: str, name: str, relation: str) -> None:
-    assert name_relation(holder, name, normalise_supplier) == relation
+    assert name_relation(holder, name, normalise_supplier, LEGAL_FORMS) == relation
 
 
 def test_query_text_drops_the_legal_form_and_brackets_only() -> None:
-    assert query_text("Älpha-Testing Oy (alpha.example)") == "Älpha-Testing"
-    assert query_text("Alpha Group, LLC") == "Alpha Group"
-    assert query_text("Oy") == "Oy"
+    assert query_text("Älpha-Testing Oy (alpha.example)", LEGAL_FORMS) == "Älpha-Testing"
+    assert query_text("Alpha Group, LLC", LEGAL_FORMS) == "Alpha Group"
+    assert query_text("Oy", LEGAL_FORMS) == "Oy"
