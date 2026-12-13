@@ -269,3 +269,54 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
 - **Optional:** group evidence may be kept as a separate note labelled as the group's, never as a cell.
 - **Effect on fill:** the fill figure falls, because the dropped cells did not describe the provider in the row.
 - **Carried in:** `todo.md` UNIT-698 row.
+
+## Op 2026-12-12 Site terms that bar data collection are honoured (operator, relayed by the loop manager; drafted by planner, operator-owned per D-002)
+
+- **Context:** the terms of one provider group's site bar collecting its data. The store held 36 of its
+  pages, and no new crawl was allowed until a ruling (UNIT-700, open item site-terms-r701).
+- **Ruling:** the terms are honoured. The 36 stored pages are deleted with every item and map cell derived
+  from them, and the group's domains go on a crawl exclusion list.
+- **The provider stays on the map** from public registers only: trade register, accreditation register, filings.
+- **Effect on fill:** cells that rested on those pages become empty. That is the intended result.
+- **Carried in:** `todo.md` SITE-707 row.
+
+## Op 2026-12-12 Order of the next coverage work (operator, relayed by the loop manager; drafted by planner, operator-owned per D-002)
+
+- **Ruling, in this order:**
+  1. Parse the accreditation body's public scope documents into capability columns. They are authoritative
+     and exist for every accredited provider.
+  2. Parse the iXBRL financial statements of the open register API for revenue and employees, at 0 USD.
+  3. Draft a grid redesign as a decision PR for the operator: keep the columns that public sources can fill,
+     and show those that no public source can fill (price, turnaround) as 'not disclosed', not as gaps.
+- **Conditions:** public sources only; a paid step is estimated first and stays under 6 USD; local compute
+  only under a `gq` lease.
+- **Known limit of (2):** FINSTMT-683 found digital statements for 0 of 13 company ids, and no personnel
+  count in the API's described content. The item therefore repeats that free check before anything is built.
+- **Carried in:** `todo.md` SCOPE-707, FINSTMT-707 and GRID-707 rows.
+
+## Op PROPOSED: price and turnaround as columns, 'not disclosed' only after a search (PROPOSAL awaiting the operator; 2026-12-12; drafted by executor 708/A4, operator-owned per D-002)
+
+- **Status:** PROPOSAL. Nothing here is decided until the operator merges it.
+- **Context:** the ruling of 2026-12-12 (order of coverage work, item 3) asks for a grid that shows columns no public source
+  can fill (price, turnaround) as 'not disclosed' and leaves them out of the gap count. Measured on the 23 map rows, both examples
+  are public for some providers: turnaround is evidenced for 5 of 21 assessed (3 state a time), price amounts are in accepted
+  statements of 3 of 23 (lower bound). Neither is a column of the capability map, so the ruling as written changes its fill by zero
+  (309 of 1,104; 469 of 1,495). No column is shown so far to be unfillable (`docs/runs/GRID-707.md`).
+- **Options:** (a) the ruling as written: gain zero, amends 'Op r545 knowable only' for mosaic, entity pages and export;
+  (b) 'not disclosed' as a state of one provider's cell, only after a search; (c) turnaround and price as map columns from own sites.
+- **Proposed ruling:** (c), then (b) for these two columns.
+  1. Turnaround and price become columns of the capability map. They use the 2-provider rule, not the 30% rule for facts, which
+     they miss (3 of 23 each; 7 needed). A turnaround cell needs a stated time; a claim of speed is not enough.
+  2. A cell says 'not disclosed' only when the provider's own pages are stored and dated, the question was put to all their text in
+     the site's languages, a second model confirmed the empty answer, and the unit rule (LM r697) was applied. Otherwise it stays blank.
+  3. 'Not disclosed' cells stay in the denominator. The map reports three counts: value or listed; checked, not listed; blank,
+     with 'not disclosed' named as a part of the blank cells.
+  4. A whole column is 'not disclosed' and leaves the gap count only when such a search found nothing for every provider.
+- **Relation to earlier rulings:** 'Op r545 knowable only' stands for columns without evidence, until (4) applies to one; (4) then amends it to
+  show that column, still outside n/N. D-017's state 'not stated' is split into searched and not searched.
+- **Effect on fill:** comparable map 309 of 1,104 (28.0%) to 315 of 1,150 (27.4%); whole map 469 of 1,495 (31.4%) to 475 of 1,541
+  (30.8%). Without 'checked, not listed': 294 to 300 and 335 to 341. Six more facts, a lower percentage: that is the intended result.
+- **Cost:** two code items; under 1 USD for (c), about 1 to 3 USD for one full search (estimates, dry run first).
+- **Operator's choice:** merge as is, or name (a), (b) alone or (c) alone. Open: whether employees (5 of 23) and revenue (2 of 23),
+  also found on own sites, get the same treatment.
+- **Carried in:** `todo.md` GRID-707 row.
