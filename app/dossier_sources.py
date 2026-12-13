@@ -46,6 +46,7 @@ from adapters.crawl_policy import (
     SiteExcludedError,
     SiteRefusedError,
 )
+from core.chunk_store import PRESENT_CHUNK_SQL
 from core.dossier import (
     DossierPrice,
     EntityDeduper,
@@ -115,7 +116,8 @@ def stored_pages(engine: Engine, entity_id: int) -> Iterator[Page]:
                 "SELECT s.id, s.final_url, s.sha256, s.fetched_at, s.content_type FROM snapshot s "
                 "WHERE s.entity_id = :e AND s.id = (SELECT MAX(t.id) FROM snapshot t "
                 "WHERE t.entity_id = s.entity_id AND t.url = s.url) "
-                "AND EXISTS (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id) "
+                "AND EXISTS (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id "
+                f"AND {PRESENT_CHUNK_SQL}) "
                 "ORDER BY length(s.final_url), s.id"
             ),
             {"e": entity_id},
@@ -127,8 +129,8 @@ def stored_pages(engine: Engine, entity_id: int) -> Iterator[Page]:
         with engine.connect() as conn:
             for body, start, stop, number in conn.execute(
                 text(
-                    "SELECT text, char_start, char_end, page FROM chunk "
-                    "WHERE snapshot_id = :s ORDER BY seq"
+                    "SELECT text, char_start, char_end, page FROM chunk c "
+                    f"WHERE snapshot_id = :s AND {PRESENT_CHUNK_SQL} ORDER BY seq"
                 ),
                 {"s": sid},
             ):

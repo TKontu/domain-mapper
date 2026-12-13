@@ -30,7 +30,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from core.assess import ChunkLabel, chunk_header
-from core.chunk_store import ChunkRow
+from core.chunk_store import ChunkRow, present_chunk
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 
 DEFAULT_CAP = 240_000
@@ -84,7 +84,7 @@ def build_digest(
         ).all()
         chunks = session.execute(
             sa.select(ChunkRow.snapshot_id, ChunkRow.id, ChunkRow.heading_path, ChunkRow.text)
-            .where(ChunkRow.snapshot_id.in_([s.id for s in snaps]))
+            .where(ChunkRow.snapshot_id.in_([s.id for s in snaps]), present_chunk())
             .order_by(ChunkRow.snapshot_id, ChunkRow.seq, ChunkRow.id)
         ).all()
     by_snap: dict[int, list[tuple[int, list[str], str]]] = {}

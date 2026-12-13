@@ -21,7 +21,7 @@ from dataclasses import dataclass
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from core.chunk_store import ChunkRow
+from core.chunk_store import ChunkRow, present_chunk
 from core.snapshot_store import SnapshotRow
 
 _STREAM_BATCH = 500
@@ -133,7 +133,7 @@ def extract_presence(
         stmt = (
             sa.select(ChunkRow.id, ChunkRow.text)
             .join(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id)
-            .where(SnapshotRow.entity_id == entity_id)
+            .where(SnapshotRow.entity_id == entity_id, present_chunk())
             .order_by(ChunkRow.id)
             .execution_options(yield_per=_STREAM_BATCH)
         )

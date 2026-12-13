@@ -36,7 +36,7 @@ from core.assessment_store import (
     CurrentAssessment,
     iter_current_assessments,
 )
-from core.chunk_store import ChunkRow
+from core.chunk_store import ChunkRow, present_chunk
 from core.snapshot_store import SnapshotRow
 
 STATUSES = ("changed", "unchanged", "added", "removed")
@@ -123,7 +123,7 @@ def _text_digests(session: Session, snapshot_ids: Sequence[int]) -> dict[int, by
     for ids in batched(snapshot_ids, _IN_CHUNK):
         stmt = (
             sa.select(ChunkRow.snapshot_id, ChunkRow.text)
-            .where(ChunkRow.snapshot_id.in_(ids))
+            .where(ChunkRow.snapshot_id.in_(ids), present_chunk())
             .order_by(ChunkRow.snapshot_id, ChunkRow.seq)
             .execution_options(yield_per=_STREAM_BATCH)
         )
@@ -247,7 +247,11 @@ def _added_with_chunks(engine: Engine, compared: _Comparison) -> set[str]:
     found: set[str] = set()
     with Session(engine) as session:
         for ids in batched(added, _IN_CHUNK):
-            stmt = sa.select(ChunkRow.snapshot_id).where(ChunkRow.snapshot_id.in_(ids)).distinct()
+            stmt = (
+                sa.select(ChunkRow.snapshot_id)
+                .where(ChunkRow.snapshot_id.in_(ids), present_chunk())
+                .distinct()
+            )
             found.update(added[snapshot_id] for snapshot_id in session.scalars(stmt))
     return found
 

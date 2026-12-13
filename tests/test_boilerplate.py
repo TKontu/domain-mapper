@@ -317,9 +317,9 @@ def test_doomed_chunks_deleted_in_streamed_batches(
             streamed[0] += 1
             yield row
 
-    def recording_delete(session: Session, batch: list[int]) -> int:
+    def recording_delete(session: Session, entity_id: int, batch: list[int]) -> int:
         calls.append((list(batch), streamed[0]))
-        return real_delete(session, batch)
+        return real_delete(session, entity_id, batch)
 
     monkeypatch.setattr(bp, "_stream", counting_stream)
     monkeypatch.setattr(bp, "_delete", recording_delete)

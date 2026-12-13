@@ -32,7 +32,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from adapters.embedding import Embedder
-from core.chunk_store import ChunkRow
+from core.chunk_store import ChunkRow, present_chunk
 from core.entity_store import Entity
 from core.snapshot_store import SnapshotRow
 
@@ -56,8 +56,12 @@ def pending_chunks(
     model: str, scope_id: str | None = None, *, other_scopes: bool = False
 ) -> sa.ColumnElement[bool]:
     """Whether a chunk lacks a ``model`` embedding and is not of another scope than ``scope_id``;
-    with ``other_scopes``, only those of another scope."""
-    clauses = [sa.or_(ChunkRow.embedding_model.is_(None), ChunkRow.embedding_model != model)]
+    with ``other_scopes``, only those of another scope. An old chunk kept for a citation is never
+    pending: no search reads it."""
+    clauses = [
+        sa.or_(ChunkRow.embedding_model.is_(None), ChunkRow.embedding_model != model),
+        present_chunk(),
+    ]
     if scope_id is not None:
         other = _of_other_scopes(scope_id)
         clauses.append(other if other_scopes else ~other)
