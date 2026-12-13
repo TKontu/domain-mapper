@@ -3,7 +3,7 @@
 The search API's ``winner-identifier`` also lists losing bidders (docs/runs/TENDER-713.md), so
 the winner is read from the notice file (eForms XML): settled contract -> lot tender -> tendering
 party -> organisation. :class:`NoticeFiles` fetches one file at a time through an injected
-transport; :func:`parse_notice` turns it into :class:`core.tender_match.NoticeTenders`, which
+transport; :func:`parse_notice` turns it into :class:`NoticeTenders`, which
 :func:`core.tender_match.award_outcome` judges.
 
 Safety: the URL is built from a checked notice id on :data:`HOST`, and :func:`own_host` is the
@@ -20,12 +20,11 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import Final
 from urllib.parse import urlsplit
 from xml.etree.ElementTree import Element, TreeBuilder
 from xml.parsers import expat
-
-from core.tender_match import Bidder, NoticeTenders, Tender
 
 HOST: Final = "ted.europa.eu"
 MAX_BYTES: Final = 10_000_000
@@ -39,6 +38,31 @@ _NOTICE_ID = re.compile(r"[0-9]{1,12}-[0-9]{4}")
 
 NoticeTransport = Callable[[str], tuple[int, bytes]]
 """GET one URL; returns the status and at most ``MAX_BYTES + 1`` body bytes."""
+
+
+@dataclass(frozen=True)
+class Bidder:
+    """One organisation behind a tender, as the notice file names it."""
+
+    names: tuple[str, ...]
+    identifiers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Tender:
+    """One lot tender: its lots, every member of the tendering party, and whether it is signed."""
+
+    lots: tuple[str, ...]
+    bidders: tuple[Bidder, ...]
+    signed: bool
+
+
+@dataclass(frozen=True)
+class NoticeTenders:
+    """The tenders of one notice; ``complete`` when every signed contract names its parties."""
+
+    tenders: tuple[Tender, ...]
+    complete: bool
 
 
 class _Unreadable(ValueError):

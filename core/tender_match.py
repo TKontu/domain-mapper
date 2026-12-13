@@ -22,7 +22,7 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Protocol
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Mapped, Session, mapped_column
@@ -110,29 +110,36 @@ def match_award(
     return Match("unmatched")
 
 
-@dataclass(frozen=True)
-class Bidder:
+class Bidder(Protocol):
     """One organisation behind a tender, as the notice file names it."""
 
-    names: tuple[str, ...]
-    identifiers: tuple[str, ...]
+    @property
+    def names(self) -> Sequence[str]: ...
+    @property
+    def identifiers(self) -> Sequence[str]: ...
 
 
-@dataclass(frozen=True)
-class Tender:
+class Tender(Protocol):
     """One lot tender: its lots, every member of the tendering party, and whether it is signed."""
 
-    lots: tuple[str, ...]
-    bidders: tuple[Bidder, ...]
-    signed: bool
+    @property
+    def lots(self) -> Sequence[str]: ...
+    @property
+    def bidders(self) -> Sequence[Bidder]: ...
+    @property
+    def signed(self) -> bool: ...
 
 
-@dataclass(frozen=True)
-class NoticeTenders:
-    """The tenders of one notice; ``complete`` when every signed contract names its parties."""
+class NoticeTenders(Protocol):
+    """What :func:`award_outcome` needs of a notice (:mod:`adapters.ted_notice` provides it).
 
-    tenders: tuple[Tender, ...]
-    complete: bool
+    ``complete`` is true when every signed contract names its parties.
+    """
+
+    @property
+    def tenders(self) -> Sequence[Tender]: ...
+    @property
+    def complete(self) -> bool: ...
 
 
 def award_outcome(

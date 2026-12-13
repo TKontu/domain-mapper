@@ -13,6 +13,9 @@ of the 16.** Each row agrees with the separate check made in TENDER-713.
 
 The content of the 33 rows was identical before and after the second run (same hash).
 
+After the live run, type definitions moved between two modules to keep the import rule (adapters do not import core). The final code was checked offline
+on the 57 notice files stored by TENDER-713, with the same 17 and 16 for these rows. It was not run live again.
+
 ## What decides
 - The search field `winner-identifier` finds the notice, but it also lists losing bidders. The notice file decides: signed contract, its tender, the
   tendering party, its organisations. Any member of a winning consortium has won.
