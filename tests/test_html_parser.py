@@ -313,3 +313,33 @@ def test_table_survives_parse_and_chunk_under_its_heading() -> None:
     holders = [c for c in chunks if table in c.text]
     assert len(holders) == 1
     assert holders[0].heading_path == ("Guide", "Prices")
+
+
+def test_form_holding_the_main_heading_is_kept() -> None:
+    """A shop product page or a one-form site: the form is the page content (TEXT-717)."""
+    body = (
+        b"<body><header>menu</header><form action='/cart'><h1>Widget check</h1>"
+        b"<p>Includes a report.</p><span>12,50 EUR</span><script>track()</script>"
+        b"<nav>inner menu</nav></form><h2>Other products</h2>"
+        b"<form action='/news'><h2>Newsletter</h2><label>Email</label></form></body>"
+    )
+    assert parse(body).markdown.split("\n\n") == [
+        "# Widget check",
+        "Includes a report.",
+        "12,50 EUR",
+        "## Other products",
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<body><form><nav><h1>Menu</h1></nav><label>Email</label></form><p>after</p></body>",
+        b"<body><aside><form><h1>Ask us</h1></form></aside><p>after</p></body>",
+        b"<body><div><form><label>Email</label></div><h1></h1><p>after</p></body>",
+        b"<body><form><h1></h1><label>Email</label></form><p>after</p></body>",
+    ],
+    ids=["heading-in-dropped-child", "form-in-dropped-parent", "heading-after", "empty-heading"],
+)
+def test_form_without_its_own_main_heading_stays_dropped(body: bytes) -> None:
+    assert parse(body).markdown == "after"

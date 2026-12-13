@@ -19,6 +19,8 @@ Conversion:
   ``footer``, ``aside`` and ``form`` are dropped with their content. A dropped
   element left unclosed stops swallowing text at the closing tag of an
   enclosing element or at ``</body>``, so later body text still appears.
+* A ``form`` with its own ``h1`` text is kept: there the form is the content of the page (a shop's
+  product page, a site built as one form), not a contact or search form (TEXT-717).
 * ``pre`` keeps its newlines and spaces and is emitted as a fenced code block.
 * ``title`` supplies :attr:`ParsedDocument.title` and is removed from the body.
 * Runs of whitespace collapse to one space; ``br`` becomes a line break. A
@@ -78,6 +80,7 @@ _BLOCK_TAGS = frozenset(
         "fieldset",
         "figcaption",
         "figure",
+        "form",
         "hr",
         "html",
         "main",
@@ -190,11 +193,56 @@ class _Table:
         self.claimed = start
 
 
-class _MarkdownBuilder(HTMLParser):
-    """Collect ATX Markdown blocks from one HTML body."""
+class _ContentForms(HTMLParser):
+    """Find the forms, numbered in document order, that hold an ``h1`` with text."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
+        self.kept: set[int] = set()
+        self._count = 0
+        self._open: list[tuple[str, int]] = []  # tag, form number (-1 for other tags)
+        self._around_h1: list[int] = []  # forms around the open h1, until its first text
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _VOID_TAGS:
+            return
+        self._open.append((tag, self._count if tag == "form" else -1))
+        self._count += tag == "form"
+        if tag == "h1" and not any(t in _DROPPED_TAGS and t != "form" for t, _ in self._open):
+            self._around_h1 = [number for _, number in self._open if number >= 0]
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"h1", "form"}:
+            self._around_h1 = []
+        for index in range(len(self._open) - 1, -1, -1):
+            if self._open[index][0] == tag:
+                del self._open[index:]
+                return
+
+    def handle_data(self, data: str) -> None:
+        if self._around_h1 and data.strip():
+            self.kept.update(self._around_h1)
+            self._around_h1 = []
+
+
+def _content_forms(text: str) -> set[int]:
+    """Numbers of the forms to keep; most pages have none and are not read twice."""
+    lowered = text.lower()
+    if "<form" not in lowered or "<h1" not in lowered:
+        return set()
+    scan = _ContentForms()
+    scan.feed(text)
+    scan.close()
+    return scan.kept
+
+
+class _MarkdownBuilder(HTMLParser):
+    """Collect ATX Markdown blocks from one HTML body; ``forms`` are the forms to keep."""
+
+    def __init__(self, forms: set[int]) -> None:
+        super().__init__(convert_charrefs=True)
+        self._kept_forms = forms
+        self._form_count = 0
         self.blocks: list[tuple[str, str]] = []
         self._inline = ""
         self._heading: int | None = None
@@ -230,9 +278,11 @@ class _MarkdownBuilder(HTMLParser):
         if tag not in _VOID_TAGS:
             self._open_tags.append(tag)
         depth = len(self._open_tags) - 1
+        kept_form = tag == "form" and self._form_count in self._kept_forms
+        self._form_count += tag == "form"
         if self._drop_start is not None:
             return
-        if tag in _DROPPED_TAGS:
+        if tag in _DROPPED_TAGS and not kept_form:
             self._drop_start = depth
             return
         if tag == "pre":
@@ -466,7 +516,7 @@ class HtmlParser:
             text = body.decode(codec, errors="replace")
         except LookupError:
             raise ParseError(f"unknown charset: {charset!r}") from None
-        builder = _MarkdownBuilder()
+        builder = _MarkdownBuilder(_content_forms(text))
         builder.feed(text)
         builder.close()
         return ParsedDocument(
