@@ -763,7 +763,7 @@ def test_normal_mode_output_and_verdict_file_are_pinned(jc: _Cli) -> None:
     assert [sorted(json.loads(x)) for x in lines[1:]] == [["batch", "pass", "usd", "verdicts"]] * 2
 
 
-# --- prompt v3 (GAP-707) -------------------------------------------------------------------------
+# --- one prompt: v3 of GAP-707 was removed after GAP-708 -----------------------------------------
 
 # sha256 of judge_prompt for the two pairs below, taken on the code before v3 existed
 V2_SHA256 = "652cdb3e4a9e85f1f900cac6f1e35686da6ae9b74b165aae6c6e1f69977cc60f"
@@ -775,45 +775,32 @@ def _two_pairs() -> tuple[list[lj.Pair], dict[str, Any]]:
     return pairs, {i.id: i for i in (service, method)}
 
 
-def test_prompt_v2_is_the_default_and_stays_byte_for_byte() -> None:
+def test_prompt_v2_stays_byte_for_byte() -> None:
     pairs, items = _two_pairs()
+    assert lj.PROMPT_VERSION == "v2"
     prompt = lj.judge_prompt(pairs, items)
     assert hashlib.sha256(prompt.encode()).hexdigest() == V2_SHA256
-    assert lj.judge_prompt(pairs, items, "v2") == prompt
 
 
-def test_prompt_v3_differs_from_v2_in_the_service_paragraph_only() -> None:
-    # GAP-707 tested exactly this paragraph: another text needs another version.
-    pairs, items = _two_pairs()
-    v2, v3 = (lj.judge_prompt(pairs, items, v).split("\n\n") for v in ("v2", "v3"))
-    changed = [(a, b) for a, b in zip(v2, v3, strict=True) if a != b]
-    assert len(changed) == 1 and changed[0][0].startswith("Label type service:")
-    assert changed[0][1] == (
-        'Label type service: "supported" only if the statement or quote says that the provider'
-        " offers its customers a service of the kind the label names: the label itself, a plain"
-        " synonym, or a narrower service that plainly is one of that kind. First name to"
-        " yourself the kind of service the text offers, then compare it with the label read as a"
-        " whole. A label that joins several kinds needs only one of them, with the words that"
-        " qualify it. A general word that the text and the label share and that also fits"
-        " services of quite other kinds is not enough. If a specialist would file the service"
-        " under another kind than the label, or the label is merely the closest one at hand or"
-        " has something to do with the service, that is not support. If the label names an"
-        " object, material or field, the text must show it too. A step, tool or side effect of a"
-        " service of another kind is not support, unless the text offers it as a service of its"
-        " own. An activity that the provider carries out for itself, a method or equipment it"
-        " only uses, and a general claim of competence or experience are not support."
-    )
-
-
-def test_prompt_version_option_is_sent_recorded_and_bound_to_the_verdict_file(jc: _Cli) -> None:
+def test_there_is_no_prompt_version_option(jc: _Cli) -> None:
     _many(jc, 3)
-    assert jc.run("--prompt-version", "v3").exit_code == 0
-    assert all("or the label is merely" in p for p in jc.prompts)
-    assert jc.doc()["judge"]["prompt_version"] == "v3"
-    assert json.loads(jc.log.read_text().splitlines()[0])["params"]["prompt_version"] == "v3"
+    res = jc.run("--prompt-version", "v2")
+    assert res.exit_code == 2 and "No such option" in res.stderr and jc.calls == []
+
+
+def test_a_stored_v3_verdict_file_is_not_resumed_but_its_rejections_are_read(jc: _Cli) -> None:
+    _many(jc, 3)
+    jc.judge = lambda e: "not supported"
+    assert jc.run().exit_code == 0
+    head, *rest = jc.log.read_text().splitlines(keepends=True)
+    params = json.loads(head)["params"]
+    assert params["prompt_version"] == "v2"
+    v3 = json.dumps({"params": {**params, "prompt_version": "v3"}}) + "\n"
+    jc.log.write_text("".join([v3, *rest]))
+    jc.calls = []
     res = jc.run("--resume")
-    assert res.exit_code == 2 and "changed prompt_version" in res.stderr
-    assert jc.run("--prompt-version", "v1").exit_code == 2
+    assert res.exit_code == 2 and "changed prompt_version" in res.stderr and jc.calls == []
+    assert len(lj.rejected_pairs(jc.log)) == 3
 
 
 # --- one --fill-gaps file, earlier rejections, adding to a judged taxonomy (GAP-707) -------------

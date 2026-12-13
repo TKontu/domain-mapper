@@ -8681,14 +8681,6 @@ def capability_judge_cmd(
             " verdict file there is no call.",
         ),
     ] = None,
-    prompt_version: Annotated[
-        Literal["v2", "v3"] | None,
-        typer.Option(
-            "--prompt-version",
-            help="Judge prompt; v3 is v2 with a strict rule for service labels. Default"
-            f" {label_judge_mod.PROMPT_VERSION}.",
-        ),
-    ] = None,
     budget_usd: Annotated[
         float,
         typer.Option(
@@ -8751,7 +8743,6 @@ def capability_judge_cmd(
         drop=drop_label or [], batch_size=batch_size, seed=seed, max_tokens=max_tokens,
         effort=None if reasoning_effort == "default" else reasoning_effort,
         skip=skip_rejected or [], add_to=add_to,
-        prompt_version=prompt_version or label_judge_mod.PROMPT_VERSION,
     )  # fmt: skip
 
 
@@ -8801,7 +8792,6 @@ def run_capability_judge(
     effort: ReasoningEffort | None,
     skip: Sequence[Path],
     add_to: Path | None,
-    prompt_version: str,
 ) -> None:
     """Judge the pairs of ``taxonomies`` and write the supported ones to ``out``.
 
@@ -8861,7 +8851,7 @@ def run_capability_judge(
         "taxonomies": digests,
         "judge": f"{judge.provider}/{judge.model}",
         "reasoning_effort": effort,
-        "prompt_version": prompt_version,
+        "prompt_version": label_judge_mod.PROMPT_VERSION,
         "seed": seed,
         "batch_size": batch_size,
         "dropped_labels": sorted(set(drop)),
@@ -8880,7 +8870,7 @@ def run_capability_judge(
     todo = [b for b in batches if b.id not in accepted]
     if resume:
         typer.echo(f"resume: {len(accepted)} of {len(batches)} batches have verdicts")
-    prompts = {b.id: label_judge_mod.judge_prompt(b.pairs, by_id, prompt_version) for b in todo}
+    prompts = {b.id: label_judge_mod.judge_prompt(b.pairs, by_id) for b in todo}
     cost_of = functools.partial(
         label_judge_mod.estimate_usd, list(prompts.values()), rates=(judge.rate_in, judge.rate_out)
     )
@@ -8953,7 +8943,7 @@ def run_capability_judge(
     record = {
         "model": f"{judge.provider}/{judge.model}",
         "family": judge.family,
-        "prompt_version": prompt_version,
+        "prompt_version": label_judge_mod.PROMPT_VERSION,
         "passes": label_judge_mod.PASSES,
         "reasoning_effort": effort,
         "seed": seed,
