@@ -1,5 +1,7 @@
 # SITE-710: `site-purge` puts back entity names taken from an excluded domain (round 710 / A2)
 
+> Replaced: by the ruling of 2026-12-13 stored pages of an excluded site stay in use and `site-purge` is gone, see SITE-721.md.
+
 Base 32ef6de. Aggregates only (D-003), 0 USD, no model call, no site opened.
 **Result, on a copy of a real store: `entity-names --apply` renamed 13 entities, 2 of them from pages of two domains that a private pack copy
 then excluded. After `site-purge` both still had that name with the base code; with this change both have their old name, and the other 11 kept theirs.**

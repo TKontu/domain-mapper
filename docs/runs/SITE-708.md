@@ -1,5 +1,7 @@
 # SITE-708: stored pages of an excluded domain stay out of `screen`, `understand` and `assess` (round 708 / A2)
 
+> Replaced: by the ruling of 2026-12-13 stored pages of an excluded site stay in use and `site-purge` is gone, see SITE-721.md.
+
 Base 4dd9da3. Aggregates only (D-003), 0 USD, no model call, no site opened.
 **Result, on a copy of a real store with fake models: of the prompts of the three commands, 58 carried text of the excluded pages without
 the exclusion and none with it. Retrieval rows of excluded chunks: 180 without, 0 with. A pack that excludes nothing has the same keys as before.**

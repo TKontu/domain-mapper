@@ -175,13 +175,11 @@ def build_entity(
     link_terms: tuple[str, ...],
     web: Web | None,
     robots_sitemaps: Callable[[EntityRef], list[str]] | None = None,
-    excluded: ExcludedDomains | None = None,
 ) -> EntityReport:
     """Write ``out/<id>/pages.jsonl`` and ``bundle.md`` for ``entity``; return its counts.
 
-    No page of an ``excluded`` domain is used, stored ones included (SITE-707).
+    ``web`` refuses the addresses that may not be requested; stored pages are all used.
     """
-    excluded = excluded or ExcludedDomains()
     report = EntityReport(entity.id)
     directory = out / str(entity.id)
     directory.mkdir(parents=True, exist_ok=True)
@@ -221,8 +219,6 @@ def build_entity(
                 bundle.write(f"\n\n# Source: {page.url}\n\n{kept}\n")
 
         for page in stored_pages(engine, entity.id):
-            if excluded.refuse(page.url):
-                continue
             seen.add(url_key(page.url))
             if report.pages >= page_cap:
                 report.capped = True
@@ -231,11 +227,10 @@ def build_entity(
         if web is None:
             return report
         sitemaps = robots_sitemaps(entity) if robots_sitemaps else []
-        found = [u for u in sitemap_urls(web, entity, sitemaps) if not excluded.refuse(u)]
         primary = entity.primary_domain.lower()
         room = page_cap - report.pages
         candidates = rank_sitemap_urls(
-            found,
+            sitemap_urls(web, entity, sitemaps),
             hosts=(primary, www_counterpart(primary)),
             link_terms=link_terms,
             exclude=seen,

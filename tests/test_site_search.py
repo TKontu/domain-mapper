@@ -550,7 +550,7 @@ def test_cli_check_pages_adds_the_check_to_stored_records_without_a_model(
     con.execute("INSERT INTO chunk (snapshot_id, seq, text) VALUES (1, 0, ?)", (COOKIES,))
     con.commit()
     pages = cli._own_pages(con, 1)
-    text = sc.text_digest(cli._page_passages(con, 1, cli.ExcludedDomains([]), cli.Counter()))
+    text = sc.text_digest(cli._page_passages(con, 1, cli.Counter()))
     con.close()
     old = [_record(pages=pages, text_sha256=text), _record(kind="turnaround", pages=pages)]
     source = tmp_path / "old.jsonl"

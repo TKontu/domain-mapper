@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
 import pytest
-import yaml
 from typer.testing import CliRunner
 
 from adapters.llm import LlmResult
@@ -44,15 +42,6 @@ class _Case:
                 return LlmResult("", case.answer, 1, 1, 0.0, False)  # type: ignore[arg-type]
 
         monkeypatch.setattr(cli, "_make_dossier_llm", lambda *a, **kw: Fake())
-
-    def exclude(self, *domains: str) -> None:
-        """Use a pack that excludes ``domains`` only; the example pack excludes one itself."""
-        self.scope = self.dir / f"pack{len(domains)}"
-        shutil.copytree(EXAMPLE_SCOPE, self.scope)
-        path = self.scope / "scope.yaml"
-        data = yaml.safe_load(path.read_text())
-        data["excluded_domains"] = [{"domain": d, "reason": "asked", "since": "2026-01-02"} for d in domains]
-        path.write_text(yaml.safe_dump(data))
 
     def write(self, services: object, sectors: object = None, **doc: object) -> None:
         full = {"prompt_version": "v1", "model": "deepseek-v4-flash", "judge": JUDGE, **doc}
@@ -117,7 +106,7 @@ def test_label_that_a_judge_left_empty_is_sent_with_a_note(case: _Case, mode: st
 def test_label_emptied_after_the_file_was_written_is_refused(
     case: _Case, mode: str, record: dict[str, object]
 ) -> None:
-    """``site-purge`` takes the ids out of the taxonomy too; the counts of the file stay."""
+    """Ids were taken out of the taxonomy; the counts of the file stay."""
     case.write({"Testing": [KEPT], "Lost": []}, judge=None, **record)
     res = case.run(mode)
     assert res.exit_code == 2 and "1 label(s)" in res.stderr and "'Lost'" in res.stderr
@@ -130,24 +119,11 @@ def test_extend_without_a_call_for_the_group_is_not_refused(case: _Case) -> None
     assert res.exit_code == 0 and case.prompts == [], res.output
 
 
-def test_families_needs_items_only_for_a_pack_with_excluded_domains(case: _Case) -> None:
-    case.exclude()
+def test_families_does_not_need_items(case: _Case) -> None:
+    """Also for a pack with excluded domains, as the example pack is (SITE-721)."""
     case.write({"Testing": [KEPT], "Lost": [GONE]})
     assert case.run("--families", items=False).exit_code == 0
     assert len(case.prompts) == 1
-    case.exclude("unrelated.test")
-    res = case.run("--families", items=False)
-    assert res.exit_code == 2 and "--families needs --items" in res.stderr
-    assert len(case.prompts) == 1
-    case.write({"Testing": [KEPT]})
-    assert case.run("--families").exit_code == 0 and len(case.prompts) == 2
-
-
-def test_families_refuses_items_of_an_excluded_domain(case: _Case) -> None:
-    case.write({"Testing": [KEPT]})
-    case.exclude(str(ROWS[0]["url"]).split("/")[2])
-    res = case.run("--families")
-    assert res.exit_code == 2 and "excluded domain" in res.stderr and case.prompts == []
 
 
 def test_labels_without_item_by_kind() -> None:

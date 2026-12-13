@@ -22,7 +22,7 @@ and reporting) are later rows, unwired by design; the production writer is ``lan
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -460,23 +460,6 @@ class CurrentEvidence:
     # SO-04: as stored (CV-08); None is unknown.
     source_tier: str | None = None
     page_kind: str | None = None
-
-
-@dataclass
-class Withheld:
-    """SITE-709: current assessments left out because they quote a hidden snapshot.
-
-    The whole cell is left out, not the quote only: judged on the rest it could look unsupported."""
-
-    cells: int = 0
-    quotes: int = 0
-
-    def add(self, evidence: Iterable[CurrentEvidence], hidden: frozenset[int]) -> bool:
-        """Count a cell with ``evidence`` on one of the snapshots ``hidden``; whether it has any."""
-        quotes = sum(e.snapshot_id in hidden for e in evidence) if hidden else 0
-        self.cells += quotes > 0
-        self.quotes += quotes
-        return quotes > 0
 
 
 @dataclass(frozen=True)

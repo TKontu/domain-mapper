@@ -1,4 +1,5 @@
-"""SITE-707: domains a pack excludes are used by no fetch path, by discovery or by extraction."""
+"""SITE-707: domains a pack excludes are asked by no fetch path and are no new candidates; pages
+stored from them are used (SITE-721)."""
 
 from __future__ import annotations
 
@@ -369,9 +370,12 @@ def test_dossier_sources_stored_sitemap_and_redirect(world: World, tmp_path: Pat
         web=_live(excluded, asked),
     )  # fmt: skip
     lines = (tmp_path / "out" / "1" / "pages.jsonl").read_text(encoding="utf-8").splitlines()
-    assert [json.loads(x)["url"] for x in lines] == ["https://ok.test/old", "https://ok.test/a"]
-    assert not any("example.org" in u for u in asked)
-    assert "example.org" not in (tmp_path / "out" / "1" / "bundle.md").read_text(encoding="utf-8")
+    assert [json.loads(x)["url"] for x in lines] == [
+        "https://ok.test/old", "https://example.org/old", "https://ok.test/a",
+    ]  # fmt: skip
+    assert asked and not any("example.org" in u for u in asked)
+    bundle = (tmp_path / "out" / "1" / "bundle.md").read_text(encoding="utf-8")
+    assert "Stored words number 1." in bundle and "example.org/moved" not in bundle
 
 
 def test_live_dossier_web_is_built_with_the_exclusion(
@@ -393,7 +397,7 @@ def test_live_dossier_web_is_built_with_the_exclusion(
     assert web.page("https://ok.test/a") is not None
 
 
-def test_dossier_extract_drops_excluded_bundle_pages(
+def test_dossier_extract_uses_excluded_bundle_pages(
     world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _env(
@@ -420,8 +424,19 @@ def test_dossier_extract_drops_excluded_bundle_pages(
         "--out", str(tmp_path / "out"),
     ]  # fmt: skip
     result = world.run(*args)
-    assert ran == {1: ["https://ok.test/a"]}
-    assert "excluded domains: 2 address(es) not used" in result.stderr
+    both = ["https://example.org/a", "https://ok.test/a"]
+    assert ran == {1: both, 2: ["example.org/b"]}
+    assert "excluded" not in result.stderr
     ran.clear()
-    world.run(*args, "--resume")  # the stored digest is that of the pages used
+    world.run(*args, "--resume")  # an outcome of the same pages is kept
     assert ran == {}
+    # one that was made without the excluded page has another digest and is made again
+    log = tmp_path / "out" / "outcomes.jsonl"
+    load = cli.dossier_extract_mod.load_bundle
+    digest = cli.dossier_extract_mod.bundle_digest
+    pages = load(bundles / "1")
+    text = log.read_text(encoding="utf-8")
+    assert digest(pages) in text
+    log.write_text(text.replace(digest(pages), digest(pages[1:])), encoding="utf-8")
+    world.run(*args, "--resume")
+    assert ran == {1: both}

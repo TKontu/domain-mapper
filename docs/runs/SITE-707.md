@@ -1,5 +1,7 @@
 # SITE-707: excluded domains, and removing what is held from them (round 707 / A1)
 
+> Replaced: by the ruling of 2026-12-13 stored pages of an excluded site stay in use and `site-purge` is gone, see SITE-721.md.
+
 Operator ruling 2026-12-12. Base b80c341. Aggregates only (D-003), 0 USD, no model call, no site opened.
 **Result, on copies: after the 36 stored pages and everything derived from them are removed, the private map has the same 308
 of 1,104 filled cells. No cell is lost or changed, and every output file is identical. The provider stays with its cells,

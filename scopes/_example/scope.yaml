@@ -22,12 +22,13 @@ layers:
 languages:
   default: [en]
 
-# Domains not collected, subdomains included (SITE-707): no fetch, no candidate, no extraction.
+# Sites that are not crawled, subdomains included: no request goes there, robots.txt included.
+# Pages already stored stay in use like any other (SITE-721). Both lists mean this; the first is
+# for sites whose terms bar collection, and an address there is also never a new candidate.
 excluded_domains:
   - {domain: barred.example, reason: site terms bar collecting its data, since: 2026-12-12}
 
-# Sites that are not crawled again, subdomains included, while their stored pages stay in use
-# (CRAWL-719): for a site that refuses the named client. No request goes there, robots.txt included.
+# The second is for sites that refused the named client (CRAWL-719).
 no_crawl_domains:
   - {domain: refusing.example, reason: answered 403 to the named client, since: 2026-12-13}
 

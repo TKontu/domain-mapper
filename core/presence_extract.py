@@ -4,8 +4,7 @@ A scope pack's optional ``presence_terms`` maps an uppercase alpha-2 country to 
 :func:`compile_terms` builds one case-insensitive, word-boundary regex per scope;
 :func:`extract_presence` streams each entity's chunks (``chunk.snapshot_id`` ->
 ``snapshot.entity_id``) in id order and returns one :class:`PresenceMatch` per matched
-(entity, country) citing the lowest matching chunk id. No LLM, no type inference. Chunks of hidden
-snapshots (:func:`core.snapshot_store.hide_snapshots`) are not read.
+(entity, country) citing the lowest matching chunk id. No LLM, no type inference.
 UK01-INCID-663: by default a match whose sentence (split on ``.!?`` or newline, bounded to
 300 chars around the match) contains an :data:`INCIDENTAL_MARKERS` term does not count.
 UK01-PRIM-664: a match on a list item line (``-``, ``*``, ``•`` or ``N.``) also checks the
@@ -23,7 +22,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from core.chunk_store import ChunkRow
-from core.snapshot_store import SnapshotRow, not_hidden
+from core.snapshot_store import SnapshotRow
 
 _STREAM_BATCH = 500
 _SENTENCE_WINDOW = 300
@@ -134,7 +133,7 @@ def extract_presence(
         stmt = (
             sa.select(ChunkRow.id, ChunkRow.text)
             .join(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id)
-            .where(SnapshotRow.entity_id == entity_id, *not_hidden(SnapshotRow.id, entity_id))
+            .where(SnapshotRow.entity_id == entity_id)
             .order_by(ChunkRow.id)
             .execution_options(yield_per=_STREAM_BATCH)
         )

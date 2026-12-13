@@ -95,8 +95,8 @@ def test_make_normalizer_folds_inflection_when_installed(
     assert not pr.exact_match(base, f"x {inflected} y")
 
 
-def test_text_of_an_excluded_domain_is_not_read(tmp_path: Path) -> None:
-    """SITE-710: neither mode reads, and so embeds, a chunk of an excluded page."""
+def test_text_of_every_stored_page_is_read(tmp_path: Path) -> None:
+    """SITE-721: also that of a domain the pack excludes from crawls."""
     con = sqlite3.connect(tmp_path / "s.sqlite")
     con.executescript(
         """
@@ -112,8 +112,5 @@ def test_text_of_an_excluded_domain_is_not_read(tmp_path: Path) -> None:
         insert into assessment_retrieval values (1, 3, 1), (1, 1, 2), (1, 2, 3);
         """
     )
-    pr.exclude(con, ["barred.test"])
-    assert pr._entity_chunks(con, 1) == ["own"] == pr._retrieved_chunks(con, 1, "c")
-    pr.exclude(con, [])
     assert pr._entity_chunks(con, 1) == ["own", "barred", "redirected"]
     assert pr._retrieved_chunks(con, 1, "c") == ["redirected", "own", "barred"]

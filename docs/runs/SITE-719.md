@@ -1,5 +1,7 @@
 # SITE-719: purge of two more barred sites (round 720 / A3 and planner)
 
+> Replaced: by the ruling of 2026-12-13 stored pages of an excluded site stay in use and `site-purge` is gone, see SITE-721.md.
+
 Ruling of 2026-12-13 (SITE-707 rule). Base 928ba8c. Aggregates only (D-003), 0 USD, no model call, no site opened.
 
 **The originals in use are purged. The purge was first proved on copies; the planner then reviewed the list and ran it on the originals on 2026-12-13. Older run data is not purged yet.**
