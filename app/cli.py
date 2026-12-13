@@ -123,7 +123,13 @@ from adapters.crawl_policy import (
 )
 from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
-from adapters.fetcher import DEFAULT_MAX_BYTES, Fetcher, FetchError, TransientFetchError
+from adapters.fetcher import (
+    DEFAULT_MAX_BYTES,
+    Fetcher,
+    FetchError,
+    FetchResult,
+    TransientFetchError,
+)
 from adapters.firecrawl import FirecrawlFetcher
 from adapters.firecrawl import Transport as PostTransport
 from adapters.html_parser import HtmlParser
@@ -322,6 +328,7 @@ from core.links import (
 )
 from core.llm_calls import CostSummaryRow, summarise_llm_calls
 from core.log import configure_logging
+from core.page_repeats import MAX_REPEATS_IN_A_ROW, RepeatedPageError, RepeatFilter, TakenPages
 from core.parse_chunk import parse_and_chunk
 from core.presence_extract import CompiledTerms, compile_terms, extract_presence
 from core.presence_store import (
@@ -878,16 +885,10 @@ def _run_crawl_entity_units(
     return summary.skipped
 
 
-def _entity_targets(
-    entity: EntityRef, policy: CrawlPolicy, scheme: str = "https"
-) -> Iterator[tuple[str, int]]:
-    """Yield the homepage, then priority paths, of ``entity``; at most ``policy.max_pages``."""
-    urls = chain(
-        (_homepage(entity, scheme),),
-        (f"{scheme}://{entity.primary_domain}{path}" for path in policy.priority_paths),
-    )
-    for url in islice(urls, policy.max_pages):
-        yield url, entity.id
+def _entity_targets(entity: EntityRef, policy: CrawlPolicy, scheme: str = "https") -> list[str]:
+    """The homepage, then every priority path, of ``entity``."""
+    paths = (f"{scheme}://{entity.primary_domain}{path}" for path in policy.priority_paths)
+    return [_homepage(entity, scheme), *paths]
 
 
 def _crawl_entity(
@@ -909,7 +910,14 @@ def _crawl_entity(
     the D pages ``max_pages`` leaves after the homepage and priority paths, ranked links get at most
     D // 2 (D = 5: 2; D = 1: 0) while an unranked link waits. A group with no link waiting leaves
     its pages to the other. Postponed links stay postponed even when they match.
-    Every URL counts against the budget once, fetched or not, and none is attempted twice.
+    Every URL counts against the budget once, fetched or not, and none is attempted twice, except
+    that an HTML page which repeats one already taken in this crawl (``core.page_repeats``,
+    CRAWL-711) does not count: the next waiting link gets its slot, after any priority path that
+    ``max_pages`` had cut off. A slot freed by a homepage or priority path joins D, one freed by a
+    ranked link goes back to the ranked share. Links on a repeat are used like any others. Bound:
+    once ``max_pages`` URLs were attempted the crawl ends after ``MAX_REPEATS_IN_A_ROW`` repeats
+    without a new page between them, or ``max_pages`` repeats in all. So a crawl makes at most
+    twice ``max_pages`` page requests (a retry aside) and never attempts fewer than before.
     Accepted link hosts are the primary domain, its ``www.``/bare counterpart (CR-345) and the
     host the homepage fetch finally answered on (a redirect target, without its counterpart); no
     other page widens them (EQ-02). The two names of the primary domain share one seen key, so a
@@ -920,12 +928,12 @@ def _crawl_entity(
     ``priority_links`` (SO-11) PDF links whose path or anchor text holds a term take the slots
     first, then the others, each group in that order (ties keep page order). They have their own
     budget, counted the same way, and do not need ``discover_links``.
-    State held: at most ``max_pages`` URLs in the seen set/frontier, as many ranked links and as
-    many in each postponed tier, twice as many unranked links, ``max_documents`` ranked and as many
-    unranked PDF links, plus
-    one page's links (at most ``MAX_HREFS_PER_PAGE``, each with ``MAX_ANCHOR_TEXT`` characters).
+    State held: at most twice ``max_pages`` URLs in the seen set, three digests per page taken,
+    ``max_pages`` ranked links and as many in each postponed tier, twice as many unranked links,
+    ``max_documents`` ranked and as many unranked PDF links, plus one page's links (at most
+    ``MAX_HREFS_PER_PAGE``, each with ``MAX_ANCHOR_TEXT`` characters).
     """
-    seen: set[str] = set()  # keys of URLs attempted or in the frontier: the budget used
+    seen: set[str] = set()  # keys of URLs attempted or in the frontier: the budget and repeats
     frontier: deque[str] = deque()
     # Waiting links: key -> URL in discovery order; outside the budget until taken.
     ranked: dict[str, str] = {}
@@ -935,35 +943,58 @@ def _crawl_entity(
     # key -> PDF link in discovery order; ranked by the link terms (SO-11), unranked otherwise
     documents: dict[str, str] = {}
     plain_documents: dict[str, str] = {}
-    for url, _ in _entity_targets(entity, policy, scheme):
+    # Priority paths beyond ``max_pages``: only a slot that a repeat frees reaches them.
+    cut_off: dict[str, str] = {}
+    for position, url in enumerate(_entity_targets(entity, policy, scheme)):
         key = entity_crawl_key(url, entity.primary_domain) or url
-        if key not in seen:
+        if key in seen:
+            continue
+        if position < policy.max_pages:
             seen.add(key)
             frontier.append(url)
+        else:
+            cut_off.setdefault(key, url)
     homepage = _homepage(entity, scheme)
     primary = entity.primary_domain.lower()
     hosts: tuple[str, ...] = (primary, www_counterpart(primary))
     terms = tuple(filter(None, map(fold_link_term, policy.priority_links)))
-    ranked_share = (policy.max_pages - len(seen)) // 2
-    while frontier or (
-        (ranked or unranked or versions or deferred) and len(seen) < policy.max_pages
-    ):
+    discovered_slots = policy.max_pages - len(seen)  # D
+    ranked_taken = 0
+    taken = TakenPages(entity.primary_domain)
+    stopped = False
+    while True:
+        tier: dict[str, str] | None = None  # None: homepage or priority path within the limit
         if not frontier:
-            if ranked and (ranked_share > 0 or not unranked):
+            if taken.repeats and cut_off:
+                tier = cut_off
+            elif ranked and (ranked_taken < discovered_slots // 2 or not unranked):
                 tier = ranked
-                ranked_share -= 1
             else:
                 tier = unranked or versions or deferred
+            if not tier or len(seen) - taken.repeats >= policy.max_pages:
+                break
+            if len(seen) >= policy.max_pages and (
+                taken.in_a_row >= MAX_REPEATS_IN_A_ROW or taken.repeats >= policy.max_pages
+            ):
+                stopped = True
+                break
+            ranked_taken += tier is ranked
             key = next(iter(tier))
             frontier.append(tier.pop(key))
             seen.add(key)
         url = frontier.popleft()
-        result = crawler.crawl(url, entity.id)
+        repeats = taken.repeats
+        result = crawler.crawl(url, entity.id, taken=taken)
+        if taken.repeats > repeats:
+            if tier is ranked:
+                ranked_taken -= 1
+            elif tier is None:
+                discovered_slots += 1
         if url == homepage and result is not None:
             final_host = urlsplit(result.final_url).netloc.lower()
             if final_host and final_host not in hosts:
                 hosts = (*hosts, final_host)
-        want_links = policy.discover_links and len(seen) < policy.max_pages
+        want_links = policy.discover_links  # also when the budget is used: a repeat may free a slot
         want_documents = len(documents) < policy.max_documents
         if result is None or not (want_links or want_documents):
             continue
@@ -987,7 +1018,7 @@ def _crawl_entity(
             continue
         for link, text in extract_anchors(html, base_url=result.final_url, host=hosts):
             key = entity_crawl_key(link, entity.primary_domain) or link
-            if key in seen:
+            if key in seen or key in cut_off:
                 continue
             cap = policy.max_pages
             if is_deferred_link(link):
@@ -1016,6 +1047,11 @@ def _crawl_entity(
         )
         for url in documents.values():
             crawler.crawl(url, entity.id, document_fetcher)
+    if taken.repeats:
+        typer.echo(
+            f"repeated pages entity={entity.id} count={taken.repeats} not stored={taken.not_stored}"
+            + (" stopped: too many repeats" if stopped else "")
+        )
     removed = strip_entity_boilerplate(crawler.engine, entity.id)
     if removed:
         typer.echo(f"boilerplate entity={entity.id} removed={removed}")
@@ -1128,12 +1164,26 @@ class _Crawler:
         return True
 
     def crawl(
-        self, url: str, entity_id: int | None, fetcher: Fetcher | None = None
-    ) -> IngestResult | None:
+        self,
+        url: str,
+        entity_id: int | None,
+        fetcher: Fetcher | None = None,
+        *,
+        taken: TakenPages | None = None,
+    ) -> IngestResult | FetchResult | None:
         """Fetch and ingest ``url``; None if robots-skipped, non-2xx or failed.
 
-        ``fetcher`` replaces the page fetcher for this URL (documents)."""
+        ``fetcher`` replaces the page fetcher for this URL (documents). With ``taken`` a page that
+        repeats one of them is counted there and printed as a skip, and the fetched page is
+        returned for its links; nothing of it is stored, unless an earlier crawl stored a page with
+        its final address and this one did not: then it is ingested as before, so that the old text
+        does not stay current (CRAWL-711)."""
         fetcher = ExcludingFetcher(fetcher or self.fetcher, self.excluded)
+        repeats: RepeatFilter | None = None
+        if taken is not None:
+            fetcher = repeats = RepeatFilter(
+                fetcher, taken, lambda final_url: self._stored_before(entity_id, final_url)
+            )
         try:
             if self.excluded.refuse(url):
                 typer.echo(f"skipped {url} excluded")
@@ -1157,6 +1207,11 @@ class _Crawler:
         except SiteExcludedError:
             typer.echo(f"skipped {url} excluded")
             return None
+        except RepeatedPageError as exc:
+            assert taken is not None  # only RepeatFilter raises it
+            taken.repeat(stored=False)
+            typer.echo(f"skipped {url} repeat of {exc.first}")
+            return exc.result
         except SQLAlchemyError:  # CR-20: the database is gone, not this target; stop the crawl
             raise
         except Exception as exc:  # noqa: BLE001 - report and continue with the next URL
@@ -1165,11 +1220,30 @@ class _Crawler:
             typer.echo(f"error {url} {type(exc).__name__}{': ' + detail if detail else ''}")
             return None
         self.pages += 1
+        if taken is not None and repeats is not None:
+            if repeats.first is None:
+                taken.take(url, repeats.keys)
+            else:
+                taken.repeat(stored=True)
         typer.echo(
             f"ok {url} snapshot={result.snapshot_id} chunks={result.chunks_written} "
             f"raw={result.raw_digest}"
         )
         return result
+
+    def _stored_before(self, entity_id: int | None, final_url: str) -> bool:
+        """Whether a crawl before this one stored the page ``final_url`` of ``entity_id``."""
+        stmt = (
+            select(SnapshotRow.id)
+            .where(
+                SnapshotRow.entity_id == entity_id,
+                SnapshotRow.final_url == final_url,
+                SnapshotRow.run_id.is_distinct_from(self.run_id),
+            )
+            .limit(1)
+        )
+        with self.engine.connect() as conn:
+            return conn.execute(stmt).first() is not None
 
     def _ingest(self, url: str, entity_id: int | None, fetcher: Fetcher) -> IngestResult:
         return ingest_page(

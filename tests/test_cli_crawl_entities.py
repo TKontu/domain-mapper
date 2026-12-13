@@ -40,7 +40,7 @@ ROBOTS_DISALLOW_BLOCKED = b"User-agent: *\nDisallow: /blocked\n"
 class _State:
     def __init__(self) -> None:
         self.scrapes: list[str] = []
-        self.pages: dict[str, str] = {}  # URL -> rawHtml; others serve HTML
+        self.pages: dict[str, str] = {}  # URL -> rawHtml; others serve HTML titled with the URL
         self.statuses: dict[str, int] = {}  # URL -> metadata.statusCode; default 200
         self.final_urls: dict[str, str] = {}  # URL -> metadata.url (redirect target); default URL
         self.broken: set[str] = set()  # URLs whose scrape fails
@@ -62,7 +62,8 @@ def _handler(state: _State) -> type[BaseHTTPRequestHandler]:
                 payload = {
                     "success": True,
                     "data": {
-                        "rawHtml": state.pages.get(url, HTML),
+                        # A title of its own: an equal page would be a repeat (CRAWL-711).
+                        "rawHtml": state.pages.get(url, HTML.replace(">T<", f">{url}<")),
                         "metadata": {
                             "statusCode": state.statuses.get(url, 200),
                             "url": state.final_urls.get(url, url),

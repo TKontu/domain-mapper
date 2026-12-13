@@ -34,6 +34,7 @@ class _Docs(ThreadingHTTPServer):
     fetched: list[str]
     parses = 0
     broken = False
+    same_body = False  # every PDF has the same bytes
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -55,7 +56,7 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path == "/html.pdf":
             self._send(b"<html>gone</html>", "text/html")
         else:
-            self._send(PDF + self.path.encode(), "application/pdf")
+            self._send(PDF + (b"" if self.server.same_body else self.path.encode()), "application/pdf")
 
     def do_POST(self) -> None:  # noqa: N802
         self.rfile.read(int(self.headers["Content-Length"]))

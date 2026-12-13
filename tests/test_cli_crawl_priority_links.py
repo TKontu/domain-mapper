@@ -39,7 +39,9 @@ class PriorityLinksCrawlTest(unittest.TestCase):
         for path, links in pages.items():
             pairs = [(link, "x") if isinstance(link, str) else link for link in links]
             body = "".join(f'<a href="{href}">{text}</a>' for href, text in pairs)
-            self.state.pages[SITE + path] = f"<html><body><p>Text.</p>{body}</body></html>"
+            # A title of its own: an equal page would be a repeat (CRAWL-711).
+            head = f"<head><title>{path}</title></head>"
+            self.state.pages[SITE + path] = f"<html>{head}<body><p>Text.</p>{body}</body></html>"
         crawl = {"max_pages": max_pages, "discover_links": True, **policy}
         if terms is not None:
             crawl["priority_links"] = terms
