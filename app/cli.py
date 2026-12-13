@@ -328,7 +328,7 @@ from core.links import (
 )
 from core.llm_calls import CostSummaryRow, summarise_llm_calls
 from core.log import configure_logging
-from core.page_repeats import MAX_REPEATS_IN_A_ROW, RepeatedPageError, RepeatFilter, TakenPages
+from core.page_repeats import MAX_REPEATS_IN_A_ROW, TakenPages
 from core.parse_chunk import parse_and_chunk
 from core.presence_extract import CompiledTerms, compile_terms, extract_presence
 from core.presence_store import (
@@ -960,7 +960,7 @@ def _crawl_entity(
     terms = tuple(filter(None, map(fold_link_term, policy.priority_links)))
     discovered_slots = policy.max_pages - len(seen)  # D
     ranked_taken = 0
-    taken = TakenPages(entity.primary_domain)
+    taken = TakenPages(entity.primary_domain, _html_title_and_text)
     stopped = False
     while True:
         tier: dict[str, str] | None = None  # None: homepage or priority path within the limit
@@ -1100,6 +1100,48 @@ class _ParserByType:
         return parser.parse(body, content_type=content_type, url=url)
 
 
+def _html_title_and_text(body: bytes, content_type: str, url: str) -> tuple[str | None, str]:
+    """The title and text by which :class:`core.page_repeats.TakenPages` compares pages."""
+    page = HtmlParser().parse(body, content_type=content_type, url=url)
+    return page.title, page.markdown
+
+
+class _RepeatedPageError(Exception):
+    """A fetched page repeats the one taken from ``first``; nothing of it was stored."""
+
+    def __init__(self, result: FetchResult, first: str) -> None:
+        super().__init__("repeated page")
+        self.result = result
+        self.first = first
+
+
+class _RepeatFilter:
+    """A :class:`~adapters.fetcher.Fetcher` that stops a repeated page before anything is stored.
+
+    It raises :class:`_RepeatedPageError` (CRAWL-711). A repeat whose final address was not taken
+    and for which ``keep(final_url)`` is true is returned like any page. ``keys`` and ``first``
+    describe the last page returned; ``first`` is None for a new one."""
+
+    def __init__(self, inner: Fetcher, taken: TakenPages, keep: Callable[[str], bool]) -> None:
+        self._inner = inner
+        self._taken = taken
+        self._keep = keep
+        self.keys: tuple[bytes, ...] = ()
+        self.first: str | None = None
+
+    def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
+        self.keys, self.first = (), None
+        result = self._inner.fetch(url, render_js=render_js)
+        if 200 <= result.status <= 299:  # any other answer is not a page: the ingest skips it
+            self.keys = self._taken.keys(result.body_bytes, result.content_type, result.final_url)
+            self.first = self._taken.first(self.keys)
+            if self.first is not None:
+                same_address = self._taken.first(self.keys[:1]) is not None
+                if same_address or not self._keep(result.final_url):
+                    raise _RepeatedPageError(result, self.first)
+        return result
+
+
 class _Crawler:
     """Sequential fetches sharing one robots policy, per-host limiter, raw store and parser.
 
@@ -1179,9 +1221,9 @@ class _Crawler:
         its final address and this one did not: then it is ingested as before, so that the old text
         does not stay current (CRAWL-711)."""
         fetcher = ExcludingFetcher(fetcher or self.fetcher, self.excluded)
-        repeats: RepeatFilter | None = None
+        repeats: _RepeatFilter | None = None
         if taken is not None:
-            fetcher = repeats = RepeatFilter(
+            fetcher = repeats = _RepeatFilter(
                 fetcher, taken, lambda final_url: self._stored_before(entity_id, final_url)
             )
         try:
@@ -1207,8 +1249,8 @@ class _Crawler:
         except SiteExcludedError:
             typer.echo(f"skipped {url} excluded")
             return None
-        except RepeatedPageError as exc:
-            assert taken is not None  # only RepeatFilter raises it
+        except _RepeatedPageError as exc:
+            assert taken is not None  # only _RepeatFilter raises it
             taken.repeat(stored=False)
             typer.echo(f"skipped {url} repeat of {exc.first}")
             return exc.result
