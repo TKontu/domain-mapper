@@ -45,7 +45,7 @@ injected; production passes :func:`time.monotonic` and :func:`time.sleep`.
 :class:`ExcludedDomains` (SITE-707) holds the domains a scope pack excludes. An excluded
 host is never asked for its robots.txt, and :class:`ExcludingFetcher` refuses a page whose
 address or final address is excluded before anything of it is stored. :class:`FetchBarred`
-(CRAWL-719) adds the domains that are not crawled again although their stored pages stay.
+(CRAWL-719) adds the domains that are not crawled again. Stored pages are not judged by either.
 
 :class:`RefusedHosts` (CRAWL-719) holds the hosts that refused this client in this run: a 403, a
 429 or a challenge page (:func:`challenge_mark`). :class:`RefusalFetcher` finds a refusal in a
@@ -155,9 +155,8 @@ class ExcludedDomains:
 class FetchBarred(ExcludedDomains):
     """What no request may go to: the ``excluded`` domains and the pack's ``no_crawl_domains``.
 
-    Only for code that sends requests. Stored pages are judged by ``excluded`` alone, so pages of
-    a ``no_crawl`` domain stay in use (CRAWL-719). Each of the two counts its own addresses:
-    :attr:`refused` here has the ``no_crawl`` ones only.
+    Only for code that sends requests; stored pages of these domains stay in use (SITE-721). Each
+    of the two counts its own addresses: :attr:`refused` here has the ``no_crawl`` ones only.
     """
 
     def __init__(self, excluded: ExcludedDomains, no_crawl: Iterable[str] = ()) -> None:

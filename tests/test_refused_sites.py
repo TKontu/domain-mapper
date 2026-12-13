@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import shutil
 from datetime import UTC, datetime
@@ -28,10 +27,9 @@ from adapters.firecrawl import FirecrawlFetcher
 from app import cli
 from core.chunk_store import ChunkRow
 from core.dossier import DossierPrice
-from core.scope_pack import ScopePack, ScopePackError, load_scope_pack
-from core.snapshot_store import SnapshotRow, hidden_snapshots
+from core.scope_pack import ScopePackError, load_scope_pack
+from core.snapshot_store import SnapshotRow
 from tests.test_excluded_domains import ENTRY, EXAMPLE, World, entity
-from tests.test_excluded_rest import cell
 
 WHEN = datetime(2026, 1, 1, tzinfo=UTC)
 PAGE = b"<html><body><h1>Guide</h1><p>Widgets here.</p></body></html>"
@@ -440,23 +438,25 @@ def test_pack_field_is_optional_and_has_the_same_shape(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("no_crawl", "excluded"),
+    "no_crawl",
     [
-        ([{**KEPT, "domain": "www.kept.test"}], []),
-        ([{**KEPT, "reason": " "}], []),
-        ([{"domain": "kept.test", "reason": "x"}], []),
-        ([KEPT, {**KEPT, "domain": "KEPT.test."}], []),
-        ([KEPT], [KEPT]),
-        ([{**KEPT, "domain": "shop.kept.test"}], [KEPT]),  # its stored pages could not stay
+        [{**KEPT, "domain": "www.kept.test"}],
+        [{**KEPT, "reason": " "}],
+        [{"domain": "kept.test", "reason": "x"}],
+        [KEPT, {**KEPT, "domain": "KEPT.test."}],
     ],
 )
-def test_pack_field_is_validated(tmp_path: Path, no_crawl: object, excluded: object) -> None:
+def test_pack_field_is_validated(tmp_path: Path, no_crawl: object) -> None:
     with pytest.raises(ScopePackError):
-        load_scope_pack(pack(tmp_path, no_crawl, excluded))
+        load_scope_pack(pack(tmp_path, no_crawl))
 
 
-def test_an_excluded_subdomain_of_a_kept_domain_is_allowed(tmp_path: Path) -> None:
-    scope = load_scope_pack(pack(tmp_path, [KEPT], [{**KEPT, "domain": "shop.kept.test"}])).scope
+def test_a_domain_may_be_in_both_lists(tmp_path: Path) -> None:
+    """Both mean that no request goes there; the stored pages are used either way (SITE-721)."""
+    shop = {**KEPT, "domain": "shop.kept.test"}
+    for lists in (([KEPT], [KEPT]), ([shop], [KEPT])):
+        assert load_scope_pack(pack(tmp_path, *lists)).scope.no_crawl_domains
+    scope = load_scope_pack(pack(tmp_path, [KEPT], [shop])).scope
     barred = FetchBarred(
         ExcludedDomains(e.domain for e in scope.excluded_domains),
         [e.domain for e in scope.no_crawl_domains],
@@ -486,51 +486,17 @@ def test_crawl_sends_nothing_to_a_kept_site(
     assert keys == ["2"]
 
 
-def test_dossier_sources_uses_the_stored_pages_of_a_kept_site(
-    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("lists", [([KEPT], []), ([], [KEPT])], ids=["no_crawl", "excluded"])
+def test_dossier_sources_uses_the_stored_pages_of_a_barred_site(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lists: tuple[object, object]
 ) -> None:
     asked: list[str] = []
     monkeypatch.setattr(cli, "get_capped", lambda url, **_: asked.append(url) or (200, SITEMAP))
     site = install(monkeypatch, {})
     world.add(entity(1, "kept.test"), *stored("https://kept.test/old"))
-    _, urls = dossier(world, tmp_path, pack(tmp_path, [KEPT]))
+    _, urls = dossier(world, tmp_path, pack(tmp_path, *lists))
     assert urls == ["https://kept.test/old"]
     assert asked + site.asked + world.robots == []
-    _, urls = dossier(world, tmp_path, pack(tmp_path, [], [KEPT]))  # an excluded site's are not
-    assert urls == []
-
-
-def test_the_field_has_no_effect_on_stored_pages(world: World, tmp_path: Path) -> None:
-    """Only code that sends requests reads it: model prompts, purge and export do not. The map has
-    no scope option; it is made from the export and from items that only ``excluded_domains`` bars.
-    """
-    page = "https://kept.test/old"
-    world.add(entity(1, "kept.test"), *stored(page))
-    with sa.orm.Session(world.engine) as session:
-        chunk = session.scalars(sa.select(ChunkRow.id)).one()
-    cell(world.engine, 1, chunk)
-
-    def hidden(of: ScopePack) -> int:
-        with contextlib.ExitStack() as stack:
-            cli._hide_excluded_pages(stack, world.engine, of)
-            return len(hidden_snapshots())
-
-    kept, barred = (load_scope_pack(pack(tmp_path, *lists)) for lists in (([KEPT],), ([], [KEPT])))
-    assert (hidden(kept), hidden(barred)) == (0, 1)
-    assert not cli._pack_exclusions(kept)
-    store, listed, out = (tmp_path / n for n in ("dm.sqlite", "targets.json", "export.jsonl"))
-    purge = ["site-purge", "--list", str(listed), "--store", str(store), "--scope"]
-    result = world.run(*purge, str(pack(tmp_path, [KEPT])), code=2)
-    assert "no excluded domain" in result.stderr
-    other = {**KEPT, "domain": "other.test"}
-    results = []
-    for no_crawl in ([], [KEPT]):
-        root = str(pack(tmp_path, no_crawl, [other]))
-        world.run(*purge, root)
-        world.run("export", "--scope", root, "--format", "json", "--out", str(out))
-        results.append((json.loads(listed.read_text())["stores"], out.read_text()))
-    assert results[0] == results[1]
-    assert page in results[1][1] and page not in listed.read_text()
 
 
 # --- register readers -------------------------------------------------------------------------------

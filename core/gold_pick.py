@@ -19,9 +19,6 @@ beside the whole chunk (GS-05), which also carries its heading path and same-sna
 neighbours as context. At most
 ``max_judge_calls`` judgements are made. The judge sees no model status (blind cleaning).
 
-A cell that quotes a snapshot hidden by :func:`core.snapshot_store.hide_snapshots` (SITE-709) is no
-candidate: its status may rest on that page. ``PickResult.withheld`` counts such cells.
-
 Bounds: entities are read in keyset pages; per entity only its current assessments are read.
 Candidate *keys* (ids, status, criterion) for readable cells are held for the whole scope
 (small tuples, ~entities x criteria); evidence text is re-read only for judged/accepted cells.
@@ -46,12 +43,11 @@ import sqlalchemy as sa
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
-from core.assessment_store import CurrentAssessment, Withheld, iter_current_assessments
+from core.assessment_store import CurrentAssessment, iter_current_assessments
 from core.chunk_store import ChunkRow
 from core.entity_store import iter_entities
 from core.llm_calls import LlmCall
 from core.runs import Run
-from core.snapshot_store import hidden_snapshots
 
 MIN_EVIDENCE_CHARS: Final = 40
 MAX_EVIDENCE_CHARS: Final = 6000
@@ -163,7 +159,6 @@ class PickResult:
     rejected: int = 0
     too_short: int = 0
     exhausted_calls: bool = False
-    withheld: Withheld = field(default_factory=Withheld)
 
 
 @dataclass(frozen=True)
@@ -244,17 +239,14 @@ def _reload_evidence(engine: Engine, cand: _Candidate) -> list[FrozenEvidence]:
 
 
 def _candidates(
-    engine: Engine, scope_id: str, criteria: Mapping[str, str], withheld: Withheld
+    engine: Engine, scope_id: str, criteria: Mapping[str, str]
 ) -> list[list[_Candidate]]:
     """Per-entity lists of candidates with readable evidence, entity id order."""
     groups: list[list[_Candidate]] = []
-    hidden = hidden_snapshots()
     for ref in iter_entities(engine, scope_id):
         group: list[_Candidate] = []
         for row in iter_current_assessments(engine, entity_id=ref.id):
             if row.criterion_id not in criteria or not row.evidence:
-                continue
-            if withheld.add(row.evidence, hidden):
                 continue
             if not _evidence_of(engine, row):
                 continue
@@ -294,13 +286,13 @@ def pick_cells(
         raise GoldPickError("--entities and --per-entity must be at least 1")
     if min_evidence_chars < 0:
         raise GoldPickError("--min-evidence-chars must be at least 0")
-    result = PickResult()
-    groups = sorted(_candidates(engine, scope_id, criteria, result.withheld), key=_rank)
+    groups = sorted(_candidates(engine, scope_id, criteria), key=_rank)
     rank = {g[0].entity_id: i for i, g in enumerate(groups)}
     pool = [c for g in groups for c in g]
     overall = Counter(c.status for c in pool)
     counts: Counter[str] = Counter()
     taken: Counter[int] = Counter()
+    result = PickResult()
     while True:
         full = len(taken) >= entities
         open_ = [

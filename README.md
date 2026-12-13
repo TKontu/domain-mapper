@@ -114,15 +114,16 @@ and has no effect.
 **A site that refuses is left alone:** the first 403, 429 or recognised challenge page, robots.txt
 included, ends that host for the rest of the run. Its other pages, sitemaps and documents are not
 asked; they are printed as `not asked` with the reason, and stderr gives the totals. Two lists in
-`scope.yaml` last longer than a run; both take `domain`, `reason` and `since`, cover subdomains and
-send no request there, robots.txt included:
+`scope.yaml` last longer than a run; both take `domain`, `reason` and `since` and cover subdomains.
+No request goes there, robots.txt included. Pages already stored stay in use like any other, in every
+command, the map and the exports:
 
-| Field | Stored pages |
-| --- | --- |
-| `excluded_domains` | not used; `site-purge` removes them |
-| `no_crawl_domains` | stay in use, in the map and the exports; `site-purge` does not touch them |
+| Field | For a site | A new address there in `web-search`, `recall`, `candidates-load` |
+| --- | --- | --- |
+| `excluded_domains` | whose terms bar collection | left out |
+| `no_crawl_domains` | that refused this client | kept |
 
-A domain cannot be in both lists. Do not use `--page-service` to get around a refusal.
+Do not use `--page-service` to get around a refusal.
 
 Embeddings and reranking default to HTTP services (`DM_EMBEDDING_URL`, `DM_RERANKER_URL`). To
 run them in-process on CPU instead, install the optional extra with `uv sync --extra embed` and

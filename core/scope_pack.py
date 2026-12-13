@@ -24,7 +24,6 @@ from pydantic import (
     StrictInt,
     ValidationError,
     field_validator,
-    model_validator,
 )
 
 from core.links import fold_link_term
@@ -127,9 +126,8 @@ _HOST_LABEL: Final = re.compile(r"(?!-)[^\W_](?:[\w-]*[^\W_])?")
 
 
 class ExcludedDomain(_Model):
-    """SITE-707: a registrable domain whose pages are not collected, with all its subdomains.
-
-    Also the shape of ``no_crawl_domains`` (CRAWL-719)."""
+    """A registrable domain that no request goes to, with all its subdomains (SITE-707, CRAWL-719):
+    the shape of ``excluded_domains`` and of ``no_crawl_domains``."""
 
     domain: str
     reason: str
@@ -173,9 +171,10 @@ class Scope(_Model):
     # ``formal_document`` (``core.source_tier``). Empty = off.
     formal_documents: _Terms = Field(default_factory=list)
 
-    # SITE-707: never fetched, never a candidate, never extracted. Empty = off.
+    # Both lists: no request goes there; pages already stored are used like any other (SITE-721).
+    # SITE-707: sites whose terms bar collection; also never a new candidate. Empty = off.
     excluded_domains: list[ExcludedDomain] = Field(default_factory=list)
-    # CRAWL-719: asked nothing more by any crawl, while the pages already stored stay in use.
+    # CRAWL-719: sites that refused this client.
     no_crawl_domains: list[ExcludedDomain] = Field(default_factory=list)
 
     @field_validator("excluded_domains", "no_crawl_domains")
@@ -185,19 +184,6 @@ class Scope(_Model):
         if repeated:
             raise ValueError(f"duplicate excluded domain: {', '.join(repeated)}")
         return entries
-
-    @model_validator(mode="after")
-    def _no_crawl_is_not_excluded(self) -> Scope:
-        """An excluded domain's stored pages go, a ``no_crawl`` one's stay: not both."""
-        excluded = {e.domain for e in self.excluded_domains}
-        both = sorted(
-            e.domain
-            for e in self.no_crawl_domains
-            if any(e.domain == d or e.domain.endswith(f".{d}") for d in excluded)
-        )
-        if both:
-            raise ValueError(f"in excluded_domains and no_crawl_domains: {', '.join(both)}")
-        return self
 
     @field_validator("formal_documents")
     @classmethod

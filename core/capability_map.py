@@ -350,7 +350,7 @@ def validate_taxonomy(
 
 def _ids_removed(doc: Mapping[str, object]) -> bool:
     """Whether the counts of a ``capability-taxonomy`` file show that item ids were taken out of it
-    later, as ``site-purge`` does. A judged file has no count that can be compared: False."""
+    later. A judged file has no count that can be compared: False."""
     if doc.get("judge"):
         return False
     services, considered = doc.get("services"), doc.get("considered")
