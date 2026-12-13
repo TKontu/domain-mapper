@@ -17,8 +17,12 @@ its declared type is a PDF type, a generic binary type or absent; the result's `
 then ``application/pdf``, which is what selects the parser later.
 
 Errors: :class:`DocumentSkippedError` carries a ``reason`` a new attempt would not change
-(``not_pdf``, ``too_large``, ``redirect_refused``, ``private_address``);
+(``not_pdf``, ``not_html``, ``too_large``, ``redirect_refused``, ``private_address``);
 :class:`~adapters.fetcher.TransientFetchError` is a transport failure worth one retry.
+
+:class:`PageFetcher` is the same client for HTML pages (``landscape crawl --direct``): the site sees
+the crawler's own user agent, which the page service replaces with a browser's. No script is run,
+and the bytes are kept as sent.
 
 Memory bound: one body of at most ``max_bytes``. Production caller: ``landscape crawl``
 (:mod:`app.cli`) with ``crawl.max_documents`` above 0.
@@ -43,7 +47,7 @@ from adapters.fetcher import (
     TransientFetchError,
 )
 
-__all__ = ["DocumentFetcher", "DocumentSkippedError"]
+__all__ = ["DocumentFetcher", "DocumentSkippedError", "PageFetcher"]
 
 _MAX_REDIRECTS: Final = 5
 _READ_TIMEOUT_S: Final = 30.0
@@ -109,6 +113,8 @@ def _connection(scheme: str, host: str, port: int | None) -> http.client.HTTPCon
 class DocumentFetcher:
     """Fetch PDF documents directly; see the module docstring for the rules."""
 
+    _accept = "application/pdf"
+
     def __init__(
         self,
         *,
@@ -120,7 +126,7 @@ class DocumentFetcher:
             raise ValueError("max_bytes must be positive")
         self._headers = {
             "User-Agent": user_agent,
-            "Accept": "application/pdf",
+            "Accept": self._accept,
             "Accept-Encoding": "identity",
         }
         self._accept_redirect = accept_redirect
@@ -162,12 +168,21 @@ class DocumentFetcher:
             if not 200 <= response.status <= 299:
                 return FetchResult(url, response.status, "", b"")
             declared = (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
-            if declared not in _PDF_TYPES:
-                raise DocumentSkippedError("not_pdf")
-            body = self._read(response, deadline)
-            return FetchResult(url, response.status, "application/pdf", body)
+            content_type = self._content_type(declared, response.getheader("Content-Type") or "")
+            return FetchResult(url, response.status, content_type, self._read(response, deadline))
         finally:
             connection.close()
+
+    def _content_type(self, declared: str, header: str) -> str:
+        """The result's type for a ``declared`` type that is wanted; a skip for another."""
+        if declared not in _PDF_TYPES:
+            raise DocumentSkippedError("not_pdf")
+        return "application/pdf"
+
+    def _check_start(self, start: bytes) -> None:
+        """Refuse a body by its first :data:`_MAGIC_WINDOW` bytes."""
+        if b"%PDF-" not in start:
+            raise DocumentSkippedError("not_pdf")
 
     @staticmethod
     def _redirect_target(url: str, location: str | None) -> str:
@@ -191,13 +206,26 @@ class DocumentFetcher:
                 raise DocumentSkippedError("too_large")
             if time.monotonic() > deadline:
                 raise TransientFetchError("document took too long")
-            if len(body) >= _MAGIC_WINDOW and b"%PDF-" not in body[:_MAGIC_WINDOW]:
-                break  # not a PDF: read no more of it
-        if b"%PDF-" not in body[:_MAGIC_WINDOW]:
-            raise DocumentSkippedError("not_pdf")
+            if len(body) >= _MAGIC_WINDOW:
+                self._check_start(body[:_MAGIC_WINDOW])  # not a PDF: read no more of it
+        self._check_start(body[:_MAGIC_WINDOW])
         if response.length:
             raise TransientFetchError("document ended early")
         return bytes(body)
+
+
+class PageFetcher(DocumentFetcher):
+    """Fetch HTML pages directly; see the module docstring."""
+
+    _accept = "text/html,application/xhtml+xml"
+
+    def _content_type(self, declared: str, header: str) -> str:
+        if declared not in ("text/html", "application/xhtml+xml"):
+            raise DocumentSkippedError("not_html")
+        return header.strip()
+
+    def _check_start(self, start: bytes) -> None:
+        """A page has no fixed first bytes."""
 
 
 def _conforms() -> Fetcher:

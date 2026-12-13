@@ -133,7 +133,7 @@ from adapters.crawl_policy import (
     RobotsPolicy,
     SiteExcludedError,
 )
-from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError
+from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError, PageFetcher
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
 from adapters.fetcher import (
     DEFAULT_MAX_BYTES,
@@ -528,6 +528,14 @@ EntitySchemeOpt = Annotated[
         show_default="https",
     ),
 ]
+DirectOpt = Annotated[
+    bool,
+    typer.Option(
+        "--direct",
+        help="Fetch entity pages with a plain GET that names this client, not with the page "
+        "service, which sends a browser's user agent. Scripts are not run.",
+    ),
+]
 
 USER_AGENT = "domain-mapper/0.1 (polite research crawler)"
 CRAWL_MIN_INTERVAL_S = 1.0
@@ -591,12 +599,17 @@ def run_crawl(
     dry_run: bool,
     urls: list[str],
     entity_scheme: EntityScheme | None = None,
+    direct: bool = False,
 ) -> None:
     """Crawl ``urls`` or, without them, one homepage per entity of ``scope``'s id.
 
     ``entity_scheme`` selects the entity URL scheme (default ``https``) and exits 2 when combined
-    with ``urls``. One line per URL; exit 1 if any failed, 2 on bad setup.
+    with ``urls``. ``direct`` (entities only, too) fetches the pages without the page service.
+    One line per URL; exit 1 if any failed, 2 on bad setup.
     """
+    if urls and direct:
+        typer.echo("error: --direct cannot be combined with --url", err=True)
+        raise typer.Exit(2)
     if urls and entity_scheme is not None:
         typer.echo("error: --entity-scheme cannot be combined with --url", err=True)
         raise typer.Exit(2)
@@ -614,7 +627,7 @@ def run_crawl(
         with _excluded_domains(pack) as excluded:
             _crawl_urls(settings, urls, excluded)
         return
-    _crawl_entities(scope, settings, limit, scheme)
+    _crawl_entities(scope, settings, limit, scheme, direct)
 
 
 def _pack_exclusions(pack: ScopePack) -> ExcludedDomains:
@@ -784,7 +797,11 @@ def _crawl_urls(settings: Settings, urls: list[str], excluded: ExcludedDomains) 
 
 
 def _crawl_entities(
-    scope: Path, settings: Settings, limit: int | None, scheme: str = "https"
+    scope: Path,
+    settings: Settings,
+    limit: int | None,
+    scheme: str = "https",
+    direct: bool = False,
 ) -> None:
     """Crawl each entity of the scope pack id in id order, at most ``limit``, per its policy."""
     try:
@@ -793,11 +810,16 @@ def _crawl_entities(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from None
     with _excluded_domains(pack) as excluded:
-        _crawl_pack_entities(pack, settings, limit, scheme, excluded)
+        _crawl_pack_entities(pack, settings, limit, scheme, excluded, direct)
 
 
 def _crawl_pack_entities(
-    pack: ScopePack, settings: Settings, limit: int | None, scheme: str, excluded: ExcludedDomains
+    pack: ScopePack,
+    settings: Settings,
+    limit: int | None,
+    scheme: str,
+    excluded: ExcludedDomains,
+    direct: bool = False,
 ) -> None:
     """:func:`_crawl_entities` for a loaded pack and its excluded domains."""
     policy = pack.scope.crawl
@@ -819,7 +841,12 @@ def _crawl_pack_entities(
         # built before the run row opens, so a missing FIRECRAWL_URL exits 2 with no run row
         # (CR-14); the run row is opened before the crawler is constructed, so the snapshots the
         # crawler writes carry the run id (CR-15).
-        fetcher = _make_fetcher()
+        # Direct pages: a redirect is asked of robots.txt and waits its turn like a link.
+        fetcher: Fetcher = (
+            PageFetcher(user_agent=USER_AGENT, accept_redirect=lambda url: crawler.admit(url))
+            if direct
+            else _make_fetcher()
+        )
         document_parser: MineruParser | None = None
         if policy.max_documents:
             try:
@@ -7346,8 +7373,9 @@ def _register(stage: str) -> None:
             dry_run: DryRunOpt = False,
             url: UrlOpt = None,
             entity_scheme: EntitySchemeOpt = None,
+            direct: DirectOpt = False,
         ) -> None:
-            run_crawl(scope, layer, limit, dry_run, list(url or []), entity_scheme)
+            run_crawl(scope, layer, limit, dry_run, list(url or []), entity_scheme, direct)
 
         app.command(
             name=stage,
