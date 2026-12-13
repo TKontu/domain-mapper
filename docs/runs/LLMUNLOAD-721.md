@@ -1,11 +1,10 @@
 # LLMUNLOAD-721: a local LLM run unloads its own model (round 722/A1, 2026-12-13)
 
 `scripts/llm_run.py` stands in for `gq run` for every run with an `llm=` claim. Usage and the manual
-step: `.agent/supervisor.md`, "Local LLM runs".
+step: `.agent/supervisor.md`, "Local LLM runs". One function builds the address and refuses a bad id.
 
 - Order: lease granted, command, unload of each leased model, lease released. A signal goes to the
   command and its children first. The exit code is the command's own (128 + N after signal N).
-- The address is built in one function, which refuses an empty or malformed id.
 - The model stays loaded, and the run says so, when another granted lease holds it, when the broker
   cannot be read, or when our own lease is gone.
 
