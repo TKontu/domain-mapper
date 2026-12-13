@@ -116,7 +116,8 @@ def _record(**more: Any) -> dict[str, Any]:
                    "text_check": "ok"}],
         "passes": [{"role": "extractor", "model": "e", **one},
                    {"role": "confirmer", "model": "c", **one}],
-        "unit_rule": {"declaration": None, "pages": None}, **more,
+        "unit_rule": {"declaration": None, "pages": None},
+        "missing_links": {"pages": 0, "more": False, "naming": []}, **more,
     }  # fmt: skip
 
 
@@ -272,12 +273,151 @@ def test_pages_that_cannot_be_compared_are_told_but_do_not_refuse_alone() -> Non
                         ("raw file missing", "not checkable", "not checkable")]  # fmt: skip
     assert sc.search_gap(record, pages_now=NOW, text_now="t", declaration=None) == ""
     cell = sc.not_disclosed_cell(record)
-    assert "3 of them could not be compared with the raw page (1 without a raw file, 2" in cell.title
+    assert (
+        "3 of them could not be compared with the raw page (1 without a raw file, 2" in cell.title
+    )
     assert "3 of them could not be compared" in str(cell.detail)
     # but when none of the provider's own site was compared, nothing is known about the text
     for left in (record["pages"][1:], [{**page, "own_site": False}, *record["pages"][1:]]):
         gap = sc.search_gap({**record, "pages": left}, pages_now=(), text_now="t", declaration=None)
         assert "own site could be checked" in gap
+
+
+# --- linked pages that are not stored (TEXT-723) -----------------------------------------------
+
+
+def _links(*pages: str, stored: tuple[str, ...] = ()) -> sc.MissingLinks:
+    """The links of raw ``pages`` of acme.example, each under /p0, /p1 ..."""
+    urls = [f"https://acme.example/p{n}" for n in range(len(pages))]
+    found = sc.MissingLinks("acme.example", [*urls, *stored])
+    for url, raw in zip(urls, pages, strict=True):
+        found.add(url, raw)
+    return found
+
+
+def test_a_linked_own_page_that_is_not_stored_is_counted_once() -> None:
+    found = _links(
+        "<a href='/about'>About</a><a href='about/#team'>Team</a><a href='/p1'>stored</a>"
+        "<a href='//www.acme.example/about'>About</a><a href='https://lab.acme.example/'>Lab</a>"
+        "<a href='https://other.example/x'>x</a><a href='https://notacme.example/x'>x</a>",
+        "<a href='/about'>About</a><iframe src='/frame'></iframe><map><area href='/area'></map>"
+        "<a href='/moved'>asked for, led to a stored page</a>",
+        stored=("http://www.acme.example/moved/",),
+    )
+    assert found.record("price") == {"pages": 4, "more": False, "naming": []}
+
+
+def test_what_is_no_page_or_document_is_not_counted() -> None:
+    found = _links(
+        "<link rel='stylesheet' href='/a.css'><script src='/a.js'></script><img src='/a.png'>"
+        + "".join(
+            f"<a href='{u}'>Prices</a>"
+            for u in ("/a.JPG", "/a.mp4", "/feed/", "/x?feed=rss2", "/a.xml", "#prices", "",
+                      "mailto:a@acme.example", "tel:+1", "javascript:void(0)", "http://[bad",
+                      "/cdn-cgi/l/email-protection")
+        )
+    )  # fmt: skip
+    assert found.record("price") == {"pages": 0, "more": False, "naming": []}
+
+
+def test_a_base_address_moves_the_links_of_a_page() -> None:
+    found = _links("<base href='https://acme.example/en/'><a href='fees'>x</a>")
+    assert found.record("price")["naming"] == [{"url": "https://acme.example/en/fees", "text": "x"}]
+
+
+@pytest.mark.parametrize(
+    ("link", "price", "turnaround"),
+    [
+        ("<a href='/price-list.pdf'>Download</a>", True, False),
+        ("<a href='/d/1'>Our <b>hourly</b> rates</a>", True, False),
+        ("<a href='/d/1'><img alt='Service brochure'></a>", True, False),
+        ("<a href='/d/1' title='Tuition fees'>More</a>", True, False),
+        ("<a href='/d/1'><div>Prices</div><div>2026</div></a>", True, False),
+        ("<a href='/d/1'><h3>Read our</h3>Fees<br>now</a>", True, False),
+        ("<a href='/d?cat=Brochures'>All</a>", True, False),
+        ("<a href='/hinnasto'>Lataa</a>", True, False),
+        ("<a href='/d/1'>Våra priser</a>", True, False),
+        ("<a href='/d/1'>Gebühren</a>", True, False),
+        ("<a href='/d/1'>Terms of quotation</a>", True, False),
+        ("<a href='/d/1'>Training catalogue</a>", True, False),
+        ("<a href='/lead-times'>More</a>", False, True),
+        ("<a href='/d/1'>Läpimenoaika</a>", False, True),
+        ("<a href='/l%C3%A4pimenoajat'>Lue</a>", False, True),
+        ("<a href='/d/1'>D&eacute;lais de livraison</a>", False, True),
+        ("<a href='/d/1'>Lieferzeiten</a>", False, True),
+        # parts of words and other senses
+        ("<a href='/heart-rate'>Heart rate monitors, animal feed</a>", False, False),
+        ("<a href='/low-cost'>Low-cost device, enterprise</a>", False, False),
+        ("<a href='/d/1'>Development and delivery of a model</a>", False, False),
+        # a form to ask for a price, and general terms, are no price document
+        ("<a href='/request-quotation'>Get a quote</a>", False, False),
+        ("<a href='/contact'>Contact us</a>", False, False),
+        ("<a href='/terms-and-conditions'>Terms</a>", False, False),
+    ],
+)
+def test_a_missing_link_names_the_subject_of_a_column(
+    link: str, price: bool, turnaround: bool
+) -> None:
+    found = _links(link)
+    assert (bool(found.record("price")["naming"]), bool(found.record("turnaround")["naming"])) == (
+        price, turnaround)  # fmt: skip
+    assert found.record("price")["pages"] == 1
+
+
+def test_every_link_text_of_an_address_counts_and_a_stored_one_never() -> None:
+    twice = _links("<a href='/d/1'>More</a><a href='/d/1'>Prices</a>")
+    assert twice.record("price")["naming"] == [
+        {"url": "https://acme.example/d/1", "text": "Prices"}
+    ]
+    open_link = _links("<a href='/d/1'>More<a href='/p0'>Prices</a> and fees")
+    assert open_link.record("price")["naming"] == []
+
+
+def test_the_links_kept_are_bounded_but_a_naming_one_is_never_missed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sc, "MAX_MISSING_LINKS", 2)
+    monkeypatch.setattr(sc, "MAX_NAMING_LINKS", 2)
+    found = _links("".join(f"<a href='/d/{n}'>x</a>" for n in range(5))
+                   + "".join(f"<a href='/fees/{n}'>x</a>" for n in range(5)))  # fmt: skip
+    got = found.record("price")
+    assert (got["pages"], got["more"], len(got["naming"])) == (2, True, 2)
+
+
+def test_a_missing_linked_page_that_names_the_subject_refuses_the_state() -> None:
+    def gap(**more: Any) -> str:
+        return sc.search_gap(_record(**more), pages_now=NOW, text_now="t", declaration=None)
+
+    other = {"pages": 3, "more": False, "naming": []}
+    assert gap(missing_links=other) == ""
+    named = {**other, "naming": [{"url": "https://acme.example/fees", "text": "Fees"}]}
+    assert "1 linked page or document that is not stored names a price" in gap(missing_links=named)
+    both = {**other, "naming": named["naming"] * 2}
+    assert "2 linked pages or documents that are not stored name a turnaround time" in gap(
+        missing_links=both, kind="turnaround"
+    )
+
+
+@pytest.mark.parametrize(
+    "block", [None, {}, {"pages": 3}, {"pages": None, "naming": []}, {"pages": 1, "naming": "x"}]
+)
+def test_a_record_without_the_link_check_gives_no_state(block: object) -> None:
+    record = _record(missing_links=block)
+    assert "--check-pages" in sc.search_gap(record, pages_now=NOW, text_now="t", declaration=None)
+    del record["missing_links"]  # as a record of before the check
+    assert "--check-pages" in sc.search_gap(record, pages_now=NOW, text_now="t", declaration=None)
+
+
+def test_the_cell_tells_how_many_linked_pages_were_not_read() -> None:
+    assert "not stored" not in sc.not_disclosed_cell(_record()).title
+    one = sc.not_disclosed_cell(_record(missing_links={"pages": 1, "more": False, "naming": []}))
+    assert (
+        "1 other page or document of its own site is linked but not stored, so it was not read"
+        in one.title
+    )
+    many = sc.not_disclosed_cell(_record(missing_links={"pages": 9, "more": True, "naming": []}))
+    told = "at least 9 other pages or documents of its own site are linked but not stored, so they"
+    assert told in many.title and told in str(many.detail)
 
 
 # --- counts and pages -------------------------------------------------------------------------
@@ -465,7 +605,9 @@ def test_cli_search_asks_all_text_once_and_writes_the_record(
     assert res.exit_code == 0, res.output
     assert "2 confirmer calls" in res.output and not (tmp_path / "o").exists()
     fakes = _fakes([EMPTY, EMPTY], [PRICE, EMPTY], [_verdicts("reject")])
-    sha = FilesystemBlobStore(tmp_path / "raw").put(f"<p>{TEXT}</p><p>About Acme Oy</p>".encode())
+    sha = FilesystemBlobStore(tmp_path / "raw").put(
+        f"<p>{TEXT}</p><p>About Acme Oy</p><a href='/p/2'>2</a><a href='/new'>New</a>".encode()
+    )
     con = sqlite3.connect(tmp_path / "s.db")
     con.execute("UPDATE snapshot SET sha256 = ? WHERE id = 1", (sha,))
     con.commit()
@@ -482,6 +624,7 @@ def test_cli_search_asks_all_text_once_and_writes_the_record(
     assert one["passes"][1]["rejected"] == 1 and one["judge_model"] == "kimi-k2"
     assert one["unit_rule"]["pages"] == 2 and len(one["pages"]) == 2
     assert one["page_checks"] == {"ok": 1, "raw file missing": 1}
+    assert one["missing_links"] == {"pages": 1, "more": False, "naming": []}
     now = {(unit_rows.url_key(p["url"]), p["sha256"]) for p in one["pages"]}
     declaration = one["unit_rule"]["declaration"]
     text = sc.text_digest([_page("About Acme Oy"), _page(TEXT)])
@@ -540,11 +683,15 @@ def test_cli_check_pages_adds_the_check_to_stored_records_without_a_model(
     monkeypatch.setattr(cli, "_make_dossier_llm", None)  # any model call fails
     monkeypatch.setenv("RAW_STORE_DIR", str(tmp_path / "raw"))
     blobs = FilesystemBlobStore(tmp_path / "raw")
-    shas = [blobs.put(f"<form><p>{LONG}</p></form><p>{COOKIES}</p>".encode()),
+    shas = [blobs.put(f"<form><p>{LONG}</p></form><p>{COOKIES}</p>"
+                      "<a href='/fees'>Fees</a><a href='/p/2'>2</a><a href='/asked'>x</a>"
+                      .encode()),
             blobs.put(b"<p>About Acme Oy</p>"), blobs.put(b"%PDF-1.7"), "0" * 64]  # fmt: skip
     con = sqlite3.connect(_store(tmp_path / "s.db"))
     con.executemany("UPDATE snapshot SET sha256 = ? WHERE id = ?", zip(shas, (1, 2, 3, 4)))
     con.execute("UPDATE snapshot SET entity_id = 1")
+    con.execute("UPDATE snapshot SET final_url = url, url = 'https://acme.example/asked'"
+                " WHERE id = 2")  # fmt: skip
     con.execute("UPDATE snapshot SET content_type = 'application/pdf' WHERE id = 3")
     con.execute("DELETE FROM chunk WHERE snapshot_id = 1")
     con.execute("INSERT INTO chunk (snapshot_id, seq, text) VALUES (1, 0, ?)", (COOKIES,))
@@ -576,7 +723,10 @@ def test_cli_check_pages_adds_the_check_to_stored_records_without_a_model(
     assert price["page_checks"] == {v: 1 for v in got.values()}
     for key in ("passes", "searched_utc", "text_sha256", "chars", "unit_rule"):
         assert price[key] == old[0][key]
+    fees = {"url": "https://acme.example/fees", "text": "Fees"}
+    assert price["missing_links"] == {"pages": 1, "more": False, "naming": [fees]}
     # a record of another text than the store has now stays unchecked
+    assert stale["missing_links"] is None
     assert stale["page_checks"] == {} and "text_check" not in stale["pages"][0]
     assert "changed since the search" in res.output
     assert source.read_bytes() == before

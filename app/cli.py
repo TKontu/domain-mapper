@@ -10082,8 +10082,7 @@ def _own_pages(con: sqlite3.Connection, entity_id: int) -> list[dict[str, object
             continue
         done.add(key)
         read = (url, sha) in with_text
-        host = (urlsplit(url).hostname or "").lower()
-        own_site = bool(domain) and (host == domain or host.endswith(f".{domain}"))
+        own_site = site_columns_mod.on_site(url, domain)
         pages.append(
             {"url": url, "sha256": sha, "retrieved_utc": fetched, "own_site": own_site,
              "read": read}
@@ -10132,8 +10131,20 @@ def _check_own_pages(
     entity_id: int,
     pages: Sequence[dict[str, object]],
     blobs: FilesystemBlobStore,
-) -> None:
-    """GRID-720: compare the stored text of ``pages`` with their raw files, one file at a time."""
+) -> site_columns_mod.MissingLinks:
+    """GRID-720: compare the stored text of ``pages`` with their raw files, one file at a time.
+
+    TEXT-723: the result has the links of the same files to own pages that are not stored.
+    """
+    row = con.execute("SELECT primary_domain FROM entity WHERE id = ?", (entity_id,)).fetchone()
+    stored = con.execute(
+        "SELECT url, COALESCE(final_url, url) FROM snapshot"
+        " WHERE entity_id = ? AND source_kind = ?",
+        (entity_id, _SOURCE_KIND),
+    )
+    links = site_columns_mod.MissingLinks(
+        str(row[0] or "").lower() if row else "", (str(u) for both in stored for u in both)
+    )
 
     def raw_html(url: str, sha: str) -> tuple[str, str]:
         row = con.execute(
@@ -10152,12 +10163,15 @@ def _check_own_pages(
             return "", site_columns_mod.NOT_CHECKABLE
         charset = re.search(r"charset\s*=\s*[\"']?([^\s;\"']+)", rest)  # as HtmlParser reads it
         try:
-            return body.decode(charset[1] if charset else "utf-8", "replace"), ""
+            html = body.decode(charset[1] if charset else "utf-8", "replace")
         except LookupError:
             return "", site_columns_mod.NOT_CHECKABLE
+        links.add(url, html)
+        return html, ""
 
     text = _page_passages(con, entity_id, Counter())
     site_columns_mod.check_pages(pages, text, raw_html)
+    return links
 
 
 def _check_search_file(path: Path, store: Path, out: Path) -> None:
@@ -10180,7 +10194,7 @@ def _check_search_file(path: Path, store: Path, out: Path) -> None:
         ) as con:
             for eid, of_one in sorted(by_entity.items()):
                 pages = _own_pages(con, eid)
-                _check_own_pages(con, eid, pages, blobs)
+                links = _check_own_pages(con, eid, pages, blobs)
                 found = {(p["url"], p["sha256"]): p for p in pages}
                 text = _page_passages(con, eid, Counter())
                 now = site_columns_mod.text_digest(text)
@@ -10196,6 +10210,7 @@ def _check_search_file(path: Path, store: Path, out: Path) -> None:
                             if key in checked:
                                 page[key] = checked[key]
                     record["page_checks"] = site_columns_mod.count_checks(asked)
+                    record["missing_links"] = None if stale else links.record(record["kind"])
                     typer.echo(
                         f"entity={eid} {record['kind']}: "
                         + ("not checked, the store has changed since the search" if stale
@@ -10532,14 +10547,14 @@ def site_columns_cmd(
                     pages = _own_pages(con, eid)
                     if eid in (repeat_pages or ()):
                         _mark_repeat_pages(pages, text, con)
-                    if blobs is not None:
-                        _check_own_pages(con, eid, pages, blobs)
+                    links = None if blobs is None else _check_own_pages(con, eid, pages, blobs)
                     for column in site_columns_mod.COLUMNS:
                         # before the outcome, so that a provider kept by --resume has its records
                         record = site_columns_mod.search_record(
                             eid, column, searched_utc=datetime.now(UTC).isoformat(),
                             pages=pages, text=text,
                             passes=passes, judge_model=judge.model, unit=units.get(eid),
+                            missing_links=links.record(column) if links else None,
                         )  # fmt: skip
                         records.write(json.dumps(record, ensure_ascii=False).encode() + b"\n")
                     records.flush()
