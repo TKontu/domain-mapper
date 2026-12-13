@@ -1,5 +1,7 @@
 # SCOPE-713: links between accredited scope lines and columns, checked by a judge chosen on controls (round 713 / A1)
 
+> Note of round 715: the links between accredited scope lines and columns were checked by one LLM judge only (1 of 834 not supported, 0.1%, 95% interval 0.0-0.7); no qualified second judge confirmed them, and no expert has read them ([SCOPE-715](SCOPE-715.md)).
+
 Base 9c6508b. Aggregates only (D-003). Every verdict is LLM-built, no expert. Rules are numbered by their place in the private rule file (v2 of round 709).
 **Result: not passed under the rule set beforehand, because one of its three conditions could not be checked. The first judge supports 833 of 834 current links (0.1% wrong, 0.0-0.7;
 limit 5%) and meets every limit, also on the held-out half (1 of 398). The second check needs a qualified judge of another family, and none of the five other candidates qualified.

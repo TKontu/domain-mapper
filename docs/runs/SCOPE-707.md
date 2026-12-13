@@ -1,5 +1,7 @@
 # SCOPE-707: capability columns from public accreditation scope documents (round 707 / A2)
 
+> Note of round 715: the links between accredited scope lines and columns were checked by one LLM judge only (1 of 834 not supported, 0.1%, 95% interval 0.0-0.7); no qualified second judge confirmed them, and no expert has read them ([SCOPE-715](SCOPE-715.md)).
+
 Base b80c341. Aggregates only (D-003), offline, 0 USD, no model call.
 **Result: 7 of the 23 map rows have an active accreditation. Their 20 stored documents give 1,155
 accredited lines, all verbatim in the document text. The lines make a new group of 17
