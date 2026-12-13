@@ -17,19 +17,32 @@ The result is stored as dossier items (:class:`Statement`), one JSON line each, 
 --site-columns`` applies the same unit-row rule and document rule to them as to other items before
 :func:`site_columns` makes the cells. A column is shown when two providers have a value.
 
+GRID-716, the search behind 'not disclosed' (``site-columns --search``): :func:`search_provider`
+puts the question to all stored text of a provider's own pages, first to the extractor and then to
+a confirming model of a third family. What was read and answered is stored per provider and column
+(:func:`search_record`); ``capability-map --site-search`` derives the state from that record alone
+(:func:`search_gap`), and a cell stays blank when any part of it is missing.
+
 Production callers: ``landscape site-columns`` (extraction) and ``landscape capability-map``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Final
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from functools import lru_cache
+from threading import Lock
+from typing import Any, BinaryIO, Final
 
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.capability_map import (
+    NOT_DISCLOSED,
     PRICE_KEY,
     TURNAROUND_KEY,
     Cell,
@@ -50,6 +63,7 @@ from core.dossier_extract import (
     apply_verdicts,
 )
 from core.grounding import VERBATIM_TIER_METHODS, ground_and_locate
+from core.unit_rows import url_key
 
 EXTRACT_PURPOSE: Final = "site_columns_extract"
 JUDGE_PURPOSE: Final = "site_columns_judge"
@@ -64,6 +78,14 @@ MAX_STATEMENTS: Final = 6  # per column and extractor call
 JUDGE_BATCH: Final = 8
 JUDGE_CALLS_PER_EXTRACT: Final = -(-len(COLUMNS) * MAX_STATEMENTS // JUDGE_BATCH)
 CONTEXT_CHARS: Final = 300  # shown to the judge on each side of a quote
+CONFIRM_PURPOSE: Final = "site_columns_confirm"
+EXTRACTOR_ROLE: Final = "extractor"
+CONFIRMER_ROLE: Final = "confirmer"
+# The call size at which the confirming model passed its known-cell test (docs/runs/GRID-716.md);
+# another size needs another test.
+CONFIRM_PASSAGES: Final = 6
+CONFIRM_CHARS: Final = 12_000
+SEARCH_WORKERS = 3  # calls at a time within one pass
 
 _NUMBER_WORDS: Final = (
     "one two three four five six seven eight nine ten twelve fourteen "
@@ -199,6 +221,11 @@ def _reject_reasons(entry: object, passages: int) -> tuple[str, ...]:
     return tuple(reasons)
 
 
+def has_lists(parsed: Mapping[str, object] | None) -> bool:
+    """Whether an extractor's answer has its list for every column; a missing one is not empty."""
+    return all(isinstance((parsed or {}).get(column), list) for column in COLUMNS)
+
+
 def parse_statements(
     parsed: Mapping[str, object] | None,
     passages: Sequence[BundlePage],
@@ -321,6 +348,122 @@ def _judge(
     apply_verdicts(batch, res.parsed, judge_model=judge.model)
 
 
+@dataclass
+class SearchPass:
+    """What one model was asked about a provider, and per column what became of its entries.
+
+    ``unchecked`` counts the entries that say nothing reliable either way: malformed ones, and
+    those that failed :func:`check_statements`. An entry without a verdict is in ``proposed`` only.
+    """
+
+    role: str
+    model: str
+    calls: int
+    answered: int = 0
+    chars: int = 0  # of the passages in the answered calls
+    columns: dict[str, dict[str, int]] = field(default_factory=dict)
+
+
+@dataclass
+class _Asked:
+    """One pass to run: who is asked what, and under which name."""
+
+    role: str
+    llm: LLM
+    purpose: str
+    calls: Sequence[Sequence[BundlePage]]
+    label: str
+
+
+def _answers(
+    ask: _Asked, run_id: int, failures: tuple[type[Exception], ...], workers: int
+) -> Iterator[tuple[Sequence[BundlePage], Any]]:
+    """Each call of ``ask`` with its result or the exception it ended with, in order."""
+
+    def one(passages: Sequence[BundlePage]) -> tuple[Sequence[BundlePage], Any]:
+        try:
+            return passages, ask.llm.complete(
+                extract_prompt(passages), purpose=ask.purpose, run_id=run_id,
+                json_schema=EXTRACT_SCHEMA,
+            )  # fmt: skip
+        except failures as exc:
+            return passages, exc
+
+    if workers <= 1:
+        yield from map(one, ask.calls)
+        return
+    with ThreadPoolExecutor(workers) as pool:
+        yield from pool.map(one, ask.calls)
+
+
+def _run_passes(
+    entity_id: int,
+    asks: Sequence[_Asked],
+    *,
+    judge: LLM,
+    run_id: int,
+    catch: tuple[type[Exception], ...],
+    stop: tuple[type[Exception], ...],
+    workers: int,
+) -> tuple[EntityOutcome, list[SearchPass]]:
+    out = EntityOutcome(entity_id, pages_used=sum(map(len, asks[0].calls)))
+    errors: list[str] = []
+    judge_errors: list[str] = []
+    found: list[Statement] = []
+    passes = [SearchPass(a.role, a.llm.model, len(a.calls)) for a in asks]
+    of_pass: list[tuple[list[Statement], list[RejectedEntry]]] = [([], []) for _ in asks]
+    try:
+        for ask, done, (own, malformed) in zip(asks, passes, of_pass, strict=True):
+            replies = _answers(ask, run_id, (*stop, *catch), workers)
+            for n, (passages, res) in enumerate(replies, start=1):
+                if isinstance(res, stop):
+                    raise res
+                if isinstance(res, Exception):
+                    errors.append(f"{ask.label} call {n}/{len(ask.calls)}: {str(res)[:200]}")
+                    continue
+                out.tokens_in += res.tokens_in
+                out.tokens_out += res.tokens_out
+                out.cost_usd += res.cost
+                if has_lists(res.parsed):
+                    done.answered += 1
+                    done.chars += sum(len(p.text) for p in passages)
+                else:
+                    errors.append(f"{ask.label} call {n}/{len(ask.calls)}: a list is missing")
+                new, rejected = parse_statements(
+                    res.parsed, passages, entity_id=entity_id, model=ask.llm.model
+                )
+                check_statements(new)
+                own.extend(s for s, _ in new)
+                malformed.extend(rejected)
+                found.extend(s for s, _ in new)
+                out.invalid += len(rejected)
+                out.rejected.extend(rejected)
+        grounded = [s for s in found if s.grounded]
+        for start in range(0, len(grounded), JUDGE_BATCH):
+            _judge(
+                grounded[start : start + JUDGE_BATCH], out, judge_errors, judge, run_id, catch, stop
+            )
+    except stop as exc:
+        out.stopped = True
+        errors.append(str(exc)[:200])
+    out.items = list(found)
+    out.judge_failures = len(judge_errors)
+    if unjudged := sum(s.grounded and s.verdict is None for s in found):
+        errors += [f"{unjudged} grounded statement(s) without a verdict", *judge_errors[:1]]
+    out.error = "; ".join(errors) or None
+    for done, (own, malformed) in zip(passes, of_pass, strict=True):
+        for column in COLUMNS:
+            mine = [s for s in own if s.kind == column]
+            odd = sum(r.kind == column for r in malformed)
+            done.columns[column] = {
+                "proposed": len(mine) + odd,
+                "unchecked": sum(not s.grounded for s in mine) + odd,
+                "rejected": sum(s.grounded and s.verdict == "reject" for s in mine),
+                "accepted": sum(s.accepted for s in mine),
+            }
+    return out, passes
+
+
 def run_provider(
     entity_id: int,
     calls: Sequence[Sequence[BundlePage]],
@@ -337,46 +480,312 @@ def run_provider(
     cap) ends the provider with ``stopped``. ``error`` is set when an extractor call failed or a
     grounded statement has no verdict, so a resumed run asks this provider again.
     """
-    out = EntityOutcome(entity_id, pages_used=sum(map(len, calls)))
-    errors: list[str] = []
-    judge_errors: list[str] = []
-    found: list[Statement] = []
+    ask = _Asked(EXTRACTOR_ROLE, extractor, EXTRACT_PURPOSE, calls, "extract")
+    return _run_passes(
+        entity_id, [ask], judge=judge, run_id=run_id, catch=catch, stop=stop, workers=1
+    )[0]
+
+
+def search_provider(
+    entity_id: int,
+    calls: Sequence[Sequence[BundlePage]],
+    confirm_calls: Sequence[Sequence[BundlePage]],
+    *,
+    extractor: LLM,
+    confirmer: LLM,
+    judge: LLM,
+    run_id: int,
+    catch: tuple[type[Exception], ...] = (),
+    stop: tuple[type[Exception], ...] = (),
+    workers: int | None = None,
+) -> tuple[EntityOutcome, list[SearchPass]]:
+    """:func:`run_provider` with a second, confirming pass, and the counts of both passes.
+
+    The same prompt, checks and judge serve both, each in its own call size.
+    """
+    return _run_passes(
+        entity_id,
+        [_Asked(EXTRACTOR_ROLE, extractor, EXTRACT_PURPOSE, calls, "extractor"),
+         _Asked(CONFIRMER_ROLE, confirmer, CONFIRM_PURPOSE, confirm_calls, "confirmer")],
+        judge=judge, run_id=run_id, catch=catch, stop=stop,
+        workers=SEARCH_WORKERS if workers is None else workers,
+    )  # fmt: skip
+
+
+def distinct_passages(passages: Iterable[BundlePage]) -> Iterator[BundlePage]:
+    """``passages`` without empty ones and, spaces folded, without repeats."""
+    seen: set[str] = set()
+    for p in passages:
+        key = " ".join(p.text.split())
+        if key and key not in seen:
+            seen.add(key)
+            yield p
+
+
+def text_digest(passages: Iterable[BundlePage]) -> str:
+    """Digest of the distinct text of ``passages``, blind to their order, dates and spacing."""
+    texts = (" ".join(p.text.split()) for p in distinct_passages(passages))
+    parts = sorted(hashlib.sha256(t.encode()).hexdigest() for t in texts)
+    return hashlib.sha256("".join(parts).encode()).hexdigest()
+
+
+# --- stored answers ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _StoredAnswer:
+    parsed: Mapping[str, object] | None
+    tokens_in: int
+    tokens_out: int
+    cost: float
+
+
+class AnswerLog:
+    """Every answer of a search, kept on disk as it arrives, so that a stop pays nothing twice.
+
+    ``log`` is open for append. :meth:`wrap` gives a model that answers a question it has answered
+    before from here: same model, purpose and prompt. An answer with a part missing is not kept,
+    so a resumed run asks again.
+    """
+
+    def __init__(self, log: BinaryIO, stored: Mapping[str, _StoredAnswer]) -> None:
+        self._log = log
+        self._answers = dict(stored)
+        self._lock = Lock()
+
+    @staticmethod
+    def read(raw: bytes) -> tuple[dict[str, _StoredAnswer], int]:
+        """The stored answers and the length of ``raw`` without a torn last line."""
+        end = raw.rfind(b"\n") + 1
+        rows = (json.loads(line) for line in raw[:end].splitlines())
+        return {r["key"]: _StoredAnswer(**r["answer"]) for r in rows}, end
+
+    def wrap(self, llm: LLM) -> LLM:
+        return _LoggedLLM(llm, self)
+
+    def get(self, key: str) -> _StoredAnswer | None:
+        return self._answers.get(key)
+
+    def add(self, key: str, answer: _StoredAnswer) -> None:
+        line = json.dumps({"key": key, "answer": asdict(answer)}).encode() + b"\n"
+        with self._lock:
+            self._log.write(line)
+            self._log.flush()
+            os.fsync(self._log.fileno())
+            self._answers[key] = answer
+
+
+def _judged_all(prompt: str, parsed: Mapping[str, object] | None) -> bool:
+    """Whether ``parsed`` has a verdict for every item of a :func:`judge_prompt`."""
+    raw = (parsed or {}).get("verdicts")
+    ids = {
+        v.get("id")
+        for v in (raw if isinstance(raw, list) else [])
+        if isinstance(v, Mapping)
+        and isinstance(v.get("id"), int)
+        and v.get("verdict") in ("accept", "reject")
+    }
+    return ids >= {int(n) for n in re.findall(r"^\[item (\d+)\] kind=", prompt, re.M)}
+
+
+class _LoggedLLM:
+    def __init__(self, llm: LLM, answers: AnswerLog) -> None:
+        self._llm, self._answers = llm, answers
+
+    @property
+    def model(self) -> str:
+        return self._llm.model
+
+    def complete(
+        self,
+        prompt: str,
+        *,
+        purpose: str,
+        run_id: int,
+        json_schema: Mapping[str, object] | None = None,
+    ) -> _StoredAnswer:
+        key = hashlib.sha256(json.dumps([self.model, purpose, prompt]).encode()).hexdigest()
+        if (old := self._answers.get(key)) is not None:
+            return old
+        res = self._llm.complete(prompt, purpose=purpose, run_id=run_id, json_schema=json_schema)
+        new = _StoredAnswer(res.parsed, res.tokens_in, res.tokens_out, res.cost)
+        if _judged_all(prompt, new.parsed) if purpose == JUDGE_PURPOSE else has_lists(new.parsed):
+            self._answers.add(key, new)
+        return new
+
+
+# --- search record ----------------------------------------------------------------------------
+
+
+def search_record(
+    entity_id: int,
+    column: str,
+    *,
+    searched_utc: str,
+    pages: Sequence[Mapping[str, object]],
+    text: Sequence[BundlePage],
+    passes: Sequence[SearchPass],
+    judge_model: str,
+    unit: tuple[str, int] | None,
+) -> dict[str, object]:
+    """The record of one provider and column: what was read, who was asked, what they answered.
+
+    ``pages`` are all stored own pages, each with its address, digest, date and ``read``: whether
+    the text of its newest version was among what was asked. ``text`` is what there was to ask:
+    their :func:`distinct_passages`. ``unit`` is, for a declared unit row, the digest of its
+    declaration and how many of the pages count for the unit.
+    """
+    return {
+        "entity_id": entity_id,
+        "kind": column,
+        "searched_utc": searched_utc,
+        "prompt_version": PROMPT_VERSION,
+        "judge_model": judge_model,
+        "chars": sum(len(p.text) for p in text),
+        "text_sha256": text_digest(text),
+        "pages": [dict(p) for p in pages],
+        "passes": [
+            {"role": p.role, "model": p.model, "calls": p.calls, "answered": p.answered,
+             "chars": p.chars, **p.columns[column]}
+            for p in passes
+        ],
+        "unit_rule": {
+            "declaration": unit[0] if unit else None, "pages": unit[1] if unit else None
+        },
+    }  # fmt: skip
+
+
+def _pass_gap(role: str, asked: object, chars: int) -> str:
+    """Why one pass of a record is no empty answer to the whole text; "" when it is."""
+    if not isinstance(asked, Mapping) or asked.get("role") != role or not asked.get("model"):
+        return f"no {role} pass"
+    names = ("calls", "answered", "chars", "proposed", "unchecked", "rejected", "accepted")
+    counts = {k: asked.get(k) for k in names}
+    if not all(type(v) is int for v in counts.values()):
+        return f"the {role} pass has no counts"
+    if not counts["calls"] or counts["answered"] != counts["calls"] or counts["chars"] != chars:
+        return f"the {role} was not asked about all the text"
+    if counts["accepted"]:
+        return f"the {role} found an accepted statement"
+    if counts["unchecked"] or counts["rejected"] != counts["proposed"]:
+        return f"a statement of the {role} could not be checked"
+    return ""
+
+
+def search_gap(
+    record: Mapping[str, Any],
+    *,
+    pages_now: Collection[tuple[str, str]],
+    text_now: str,
+    declaration: str | None,
+) -> str:
+    """Why ``record`` does not show that its column is 'not disclosed'; "" when it does.
+
+    ``pages_now`` are the (:func:`core.unit_rows.url_key`, digest) of the newest version of the
+    provider's stored own pages, ``text_now`` the :func:`text_digest` of their text (a page can be
+    parsed again) and ``declaration`` the digest of its unit declaration, if any.
+    """
     try:
-        for n, passages in enumerate(calls, start=1):
-            try:
-                res = extractor.complete(
-                    extract_prompt(passages), purpose=EXTRACT_PURPOSE, run_id=run_id,
-                    json_schema=EXTRACT_SCHEMA,
-                )  # fmt: skip
-            except stop:
-                raise
-            except catch as exc:
-                errors.append(f"extract call {n}/{len(calls)}: {str(exc)[:200]}")
+        datetime.fromisoformat(record.get("searched_utc"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "no date of the search"
+    pages = record.get("pages")
+    if not isinstance(pages, list) or not pages or not all(isinstance(p, dict) for p in pages):
+        return "no pages"
+    if not all(p.get("url") and p.get("sha256") and p.get("retrieved_utc") for p in pages):
+        return "a page without address, digest or date"
+    if not all(p.get("read") is True for p in pages):
+        return "a stored page whose text was not read"
+    if not record.get("judge_model"):
+        return "no judge model"
+    chars = record.get("chars")
+    if type(chars) is not int or chars <= 0:
+        return "no size of the text"
+    passes = record.get("passes")
+    if not isinstance(passes, list) or len(passes) != 2:
+        return "not two passes"
+    for role, asked in zip((EXTRACTOR_ROLE, CONFIRMER_ROLE), passes, strict=True):
+        if gap := _pass_gap(role, asked, chars):
+            return gap
+    if len({record["judge_model"], *(p["model"] for p in passes)}) != 3:
+        return "the models are not three different ones"
+    unit = record.get("unit_rule")
+    if not isinstance(unit, Mapping) or "declaration" not in unit:
+        return "the unit rule was not applied"
+    if unit["declaration"] != declaration:
+        return "searched under another unit declaration"
+    if declaration is not None and not unit.get("pages"):
+        return "no page of the unit among those read"
+    if set(pages_now) - {(url_key(str(p["url"])), str(p["sha256"])) for p in pages}:
+        return "stored pages are newer than the search"
+    if record.get("text_sha256") != text_now:
+        return "the stored text is not the one that was searched"
+    return ""
+
+
+def not_disclosed_cell(record: Mapping[str, Any]) -> Cell:
+    """The cell of a column that the search of ``record`` found nothing for."""
+    day = str(record["searched_utc"])[:10]
+    models = " and ".join(str(p["model"]) for p in record["passes"])
+    why = (
+        f"all stored text of {len(record['pages'])} own pages was put to two models ({models});"
+        " neither found a statement that the judge accepted"
+    )
+    detail = {"rule": "full search of the provider's stored own pages", "check_date": day,
+              "judge_model": record["judge_model"], "why": why}  # fmt: skip
+    return Cell(f"not disclosed (searched {day})", f"searched {day}: {why}", "", NOT_DISCLOSED,
+                detail)  # fmt: skip
+
+
+def load_searches(lines: Iterable[str]) -> dict[tuple[int, str], dict[str, Any]]:
+    """The records of a ``search.jsonl`` by provider and column; of several the last counts."""
+    found: dict[tuple[int, str], dict[str, Any]] = {}
+    for n, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        eid = row.get("entity_id") if isinstance(row, dict) else None
+        if type(eid) is not int or row.get("kind") not in COLUMNS or "passes" not in row:
+            raise ValueError(f"line {n}: not a search record")
+        found[eid, row["kind"]] = row
+    return found
+
+
+def mark_not_disclosed(
+    columns: Sequence[Column],
+    searches: Mapping[tuple[int, str], Mapping[str, Any]],
+    *,
+    stored: Callable[[int], tuple[Collection[tuple[str, str]], str]],
+    declarations: Mapping[int, str],
+) -> dict[str, object]:
+    """Put 'not disclosed' in the empty cells of ``columns`` whose search shows it; the report.
+
+    Call it on the selected columns: the state is a kind of blank and must not keep a column.
+    ``searches`` are of providers on the map. A value wins over any record. ``stored`` gives a
+    provider's ``pages_now`` and ``text_now`` of :func:`search_gap`.
+    """
+    by_key = {c.key: c for c in columns}
+    shown: dict[str, int] = {}
+    left: dict[str, str] = {}
+    value_kept = 0
+    stored = lru_cache(maxsize=1)(stored)  # the records of one provider follow each other
+    for (eid, kind), record in sorted(searches.items()):
+        column = by_key.get(COLUMNS[kind][0])
+        if column is None:
+            left[f"{eid}:{kind}"] = "the column is not on the map"
+        elif eid in column.cells:
+            value_kept += 1
+        else:
+            pages_now, text_now = stored(eid)
+            if gap := search_gap(
+                record, pages_now=pages_now, text_now=text_now, declaration=declarations.get(eid)
+            ):
+                left[f"{eid}:{kind}"] = gap
                 continue
-            out.tokens_in += res.tokens_in
-            out.tokens_out += res.tokens_out
-            out.cost_usd += res.cost
-            new, rejected = parse_statements(
-                res.parsed, passages, entity_id=entity_id, model=extractor.model
-            )
-            check_statements(new)
-            found.extend(s for s, _ in new)
-            out.invalid += len(rejected)
-            out.rejected.extend(rejected)
-        grounded = [s for s in found if s.grounded]
-        for start in range(0, len(grounded), JUDGE_BATCH):
-            _judge(
-                grounded[start : start + JUDGE_BATCH], out, judge_errors, judge, run_id, catch, stop
-            )
-    except stop as exc:
-        out.stopped = True
-        errors.append(str(exc)[:200])
-    out.items = list(found)
-    out.judge_failures = len(judge_errors)
-    if unjudged := sum(s.grounded and s.verdict is None for s in found):
-        errors += [f"{unjudged} grounded statement(s) without a verdict", *judge_errors[:1]]
-    out.error = "; ".join(errors) or None
-    return out
+            column.cells[eid] = not_disclosed_cell(record)
+            shown[column.key] = shown.get(column.key, 0) + 1
+    return {"records": len(searches), "value_kept": value_kept, "not_disclosed": shown,
+            "left_blank": left}  # fmt: skip
 
 
 # --- map --------------------------------------------------------------------------------------

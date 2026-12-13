@@ -101,9 +101,10 @@ from collections import Counter, deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from itertools import batched, chain, islice
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal, NoReturn, cast
+from typing import Annotated, Any, BinaryIO, Final, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
 import typer
@@ -265,7 +266,7 @@ from core.claim_check import (
     scope_filter,
     verify_claims,
 )
-from core.config import Settings, load_settings
+from core.config import GATEWAY_PROVIDER, Settings, load_settings
 from core.digest import DEFAULT_CAP as DIGEST_DEFAULT_CAP
 from core.digest import SiteDigest, build_digest, iter_digests, same_content_as_built
 from core.discovery_recall import (
@@ -9941,6 +9942,12 @@ def _scope_document_rows(
     ]  # fmt: skip
 
 
+_OWN_PAGES_SQL: Final = (  # every version of every own page, newest first
+    "SELECT COALESCE(final_url, url), sha256, MAX(fetched_at) FROM snapshot"
+    " WHERE entity_id = ? AND source_kind = ? GROUP BY 1, 2 ORDER BY 3 DESC, 1"
+)
+
+
 def _newest_pages(con: sqlite3.Connection, entity_id: int) -> Iterator[tuple[int, str, str, str]]:
     """(snapshot with the text, address, sha256, date) of the newest stored text of each own page.
 
@@ -9948,11 +9955,7 @@ def _newest_pages(con: sqlite3.Connection, entity_id: int) -> Iterator[tuple[int
     and dated by the later one. A page whose newest content has no text gives its older one.
     """
     done: set[str] = set()
-    for url, sha, fetched in con.execute(
-        "SELECT COALESCE(final_url, url), sha256, MAX(fetched_at) FROM snapshot"
-        " WHERE entity_id = ? AND source_kind = ? GROUP BY 1, 2 ORDER BY 3 DESC, 1",
-        (entity_id, _SOURCE_KIND),
-    ).fetchall():
+    for url, sha, fetched in con.execute(_OWN_PAGES_SQL, (entity_id, _SOURCE_KIND)).fetchall():
         key = unit_rows_mod.url_key(url)
         if key in done:
             continue
@@ -9982,7 +9985,48 @@ def _page_passages(
             yield dossier_extract_mod.BundlePage(url, fetched, sha, str(text))
 
 
+def _own_pages(
+    con: sqlite3.Connection, entity_id: int, excluded: ExcludedDomains | None = None
+) -> list[dict[str, object]]:
+    """The newest version of each stored own page: address, digest, date, and ``read``.
+
+    ``read`` is False when that version has no stored text, also where :func:`_newest_pages` gives
+    an older one, and for a page of an ``excluded`` domain.
+    """
+    with_text = {(url, sha) for _, url, sha, _ in _newest_pages(con, entity_id)}
+    done: set[str] = set()
+    pages: list[dict[str, object]] = []
+    for url, sha, fetched in con.execute(_OWN_PAGES_SQL, (entity_id, _SOURCE_KIND)):
+        key = unit_rows_mod.url_key(url)
+        if key in done:
+            continue
+        done.add(key)
+        read = (url, sha) in with_text and not (excluded and excluded.refuse(url))
+        pages.append({"url": url, "sha256": sha, "retrieved_utc": fetched, "read": read})
+    return pages
+
+
+def _units_of_search(
+    declared: Path, store: Path, con: sqlite3.Connection, known: Collection[int]
+) -> dict[int, tuple[str, int]]:
+    """Per declared unit row: the digest of its declaration, and its stored pages that count."""
+
+    def count(
+        units: Mapping[int, unit_rows_mod.UnitRow],
+        page_text: Callable[[str, str | None, int | None], str | None],
+    ) -> dict[int, tuple[str, int]]:
+        found = {}
+        for eid, unit in units.items():
+            pages = [(str(p["url"]), str(p["sha256"])) for p in _own_pages(con, eid) if p["read"]]
+            n = sum(unit.counts(u, partial(page_text, u, sha, None)) is True for u, sha in pages)
+            found[eid] = (unit_rows_mod.declaration_digest({eid: unit}), n)
+        return found
+
+    return _with_unit_rows(declared, store, known, count)
+
+
 SITE_EXTRACT_MAX_TOKENS = 16_000
+SITE_CONFIRM_MAX_TOKENS = 8_000  # as in the known-cell test of the confirming model
 # Expected cost basis: means per extractor call of the first run (37 extractor and 9 judge calls,
 # docs/runs/GRID-708.md), rounded up. Other models or sites with more prices can cost more.
 SITE_EXPECTED_EXTRACT_OUT = 700
@@ -10031,11 +10075,31 @@ def site_columns_cmd(
             help="Continue the run in --out: the answers of error-free providers are kept unpaid.",
         ),
     ] = False,
+    search: Annotated[
+        bool,
+        typer.Option(
+            "--search",
+            help="GRID-716: put the question to all stored text, not only to passages with a time"
+            " or an amount, and a second time to DM_VERIFIER_MODEL (a family of its own). Writes"
+            " search.jsonl for capability-map --site-search. --resume keeps every single answer.",
+        ),
+    ] = False,
+    unit_rows: Annotated[
+        Path | None,
+        typer.Option(
+            "--unit-rows",
+            exists=True,
+            help="With --search: the declaration that capability-map will get, so that the record"
+            " states the unit rule of a declared row.",
+        ),
+    ] = None,
 ) -> None:
     """Write ``statements.jsonl``, ``outcomes.jsonl`` and ``report.json`` under ``--out``.
 
-    One provider's passages are in memory at a time. Exit 2 on bad setup or cost, 1 when the
-    spend cap or a failed call left a provider undone; ``--resume`` then asks only those.
+    With ``--search`` also ``answers.jsonl``, every model answer, and ``search.jsonl``, one record
+    per provider and column (:func:`core.site_columns.search_record`). One provider's passages are
+    in memory at a time. Exit 2 on bad setup or cost, 1 when the spend cap or a failed call left a
+    provider undone; ``--resume`` then asks only those.
     """
 
     def refuse(why: object) -> NoReturn:
@@ -10047,10 +10111,23 @@ def site_columns_cmd(
     try:
         judge = model_routing.check_independence(settings, model_routing.JUDGE)[0]
         extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
-        model_routing.require_explicit_provider(settings, [extractor, judge])
+        confirmer = model_routing.resolve(settings, model_routing.VERIFIER) if search else None
+        model_routing.require_explicit_provider(
+            settings, [m for m in (extractor, judge, confirmer) if m is not None]
+        )
     except model_routing.ModelRoutingError as exc:
         refuse(exc)
-    for m in (extractor, judge):
+    if confirmer is not None and confirmer.family in ("", extractor.family, judge.family):
+        refuse(
+            f"{confirmer.setting} ({confirmer.model}) needs a family of its own, not"
+            f" {confirmer.family or '?'!r}; extractor {extractor.family}, judge {judge.family}"
+        )
+    if unit_rows is not None and not search:
+        refuse("--unit-rows needs --search")
+    paid = [extractor, judge]
+    if confirmer is not None and confirmer.provider != GATEWAY_PROVIDER:
+        paid.append(confirmer)
+    for m in paid:
         if m.rate_in <= 0 or m.rate_out <= 0:
             refuse(f"{m.setting} ({m.model}) needs DM_MODEL_RATES > 0")
     names = _private_entity_names(store, [out])
@@ -10065,9 +10142,17 @@ def site_columns_cmd(
         "passages_per_call": passages_per_call,
         "chars_per_call": chars_per_call,
     }
+    if confirmer is not None:
+        params |= {
+            "confirmer": f"{confirmer.provider}/{confirmer.model}",
+            "confirm_passages_per_call": site_columns_mod.CONFIRM_PASSAGES,
+            "confirm_chars_per_call": site_columns_mod.CONFIRM_CHARS,
+            "unit_rows": unit_rows and hashlib.sha256(unit_rows.read_bytes()).hexdigest(),
+        }
     log_path = out / "outcomes.jsonl"
-    if live and not resume and log_path.exists():
-        refuse(f"{log_path} holds an earlier run; use --resume or a new --out")
+    search_path, answers_path = out / "search.jsonl", out / "answers.jsonl"
+    if live and not resume and (log_path.exists() or answers_path.exists()):
+        refuse(f"{out} holds an earlier run; use --resume or a new --out")
     stored, log_end = _dossier_stored(out) if resume else ({}, 0)
     if any(s.params != params for s in stored.values()):
         refuse("--resume with other models, prompt or call sizes than the stored answers")
@@ -10078,12 +10163,26 @@ def site_columns_cmd(
         def calls_of(
             entity_id: int, seen: Counter[str]
         ) -> list[list[dossier_extract_mod.BundlePage]]:
-            found = site_columns_mod.passages_with_figures(
-                _page_passages(con, entity_id, excluded, seen)
+            stored_text = _page_passages(con, entity_id, excluded, seen)
+            choose = (
+                site_columns_mod.distinct_passages
+                if search
+                else site_columns_mod.passages_with_figures
             )
             return list(
                 site_columns_mod.batches(
-                    found, per_call=passages_per_call, max_chars=chars_per_call
+                    choose(stored_text), per_call=passages_per_call, max_chars=chars_per_call
+                )
+            )
+
+        def confirm_calls(
+            groups: Sequence[Sequence[dossier_extract_mod.BundlePage]],
+        ) -> list[list[dossier_extract_mod.BundlePage]]:
+            return list(
+                site_columns_mod.batches(
+                    (p for g in groups for p in g),
+                    per_call=site_columns_mod.CONFIRM_PASSAGES,
+                    max_chars=site_columns_mod.CONFIRM_CHARS,
                 )
             )
 
@@ -10091,6 +10190,7 @@ def site_columns_cmd(
         tokens: list[int] = []
         calls: list[int] = []
         digests: dict[int, str] = {}  # providers still to ask
+        second: list[int] = []
         full_calls = 0
         for eid in ids:
             before = seen["chars"]
@@ -10104,6 +10204,7 @@ def site_columns_cmd(
             seen["asked"] += sum(map(len, groups))
             tokens.append(sum(estimate_tokens(p.text) for g in groups for p in g))
             calls.append(len(groups))
+            second.append(len(confirm_calls(groups)) if search else 0)
         _echo_excluded(excluded)
         rates = {
             "extract_rates": (extractor.rate_in, extractor.rate_out),
@@ -10117,18 +10218,29 @@ def site_columns_cmd(
                 **rates,
             )  # fmt: skip
 
+        def confirm_cost(*, out_tokens: int) -> float:
+            if confirmer is None:
+                return 0.0
+            return (
+                (sum(tokens) + 800 * sum(second)) * confirmer.rate_in
+                + sum(second) * out_tokens * confirmer.rate_out
+            ) / 1e6
+
         upper = cost_of(
             ext_out=SITE_EXTRACT_MAX_TOKENS, judge_in=2_500, judge_out=judge_max_tokens,
-            judged=site_columns_mod.JUDGE_CALLS_PER_EXTRACT,
-        )  # fmt: skip
+            judged=site_columns_mod.JUDGE_CALLS_PER_EXTRACT * (2 if search else 1),
+        ) + confirm_cost(out_tokens=SITE_CONFIRM_MAX_TOKENS)  # fmt: skip
         expected = cost_of(
             ext_out=SITE_EXPECTED_EXTRACT_OUT, judge_in=SITE_EXPECTED_JUDGE_IN,
             judge_out=SITE_EXPECTED_JUDGE_OUT, judged=1,
-        )  # fmt: skip
+        ) + confirm_cost(out_tokens=SITE_EXPECTED_EXTRACT_OUT)  # fmt: skip
+        which = "passages, all distinct ones," if search else "passages with a time or an amount,"
         typer.echo(
             f"{len(ids)} providers, {seen['pages']} pages, {seen['passages']} passages"
             f" ({seen['chars']} characters); to ask: {len(digests)} providers, {seen['asked']}"
-            f" passages with a time or an amount, {sum(calls)} extractor calls and"
+            f" {which} {sum(calls)} extractor calls"
+            + (f", {sum(second)} confirmer calls ({params['confirmer']})" if search else "")
+            + " and"
             f" judge calls for what they find; up to {upper:.4f} USD, expected {expected:.4f} USD;"
             f" extractor {params['extractor']} (family {extractor.family}), judge"
             f" {params['judge']} (family {judge.family}); cap {max_usd:.4f} USD. All"
@@ -10153,16 +10265,70 @@ def site_columns_cmd(
                         settings, engine, judge, budget_usd=max_usd, spend=spend,
                         max_tokens=judge_max_tokens,
                     )  # fmt: skip
+                    confirm_llm = (
+                        None
+                        if confirmer is None
+                        else _make_dossier_llm(
+                            settings, engine, confirmer, budget_usd=max_usd, spend=spend,
+                            max_tokens=SITE_CONFIRM_MAX_TOKENS,
+                        )
+                    )  # fmt: skip
                 except (ValueError, LlmError) as exc:
                     refuse(exc)
+                units: dict[int, tuple[str, int]] = {}
+                if unit_rows is not None:
+                    units = _units_of_search(unit_rows, store, con, set(map(int, names)))
+                answers: site_columns_mod.AnswerLog | None = None
+                records: BinaryIO | None = None
                 run_id = _open_run(engine, site_columns_mod.EXTRACT_PURPOSE)
+
+                def ask(eid: int) -> dossier_extract_mod.EntityOutcome:
+                    groups = calls_of(eid, Counter())
+                    if answers is None or records is None or confirm_llm is None:
+                        return site_columns_mod.run_provider(
+                            eid, groups, extractor=ext_llm, judge=judge_llm, run_id=run_id,
+                            catch=(LlmError,), stop=(LlmBudgetExceeded,),
+                        )  # fmt: skip
+                    outcome, passes = site_columns_mod.search_provider(
+                        eid, groups, confirm_calls(groups), extractor=answers.wrap(ext_llm),
+                        confirmer=answers.wrap(confirm_llm), judge=answers.wrap(judge_llm),
+                        run_id=run_id, catch=(LlmError,), stop=(LlmBudgetExceeded,),
+                    )  # fmt: skip
+                    for column in site_columns_mod.COLUMNS:
+                        # before the outcome, so that a provider kept by --resume has its records
+                        record = site_columns_mod.search_record(
+                            eid, column, searched_utc=datetime.now(UTC).isoformat(),
+                            pages=_own_pages(con, eid, excluded),
+                            text=[p for g in groups for p in g],
+                            passes=passes, judge_model=judge.model, unit=units.get(eid),
+                        )  # fmt: skip
+                        records.write(json.dumps(record, ensure_ascii=False).encode() + b"\n")
+                    records.flush()
+                    os.fsync(records.fileno())
+                    return outcome
+
                 try:
-                    with dossier_extract_mod.open_outcome_log(log_path, log_end) as log:
+                    with contextlib.ExitStack() as files:
+                        if search:
+                            raw = answers_path.read_bytes() if answers_path.exists() else b""
+                            kept_answers, end = site_columns_mod.AnswerLog.read(raw)
+                            answers = site_columns_mod.AnswerLog(
+                                files.enter_context(
+                                    dossier_extract_mod.open_outcome_log(answers_path, end)
+                                ),
+                                kept_answers,
+                            )
+                            raw = search_path.read_bytes() if search_path.exists() else b""
+                            records = files.enter_context(
+                                dossier_extract_mod.open_outcome_log(
+                                    search_path, raw.rfind(b"\n") + 1
+                                )
+                            )
+                        log = files.enter_context(
+                            dossier_extract_mod.open_outcome_log(log_path, log_end)
+                        )
                         for eid, digest in digests.items():
-                            outcome = site_columns_mod.run_provider(
-                                eid, calls_of(eid, Counter()), extractor=ext_llm, judge=judge_llm,
-                                run_id=run_id, catch=(LlmError,), stop=(LlmBudgetExceeded,),
-                            )  # fmt: skip
+                            outcome = ask(eid)
                             dossier_extract_mod.append_outcome(
                                 log, outcome, params=params, bundle=digest
                             )
@@ -10196,6 +10362,18 @@ def site_columns_cmd(
         ),
     )
     done = [s.summary for s in final.values()]
+    answers_usd: dict[str, object] = {}
+    if search:
+        raw = answers_path.read_bytes() if answers_path.exists() else b""
+        paid_answers, _ = site_columns_mod.AnswerLog.read(raw)
+        answers_usd["answers_usd"] = round(sum(a.cost for a in paid_answers.values()), 4)
+        asked = site_columns_mod.load_searches(
+            search_path.read_text(encoding="utf-8").splitlines() if search_path.exists() else ()
+        )
+        _write_lines_atomic(
+            search_path,
+            (json.dumps(r, ensure_ascii=False) + "\n" for r in asked.values()),
+        )
     report = {
         **params,
         "providers": len(done),
@@ -10206,6 +10384,7 @@ def site_columns_cmd(
         "tokens_in": sum(o.tokens_in for o in done),
         "tokens_out": sum(o.tokens_out for o in done),
         "spend_usd": round(spend.total, 4),
+        **answers_usd,
         "not_done": left,
     }
     _write_atomic(out / "report.json", json.dumps(report, indent=2) + "\n")
@@ -10213,6 +10392,52 @@ def site_columns_cmd(
     if left:
         typer.echo(f"error: not done: entity {_comma(left)}; --resume asks them again", err=True)
         raise typer.Exit(1)
+
+
+def _mark_site_search(
+    path: Path,
+    store: Path,
+    unit_rows: Path | None,
+    columns: Sequence[capability_map_mod.Column],
+    ids: Sequence[int],
+) -> dict[str, object]:
+    """GRID-716: 'not disclosed' in the empty cells of ``columns`` that ``path`` shows searched."""
+    try:
+        searches = site_columns_mod.load_searches(path.read_text(encoding="utf-8").splitlines())
+    except (OSError, ValueError) as exc:
+        typer.echo(f"error: --site-search: {exc}", err=True)
+        raise typer.Exit(2) from None
+    shown = set(ids)
+    searches = {k: r for k, r in searches.items() if k[0] in shown}
+    declarations: dict[int, str] = {}
+    if unit_rows is not None:
+        declarations = _with_unit_rows(
+            unit_rows,
+            store,
+            ids,
+            lambda units, _text: {
+                e: unit_rows_mod.declaration_digest({e: u}) for e, u in units.items()
+            },
+        )
+    try:
+        with contextlib.closing(
+            sqlite3.connect(f"file:{str(store).removeprefix('sqlite:///')}?mode=ro", uri=True)
+        ) as con:
+
+            def stored(entity_id: int) -> tuple[set[tuple[str, str]], str]:
+                pages = _own_pages(con, entity_id)
+                text = _page_passages(con, entity_id, ExcludedDomains([]), Counter())
+                return (
+                    {(unit_rows_mod.url_key(str(p["url"])), str(p["sha256"])) for p in pages},
+                    site_columns_mod.text_digest(text),
+                )
+
+            return site_columns_mod.mark_not_disclosed(
+                columns, searches, stored=stored, declarations=declarations
+            )
+    except sqlite3.Error as exc:
+        typer.echo(f"error: --site-search: cannot read the stored pages: {exc}", err=True)
+        raise typer.Exit(2) from None
 
 
 def _map_site_columns(
@@ -10324,9 +10549,21 @@ def capability_map_cmd(
             " price as two columns, under the same unit and document rules as --items.",
         ),
     ] = None,
+    site_search: Annotated[
+        Path | None,
+        typer.Option(
+            "--site-search",
+            help="search.jsonl of site-columns --search: an empty cell of the two --site-columns"
+            " columns says 'not disclosed' when its record is complete and no stored page is newer"
+            " (needs --entity-names-db). It still counts as blank.",
+        ),
+    ] = None,
 ) -> None:
     """Grid ``capability-map.html``, profiled entity pages and ``fill.json`` under ``--out``."""
     _need_store_for_documents(accepted_documents, entity_names_db)
+    if site_search is not None and (site_columns is None or entity_names_db is None):
+        typer.echo("error: --site-search needs --site-columns and --entity-names-db", err=True)
+        raise typer.Exit(2)
     register_scope = _load_scope_lines(scope_lines, scope_columns)
     verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
     tax = json.loads(taxonomy.read_text(encoding="utf-8"))
@@ -10455,6 +10692,10 @@ def capability_map_cmd(
         columns += new_columns
     capability_map_mod.assign_families(columns, dict(tax.get("families") or {}))
     kept = capability_map_mod.select_columns(columns, providers)
+    if site_search is not None and entity_names_db is not None and site_report is not None:
+        site_report["search"] = _mark_site_search(
+            site_search, entity_names_db, unit_rows, kept, ids
+        )
     # providers that lost items to the unit rule or the PDF rule
     section_items: dict[int, list[dict[str, object]]] = {e: [] for e in {*unit_counts, *held}}
     if section_items:  # raw rows of the items that count, for a pre-rendered dossier section

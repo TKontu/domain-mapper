@@ -37,6 +37,7 @@ from core.capability_map import (
     GROUP_LABELS,
     GROUPS,
     MAX_QUOTES,
+    NOT_DISCLOSED,
     OTHER_FAMILY,
     PROFILE_MARKER,
     SCOPE_GROUP,
@@ -44,6 +45,7 @@ from core.capability_map import (
     Column,
     Provider,
     fill_counts,
+    not_disclosed_count,
     provider_facets,
     safe_url,
     square_state,
@@ -227,7 +229,8 @@ def _attr(values: Iterable[str]) -> str:
 def _search_text(columns: Sequence[Column], p: Provider) -> str:
     words = [p.name]
     for c in columns:
-        if p.entity_id in c.cells:
+        cell = c.cells.get(p.entity_id)
+        if cell is not None and cell.state != NOT_DISCLOSED:
             words += [c.label, row_label(c)]
     return " ".join(dict.fromkeys(words))
 
@@ -448,6 +451,7 @@ def render_method(
             if g != SCOPE_GROUP or groups.get(g)  # only a map made with --scope-lines has it
         )
         + (f"<li>{_e(SITE_COLUMNS_NOTE)}</li>" if _has_site_columns(columns) else "")
+        + (f"<li>{_e(NOT_DISCLOSED_NOTE)}</li>" if not_disclosed_count(columns, providers) else "")
         + (f"<li>{_e(link_check_note(check))}</li>" if check is not _NO_LINKS else "")
         + f"</ul><p>Selection rule: {_e(report.get('rule', ''))}.</p>"
         + f"<p>{_e(STATEMENTS_NOTE)}</p>"
@@ -554,9 +558,11 @@ def _has_site_columns(columns: Sequence[Column]) -> bool:
 def fill_note(columns: Sequence[Column], providers: Sequence[Provider]) -> str:
     """GRID-708: the fill of the map as three counts, in words."""
     n = fill_counts(columns, providers)
+    named = not_disclosed_count(columns, providers)
     return (
         f"Of {sum(n.values())} cells, {n['value_or_listed']} show a value or a register listing,"
-        f" {n['checked_not_listed']} say 'checked, not listed' and {n['blank']} are blank."
+        f" {n['checked_not_listed']} say 'checked, not listed' and {n['blank']} are blank"
+        + (f", {named} of them marked 'not disclosed'." if named else ".")
     )
 
 
@@ -565,6 +571,13 @@ SITE_COLUMNS_NOTE: Final = (
     "Turnaround time and service price: read by a model from the stored pages of the provider's own"
     " site, quoted verbatim and accepted by a judge model of another family. Only a stated time or"
     " amount counts; a blank cell does not mean that the provider discloses none."
+)
+# GRID-716: shown only when a cell says 'not disclosed'.
+NOT_DISCLOSED_NOTE: Final = (
+    "'Not disclosed' marks a blank cell for which all stored text of the provider's own pages was"
+    " put to two models of different families and neither found a statement that a judge model"
+    " accepted."
+    " It holds for those pages on the date shown; the provider may state it elsewhere."
 )
 # PAGE-715: shown only when the map was built with --scope-lines, whose rules link lines to columns.
 LINK_CHECK_LABEL: Final = "Check of the links between accredited scope lines and columns"
