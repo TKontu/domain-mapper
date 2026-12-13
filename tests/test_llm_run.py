@@ -1,4 +1,5 @@
-"""scripts/llm_run.py (LLMUNLOAD-721): a leased local LLM run unloads its own model when it ends.
+"""scripts/llm_run.py: a leased local LLM run unloads its own model when it ends (LLMUNLOAD-721) and
+its lease is released also when the broker is away for a moment at the end (GQ-723).
 
 Everything here is fake: one local HTTP server plays the gateway and the broker, and a small script
 plays ``gq run``. No test may reach the real broker or gateway: the address that unloads without a
@@ -23,9 +24,10 @@ KEY = "sk-fake-key-never-shown"
 MODEL = "c2.small-model"
 UNLOAD = "/api/models/unload"
 
-# Like the real one: grant, export GQ_LEASE, pass signals on, release after the command ended.
+# Like the real one: grant, export GQ_LEASE, pass signals on, try the release once after the command
+# ended. Without a lease (broker down at the start) it only runs the command.
 FAKE_GQ = f"""#!{sys.executable}
-import argparse, json, os, signal, subprocess, sys, urllib.request
+import argparse, json, os, signal, subprocess, sys, urllib.error, urllib.request
 def post(event, **body):
     data = json.dumps(dict(body, event=event)).encode()
     urllib.request.urlopen(urllib.request.Request(os.environ["FAKE_URL"] + "/event", data=data))
@@ -39,15 +41,25 @@ ap.add_argument("--no-cuda-env", action="store_true")
 ap.add_argument("cmd", nargs=argparse.REMAINDER)
 a = top.parse_args()
 env = dict(os.environ)
-if not os.environ.get("FAKE_NO_LEASE"):
+no_lease = os.environ.get("FAKE_NO_LEASE")
+if not no_lease:
     env["GQ_LEASE"] = "mine"
 post("granted", claims=a.claim, est=a.est, note=a.note, priority=a.priority, argv=sys.argv,
-     inherited=os.environ.get("GQ_LEASE"))
-p = subprocess.Popen(a.cmd[1:] if a.cmd[0] == '--' else a.cmd, env=env)
+     inherited=os.environ.get("GQ_LEASE"), pid=os.getpid())
+cmd = a.cmd[1:] if a.cmd[0] == '--' else a.cmd
+if no_lease:
+    sys.exit(subprocess.call(cmd, env=env))
+p = subprocess.Popen(cmd, env=env)
 for s in (signal.SIGINT, signal.SIGTERM):
     signal.signal(s, lambda n, f: p.send_signal(n))
 rc = p.wait()
-post("released", rc=rc)
+try:
+    url = os.environ["FAKE_URL"] + f"/leases/mine?reason=exit+{{rc}}"
+    urllib.request.urlopen(urllib.request.Request(url, method="DELETE")).read()
+except urllib.error.HTTPError as e:
+    sys.exit(f"gq: HTTP {{e.code}}")
+except OSError:
+    print("gq: could not release mine", file=sys.stderr)
 sys.exit(rc)
 """
 
@@ -64,6 +76,11 @@ class Fake:
         self.leases = None  # None: the lease just granted, and nothing else
         self.state_body = None
         self.claims = []
+        self.held = {"theirs"}  # "released" is logged when a lease in here ends
+        self.deletes = []  # the path of every release request, also of the failed ones
+        self.delete_answers = []  # one per request, then normal: "down" or an HTTP status
+        self.always = None  # the answer to every release request
+        self.reasons = {}
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -88,6 +105,25 @@ class Fake:
                     body = json.dumps({"leases": leases}).encode()
                 self.answer(200, body)
 
+            def do_DELETE(self):
+                fake.deletes.append(self.path.partition("?")[0])
+                todo = fake.always or (fake.delete_answers.pop(0) if fake.delete_answers else None)
+                if todo == "hang":
+                    time.sleep(20)
+                if todo in ("down", "hang"):  # no answer at all
+                    self.close_connection = True
+                    return
+                if todo:
+                    self.answer(todo)
+                    return
+                ident = fake.deletes[-1].removeprefix("/leases/")
+                if ident in fake.held:
+                    fake.held.remove(ident)
+                    fake.reasons[ident] = self.path.partition("reason=")[2]
+                    fake.log.append("released")
+                body = {"id": ident, "state": "released", "end_reason": fake.reasons.get(ident)}
+                self.answer(200, json.dumps(body).encode())
+
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 if self.path == "/event":
@@ -95,6 +131,7 @@ class Fake:
                     if event["event"] == "granted":
                         fake.granted = event
                         fake.claims = event["claims"]
+                        fake.held.add("mine")
                     fake.log.append(event["event"])
                 else:
                     fake.log.append(f"POST {self.path}")
@@ -166,7 +203,9 @@ def py(code):
 
 def run(env, *claims, cmd=None):
     cmd = cmd or py("print('ran')")
-    done = subprocess.run(argv(*claims, cmd=cmd), env=env, capture_output=True, text=True, timeout=60)
+    done = subprocess.run(
+        argv(*claims, cmd=cmd), env=env, capture_output=True, text=True, timeout=60
+    )
     assert_private(done.stdout + done.stderr, env)
     return done
 
@@ -218,7 +257,11 @@ time.sleep(30)
 def test_a_signal_reaches_the_command_first_and_then_unloads(fake, env, name):
     cmd = py(CATCHES.format(url=fake.url, name=name))
     p = subprocess.Popen(
-        argv(f"llm={MODEL}", cmd=cmd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        argv(f"llm={MODEL}", cmd=cmd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
     )
     assert p.stdout.readline() == "up\n"
     p.send_signal(getattr(signal, f"SIG{name}"))
@@ -231,6 +274,46 @@ def test_a_signal_reaches_the_command_first_and_then_unloads(fake, env, name):
         "released",
     ]
     assert_private(out, env)
+
+
+COUNTS = """
+import signal, sys, time, urllib.request
+got = []
+def stop(n, f):
+    got.append(n)
+    urllib.request.urlopen({url!r} + "/signal-" + signal.Signals(n).name, data=b"")
+for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+    signal.signal(s, stop)
+print("up", flush=True)
+end = time.time() + 30
+while time.time() < end and not got:
+    time.sleep(0.05)
+time.sleep(1)
+sys.exit(9)
+"""
+
+
+@pytest.mark.parametrize("whole_group", [False, True], ids=["pid", "group"])
+@pytest.mark.parametrize("name", ["INT", "TERM", "HUP", "QUIT"])
+def test_each_signal_reaches_the_command_once_inside_the_lease(fake, env, name, whole_group):
+    """``group`` is a Ctrl-C or a closed terminal: every process of the job gets the signal."""
+    p = subprocess.Popen(
+        argv(f"llm={MODEL}", cmd=py(COUNTS.format(url=fake.url))),
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert p.stdout.readline() == "up\n"
+    (os.killpg if whole_group else os.kill)(p.pid, getattr(signal, f"SIG{name}"))
+    p.communicate(timeout=30)
+    assert p.returncode == 9
+    assert fake.log[1:] == [
+        f"POST /signal-SIG{name}",
+        "GET /state",
+        f"POST {UNLOAD}/{MODEL}",
+        "released",
+    ]
 
 
 def test_a_signal_reaches_the_children_of_a_shell_script(fake, env):
@@ -302,7 +385,11 @@ def test_the_address_builder_refuses_a_bad_id_itself(mod, bad):
 
 def test_the_address_builder(mod):
     want = "http://gateway.invalid/api/models/unload/c2.a%3Ab"
-    for base in ("http://gateway.invalid/v1", "http://gateway.invalid/v1/", "http://gateway.invalid"):
+    for base in (
+        "http://gateway.invalid/v1",
+        "http://gateway.invalid/v1/",
+        "http://gateway.invalid",
+    ):
         assert mod.unload_url(base, "c2.a:b") == want
     for base in ("", "gateway.invalid/v1", "http://gateway.invalid/v1?x=1", "http://[bad/v1"):
         with pytest.raises(ValueError) as err:
@@ -360,7 +447,7 @@ def test_an_expired_lease_unloads_nothing(fake, env):
 
 def test_broker_down(fake, env):
     env["GQ_URL"] = "http://127.0.0.1:9"
-    done = run(env, f"llm={MODEL}", cmd=py("raise SystemExit(5)"))
+    done = run_quick(env, 1, f"llm={MODEL}", cmd=py("raise SystemExit(5)"))
     assert done.returncode == 5 and fake.posts == []
     assert "broker" in done.stderr and f"--unload {MODEL}" in done.stderr
 
@@ -375,7 +462,10 @@ def test_a_broker_answer_that_cannot_be_read(fake, env, body):
 def test_manual_unload(fake, env):
     def manual(ident):
         return subprocess.run(
-            [sys.executable, str(SCRIPT), "--unload", ident], env=env, capture_output=True, text=True
+            [sys.executable, str(SCRIPT), "--unload", ident],
+            env=env,
+            capture_output=True,
+            text=True,
         )
 
     fake.leases = [lease("theirs", f"llm={MODEL}")]
@@ -400,6 +490,162 @@ def test_settings_come_from_the_env_file(mod, monkeypatch, tmp_path):
 def test_an_unset_gateway_is_refused_before_the_run(mod, fake, monkeypatch, capsys):
     monkeypatch.delenv("DM_LLM_GATEWAY_URL")
     monkeypatch.setattr(mod, "env_files", lambda: [])
-    monkeypatch.setattr(mod.os, "execve", lambda *a: pytest.fail("started"))
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: pytest.fail("started"))
     assert mod.main(["-c", f"llm={MODEL}", "-e", "1m", "--", "true"]) == 2
     assert "DM_LLM_GATEWAY_URL" in capsys.readouterr().err
+
+
+# GQ-723: the release at the end. Short limits, set in the process that waits for gq.
+QUICK = f"""
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("llm_run", {str(SCRIPT)!r})
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m.RELEASE_FOR_S, m.RELEASE_PAUSE_S = float(sys.argv.pop(1)), 0.1
+sys.exit(m.main())
+"""
+BY_HAND = "gq release mine"
+
+
+def quick(limit, *claims, cmd=None):
+    return [*py(QUICK), str(limit), *argv(*claims, cmd=cmd or ["true"])[2:]]
+
+
+def run_quick(env, limit, *claims, cmd=None):
+    done = subprocess.run(
+        quick(limit, *claims, cmd=cmd), env=env, capture_output=True, text=True, timeout=60
+    )
+    assert_private(done.stdout + done.stderr, env)
+    return done
+
+
+def test_a_normal_end_prints_nothing_new(fake, env):
+    done = run(env, "cpu:1", cmd=["true"])
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+    assert fake.held == {"theirs"} and set(fake.deletes) == {"/leases/mine"}
+
+
+@pytest.mark.parametrize("answer", ["down", 500, 400])
+def test_a_broker_that_comes_back_gets_the_release(fake, env, answer):
+    fake.delete_answers = [answer] * 4
+    done = run_quick(env, 20, f"llm={MODEL}", cmd=py("raise SystemExit(7)"))
+    assert done.returncode == 7
+    assert fake.log == ["granted", "GET /state", f"POST {UNLOAD}/{MODEL}", "released"]
+    assert fake.held == {"theirs"} and set(fake.deletes) == {"/leases/mine"}
+    assert "NOT released" not in done.stderr and "llm_run: released mine" in done.stderr
+
+
+@pytest.mark.parametrize("answer", ["down", 500])
+def test_a_broker_that_stays_down_is_given_up_with_the_manual_command(fake, env, answer):
+    fake.always = answer
+    done = run_quick(env, 1, "cpu:1", cmd=py("raise SystemExit(7)"))
+    assert done.returncode == 7
+    assert "NOT released: mine" in done.stderr and BY_HAND in done.stderr
+    assert len(fake.deletes) > 2
+
+
+def test_a_lease_unknown_to_the_broker_is_no_error(fake, env):
+    fake.delete_answers = ["down", 404]
+    done = run_quick(env, 20, "cpu:1")
+    assert done.returncode == 0 and len(fake.deletes) == 2
+    assert "llm_run" not in done.stderr
+
+
+def test_the_exit_code_stays_when_gq_itself_stumbles_over_the_release(fake, env):
+    fake.delete_answers = [404, 404]
+    assert run_quick(env, 20, "cpu:1", cmd=py("raise SystemExit(7)")).returncode == 7
+
+
+def test_the_lease_of_another_project_on_the_same_model_is_never_released(fake, env):
+    fake.leases = [lease("mine", f"llm={MODEL}"), lease("theirs", f"llm={MODEL}")]
+    fake.delete_answers = ["down", "down"]
+    run_quick(env, 20, f"llm={MODEL}")
+    assert set(fake.deletes) == {"/leases/mine"} and fake.held == {"theirs"}
+
+
+def test_a_run_without_a_lease_releases_nothing(fake, env):
+    env.update(FAKE_NO_LEASE="1", GQ_LEASE="theirs")
+    done = run_quick(env, 1, "cpu:1", cmd=py("raise SystemExit(7)"))
+    assert done.returncode == 7 and fake.deletes == [] and "released" not in done.stderr
+
+
+@pytest.mark.parametrize("ident", ["", None])
+def test_an_empty_lease_id_makes_no_request(fake, mod, ident, capsys):
+    mod.release(ident)
+    assert fake.deletes == [] and capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("answer", ["down", "hang"])
+@pytest.mark.parametrize("name", ["INT", "TERM", "HUP", "QUIT"])
+def test_a_signal_during_the_retries_ends_them_at_once(fake, env, name, answer):
+    fake.delete_answers = ["down"] * 3
+    fake.always = None
+    cmd = quick(60, "cpu:1", cmd=py("raise SystemExit(7)"))
+    fake.delete_answers += [answer] * 1000
+    p = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 30
+    while len(fake.deletes) < 4 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    start = time.monotonic()
+    p.send_signal(getattr(signal, f"SIG{name}"))
+    _, err = p.communicate(timeout=30)
+    assert time.monotonic() - start < 3
+    assert p.returncode == 7
+    assert "NOT released: mine" in err and BY_HAND in err
+
+
+def test_the_lease_is_kept_while_the_command_runs_on_without_gq(fake, env):
+    """gq was killed: the command and the unload come first, then the release."""
+    cmd = py("import time; print('up', flush=True); time.sleep(2); raise SystemExit(7)")
+    p = subprocess.Popen(
+        quick(20, f"llm={MODEL}", cmd=cmd), env=env, stdout=subprocess.PIPE, text=True
+    )
+    assert p.stdout.readline() == "up\n"
+    os.kill(fake.granted["pid"], signal.SIGKILL)
+    p.communicate(timeout=30)
+    assert p.returncode == 7
+    assert fake.log == ["granted", "GET /state", f"POST {UNLOAD}/{MODEL}", "released"]
+
+
+def test_a_signal_before_the_grant_ends_the_wait(fake, env, tmp_path):
+    waiting = tmp_path / "waiting-gq"
+    waiting.write_text(
+        f"#!{sys.executable}\nimport time\nprint('queued', flush=True)\ntime.sleep(30)\n"
+    )
+    waiting.chmod(0o755)
+    env["GQ_BIN"] = str(waiting)
+    p = subprocess.Popen(argv("cpu:1", cmd=["true"]), env=env, stdout=subprocess.PIPE, text=True)
+    assert p.stdout.readline() == "queued\n"
+    p.send_signal(signal.SIGTERM)
+    p.communicate(timeout=10)
+    assert p.returncode == 128 + signal.SIGTERM and fake.deletes == []
+
+
+def test_a_missing_gq_is_reported(fake, env):
+    env["GQ_BIN"] = "/no/such/gq"
+    done = run(env, "cpu:1")
+    assert done.returncode == 127 and "cannot start gq" in done.stderr
+
+
+def test_a_run_killed_in_the_queue_does_not_start_later(fake, env, tmp_path):
+    """gq outlives a SIGKILL of the outer part; a grant after that must not start the command."""
+    mark, go, over = tmp_path / "ran", tmp_path / "go", tmp_path / "over"
+    queued = tmp_path / "queued-gq"
+    queued.write_text(
+        f"#!{sys.executable}\nimport os, subprocess, sys, time\nprint('queued', flush=True)\n"
+        f"while not os.path.exists({str(go)!r}): time.sleep(0.05)\n"
+        f"subprocess.call(sys.argv[sys.argv.index('--') + 1:])\nopen({str(over)!r}, 'w')\n"
+    )
+    queued.chmod(0o755)
+    env["GQ_BIN"] = str(queued)
+    p = subprocess.Popen(
+        argv("cpu:1", cmd=["touch", str(mark)]), env=env, stdout=subprocess.PIPE, text=True
+    )
+    assert p.stdout.readline() == "queued\n"
+    p.kill()
+    p.wait(timeout=10)
+    go.touch()
+    deadline = time.monotonic() + 20
+    while not over.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert over.exists() and not mark.exists()
