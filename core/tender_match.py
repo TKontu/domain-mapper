@@ -9,6 +9,8 @@ name shared by several entities is ``ambiguous`` and never guessed.
 
 :class:`TenderAwardMatchRow` is an additive table (``core.runs.create_all`` adds it, no
 destructive migration): one row per ``(entity_id, notice_id)``, so a rerun stores nothing new.
+A match is not yet a won award: the search field it uses also lists losing bidders. The notice
+file decides (:func:`award_outcome`, TENDER-714) and only ``won`` rows reach the track record.
 Producer: ``landscape tender-match`` (:func:`app.cli.run_tender_match`). Consumer:
 ``landscape export`` (``track_record`` per entity, :func:`track_records_many`).
 """
@@ -20,7 +22,7 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Protocol
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Mapped, Session, mapped_column
@@ -39,6 +41,7 @@ LEGAL_FORMS: Final = frozenset(
 _PUNCT = re.compile(r"[^\w]+")
 
 Outcome = Literal["id", "name", "ambiguous", "unmatched"]
+AwardOutcome = Literal["won", "lost", "not_known"]
 
 
 @dataclass(frozen=True)
@@ -107,6 +110,66 @@ def match_award(
     return Match("unmatched")
 
 
+class Bidder(Protocol):
+    """One organisation behind a tender, as the notice file names it."""
+
+    @property
+    def names(self) -> Sequence[str]: ...
+    @property
+    def identifiers(self) -> Sequence[str]: ...
+
+
+class Tender(Protocol):
+    """One lot tender: its lots, every member of the tendering party, and whether it is signed."""
+
+    @property
+    def lots(self) -> Sequence[str]: ...
+    @property
+    def bidders(self) -> Sequence[Bidder]: ...
+    @property
+    def signed(self) -> bool: ...
+
+
+class NoticeTenders(Protocol):
+    """What :func:`award_outcome` needs of a notice (:mod:`adapters.ted_notice` provides it).
+
+    ``complete`` is true when every signed contract names its parties.
+    """
+
+    @property
+    def tenders(self) -> Sequence[Tender]: ...
+    @property
+    def complete(self) -> bool: ...
+
+
+def award_outcome(
+    notice: NoticeTenders | None, entity: MatchEntity, matched_by: str
+) -> AwardOutcome:
+    """Say whether ``entity`` won: its tender, alone or in a consortium, is in a signed contract.
+
+    Bidders are compared by identifier, or by folded name when the match itself was by name.
+    ``lost`` needs proof: every signed contract resolves to its parties and one covers a lot the
+    entity tendered for. Anything else is ``not_known``.
+    """
+    if notice is None:
+        return "not_known"
+    ids = {normalise_identifier(i) for i in entity.identifiers} - {""}
+    name = normalise_supplier(entity.name)
+
+    def same(bidder: Bidder) -> bool:
+        if matched_by == "name":
+            return bool(name) and any(normalise_supplier(n) == name for n in bidder.names)
+        return any(normalise_identifier(i) in ids for i in bidder.identifiers)
+
+    mine = [t for t in notice.tenders if any(same(b) for b in t.bidders)]
+    if any(t.signed for t in mine):
+        return "won"
+    signed_lots = {lot for t in notice.tenders if t.signed for lot in t.lots}
+    if notice.complete and any(lot in signed_lots for t in mine for lot in t.lots):
+        return "lost"
+    return "not_known"
+
+
 def window_start(today: date, years: int = DEFAULT_YEARS) -> date:
     """First day counted: the same calendar day ``years`` back (28 Feb for 29 Feb)."""
     try:
@@ -121,7 +184,10 @@ def in_window(award_date: date | None, today: date, years: int = DEFAULT_YEARS) 
 
 
 class TenderAwardMatchRow(Base):
-    """One TED award matched to one entity (third-party track record with receipt)."""
+    """One TED award matched to one entity (third-party track record with receipt).
+
+    ``outcome`` is ``won`` or ``lost``; NULL is not known, also for rows from before TENDER-714.
+    """
 
     __tablename__ = "tender_award_match"
     __table_args__ = (sa.UniqueConstraint("entity_id", "notice_id"),)
@@ -138,6 +204,7 @@ class TenderAwardMatchRow(Base):
     source_tier: Mapped[str] = mapped_column(sa.String(32))
     fetched_utc: Mapped[datetime] = mapped_column(sa.DateTime)
     run_id: Mapped[int | None] = mapped_column(sa.Integer)
+    outcome: Mapped[str | None] = mapped_column(sa.String(16))
 
 
 @dataclass(frozen=True)
@@ -153,19 +220,28 @@ class AwardMatch:
     matched_by: str
     source: str
     fetched_utc: datetime
+    outcome: AwardOutcome = "not_known"
 
 
 def record_award_match(session: Session, match: AwardMatch, run_id: int | None) -> bool:
-    """Store one match unless ``(entity_id, notice_id)`` exists; return whether it was added."""
+    """Store one match unless ``(entity_id, notice_id)`` exists; return whether it was added.
+
+    An existing row only gains a won or lost outcome (with the match kind it was judged by); a
+    not known outcome never replaces a known one.
+    """
     if not match.notice_url.startswith("https://"):
         raise ValueError("notice_url must be https")
-    exists = session.scalar(
-        sa.select(TenderAwardMatchRow.id).where(
+    outcome = None if match.outcome == "not_known" else match.outcome
+    row = session.scalar(
+        sa.select(TenderAwardMatchRow).where(
             TenderAwardMatchRow.entity_id == match.entity_id,
             TenderAwardMatchRow.notice_id == match.notice_id,
         )
     )
-    if exists is not None:
+    if row is not None:
+        if outcome is not None:
+            row.outcome, row.matched_by = outcome, match.matched_by
+            session.flush()
         return False
     session.add(
         TenderAwardMatchRow(
@@ -180,29 +256,35 @@ def record_award_match(session: Session, match: AwardMatch, run_id: int | None) 
             source_tier=SOURCE_TIER,
             fetched_utc=match.fetched_utc,
             run_id=run_id,
+            outcome=outcome,
         )
     )
     session.flush()
     return True
 
 
-def known_notices(session: Session, entity_ids: Iterable[int]) -> set[tuple[int, str]]:
-    """``(entity_id, notice_id)`` pairs already stored for these entities."""
+def known_notices(
+    session: Session, entity_ids: Iterable[int]
+) -> dict[tuple[int, str], AwardOutcome]:
+    """Outcome per ``(entity_id, notice_id)`` pair already stored for these entities."""
     ids = sorted(set(entity_ids))
     if not ids:
-        return set()
+        return {}
     rows = session.execute(
-        sa.select(TenderAwardMatchRow.entity_id, TenderAwardMatchRow.notice_id).where(
-            TenderAwardMatchRow.entity_id.in_(ids)
-        )
+        sa.select(
+            TenderAwardMatchRow.entity_id,
+            TenderAwardMatchRow.notice_id,
+            TenderAwardMatchRow.outcome,
+        ).where(TenderAwardMatchRow.entity_id.in_(ids))
     )
-    return {(e, n) for e, n in rows}
+    known: dict[str | None, AwardOutcome] = {"won": "won", "lost": "lost"}
+    return {(e, n): known.get(outcome, "not_known") for e, n, outcome in rows}
 
 
 def track_records_many(
     session: Session, entity_ids: Iterable[int], today: date, years: int = DEFAULT_YEARS
 ) -> Mapping[int, dict[str, Any]]:
-    """Per entity with awards in the window: count, newest award (id, date, URL) and tier."""
+    """Per entity with won awards in the window: count, newest award (id, date, URL) and tier."""
     ids = sorted(set(entity_ids))
     if not ids:
         return {}
@@ -210,6 +292,7 @@ def track_records_many(
         sa.select(TenderAwardMatchRow)
         .where(
             TenderAwardMatchRow.entity_id.in_(ids),
+            TenderAwardMatchRow.outcome == "won",
             TenderAwardMatchRow.award_date >= window_start(today, years),
             TenderAwardMatchRow.award_date <= today,
         )

@@ -172,6 +172,8 @@ from adapters.search import SearchError, SearchQuery
 from adapters.searxng import SearxngSearch
 from adapters.ted_api import MAX_BYTES as TED_MAX_BYTES
 from adapters.ted_api import TedSearch
+from adapters.ted_notice import MAX_BYTES as NOTICE_MAX_BYTES
+from adapters.ted_notice import NoticeFiles, NoticeTransport, own_host
 from adapters.ytj_api import YtjApiRegister
 from app import dossier_sources, site_purge
 from app.compare import CompareError, render_compare
@@ -418,7 +420,9 @@ from core.source_tier import (
 from core.tender_match import (
     LEGAL_FORMS,
     AwardMatch,
+    AwardOutcome,
     MatchEntity,
+    award_outcome,
     in_window,
     known_notices,
     match_award,
@@ -2737,6 +2741,21 @@ def _ted_transport() -> PostTransport:
     return make_post_transport(max_bytes=TED_MAX_BYTES, timeout_s=30.0)
 
 
+def _ted_notice_transport() -> NoticeTransport:
+    """GET transport for award notice files, own host only (tests replace this factory)."""
+
+    def get(url: str) -> tuple[int, bytes]:
+        return get_capped(
+            url,
+            user_agent="Mozilla/5.0 (compatible; research)",  # names no project or contact
+            timeout_s=30.0,
+            limit=NOTICE_MAX_BYTES + 1,
+            accept_redirect=own_host,
+        )
+
+    return get
+
+
 def run_tender_awards(
     cpv: list[str],
     keyword: list[str],
@@ -2796,6 +2815,58 @@ def _require_ignored_path(path: Path, option: str) -> None:
 TED_SPLIT_MAX_DEPTH = 6
 
 
+def _echo_older_notices(ted: TedSearch, pack: ScopePack, today: date) -> None:
+    """Say on stderr how many notices without winner fields the queries skip (TENDER-714)."""
+    total = 0
+    missing: list[str] = []
+    for source in pack.sources.sources:
+        query = source.tender_query
+        if query is None:
+            continue
+        countries: list[str | None] = list(query.countries) or [None]
+        for country in countries:
+            count = ted.older_notice_count(
+                classification_codes=query.cpv,
+                buyer_country=country,
+                since=window_start(today, query.years),
+            )
+            if count is None:
+                missing.append(country or "-")
+            total += count or 0
+    line = f"older notices without winner fields, not read: {total}"
+    typer.echo(line + (f", not counted: {' '.join(missing)}" if missing else ""), err=True)
+
+
+def _judge_awards(
+    matches: Sequence[AwardMatch],
+    known: Mapping[tuple[int, str], AwardOutcome],
+    entities: Mapping[int, MatchEntity],
+) -> list[AwardMatch]:
+    """Give every match its outcome: the stored one, else from the notice file (TENDER-714).
+
+    A notice is fetched once, only when a match on it is unresolved, and one file is held at a
+    time; requests are bounded by :data:`adapters.ted_notice.MAX_REQUESTS` per run.
+    """
+    files = NoticeFiles(_ted_notice_transport())
+    by_notice: dict[str, list[AwardMatch]] = {}
+    for m in matches:
+        by_notice.setdefault(m.notice_id, []).append(m)
+    judged: list[AwardMatch] = []
+    unreadable = 0
+    for notice_id, group in by_notice.items():
+        stored = [known.get((m.entity_id, notice_id), "not_known") for m in group]
+        notice = None
+        if "not_known" in stored:
+            notice = files.read(notice_id)
+            unreadable += notice is None
+        for m, outcome in zip(group, stored, strict=True):
+            if outcome == "not_known":
+                outcome = award_outcome(notice, entities[m.entity_id], m.matched_by)
+            judged.append(dataclasses.replace(m, outcome=outcome))
+    typer.echo(f"notice files requested {files.requests} unreadable {unreadable}", err=True)
+    return judged
+
+
 def _ted_split_fetch(
     ted: TedSearch,
     cpv: Sequence[str],
@@ -2844,26 +2915,30 @@ def run_tender_match(
 ) -> None:
     """Match TED award winners to scope entities and store a track record (TENDER-MATCH, r581).
 
-    Every ``ted_api`` source of the pack runs its ``tender_query`` through :class:`TedSearch`
-    (once per country, or once without a country filter), published since the window start
-    (``years`` back from today) and at most ``limit`` awards per query. An award outside the
-    window is counted ``outside_window``. Each other award is matched by
-    :func:`core.tender_match.match_award` against the scope's entities: a checkable (high/medium)
-    identifier first (the award's TED ``winner-identifier`` values, TMID-587), then the
-    normalized name; an ambiguous name is reported and not stored. With ``--apply`` each matched
-    award is stored once per ``(entity, notice)`` as a ``third_party`` row with the notice URL and
-    fetch UTC under one run row, so a rerun stores nothing new. A dry run writes nothing; the
+    Every ``ted_api`` source of the pack runs its ``tender_query`` through :class:`TedSearch` (once
+    per country, or once without a country filter), published since the window start (``years`` back
+    from today) and at most ``limit`` awards per query. An award outside the window is counted
+    ``outside_window``; notices from before November 2023 have no winner fields, so they are only
+    counted on stderr. Each other award is matched by :func:`core.tender_match.match_award` against
+    the scope's entities: a checkable (high/medium) identifier first (the award's TED
+    ``winner-identifier`` values, TMID-587), then the normalized name; an ambiguous name is reported
+    and not stored. That field also lists losing bidders, so :func:`_judge_awards` reads each
+    unresolved matched notice's file (in a dry run too) and counts the matches ``won``, ``lost`` or
+    ``not_known`` (TENDER-714). With ``--apply`` each matched award is stored once per ``(entity,
+    notice)`` as a ``third_party`` row with the notice URL and fetch UTC under one run row, so a
+    rerun stores nothing new; a stored row without an outcome is checked again and ``updated`` once
+    it is won or lost, if its notice is still in the query result. A dry run writes nothing; the
     transport is the injected :func:`_ted_transport`. Unless the source list is empty, one count
     line is printed. Each query also prints ``country XX awards N`` (``-`` when unfiltered) to
-    stderr; ``fetched_utc`` is taken per query fetch. A repeat ``(entity, notice)`` match is
-    counted ``duplicate``, not again as ``matched_by_*``. ``show_unmatched`` prints each unmatched
-    winner name and its normalized form to stderr, sorted and unique (TMDIAG-586).
-    ``unmatched_log`` writes each unmatched award with a winner as CSV (country, notice_id,
-    supplier, normalised, winner_ids joined by ``;``); the path must be git-ignored and untracked,
-    checked before any fetch (TMID-587). Rows are bounded by ``limit`` times the queries.
-    A country query that returns exactly ``limit`` awards is re-run over bisected publication-date
-    windows by :func:`_ted_split_fetch` (TEDSPLIT-591); its line then adds ``slices N`` and, when
-    a slice still hit the limit, ``capped N``. An uncapped query is requested exactly as before.
+    stderr; ``fetched_utc`` is taken per query fetch. A repeat ``(entity, notice)`` match is counted
+    ``duplicate``, not again as ``matched_by_*``. ``show_unmatched`` prints each unmatched winner
+    name and its normalized form to stderr, sorted and unique (TMDIAG-586). ``unmatched_log`` writes
+    each unmatched award with a winner as CSV (country, notice_id, supplier, normalised, winner_ids
+    joined by ``;``); the path must be git-ignored and untracked, checked before any fetch
+    (TMID-587). Rows are bounded by ``limit`` times the queries. A country query that returns
+    exactly ``limit`` awards is re-run over bisected publication-date windows by
+    :func:`_ted_split_fetch` (TEDSPLIT-591); its line then adds ``slices N`` and, when a slice still
+    hit the limit, ``capped N``. An uncapped query is requested exactly as before.
     """
     if unmatched_log is not None:
         _require_ignored_path(unmatched_log, "--unmatched-log")
@@ -2896,17 +2971,18 @@ def run_tender_match(
     except RegisterError as exc:
         typer.echo(f"error: {exc} (after {ted.requests} TED requests)", err=True)
         raise typer.Exit(1) from exc
+    _echo_older_notices(ted, pack, today)
     typer.echo(f"ted requests {ted.requests}", err=True)
     counts = dict.fromkeys(
         (
             "awards", "outside_window", "matched_by_id", "matched_by_name", "ambiguous",
-            "unmatched", "duplicate",
+            "unmatched", "duplicate", "won", "lost", "not_known",
         ),
         0,
     )  # fmt: skip
     unmatched_names: set[str] = set()
     unmatched_rows: list[tuple[str, str, str, str, str]] = []
-    stored = 0
+    stored = updated = 0
     engine = _open_engine(settings)
     run_id: int | None = None
     try:
@@ -2962,14 +3038,22 @@ def run_tender_match(
                     matched_by=match.outcome, source=source_id, fetched_utc=fetched_utc,
                 )
             )  # fmt: skip
+        with Session(engine) as session:
+            known = known_notices(session, [m.entity_id for m in matches])
+        # No transaction is open while notice files are fetched.
+        matches = _judge_awards(matches, known, {e.id: e for e in entities})
         if apply:
             run_id = _open_run(engine, "tender-match")
         with Session(engine) as session, session.begin():
-            known = known_notices(session, [m.entity_id for m in matches])
             for m in matches:
-                if (m.entity_id, m.notice_id) in known:
+                counts[m.outcome] += 1
+                before = known.get((m.entity_id, m.notice_id))
+                if before == m.outcome:
                     continue
-                stored += 1
+                if before is None:
+                    stored += 1
+                else:
+                    updated += 1
                 if run_id is not None:
                     record_award_match(session, m, run_id)
             if run_id is None:
@@ -2994,6 +3078,7 @@ def run_tender_match(
             writer.writerows(unmatched_rows)
     line = " ".join(f"{k} {v}" for k, v in counts.items())
     line += f" {'stored' if apply else 'would_store'} {stored}"
+    line += f" {'updated' if apply else 'would_update'} {updated}"
     typer.echo(line if apply else f"dry run: {line}")
 
 
