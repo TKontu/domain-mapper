@@ -108,6 +108,37 @@ def test_a_statement_that_fails_a_check_is_not_grounded(
     assert not s.grounded and why in str(s.grounding_method)
 
 
+@pytest.mark.parametrize(
+    ("value", "quote"),
+    [
+        ("less than 9 minutes", "You wait 3-6 weeks today; with our app less than 9 minutes!"),
+        ("12 minuuttia", "Odotat nyt 3 viikkoa, sovelluksella 12 minuuttia."),
+        ("6 Minuten", "Statt 3 Wochen warten Sie mit der App nur 6 Minuten."),
+    ],
+)
+def test_the_shown_time_itself_must_be_in_hours_days_or_weeks(value: str, quote: str) -> None:
+    s = _statement("turnaround", value, quote, quote)
+    assert not s.grounded and "the value states no time" in str(s.grounding_method)
+    # an answer stored before this check is left out of the map as well
+    rows = [_row(1, "turnaround", value, "https://a.example/", "a"),
+            _row(1, "turnaround", "5 days", "https://a.example/", "a")]  # fmt: skip
+    items, values = sc.load_statements(json.dumps(r) for r in rows)
+    assert [values[i.id] for i in items] == ["5 days"]
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "quote"),
+    [
+        ("turnaround", "about 2 weeks", "Raportti valmistuu noin 2 viikossa"),
+        ("turnaround", "noin 3-7 arkipäivässä", "valmis noin 3-7 arkipäivässä"),
+        ("turnaround", "usually within one week", "usually within one week"),
+        ("price", "950 kronor", "kostar 950 kr"),  # the check is for times only
+    ],
+)
+def test_a_value_with_its_own_unit_stays(column: str, value: str, quote: str) -> None:
+    assert _statement(column, value, quote, quote).grounded
+
+
 def test_malformed_entries_are_kept_apart_with_reasons() -> None:
     good = {"value": "5 days", "applies_to": "Report", "quote": "5 days", "passage": 1}
     parsed = {"turnaround": ["x", {**good, "value": " "}, {**good, "passage": 2}, good], "price": 3}
