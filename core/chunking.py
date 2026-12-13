@@ -17,11 +17,14 @@ Semantics:
   merges with the following section on the same page (the last section of a
   page merges with the preceding one instead) while the combined span stays at
   or under ``max_tokens`` words. The merged chunk is one contiguous source
-  span, so the intervening heading lines are part of its text; its
+  span, so the heading lines in it are part of its text; its
   ``heading_path`` is the longest common prefix of the merged sections' paths.
 * ``heading_path`` names the headings enclosing the chunk, outermost first.
   The chunk's own leading heading line is not part of its text; the path
-  carries it.
+  carries it. Where no path would carry a heading, its line is text (TEXT-721): the first
+  heading of a merged chunk, and a heading with no text and no subsection below it.
+* A heading line of more than :data:`MAX_HEADING_WORDS` words is a paragraph in a heading
+  style: ordinary text that never sets the path (TEXT-721).
 * ``char_start``/``char_end`` index the Markdown the chunk was cut from:
   ``doc.markdown`` when ``doc.pages`` is empty, otherwise that page's
   ``markdown``. ``source[char_start:char_end] == text`` always holds.
@@ -40,6 +43,9 @@ Semantics:
   dropped the same way, before chunks are cut: removed text splits its paragraph, and a
   word only partly inside a removed span keeps its outside characters (EQ-05).
   Pages where neither layer fires chunk as before.
+* The first cookie notice of a page (:func:`core.site_notice.is_site_notice`) starts a new chunk
+  and is never merged with the text before it, so that it is the same chunk on every page and
+  the repeat strip (:mod:`core.boilerplate`) finds it (TEXT-721). No text is dropped for it.
 * Invalid parameters raise :class:`ValueError` eagerly, before iteration.
 
 Scale: a generator that holds one already-bounded document (the Parser's caps
@@ -57,7 +63,9 @@ from dataclasses import dataclass
 from adapters.parser import ParsedDocument
 from core.content_cleaner import removed_spans
 from core.page_boilerplate import is_page_boilerplate
+from core.site_notice import is_site_notice
 
+MAX_HEADING_WORDS = 20  # a longer heading line is ordinary text
 _ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _CLOSING_HASHES = re.compile(r"[ \t]+#+[ \t]*$")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -148,6 +156,7 @@ class _Span:
     end: int
     words: int
     joinable: bool = True  # False when dropped boilerplate lies between this and the last span
+    heading: int | None = None  # start of the span's own heading line when nothing lies between
 
 
 def _page_spans(
@@ -167,14 +176,17 @@ def _page_spans(
     while current is not None:
         following = next(sections, None)
         if held is not None:
-            merged_words = _count_words(source, held.start, current.end)
+            path = _common_prefix(held.path, current.path)
+            start = held.start  # a path that no longer names the first heading: its line is text
+            if held.heading is not None and path != held.path:
+                start = held.heading
+            merged_words = _count_words(source, start, current.end)
             fits = merged_words <= max_tokens and current.joinable
             if fits and (
                 held.words < min_tokens or (current.words < min_tokens and following is None)
             ):
-                held = _Span(
-                    _common_prefix(held.path, current.path), held.start, current.end, merged_words
-                )
+                heading = held.heading if start == held.start else None
+                held = _Span(path, start, current.end, merged_words, heading=heading)
                 current = following
                 continue
             yield held.path, held.start, held.end
@@ -207,31 +219,62 @@ def _word_sections(source: str) -> Iterator[_Span]:
     removed = removed_spans(source)
     removed_starts = [start for start, _ in removed]
     dropped = False  # boilerplate dropped since the last yielded span
-    for heading_path, body_start, body_end in _sections(source, removed, removed_starts):
+    noticed = False  # a cookie notice has begun
+    sections = _sections(source, removed, removed_starts)
+    current = next(sections, None)
+    while current is not None:
+        following = next(sections, None)
+        heading_path, heading_start, body_start, body_end = current
+        carried = following is not None and following[0][: len(heading_path)] == heading_path
+        current = following
         run: list[tuple[int, int]] = []
         joinable = True
+        heading: int | None = None  # start of the heading line right above the run
+        before_heading, dropped = dropped, False
+        empty = True  # no text of this section is kept so far
         for para_start, para_end in _paragraphs(source, body_start, body_end):
             all_words = [match.span() for match in _WORD.finditer(source, para_start, para_end)]
             for words, cut_before in _split_removed(all_words, removed, removed_starts):
                 if cut_before:
                     if run:
-                        yield _Span(heading_path, run[0][0], run[-1][1], len(run), joinable)
-                        run = []
+                        yield _Span(
+                            heading_path, run[0][0], run[-1][1], len(run), joinable, heading
+                        )
+                        run, heading = [], None
                     dropped = True
                 if not words:
                     continue
                 if is_page_boilerplate(source[words[0][0] : words[-1][1]]):
                     if run:
-                        yield _Span(heading_path, run[0][0], run[-1][1], len(run), joinable)
-                        run = []
+                        yield _Span(
+                            heading_path, run[0][0], run[-1][1], len(run), joinable, heading
+                        )
+                        run, heading = [], None
                     dropped = True
                     continue
+                if not noticed and is_site_notice(source[words[0][0] : words[-1][1]]):
+                    if run:
+                        yield _Span(
+                            heading_path, run[0][0], run[-1][1], len(run), joinable, heading
+                        )
+                        run, heading = [], None
+                    noticed = dropped = True
                 if not run:
+                    if empty:  # what was dropped before the heading also parts this run
+                        heading = None if dropped or not heading_path else heading_start
+                        dropped = dropped or before_heading
                     joinable = not dropped
                     dropped = False
                 run.extend(words)
+                empty = False
         if run:
-            yield _Span(heading_path, run[0][0], run[-1][1], len(run), joinable)
+            yield _Span(heading_path, run[0][0], run[-1][1], len(run), joinable, heading)
+        if empty and heading_path and not carried:
+            line = [m.span() for m in _WORD.finditer(source, heading_start, body_start)]
+            path = heading_path[:-1]
+            yield _Span(path, line[0][0], line[-1][1], len(line), not before_heading)
+        elif empty:
+            dropped = dropped or before_heading
 
 
 def _split_removed(
@@ -298,8 +341,8 @@ def _sections(
     source: str,
     removed: list[tuple[int, int]],
     removed_starts: list[int],
-) -> Iterator[tuple[tuple[str, ...], int, int]]:
-    """Yield ``(heading_path, body_start, body_end)`` per ATX section.
+) -> Iterator[tuple[tuple[str, ...], int, int, int]]:
+    """Yield ``(heading_path, heading_start, body_start, body_end)`` per ATX section.
 
     A heading line starting inside a ``removed`` span is ordinary (removed) text, so it
     never sets or changes the heading path (EQ-04).
@@ -307,7 +350,7 @@ def _sections(
     stack: list[tuple[int, str]] = []
     fence: tuple[str, int] | None = None
     section_path: tuple[str, ...] = ()
-    section_start = 0
+    heading_start = section_start = 0
     offset = 0
 
     for line in source.splitlines(keepends=True):
@@ -328,21 +371,23 @@ def _sections(
             continue
 
         heading = _ATX_HEADING.match(content)
+        if heading is not None and len(content.split()) > MAX_HEADING_WORDS:
+            heading = None  # a paragraph set in a heading style: text, not a name for what follows
         if heading is not None and removed:  # bisect: is the line inside a removed span?
             index = bisect_right(removed_starts, offset) - 1
             if index >= 0 and removed[index][1] > offset:
                 heading = None
         if heading is not None:
-            yield section_path, section_start, offset
+            yield section_path, heading_start, section_start, offset
             level = len(heading.group(1))
             while stack and stack[-1][0] >= level:
                 stack.pop()
             stack.append((level, _heading_title(heading.group(2))))
-            section_start = offset + len(line)
+            heading_start, section_start = offset, offset + len(line)
             section_path = tuple(title for _, title in stack)
         offset += len(line)
 
-    yield section_path, section_start, len(source)
+    yield section_path, heading_start, section_start, len(source)
 
 
 def _heading_title(raw: str | None) -> str:

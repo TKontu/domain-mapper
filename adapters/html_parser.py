@@ -19,6 +19,10 @@ Conversion:
   ``footer``, ``aside`` and ``form`` are dropped with their content. A dropped
   element left unclosed stops swallowing text at the closing tag of an
   enclosing element or at ``</body>``, so later body text still appears.
+* A ``header`` or ``aside`` inside ``main`` or ``article`` is kept: it introduces or completes the
+  content, and only one outside them belongs to the site (TEXT-721).
+* A ``form`` with at least :data:`MIN_FORM_LINKS` links is kept: a filter form around a result
+  list (TEXT-721).
 * A ``form`` with its own ``h1`` text is kept: there the form is the content of the page (a shop's
   product page, a site built as one form), not a contact or search form (TEXT-717).
 * ``pre`` keeps its newlines and spaces and is emitted as a fenced code block.
@@ -56,11 +60,14 @@ Markdown is proportional to the decoded input.
 from __future__ import annotations
 
 import re
+from collections import Counter
+from collections.abc import Iterable
 from html.parser import HTMLParser
 
 from adapters.parser import ParsedDocument, ParseError
 
 DEFAULT_MAX_BYTES = 5_000_000
+MIN_FORM_LINKS = 5  # a contact or search form links a privacy text at most; a result list has more
 
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 _DROPPED_TAGS = frozenset(
@@ -71,6 +78,7 @@ _BLOCK_TAGS = frozenset(
     {
         "address",
         "article",
+        "aside",
         "blockquote",
         "body",
         "dd",
@@ -81,6 +89,7 @@ _BLOCK_TAGS = frozenset(
         "figcaption",
         "figure",
         "form",
+        "header",
         "hr",
         "html",
         "main",
@@ -96,6 +105,8 @@ _BLOCK_TAGS = frozenset(
         "tr",
     }
 )
+# Inside these a ``header`` or ``aside`` belongs to the content, not to the site (HTML standard).
+_CONTENT_TAGS = frozenset({"main", "article"})
 _UNSAFE_SCHEMES = ("javascript:", "vbscript:", "data:")
 _VOID_TAGS = frozenset(
     {
@@ -193,8 +204,15 @@ class _Table:
         self.claimed = start
 
 
+def _is_dropped(tag: str, around: Iterable[str]) -> bool:
+    """Whether ``tag`` inside the open elements ``around`` is dropped; forms are judged apart."""
+    if tag in {"header", "aside"}:
+        return _CONTENT_TAGS.isdisjoint(around)
+    return tag in _DROPPED_TAGS
+
+
 class _ContentForms(HTMLParser):
-    """Find the forms, numbered in document order, that hold an ``h1`` with text."""
+    """Find the forms, numbered in document order, with an ``h1`` with text or many links."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -202,14 +220,26 @@ class _ContentForms(HTMLParser):
         self._count = 0
         self._open: list[tuple[str, int]] = []  # tag, form number (-1 for other tags)
         self._around_h1: list[int] = []  # forms around the open h1, until its first text
+        self._links: Counter[int] = Counter()  # links per form, those in dropped parts aside
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _VOID_TAGS:
             return
         self._open.append((tag, self._count if tag == "form" else -1))
         self._count += tag == "form"
-        if tag == "h1" and not any(t in _DROPPED_TAGS and t != "form" for t, _ in self._open):
-            self._around_h1 = [number for _, number in self._open if number >= 0]
+        if tag not in {"h1", "a"}:
+            return
+        around = [number for _, number in self._open if number >= 0]
+        if not around or any(
+            t != "form" and _is_dropped(t, (outer for outer, _ in self._open[:at]))
+            for at, (t, _) in enumerate(self._open)
+        ):
+            return
+        if tag == "h1":
+            self._around_h1 = around
+            return
+        self._links.update(around)
+        self.kept.update(n for n in around if self._links[n] >= MIN_FORM_LINKS)
 
     def handle_endtag(self, tag: str) -> None:
         if tag in {"h1", "form"}:
@@ -226,9 +256,14 @@ class _ContentForms(HTMLParser):
 
 
 def _content_forms(text: str) -> set[int]:
-    """Numbers of the forms to keep; most pages have none and are not read twice."""
+    """Numbers of the forms to keep; a page that can have none is not read twice."""
     lowered = text.lower()
-    if "<form" not in lowered or "<h1" not in lowered:
+    if "<form" not in lowered:
+        return set()
+    if "<h1" not in lowered and not any(
+        part.partition("</form")[0].count("<a ") >= MIN_FORM_LINKS
+        for part in lowered.split("<form")[1:]
+    ):
         return set()
     scan = _ContentForms()
     scan.feed(text)
@@ -282,7 +317,7 @@ class _MarkdownBuilder(HTMLParser):
         self._form_count += tag == "form"
         if self._drop_start is not None:
             return
-        if tag in _DROPPED_TAGS and not kept_form:
+        if _is_dropped(tag, self._open_tags) and not kept_form:
             self._drop_start = depth
             return
         if tag == "pre":
