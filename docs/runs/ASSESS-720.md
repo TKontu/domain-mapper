@@ -58,6 +58,7 @@ A question with `requires` is reserved for providers with a certain offering. Th
 `.agent-runs/721/live/assess/store-new.sqlite`, sha256 `97de8255fab399d50c6248db3380f26afe9641ee360e7d0455393832a736462d`. Every earlier answer, quote and verdict is still there, unchanged. The map was not rendered. **Until the operator decides, run reserved questions on it with `--no-gate-ceiling`: 56 pairs would be asked under the default.**
 
 ## Open
-- The ceiling decision; 4 stale profiles; 1 deferred pair; 1 second verdict; the 4 capped answers that still stand, 2 of them publishable.
+- The ceiling was ruled on after this run: option B (docs/decisions.md, PR #1394), to be built by ASSESS-721.
+- 4 stale profiles; 1 deferred pair; 1 second verdict; the 4 capped answers that still stand, 2 of them publishable.
 
 Private, same folder: `part1.py`, `replay.py`, `flips.py`, `rebuild.py`, `pairs.py`, `money.py`, `reading-721.csv`, logs.
