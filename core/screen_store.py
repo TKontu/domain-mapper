@@ -20,7 +20,9 @@ the Assess stage is a later row (unwired here); the production writer is ``lands
 
 from __future__ import annotations
 
+import hashlib
 import re
+from collections import deque
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Final
@@ -36,6 +38,7 @@ from core.links import is_deferred_link
 from core.page_boilerplate import is_code_text, is_page_boilerplate
 from core.runs import DONE, PENDING, Base, WorkUnit
 from core.screen import ScreenResult
+from core.site_notice import is_site_notice
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 
 DEFAULT_MAX_CHARS: Final = 8000
@@ -262,24 +265,47 @@ def _is_owed(session: Session, entity_id: int, input_hash: str) -> bool:
 
 
 class _PageText:
-    """One page's chunk text in ``seq`` order, read ``_CHUNK_BATCH`` rows at a time."""
+    """One page's paragraphs in order, its chunks read ``_CHUNK_BATCH`` rows at a time.
 
-    def __init__(self, session: Session, snapshot_id: int, *, strip: bool) -> None:
+    ``seen`` holds the keys of the paragraphs already in the entity's sample and is shared by its
+    pages. A paragraph is marked when its text is taken, not when its chunk is read, so a copy is
+    skipped only when another one is shown.
+    """
+
+    def __init__(
+        self, session: Session, snapshot_id: int, seen: set[bytes], *, strip: bool
+    ) -> None:
         self._session = session
         self._snapshot_id = snapshot_id
+        self._seen = seen
         self._strip = strip
         self._last_seq: int | None = None
+        self._paragraphs: deque[str] = deque()
         self._rest = ""
         self._exhausted = False
         self.excerpt = ""
 
     def take(self, size: int) -> int:
         """Move up to ``size`` more characters into ``excerpt``; return how many."""
-        while len(self._rest) < size and not self._exhausted:
-            self._read_batch()
+        while len(self._rest) < size:
+            if self._paragraphs:
+                self._add(self._paragraphs.popleft())
+            elif self._exhausted:
+                break
+            else:
+                self._read_batch()
         piece, self._rest = self._rest[:size], self._rest[size:]
         self.excerpt += piece
         return len(piece)
+
+    def _add(self, paragraph: str) -> None:
+        key = _paragraph_key(paragraph)
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        if self.excerpt or self._rest:
+            self._rest += _TEXT_SEPARATOR
+        self._rest += paragraph
 
     def _read_batch(self) -> None:
         stmt = (
@@ -294,20 +320,19 @@ class _PageText:
         self._exhausted = len(rows) < _CHUNK_BATCH
         for seq, text in rows:
             self._last_seq = seq
-            if self._strip:
-                text = _without_boilerplate(text)
-            if not text.strip():
-                continue
-            if self.excerpt or self._rest:
-                self._rest += _TEXT_SEPARATOR
-            self._rest += text
+            for paragraph in _BLANK_LINE.split(text):
+                if paragraph.strip() and not (self._strip and _is_skipped(paragraph)):
+                    self._paragraphs.append(paragraph)
 
 
-def _without_boilerplate(text: str) -> str:
-    """``text`` without its boilerplate or code (script, style, data) paragraphs (SC-06)."""
-    paragraphs = _BLANK_LINE.split(text)
-    kept = [p for p in paragraphs if not (is_page_boilerplate(p) or is_code_text(p))]
-    return text if len(kept) == len(paragraphs) else _TEXT_SEPARATOR.join(kept)
+def _is_skipped(paragraph: str) -> bool:
+    """Whether a paragraph is boilerplate, code (SC-06) or a site notice (SCREEN-713)."""
+    return is_page_boilerplate(paragraph) or is_code_text(paragraph) or is_site_notice(paragraph)
+
+
+def _paragraph_key(paragraph: str) -> bytes:
+    """Digest of the paragraph without regard to case and spacing."""
+    return hashlib.sha256(" ".join(paragraph.split()).casefold().encode()).digest()
 
 
 def load_entity_text(
@@ -325,12 +350,15 @@ def load_entity_text(
     turns only once the other pages have run out. The excerpts are joined with blank lines in page
     order, so the same stored pages always give the same text.
 
-    Paragraphs that :func:`core.page_boilerplate.is_page_boilerplate` or
-    :func:`core.page_boilerplate.is_code_text` flags are skipped, unless
-    nothing else is stored. An entity with no chunk text yields ``""``.
+    Paragraphs that :func:`core.page_boilerplate.is_page_boilerplate`,
+    :func:`core.page_boilerplate.is_code_text` or :func:`core.site_notice.is_site_notice` flags
+    are skipped, unless nothing else is stored. A paragraph already in the sample, from this page
+    or another, is not added again (SCREEN-713). An entity with no chunk text yields ``""``.
 
     Memory: the id and URL of each current page, plus at most ``_CHUNK_BATCH`` chunks for each
-    page with text left over, of which there are about ``max_chars / PAGE_TURN_CHARS``.
+    page with text left over, of which there are about ``max_chars / PAGE_TURN_CHARS``, plus one
+    32-byte digest for each paragraph in the sample. A page of skipped text is read to its end,
+    one batch at a time.
     """
     if max_chars < 1:
         raise ValueError(f"max_chars must be >= 1, got {max_chars}")
@@ -362,9 +390,10 @@ def _sample(
 ) -> str:
     """Fill ``max_chars`` round robin over each group's pages, one group after the other."""
     sampled: list[_PageText] = []
+    seen: set[bytes] = set()
     room = max_chars
     for group in groups:
-        active = [_PageText(session, snapshot_id, strip=strip) for snapshot_id in group]
+        active = [_PageText(session, snapshot_id, seen, strip=strip) for snapshot_id in group]
         while active:
             still_active: list[_PageText] = []
             for page in active:
