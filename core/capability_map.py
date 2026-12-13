@@ -342,6 +342,46 @@ def validate_taxonomy(
     }
 
 
+def _ids_removed(doc: Mapping[str, object]) -> bool:
+    """Whether the counts of a ``capability-taxonomy`` file show that item ids were taken out of it
+    later, as ``site-purge`` does. A judged file has no count that can be compared: False."""
+    if doc.get("judge"):
+        return False
+    services, considered = doc.get("services"), doc.get("considered")
+    if isinstance(services, Mapping):
+        assigned = doc.get("service_items_assigned")
+        if isinstance(assigned, int) and assigned > len({i for x in services.values() for i in x}):
+            return True
+    if "extend_prompt_version" in doc or not isinstance(considered, list):
+        return False  # an extended file can lack items whose call failed
+    items = doc.get("items")
+    return isinstance(items, int) and items > len(considered)
+
+
+def labels_without_item(
+    doc: Mapping[str, object], sent: Mapping[str, Iterable[str]], items: Iterable[Item]
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """The (group, label) pairs of ``sent`` without any of ``items``: the lost ones, and the ones
+    that the taxonomy ``doc`` lists without ids (SITE-711).
+
+    Lost: ``doc`` names ids and none is among ``items``, or it names none and its counts show that
+    ids were removed. A label without ids is normal otherwise: ``capability-judge`` keeps a label
+    when it rejects every pair of it.
+    """
+    known, removed = {i.id for i in items}, _ids_removed(doc)
+    lost: list[tuple[str, str]] = []
+    empty: list[tuple[str, str]] = []
+    for group, labels in sent.items():
+        named = doc.get(group)
+        for label in labels:
+            ids = named.get(label) if isinstance(named, Mapping) else None
+            if not ids:
+                (lost if removed else empty).append((group, label))
+            elif known.isdisjoint(ids):
+                lost.append((group, label))
+    return lost, empty
+
+
 # --- grid -------------------------------------------------------------------------------------
 
 

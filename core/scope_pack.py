@@ -79,7 +79,9 @@ def _check_terms(terms: list[str], what: str) -> list[str]:
 class CrawlPolicy(_Model):
     """Per-entity crawl policy (ARCHITECTURE.md §4 stage 4; CR-05).
 
-    ``max_pages`` bounds all URLs crawled per entity; ``priority_paths`` are absolute paths on the
+    ``max_pages`` bounds the distinct pages per entity: a page that repeats one already taken in the
+    same crawl does not count (CRAWL-711), a URL that failed does. A crawl makes at most twice
+    ``max_pages`` page requests, a retry aside. ``priority_paths`` are absolute paths on the
     entity's primary domain, crawled after its homepage in listed order.
     """
 

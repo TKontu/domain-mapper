@@ -130,7 +130,7 @@ def test_labels_order_families_and_kept_items(ext: _Ext) -> None:
     ids = ext.write(_rows(4))
     ext.write_base(
         services={"Unused": [], "Testing": [ids[1], "e99-00000000"], "cal  Work": [ids[0]]},
-        sectors={"Energy": [ids[1]], "Gone": ["e98-00000000"]},
+        sectors={"Energy": [ids[1], "e98-00000000"], "Gone": []},
         families=FAMILIES,
         families_prompt_version="v1",
     )
