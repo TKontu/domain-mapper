@@ -8,10 +8,12 @@ export its JSON Schemas.
 ``crawl`` (CL-01, CR-04, CR-05) runs for explicit ``--url`` values, or with none for the
 homepage ``https://<primary_domain>/`` of each entity of the scope pack's id in id order (at most
 ``--limit`` entities, which counts entities rather than URLs), then that entity's
-``crawl.priority_paths`` in listed order, stopping at ``crawl.max_pages`` URLs per entity
-(default: homepage only). ``--entity-scheme http`` builds those entity URLs as ``http://``
-instead, a test/live aid for loopback fakes; it exits 2 with ``--url`` and stays ``https`` by
-default. Entities are paged by :func:`core.entity_store.iter_entities` so one page is in memory.
+``crawl.priority_paths`` in listed order, stopping at ``crawl.max_pages`` distinct pages per
+entity (default: homepage only). A page that repeats one already taken does not count; at most
+twice ``crawl.max_pages`` pages are requested, a retry aside (CRAWL-711). ``--entity-scheme http``
+builds those entity URLs as ``http://`` instead, a test/live aid for loopback fakes; it exits 2
+with ``--url`` and stays ``https`` by default. Entities are paged by
+:func:`core.entity_store.iter_entities` so one page is in memory.
 Each URL goes through the robots.txt check (CR-02), per-host rate limit,
 :class:`~adapters.firecrawl.FirecrawlFetcher` over the stdlib transport, then
 :func:`~core.ingest.ingest_page` with a :class:`~adapters.blob_store.FilesystemBlobStore` rooted at
@@ -646,6 +648,36 @@ def _refuse_excluded_items(scope: Path, items: Iterable[capability_map_mod.Item]
             err=True,
         )
         raise typer.Exit(2)
+
+
+def _refuse_lost_labels(
+    path: Path,
+    doc: Mapping[str, object],
+    sent: Mapping[str, Iterable[str]],
+    items: Iterable[capability_map_mod.Item],
+) -> None:
+    """Exit 2, before any call, if a label of taxonomy ``path`` that would be sent to a model has
+    lost all its items (SITE-711): a model may have worded it from a page that is now excluded.
+
+    ``sent`` has the labels of the planned calls by group. Labels that the file lists without items
+    are sent, with a note: a judge that rejects every pair of a label leaves it like that."""
+
+    def named(labels: Sequence[tuple[str, str]]) -> str:
+        return ", ".join(f"{group[:-1]} {label!r}" for group, label in labels)
+
+    lost, empty = capability_map_mod.labels_without_item(doc, sent, items)
+    if lost:
+        typer.echo(
+            f"error: {len(lost)} label(s) of {path} have no item left in --items: {named(lost)};"
+            " rebuild the taxonomy with landscape capability-taxonomy",
+            err=True,
+        )
+        raise typer.Exit(2)
+    if empty:
+        typer.echo(
+            f"note: {len(empty)} label(s) sent that {path} lists without items: {named(empty)};"
+            " if site-purge removed their items, rebuild the taxonomy instead"
+        )
 
 
 def _echo_withheld(withheld: Withheld) -> None:
@@ -7843,7 +7875,12 @@ def capability_taxonomy_cmd(
     scope: ScopeOpt,
     out: Annotated[Path, typer.Option("--out", help="taxonomy.json (private, untracked).")],
     items: Annotated[
-        Path | None, typer.Option("--items", help="items.jsonl of dossier-extract.")
+        Path | None,
+        typer.Option(
+            "--items",
+            help="items.jsonl of dossier-extract. Optional with --families, unless the pack"
+            " excludes domains: a label without any item left is then refused.",
+        ),
     ] = None,
     families: Annotated[
         bool, typer.Option("--families", help="Add a families mapping to the --out taxonomy.")
@@ -7933,6 +7970,7 @@ def capability_taxonomy_cmd(
         _capability_families(
             scope,
             out,
+            items,
             max_usd=min(max_usd, 0.5),
             max_tokens=_FAMILIES_MAX_TOKENS if max_tokens is None else max_tokens,
         )
@@ -8278,6 +8316,7 @@ def _taxonomy_extend(
     base, ext = _load_extension(path, verified, out)
     kept = len(verified) - len(ext.ask)
     calls = capability_extend_mod.plan_calls(ext)
+    _refuse_lost_labels(path, base, {c.group: ext.groups[c.group] for c in calls}, verified)
     n_batches = max((c.batch for c in calls), default=0)
     prompts = [capability_extend_mod.extend_prompt(c.group, ext.groups, c.items) for c in calls]
     fitting = [capability_map_mod.taxonomy_max_tokens(len(c.items)) for c in calls]
@@ -8453,6 +8492,8 @@ def _taxonomy_fill_gaps(
         except (OSError, ValueError) as exc:
             refuse(f"{out}: {exc}")
     todo = [c for c in calls if c.id not in found.done]
+    asked = {g: dict.fromkeys(x for c in todo for x in c.labels[g]) for g in labels}
+    _refuse_lost_labels(path, base, asked, verified)
     prompts = [capability_gaps_mod.gap_prompt(c) for c in todo]
     limits = [
         capability_map_mod.taxonomy_max_tokens(len(c.items)) if max_tokens is None else max_tokens
@@ -8559,8 +8600,13 @@ def _taxonomy_extractor(settings: Settings) -> model_routing.NamedModel:
     return extractor
 
 
-def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: int) -> None:
-    """Add ``families`` to taxonomy ``out``: one extractor call, validated mechanically."""
+def _capability_families(
+    scope: Path, out: Path, items: Path | None, *, max_usd: float, max_tokens: int
+) -> None:
+    """Add ``families`` to taxonomy ``out``: one extractor call, validated mechanically.
+
+    The call sends every label and no item. ``items`` only shows which labels still have one; it is
+    required when the pack excludes domains."""
     settings = _load(scope)
     extractor = _taxonomy_extractor(settings)
     if not out.exists():
@@ -8568,6 +8614,17 @@ def _capability_families(scope: Path, out: Path, *, max_usd: float, max_tokens: 
         raise typer.Exit(2)
     doc = json.loads(out.read_text(encoding="utf-8"))
     tax = {g: dict(doc.get(g) or {}) for g in ("services", "sectors")}
+    if items is not None:
+        verified = capability_map_mod.load_items(items.read_text(encoding="utf-8").splitlines())
+        _refuse_excluded_items(scope, verified)
+        _refuse_lost_labels(out, doc, tax, verified)
+    elif _pack_exclusions(_load_pack_or_exit(scope)):
+        typer.echo(
+            "error: --families needs --items for a pack with excluded domains, to find labels"
+            " without any item left",
+            err=True,
+        )
+        raise typer.Exit(2)
     prompt = capability_map_mod.families_prompt(tax)
     estimate = (
         estimate_tokens(prompt) * extractor.rate_in + max_tokens * extractor.rate_out

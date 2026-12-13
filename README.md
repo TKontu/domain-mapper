@@ -81,17 +81,17 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for details and [todo.md](todo.md) for th
 landscape init --scope scopes/_example
 
 # 2. run stages (each is idempotent and resumable)
-landscape discover   --layer home
-landscape resolve
-landscape screen
-landscape crawl      --layer home
-landscape parse
-landscape index
-landscape assess     --layer home
-landscape verify-claims
-landscape aggregate
+landscape discover      --scope scopes/_example --layer home
+landscape resolve       --scope scopes/_example
+landscape screen        --scope scopes/_example
+landscape crawl         --scope scopes/_example --layer home
+landscape parse         --scope scopes/_example
+landscape index         --scope scopes/_example --model BAAI/bge-m3
+landscape assess        --scope scopes/_example --batch --all
+landscape verify-claims --scope scopes/_example
+landscape aggregate     --scope scopes/_example
 landscape review               # open human review queue
-landscape publish --out site/
+landscape publish       --scope scopes/_example --export export.jsonl --gate-report gate.json --out bundle.json
 
 # or everything for a layer
 landscape run --layer home

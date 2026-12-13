@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 
 import pytest
+import yaml
 
 from core import capability_map as cm
 
@@ -196,6 +198,16 @@ from app import cli  # noqa: E402
 from tests.test_dossier_extract import FakeLLM, _cli_setup, _runs  # noqa: E402
 from tests.test_support_check import EXAMPLE_SCOPE  # noqa: E402
 from tests.test_understand import engine  # noqa: E402, F401
+
+
+def _open_pack(tmp_path: Path) -> Path:
+    """The example pack without excluded domains: --families needs no --items there (SITE-711)."""
+    pack = tmp_path / "open-pack"
+    shutil.copytree(EXAMPLE_SCOPE, pack)
+    data = yaml.safe_load((pack / "scope.yaml").read_text())
+    del data["excluded_domains"]
+    (pack / "scope.yaml").write_text(yaml.safe_dump(data))
+    return pack
 
 
 def _write_items(path: Path) -> list[cm.Item]:
@@ -428,7 +440,7 @@ def test_cli_taxonomy_families_adds_validated_mapping(monkeypatch, tmp_path: Pat
     monkeypatch.setattr(cli, "_make_dossier_llm", lambda s, db, named, **kw: fake)
     res = CliRunner().invoke(
         cli.app,
-        ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(out), "--families"],
+        ["capability-taxonomy", "--scope", str(_open_pack(tmp_path)), "--out", str(out), "--families"],
     )
     assert res.exit_code == 0, res.output
     doc = json.loads(out.read_text())
@@ -445,7 +457,7 @@ def test_cli_taxonomy_families_rejects_unknown(monkeypatch, tmp_path: Path, engi
     monkeypatch.setattr(cli, "_make_dossier_llm", lambda s, db, named, **kw: fake)
     res = CliRunner().invoke(
         cli.app,
-        ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(out), "--families"],
+        ["capability-taxonomy", "--scope", str(_open_pack(tmp_path)), "--out", str(out), "--families"],
     )
     assert res.exit_code == 2 and "families" not in json.loads(out.read_text())
 
@@ -626,7 +638,7 @@ def _taxonomy_run(monkeypatch, tmp_path: Path, engine, families: bool, model: st
     monkeypatch.setattr(cli, "_make_dossier_llm", make)
     res = CliRunner().invoke(
         cli.app,
-        ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(out), *args],
+        ["capability-taxonomy", "--scope", str(_open_pack(tmp_path)), "--out", str(out), *args],
     )
     return res, built, out
 
@@ -1098,7 +1110,9 @@ def test_cli_taxonomy_default_limit_above_cap_is_refused(tax_cli: _Tax) -> None:
 @pytest.mark.parametrize(("extra", "limit"), [([], 16_000), (["--max-tokens", "9000"], 9_000)])
 def test_cli_taxonomy_families_limit(tax_cli: _Tax, extra: list[str], limit: int) -> None:
     tax_cli.out.parent.mkdir()
-    tax_cli.out.write_text(json.dumps(TAX))
+    a = cm.load_items(tax_cli.items.read_text().splitlines())[0].id
+    labels = {g: dict.fromkeys(TAX[g], [a]) for g in TAX}  # --items is given, so items are checked
+    tax_cli.out.write_text(json.dumps(labels))
     tax_cli.reply = {"families": [{"label": "Lab", "ids": ["s1", "s2", "c1"]}]}
     res = tax_cli.run("--families", *extra)
     assert res.exit_code == 0, res.output

@@ -9,9 +9,8 @@ import pytest
 from typer.testing import CliRunner
 
 from app import cli
-from tests.test_capability_map import TAX, FakeLLM, _write_items
+from tests.test_capability_map import TAX, FakeLLM, _open_pack, _write_items
 from tests.test_dossier_extract import _cli_setup, _runs
-from tests.test_support_check import EXAMPLE_SCOPE
 from tests.test_understand import engine  # noqa: F401
 
 PATHS = ["normal", "extend", "families"]
@@ -51,7 +50,7 @@ def _run(monkeypatch, tmp_path: Path, db, path: str, value: str):  # noqa: ANN00
     monkeypatch.setattr(cli, "_make_dossier_llm", make)
     res = CliRunner().invoke(
         cli.app,
-        ["capability-taxonomy", "--scope", str(EXAMPLE_SCOPE), "--out", str(out), *args],
+        ["capability-taxonomy", "--scope", str(_open_pack(tmp_path)), "--out", str(out), *args],
     )
     return res, built, out
 
