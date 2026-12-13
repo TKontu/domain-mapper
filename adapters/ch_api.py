@@ -57,7 +57,7 @@ SEARCH_API: Final = "https://api.company-information.service.gov.uk/search/compa
 KEY_ENV: Final = "COMPANIES_HOUSE_API_KEY"
 DELAY_S: Final = 0.6
 TIMEOUT_S: Final = 30.0
-USER_AGENT: Final = "domain-mapper register reader"
+USER_AGENT: Final = "register-reader/1.0 (automated)"
 OGL_NOTICE: Final = (
     "Contains public sector information licensed under the Open Government Licence v3.0."
 )

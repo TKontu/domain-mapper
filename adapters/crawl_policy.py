@@ -44,7 +44,13 @@ injected; production passes :func:`time.monotonic` and :func:`time.sleep`.
 
 :class:`ExcludedDomains` (SITE-707) holds the domains a scope pack excludes. An excluded
 host is never asked for its robots.txt, and :class:`ExcludingFetcher` refuses a page whose
-address or final address is excluded before anything of it is stored.
+address or final address is excluded before anything of it is stored. :class:`FetchBarred`
+(CRAWL-719) adds the domains that are not crawled again although their stored pages stay.
+
+:class:`RefusedHosts` (CRAWL-719) holds the hosts that refused this client in this run: a 403, a
+429 or a challenge page (:func:`challenge_mark`). :class:`RefusalFetcher` finds a refusal in a
+page answer and :class:`RobotsPolicy`, when given the same object, in a robots.txt answer; nothing
+more is asked of such a host. A policy without it keeps the RFC 9309 reading of every ``4xx``.
 
 Thread safety is out of scope (residual): one policy and one limiter per crawl
 run.
@@ -54,14 +60,14 @@ from __future__ import annotations
 
 import math
 import re
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Final
 from urllib.parse import SplitResult, unquote, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
-from adapters.fetcher import Fetcher, FetchError, FetchResult
+from adapters.fetcher import Fetcher, FetchError, FetchResult, TransientFetchError
 
 #: Largest robots.txt body that is decoded and parsed (512 KiB).
 MAX_ROBOTS_BYTES: Final = 512 * 1024
@@ -85,7 +91,12 @@ class CrawlPolicyError(ValueError):
 
 
 class SiteExcludedError(FetchError):
-    """The address, or the one it redirects to, is on a domain the scope pack excludes."""
+    """The address, or the one it redirects to, is on a domain the scope pack excludes or bars
+    from being crawled again; the message is :meth:`ExcludedDomains.why`."""
+
+
+class SiteRefusedError(FetchError):
+    """The host refused this client, now or earlier in the run; the message is the reason."""
 
 
 def _ascii_host(host: str) -> str:
@@ -136,6 +147,175 @@ class ExcludedDomains:
         self._refused.add(url)
         return True
 
+    def why(self, url: str) -> str:
+        """The word printed for a refused ``url``."""
+        return "excluded"
+
+
+class FetchBarred(ExcludedDomains):
+    """What no request may go to: the ``excluded`` domains and the pack's ``no_crawl_domains``.
+
+    Only for code that sends requests. Stored pages are judged by ``excluded`` alone, so pages of
+    a ``no_crawl`` domain stay in use (CRAWL-719). Each of the two counts its own addresses:
+    :attr:`refused` here has the ``no_crawl`` ones only.
+    """
+
+    def __init__(self, excluded: ExcludedDomains, no_crawl: Iterable[str] = ()) -> None:
+        super().__init__(no_crawl)
+        self._excluded = excluded
+
+    def __bool__(self) -> bool:
+        return super().__bool__() or bool(self._excluded)
+
+    def matches(self, url: str) -> bool:
+        return self._excluded.matches(url) or super().matches(url)
+
+    def refuse(self, url: str) -> bool:
+        return self._excluded.refuse(url) or super().refuse(url)
+
+    def why(self, url: str) -> str:
+        return "excluded" if self._excluded.matches(url) else "not crawled again"
+
+
+#: Statuses by which a site refuses this client. A 404 or a 5xx is not a refusal.
+_REFUSAL_STATUSES: Final = frozenset({403, 429})
+
+#: A challenge page is small and has next to no text; a larger body is not looked at.
+_MAX_CHALLENGE_BYTES: Final = 256 * 1024
+_MAX_CHALLENGE_TEXT: Final = 1000
+
+_SCRIPT: Final = re.compile(rb"<script\b[^>]*>(.*?)</script", re.I | re.S)
+_NOT_TEXT: Final = re.compile(
+    rb"<!--.*?-->|<(script|style|noscript)\b.*?</\1\s*>|<[^>]*>", re.I | re.S
+)
+#: One of these is in every challenge page recognised here; looked for first, so that the patterns
+#: below never run over an ordinary page, however odd its markup.
+_CHALLENGE_TOKENS: Final = (
+    b"_cf_chl_opt", b"gokuProps", b"sucuri_cloudproxy_js",
+    b"_Incapsula_Resource", b"captcha-delivery.com", b"sgcaptcha",
+)  # fmt: skip
+#: Marks inside a script, and marks that are an element. Each is what the protection service puts
+#: in the page shown instead of the site, not what it adds to ordinary pages of the same site.
+_SCRIPT_MARKS: Final = (
+    ("cloudflare", re.compile(rb"\bwindow\._cf_chl_opt\s*=")),
+    ("aws-waf", re.compile(rb"\bwindow\.gokuProps\s*=")),
+    ("sucuri", re.compile(rb"\bsucuri_cloudproxy_js\s*=")),
+)
+_ELEMENT_MARKS: Final = (
+    ("imperva", re.compile(rb"""<iframe\b[^>]*\ssrc\s*=\s*["']?/_Incapsula_Resource\?""", re.I)),
+    (
+        "datadome",
+        re.compile(rb"""<script\b[^>]*\ssrc\s*=\s*["']?https://ct\.captcha-delivery\.com/""", re.I),
+    ),
+    (
+        "siteground",
+        re.compile(
+            rb"""<meta\b[^>]*\shttp-equiv\s*=\s*["']?refresh\b[^>]*/\.well-known/sgcaptcha/""", re.I
+        ),
+    ),
+)
+
+
+def challenge_mark(body: bytes) -> str | None:
+    """The protection service whose challenge page ``body`` is, or None (CRAWL-719).
+
+    Needs both a technical mark of the service in its own place (a script or an element, never the
+    words of a text) and a page with next to no text, so a page about challenges does not match.
+    """
+    if len(body) > _MAX_CHALLENGE_BYTES or not any(t in body for t in _CHALLENGE_TOKENS):
+        return None
+    scripts = b"\n".join(_SCRIPT.findall(body))
+    found = next((name for name, mark in _SCRIPT_MARKS if mark.search(scripts)), None)
+    found = found or next((name for name, mark in _ELEMENT_MARKS if mark.search(body)), None)
+    if found is None or len(b" ".join(_NOT_TEXT.sub(b" ", body).split())) > _MAX_CHALLENGE_TEXT:
+        return None
+    return found
+
+
+def refusal(status: int, body: bytes = b"") -> str | None:
+    """Why an answer is a refusal (``status=403``, ``challenge=<service>``), or None."""
+    if status in _REFUSAL_STATUSES:
+        return f"status={status}"
+    mark = challenge_mark(body)
+    return f"challenge={mark}" if mark else None
+
+
+class RefusedHosts:
+    """The hosts that are asked nothing more in this run, each with the reason (CRAWL-719).
+
+    A host and its ``www.`` form are one; scheme and port do not matter. Other subdomains are
+    other hosts. Holds one entry per such host and a count of the addresses left out.
+    """
+
+    def __init__(self) -> None:
+        self._reasons: dict[str, str] = {}
+        self.not_asked = 0
+
+    @staticmethod
+    def _key(url: str) -> str:
+        try:
+            return _ascii_host(urlsplit(url).hostname or "").removeprefix("www.")
+        except ValueError:
+            return ""
+
+    def end(self, url: str, reason: str) -> None:
+        """Ask nothing more of the host of ``url``; the first reason is kept."""
+        if key := self._key(url):
+            self._reasons.setdefault(key, reason)
+
+    def reason(self, url: str) -> str | None:
+        """Why the host of ``url`` is asked nothing more; None while it may be asked."""
+        return self._reasons.get(self._key(url))
+
+    def leave_out(self, url: str) -> str | None:
+        """:meth:`reason`, and count ``url`` as not asked when there is one."""
+        reason = self.reason(url)
+        self.not_asked += reason is not None
+        return reason
+
+    def reasons(self) -> dict[str, int]:
+        """Hosts per reason."""
+        return dict(sorted(Counter(self._reasons.values()).items()))
+
+
+class RefusalFetcher:
+    """A :class:`~adapters.fetcher.Fetcher` that ends a host at its first refusal.
+
+    The host that answered is ended, not one that only redirected to it. ``follows_redirects``
+    says that ``inner`` follows redirects without asking (the page service): then the address asked
+    for is ended too, also when it led to a barred domain, since each further page could lead there
+    again. A 429 that the service itself answers is not retried: it cannot be told whether it is
+    the site's, so the host is ended and the failure is reported as one.
+    """
+
+    def __init__(
+        self, inner: Fetcher, refused: RefusedHosts, *, follows_redirects: bool = False
+    ) -> None:
+        self._inner = inner
+        self._refused = refused
+        self._follows_redirects = follows_redirects
+
+    def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
+        if earlier := self._refused.reason(url):
+            raise SiteRefusedError(earlier)
+        try:
+            result = self._inner.fetch(url, render_js=render_js)
+        except SiteExcludedError:
+            if self._follows_redirects:
+                self._refused.end(url, "redirect to a barred site")
+            raise
+        except TransientFetchError as exc:
+            if str(exc) != "HTTP 429":  # the message of adapters.firecrawl
+                raise
+            self._refused.end(url, "status=429")
+            raise FetchError("HTTP 429, not retried") from None
+        if reason := refusal(result.status, result.body_bytes):
+            self._refused.end(result.final_url, reason)
+            if self._follows_redirects:
+                self._refused.end(url, reason)
+            raise SiteRefusedError(reason)
+        return result
+
 
 class ExcludingFetcher:
     """A :class:`~adapters.fetcher.Fetcher` that gives nothing from an excluded domain.
@@ -151,10 +331,10 @@ class ExcludingFetcher:
 
     def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
         if self._excluded.refuse(url):
-            raise SiteExcludedError("excluded domain")
+            raise SiteExcludedError(self._excluded.why(url))
         result = self._inner.fetch(url, render_js=render_js)
         if self._excluded.refuse(result.final_url):
-            raise SiteExcludedError("redirect to an excluded domain")
+            raise SiteExcludedError(self._excluded.why(result.final_url))
         return result
 
 
@@ -339,6 +519,10 @@ class RobotsPolicy:
 
     Nothing is allowed on an ``excluded`` host and its robots.txt is not fetched; a robots.txt
     redirect to one is not followed and disallows the host that sent it.
+
+    With ``refused`` a robots.txt that is answered by a refusal ends the host that answered, and
+    nothing is allowed on an ended host nor on one whose robots.txt lives there; without it such an
+    answer is a ``4xx`` like any other.
     """
 
     def __init__(
@@ -348,6 +532,7 @@ class RobotsPolicy:
         *,
         max_origins: int = 1024,
         excluded: ExcludedDomains | None = None,
+        refused: RefusedHosts | None = None,
     ) -> None:
         if not isinstance(user_agent, str) or not user_agent.strip():
             raise CrawlPolicyError("user_agent must be a non-empty string")
@@ -357,6 +542,7 @@ class RobotsPolicy:
             raise CrawlPolicyError(f"max_origins must be an int >= 1: {max_origins!r}")
         self._max_origins = max_origins
         self._excluded = excluded or ExcludedDomains()
+        self._refused = refused
         self._fetch_robots = fetch_robots
         self._user_agent = user_agent
         self._cache: OrderedDict[tuple[str, str, int | None], _HostRules] = OrderedDict()
@@ -375,7 +561,7 @@ class RobotsPolicy:
 
     def _rules_for(self, url: str) -> _HostRules:
         scheme, host, port, robots_url = _origin(url)
-        if self._excluded.refuse(url):
+        if self._excluded.refuse(url) or self._ended(url):
             return _disallow_all()
         key = (scheme, host, port)
         rules = self._cache.get(key)
@@ -387,6 +573,9 @@ class RobotsPolicy:
         else:
             self._cache.move_to_end(key)
         return rules
+
+    def _ended(self, url: str) -> bool:
+        return self._refused is not None and self._refused.reason(url) is not None
 
     def _load(self, robots_url: str) -> _HostRules:
         seen = {robots_url}
@@ -405,10 +594,17 @@ class RobotsPolicy:
             target = _redirect_target(current, location)
             if target is None or target in seen or self._excluded.refuse(target):
                 return _disallow_all()
+            if self._ended(target):
+                return _disallow_all()
             seen.add(target)
             current = target
         else:
             return _disallow_all()  # more than MAX_ROBOTS_REDIRECTS hops
+        if self._refused is not None:
+            page = bytes(body) if isinstance(body, (bytes, bytearray, memoryview)) else b""
+            if reason := refusal(status, page):
+                self._refused.end(current, f"robots.txt {reason}")
+                return _disallow_all()
         if 400 <= status < 500:
             return _allow_all()
         if not 200 <= status < 300:
