@@ -3,8 +3,21 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from core.assess import Extraction
+from core.assessment_store import record_assessment
+from core.runs import Run, create_all
+from core.scope_pack import load_scope_pack
+from core.verify import Route
+from tests.test_understand import EXAMPLE_SCOPE, seed
 
 _PATH = Path(__file__).resolve().parents[1] / "scripts" / "gate_attrition.py"
 _spec = importlib.util.spec_from_file_location("gate_attrition", _PATH)
@@ -44,18 +57,30 @@ def test_blank_hint_never_matches() -> None:
 
 def test_first_lost_gate_order() -> None:
     gate = ga.first_lost_gate
-    assert gate(in_body_only=False, in_chunks=False, retrieved=[], packed=0) is None
-    assert gate(in_body_only=True, in_chunks=False, retrieved=[], packed=0) == "g1_body_only"
+    assert gate(in_body_only=False, in_chunks=False, retrieved=[], packed=[]) is None
+    assert gate(in_body_only=True, in_chunks=False, retrieved=[], packed=[]) == "g1_body_only"
     assert (
-        gate(in_body_only=False, in_chunks=True, retrieved=[False, False], packed=2)
+        gate(in_body_only=False, in_chunks=True, retrieved=[False, False], packed=[False, False])
         == "g3_not_retrieved"
     )
     assert (
-        gate(in_body_only=False, in_chunks=True, retrieved=[False, False, True], packed=2)
+        gate(
+            in_body_only=False,
+            in_chunks=True,
+            retrieved=[False, False, True],
+            packed=[False, False],
+        )
         == "g4_not_packed"
     )
     assert (
-        gate(in_body_only=False, in_chunks=True, retrieved=[False, True], packed=2)
+        gate(in_body_only=False, in_chunks=True, retrieved=[False, True], packed=[False, True])
+        == "g5_model_silent"
+    )
+    # PACK-717: rank 2 was skipped, the phrase is in rank 3, the second packed chunk
+    assert (
+        gate(
+            in_body_only=False, in_chunks=True, retrieved=[False, False, True], packed=[False, True]
+        )
         == "g5_model_silent"
     )
 
@@ -65,3 +90,51 @@ def test_body_text_strips_markup_and_skips_binary_types() -> None:
     text = ga.body_text(body, "text/html; charset=utf-8")
     assert text is not None and "Widget" in text and "var x" not in text
     assert ga.body_text(b"%PDF-1.7", "application/pdf") is None
+
+
+@pytest.mark.parametrize(("omitted", "unconfirmed"), [(1, None), (2, 1), (None, 1)])
+def test_main_judges_the_chunk_packed_after_a_skipped_one(  # PACK-717
+    tmp_path, capsys, omitted, unconfirmed
+) -> None:
+    """The phrase is only in rank 3 and rank 2 does not fit: packed, so the model lost it. An
+    answer packed by the old rule (2 omitted) or without a stored count is counted apart."""
+    crit = next(
+        c
+        for t in load_scope_pack(EXAMPLE_SCOPE).rubric.topics
+        for c in t.criteria
+        if c.id == "public_terms"
+    )
+    db = tmp_path / "s.sqlite"
+    engine = create_engine(f"sqlite:///{db}")
+    create_all(engine)
+    eid, ids = seed(engine, "acme", {"/": ["alpha", "b" * 500, "Our liability is limited."]})
+    with Session(engine) as session, session.begin():
+        run = Run(stage="assess", status="finished")
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    aid = record_assessment(
+        engine,
+        entity_id=eid,
+        criterion_id=crit.id,
+        extraction=Extraction("silent", (), "r", True, (), omitted=omitted or 0),
+        route=Route("silent", None, "r"),
+        rubric_version="1",
+        extractor_model="m",
+        verifier_model="m",
+        run_id=run_id,
+        retrieved_chunk_ids=ids["/"],
+    )
+    if omitted is None:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("update assessment set omitted_chunks=null where id=:i"), {"i": aid}
+            )
+    engine.dispose()
+    cells = tmp_path / "cells.txt"
+    cells.write_text(f"{eid} {crit.id}\n")
+    args = ["--db", db, "--pack", EXAMPLE_SCOPE, "--cells", cells, "--out", tmp_path / "out"]
+    assert ga.main([str(a) for a in args] + ["--max-chars", "200"]) == 0
+    totals = json.loads(capsys.readouterr().out.splitlines()[0])["totals"]
+    assert totals["g5_model_silent"] == 1 and "g4_not_packed" not in totals
+    assert totals.get("repack_unconfirmed") == unconfirmed
