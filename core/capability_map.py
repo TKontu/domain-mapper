@@ -19,8 +19,9 @@ Pure helpers, no I/O beyond what callers pass in:
   identifier (LM r546), else blank;
 * a per-provider profile paragraph assembled deterministically from that entity's accepted items,
   every sentence linking to its item's quote and URL;
-* grid fill % (non-blank cells / total), overall and per column group, and the same figure read
-  back from an older mosaic page.
+* grid fill as three counts (value or listed; checked, not listed; blank), overall and per column
+  group, with the earlier % (non-blank cells / total), which is also read back from an older mosaic
+  page.
 
 Production callers: ``landscape capability-taxonomy`` and ``landscape capability-map``.
 """
@@ -63,6 +64,10 @@ GROUP_LABELS: Final = {
     "accreditation": "Accreditation",
     SCOPE_GROUP: "Accredited capabilities",
 }
+# GRID-708: columns of the "facts" group read from own sites; they use the 2-provider rule
+TURNAROUND_KEY: Final = "facts:site_turnaround"
+PRICE_KEY: Final = "facts:site_price"
+SITE_COLUMN_KEYS: Final = frozenset({TURNAROUND_KEY, PRICE_KEY})
 CHECKABLE_CONFIDENCE: Final = frozenset({"high", "medium"})
 PROFILE_MARKER: Final = "<!-- capability-profile -->"
 PROFILE_MAX_BUSINESS: Final = 2
@@ -672,7 +677,8 @@ def _keep(column: Column, providers: Sequence[Provider]) -> bool:
     if column.group == SCOPE_GROUP:  # "checked, not listed" is no capability
         listed = {e: c for e, c in column.cells.items() if c.state == "listed"}
         return keep_by_count(Column(column.group, column.key, column.label, listed), providers)
-    return (keep_by_count if column.group in COUNT_GROUPS else keep_column)(column, providers)
+    by_count = column.group in COUNT_GROUPS or column.key in SITE_COLUMN_KEYS
+    return (keep_by_count if by_count else keep_column)(column, providers)
 
 
 def select_columns(columns: Sequence[Column], providers: Sequence[Provider]) -> list[Column]:
@@ -680,7 +686,8 @@ def select_columns(columns: Sequence[Column], providers: Sequence[Provider]) -> 
 
     Services and sectors: >= ``MIN_PROVIDERS`` providers, by provider count descending, ties by
     label. Accredited capabilities: >= ``MIN_PROVIDERS`` providers whose scope document has it, in
-    input order. Other groups: the >= 30% rule, in input order.
+    input order. Stated turnaround and price (GRID-708): the same count, in input order. Other
+    facts and accreditation: the >= 30% rule, in input order.
     """
     kept = [c for c in columns if _keep(c, providers)]
     ids = {p.entity_id for p in providers}
@@ -797,14 +804,30 @@ def assign_families(
             c.family = of.get((c.group, c.label), OTHER_FAMILY)
 
 
+def fill_counts(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, int]:
+    """The three counts of the map's cells: value or listed; checked, not listed; blank."""
+    cells = [c.cells.get(p.entity_id) for c in columns for p in providers]
+    blank = sum(1 for c in cells if c is None)
+    absent = sum(1 for c in cells if c is not None and c.state == "not_listed")
+    return {
+        "value_or_listed": len(cells) - blank - absent,
+        "checked_not_listed": absent,
+        "blank": blank,
+    }
+
+
 def fill(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, object]:
-    """Non-blank cells / total cells, overall and per column group (counts and %)."""
+    """Cells per state, overall and per column group (GRID-708): see :func:`fill_counts`.
+
+    ``filled`` and ``pct`` are the figure of earlier rounds, kept to compare with them: every
+    non-blank cell, so "checked, not listed" is in it.
+    """
 
     def rate(cols: Sequence[Column]) -> dict[str, object]:
-        total = len(cols) * len(providers)
-        filled = sum(1 for c in cols for p in providers if p.entity_id in c.cells)
+        counts = fill_counts(cols, providers)
+        total, filled = sum(counts.values()), sum(counts.values()) - counts["blank"]
         pct = round(100.0 * filled / total, 1) if total else 0.0
-        return {"columns": len(cols), "cells": total, "filled": filled, "pct": pct}
+        return {"columns": len(cols), "cells": total, **counts, "filled": filled, "pct": pct}
 
     out: dict[str, object] = {"providers": len(providers), "overall": rate(columns)}
     out["groups"] = {g: rate([c for c in columns if c.group == g]) for g in GROUPS}
