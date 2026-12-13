@@ -16,11 +16,16 @@ apart across one instance, and HTTP 429 is retried up to ``max_retries`` times w
 backoff (TEDM1-588: an unpaced burst over FI+Nordic queries was rate-limited after ~10 pages).
 Paging stops at ``limit`` awards, a short page, or ``max_pages``. Field and query names were
 confirmed by a live run (docs/runs/TEDLIVE-581.md); TED repeats ``classification-cpv`` per lot,
-so codes are de-duplicated. ``winner-identifier`` (the winners' national registration numbers,
-de-duplicated) was confirmed by a public request in TMID-587; it lists ids per winner, not
-aligned with ``winner-name``.
+so codes are de-duplicated. ``winner-identifier`` (national registration numbers, de-duplicated)
+was confirmed by a public request in TMID-587. Despite its name it also lists losing bidders
+(docs/runs/TENDER-713.md) and is not aligned with ``winner-name``: use it to find notices, and
+:mod:`adapters.ted_notice` to learn who won.
 
-Production caller: ``landscape tender-awards`` (:func:`app.cli.run_tender_awards`).
+Notices from before November 2023 carry no winner fields, so a winner filter skips them silently;
+:meth:`TedSearch.older_notice_count` counts them.
+
+Production callers: ``landscape tender-awards`` and ``landscape tender-match``
+(:func:`app.cli.run_tender_awards`, :func:`app.cli.run_tender_match`).
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ MAX_PAGES: Final = 20
 PACE_SECONDS: Final = 1.0
 MAX_RETRIES: Final = 3
 BACKOFF_SECONDS: Final = 5.0
+LAST_WITHOUT_WINNER: Final = date(2023, 10, 31)
 FIELDS: Final = (
     "publication-number",
     "notice-title",
@@ -84,9 +90,11 @@ def build_query(
     country: str | None = None,
     since: date | None = None,
     until: date | None = None,
+    buyer_country: str | None = None,
 ) -> str:
     """Return a TED expert query for result (award) notices matching every given filter.
 
+    ``country`` is the winner's country, ``buyer_country`` the buyer's.
     ``since`` and ``until`` bound the publication date inclusively (``until`` is optional).
     """
     parts = ["form-type IN (result)"]
@@ -108,6 +116,8 @@ def build_query(
         parts.append(f"FT ~ ({' OR '.join(terms)})")
     if country is not None:
         parts.append(f"winner-country IN ({_country(country)})")
+    if buyer_country is not None:
+        parts.append(f"buyer-country IN ({_country(buyer_country)})")
     if since is not None:
         parts.append(f"publication-date>={since:%Y%m%d}")
     if until is not None:
@@ -233,11 +243,11 @@ class TedSearch:
                 return status, raw
         return status, raw
 
-    def _page(self, query: str, page: int, size: int) -> list[object]:
+    def _search(self, query: str, page: int, size: int, fields: Sequence[str]) -> object:
         body = json.dumps(
             {
                 "query": query,
-                "fields": list(FIELDS),
+                "fields": list(fields),
                 "page": page,
                 "limit": size,
                 "paginationMode": "PAGE_NUMBER",
@@ -250,9 +260,13 @@ class TedSearch:
         if len(raw) > self._max_bytes:
             raise RegisterError(f"TED response exceeds {self._max_bytes} bytes")
         try:
-            data = json.loads(raw)
+            data: object = json.loads(raw)
         except ValueError as exc:
             raise RegisterError("TED response is not JSON") from exc
+        return data
+
+    def _page(self, query: str, page: int, size: int) -> list[object]:
+        data = self._search(query, page, size, FIELDS)
         notices = data.get("notices", []) if isinstance(data, dict) else None
         if not isinstance(notices, list):
             raise RegisterError("TED response has no notices list")
@@ -290,3 +304,28 @@ class TedSearch:
             if len(notices) < size:
                 break
         return awards
+
+    def older_notice_count(
+        self, *, classification_codes: Sequence[str], buyer_country: str | None, since: date
+    ) -> int | None:
+        """Count award notices up to :data:`LAST_WITHOUT_WINNER`, which no winner filter finds.
+
+        One request without a winner filter, by the buyer's country because the winner's is not
+        in these notices. ``None`` when the service gives no total.
+        """
+        if since > LAST_WITHOUT_WINNER:
+            return 0
+        query = build_query(
+            classification_codes=classification_codes,
+            since=since,
+            until=LAST_WITHOUT_WINNER,
+            buyer_country=buyer_country,
+        )
+        try:
+            data = self._search(query, 1, 1, ("publication-number",))
+        except RegisterError:
+            return None
+        if not isinstance(data, dict) or data.get("timedOut") is True:
+            return None
+        total = data.get("totalNoticeCount")
+        return total if type(total) is int and total >= 0 else None

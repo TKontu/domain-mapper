@@ -22,6 +22,7 @@ from typer.testing import CliRunner
 
 from app import cli
 from core.tender_match import TenderAwardMatchRow
+from tests.ted_notice_files import notice_xml
 from tests.test_cli_verify_claims import EXAMPLE, engine  # noqa: F401
 
 TODAY = date(2026, 12, 9)
@@ -53,6 +54,38 @@ NOTICES = [
 @pytest.fixture(autouse=True)
 def _no_real_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("adapters.ted_api.time.sleep", lambda _s: None)
+    monkeypatch.setattr("adapters.ted_notice.time.sleep", lambda _s: None)
+
+
+WINNERS = {"100001-2026": "Beta Words", "100005-2024": "Delta Phrase"}
+
+
+def _file(winner: str, loser: str) -> bytes:
+    """One lot, two tenders, the winner's signed."""
+    return notice_xml(
+        {"ORG-1": (winner, "1111111-1"), "ORG-2": (loser, "2222222-2")},
+        {"TPA-1": ["ORG-1"], "TPA-2": ["ORG-2"]},
+        {"TEN-1": ("TPA-1", "LOT-1"), "TEN-2": ("TPA-2", "LOT-1")},
+        [["TEN-1"]],
+    )
+
+
+@pytest.fixture(autouse=True)
+def files(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes]:
+    """Notice files served by id ; requested ids are kept in ``ASKED``."""
+    served = {nid: _file(name, "Other Bidder") for nid, name in WINNERS.items()}
+
+    def get(url: str) -> tuple[int, bytes]:
+        nid = url.split("/")[-2]
+        ASKED.append(nid)
+        return (200, served[nid]) if nid in served else (404, b"")
+
+    ASKED.clear()
+    monkeypatch.setattr(cli, "_ted_notice_transport", lambda: get)
+    return served
+
+
+ASKED: list[str] = []
 
 
 @pytest.fixture
@@ -84,7 +117,7 @@ def stored(engine: Engine) -> list[tuple[int, str, str, str]]:  # noqa: F811
 
 COUNTS = (
     "awards 6 outside_window 1 matched_by_id 0 matched_by_name 2 ambiguous 1 unmatched 2"
-    " duplicate 0 {}\n"
+    " duplicate 0 won 2 lost 0 not_known 0 {}\n"
 )
 
 
@@ -92,7 +125,7 @@ def test_dry_run_prints_counts_and_stores_nothing(engine, calls):  # noqa: F811
     result = run()
     assert result.exit_code == 0, result.output
     assert "ambiguous 100002-2025: entities 1,4" in result.stderr
-    assert result.stdout == "dry run: " + COUNTS.format("would_store 2")
+    assert result.stdout == "dry run: " + COUNTS.format("would_store 2 would_update 0")
     assert stored(engine) == []
     query = str(calls[0]["query"])
     assert "classification-cpv IN (79530000)" in query
@@ -102,7 +135,7 @@ def test_dry_run_prints_counts_and_stores_nothing(engine, calls):  # noqa: F811
 def test_apply_stores_and_rerun_stores_nothing_new(engine, calls):  # noqa: F811
     result = run("--apply")
     assert result.exit_code == 0, result.output
-    assert result.stdout == COUNTS.format("stored 2")
+    assert result.stdout == COUNTS.format("stored 2 updated 0")
     assert stored(engine) == [
         (2, "100001-2026", "name", "third_party"),
         (3, "100005-2024", "name", "third_party"),
@@ -113,7 +146,7 @@ def test_apply_stores_and_rerun_stores_nothing_new(engine, calls):  # noqa: F811
         assert row.source == "example_tenders" and row.fetched_utc is not None
     again = run("--apply")
     assert again.exit_code == 0, again.output
-    assert again.stdout == COUNTS.format("stored 0")
+    assert again.stdout == COUNTS.format("stored 0 updated 0")
     assert len(stored(engine)) == 2
 
 
@@ -156,7 +189,7 @@ def test_duplicate_award_is_counted_once(engine, monkeypatch):  # noqa: F811
     assert result.exit_code == 0, result.output
     assert result.stdout == (
         "dry run: awards 2 outside_window 0 matched_by_id 0 matched_by_name 1 ambiguous 0"
-        " unmatched 0 duplicate 1 would_store 1\n"
+        " unmatched 0 duplicate 1 won 1 lost 0 not_known 0 would_store 1 would_update 0\n"
     )
 
 
@@ -332,7 +365,7 @@ def test_uncapped_country_makes_one_query(engine, monkeypatch):  # noqa: F811
     queries = _windowed_fake(monkeypatch, NOTICES)
     result = run()
     assert result.exit_code == 0, result.output
-    assert len(queries) == 1 and "<=" not in queries[0]
+    assert len(queries) == 2 and "<=" not in queries[0]  # the second counts older notices
     assert "country - awards 5\n" in result.stderr
 
 
@@ -341,7 +374,103 @@ def test_split_stops_at_floor_and_reports_capped(engine, monkeypatch):  # noqa: 
     queries = _windowed_fake(monkeypatch, same_day)
     result = run("--limit", "2")
     assert result.exit_code == 0, result.output
-    assert len(queries) <= 1 + 2 * 6
+    assert len(queries) <= 1 + 2 * 6 + 1
     line = next(x for x in result.stderr.splitlines() if x.startswith("country - "))
     assert line.endswith(" capped 1"), line
     assert line.startswith("country - awards 2 slices ")
+
+
+# TENDER-714: only awards that the matched provider won count.
+
+
+def outcomes(engine: Engine) -> dict[str, str | None]:  # noqa: F811
+    with Session(engine) as session:
+        return {r.notice_id: r.outcome for r in session.scalars(sa.select(TenderAwardMatchRow))}
+
+
+def track_records(tmp_path: Path) -> dict[int, dict[str, object]]:
+    out = tmp_path / "t.jsonl"
+    args = ["export", "--scope", str(EXAMPLE), "--format", "json", "--out", str(out)]
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 0, result.output
+    rows = [json.loads(t) for t in out.read_text().splitlines()]
+    return {r["entity_id"]: r["track_record"] for r in rows if "track_record" in r}
+
+
+def test_lost_and_unknown_awards_are_stored_but_not_exported(
+    engine,  # noqa: F811
+    calls,
+    files,
+    tmp_path,
+):
+    files["100001-2026"] = _file("Other Bidder", "Beta Words")
+    del files["100005-2024"]
+    result = run("--apply")
+    assert result.exit_code == 0, result.output
+    assert "won 0 lost 1 not_known 1 stored 2 updated 0" in result.stdout
+    assert "notice files requested 2 unreadable 1\n" in result.stderr
+    assert outcomes(engine) == {"100001-2026": "lost", "100005-2024": None}
+    assert track_records(tmp_path) == {}
+
+
+def test_rerun_asks_only_for_unresolved_notices(engine, calls, files):  # noqa: F811
+    late = files.pop("100005-2024")
+    assert run("--apply").exit_code == 0
+    ASKED.clear()
+    files["100005-2024"] = late
+    result = run("--apply")
+    assert "won 2 lost 0 not_known 0 stored 0 updated 1" in result.stdout
+    assert ASKED == ["100005-2024"]
+    ASKED.clear()
+    assert "won 2 lost 0 not_known 0 stored 0 updated 0" in run("--apply").stdout
+    assert ASKED == []
+
+
+def test_old_store_gains_the_column_and_reads_not_known(
+    engine,  # noqa: F811
+    calls,
+    tmp_path,
+):
+    assert run("--apply").exit_code == 0
+    with engine.begin() as conn:  # the store as it was before TENDER-714
+        conn.execute(sa.text("ALTER TABLE tender_award_match DROP COLUMN outcome"))
+    assert track_records(tmp_path) == {}
+    dry = run()
+    assert "won 2 lost 0 not_known 0 would_store 0 would_update 2" in dry.stdout
+    assert set(outcomes(engine).values()) == {None}
+    assert "stored 0 updated 2" in run("--apply").stdout
+    assert set(outcomes(engine).values()) == {"won"}
+    assert set(track_records(tmp_path)) == {2, 3}
+
+
+def _older(monkeypatch: pytest.MonkeyPatch, answer: dict[str, object]) -> list[dict[str, object]]:
+    asked: list[dict[str, object]] = []
+
+    def fake(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        request = json.loads(body)
+        if "publication-date<=20231031" in request["query"]:
+            asked.append(request)
+            return 200, json.dumps(answer).encode()
+        return 200, json.dumps({"notices": NOTICES[:1]}).encode()
+
+    monkeypatch.setattr(cli, "_ted_transport", lambda: fake)
+    monkeypatch.setattr(cli, "_tender_today", lambda: TODAY)
+    _two_country_pack(monkeypatch)
+    return asked
+
+
+def test_older_notices_are_counted_not_read(engine, monkeypatch):  # noqa: F811
+    asked = _older(monkeypatch, {"notices": [], "totalNoticeCount": 21})
+    result = run()
+    assert result.exit_code == 0, result.output
+    assert "older notices without winner fields, not read: 42\n" in result.stderr
+    assert [r["limit"] for r in asked] == [1, 1]
+    assert "buyer-country IN (FIN)" in asked[0]["query"]
+    assert all("winner-country" not in r["query"] for r in asked)
+
+
+def test_missing_older_count_is_said_and_does_not_stop_the_run(engine, monkeypatch):  # noqa: F811
+    _older(monkeypatch, {"notices": []})
+    result = run()
+    assert result.exit_code == 0, result.output
+    assert "older notices without winner fields, not read: 0, not counted: FI SE\n" in result.stderr
