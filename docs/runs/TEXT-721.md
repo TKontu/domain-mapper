@@ -39,7 +39,7 @@ Both columns: the raw files parsed again on a copy, repeats removed. The old par
 - 521 pages change, 125 get shorter: they lose repeats, of which the provider keeps one copy. In all, 320 characters are in no stored text any more.
 - **Read by hand (LLM-read):** the lost text of the 19 refused pages, and the first 700 characters of new text of the 24 pages that grew most. On 22 of the 24 the new text is nearly all introductions, service descriptions, references and news; 2 pages of one site also gain menu labels.
 - **The 4 still refused:** the event list (only filter labels, the wrong refusal of GRID-720); one contact page under two addresses, whose introduction is now stored and whose form is not; one news item that lacks previous/next links and headings that stand in the heading path, which the check does not read.
-- **Parse time:** 12.3 to 13.0 s for all pages (+6%), median per page +2%. 2 pages take over 1.5 times as long (at most 1.9, some 15 ms more): a page with a result list in a form is read twice.
+- **Parse time:** 12.3 to 14.0 s for all pages (+14%), median per page +13%. 2 pages take over 1.5 times as long (at most 2.1, 15 and 28 ms more): a page with a result list in a form is read twice. Time grows in line with the number of unclosed tags: 8,000 unclosed list items with links in a form take 0.2 s (a first version took 180 s).
 
 ## What it means for stored data
 Nothing stored was changed. In the store of the map (1,484 snapshots, 6,559 chunks, all embedded):
