@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+from adapters.blob_store import FilesystemBlobStore
 from app import cli
 from core import capability_map as cm
 from core import review_site, unit_rows
@@ -372,6 +373,44 @@ def test_cli_search_asks_all_text_once_and_writes_the_record(
         rows[3], pages_now={(unit_rows.url_key(p["url"]), p["sha256"]) for p in rows[3]["pages"]},
         text_now=sc.text_digest([_page("Beta")]), declaration=None,
     )  # fmt: skip
+
+
+def test_cli_search_reads_a_page_that_only_repeats_a_searched_one_if_declared(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _cli_setup(monkeypatch, engine)
+    monkeypatch.setenv("RAW_STORE_DIR", str(tmp_path / "raw"))
+    blobs = FilesystemBlobStore(tmp_path / "raw")
+
+    def ask(name: str, body: str | None, *extra: str) -> dict[str, Any]:
+        run = tmp_path / name
+        run.mkdir()
+        sha = "gone" if body is None else blobs.put(body.encode())
+        con = sqlite3.connect(_store(run / "s.db"))
+        con.execute("UPDATE snapshot SET sha256 = ? WHERE id = 4", (sha,))
+        con.execute("UPDATE chunk SET text = 'Beta prints maps.' WHERE snapshot_id = 3")
+        con.commit()
+        con.close()
+        fakes = _fakes([EMPTY], [EMPTY], [])
+        res = _run(run, monkeypatch, fakes, "--live", "--entity", "2", *extra)
+        assert res.exit_code == 0, res.output
+        rows = (run / "o" / "search.jsonl").read_text().splitlines()
+        row: dict[str, Any] = json.loads(rows[0])
+        return row
+
+    def gap(row: dict[str, Any]) -> str:
+        now = {(unit_rows.url_key(p["url"]), p["sha256"]) for p in row["pages"]}
+        return sc.search_gap(row, pages_now=now, text_now=row["text_sha256"], declaration=None)
+
+    repeat = "<html><body><p>Beta prints maps.</p></body></html>"
+    more = "<html><body><p>Beta prints maps.</p><p>Ready in 5 days.</p></body></html>"
+    declared = ("--repeat-pages", "2")
+    read = ask("repeat", repeat, *declared)
+    assert gap(read) == "" and [p.get("repeats") for p in read["pages"]] == [None, True]
+    assert "not read" in gap(ask("undeclared", repeat))
+    assert "not read" in gap(ask("more", more, *declared))  # text stored nowhere else
+    assert "not read" in gap(ask("empty", "<html><body></body></html>", *declared))
+    assert "not read" in gap(ask("gone", None, *declared))
 
 
 def test_cli_search_keeps_every_paid_answer_after_a_stop(

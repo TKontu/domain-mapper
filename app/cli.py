@@ -115,7 +115,7 @@ from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
 from adapters.accreditation_csv import CsvAccreditationRegister
-from adapters.blob_store import BlobNotFound, FilesystemBlobStore, raw_store_root
+from adapters.blob_store import BlobNotFound, BlobStoreError, FilesystemBlobStore, raw_store_root
 from adapters.business_csv import CsvBusinessRegister
 from adapters.certificate_search import TIMEOUT_S as CERTIFICATE_TIMEOUT_S
 from adapters.certificate_search import USER_AGENT as CERTIFICATE_USER_AGENT
@@ -10006,6 +10006,43 @@ def _own_pages(
     return pages
 
 
+def _mark_repeat_pages(
+    pages: Sequence[dict[str, object]],
+    text: Iterable[dossier_extract_mod.BundlePage],
+    con: sqlite3.Connection,
+    excluded: ExcludedDomains,
+) -> None:
+    """Set ``read`` and ``repeats`` on unread ``pages`` whose every paragraph is in ``text``.
+
+    The repeat removal leaves such a page without stored text. Its raw file is parsed again; a page
+    that cannot be read, has no text or has a paragraph of its own stays unread.
+    """
+
+    def paragraphs(texts: Iterable[str]) -> set[str]:
+        parts = (" ".join(p.split()).casefold() for t in texts for p in t.split("\n\n"))
+        return {p for p in parts if p}
+
+    blobs = FilesystemBlobStore(raw_store_root(os.environ))
+    parser = _ParserByType(None)
+    asked = paragraphs(p.text for p in text)
+    for page in pages:
+        url, sha = str(page["url"]), str(page["sha256"])
+        if page["read"] or excluded.refuse(url):
+            continue
+        (kind,) = con.execute(
+            "SELECT content_type FROM snapshot WHERE sha256 = ?"
+            " AND COALESCE(final_url, url) = ? LIMIT 1",
+            (sha, url),
+        ).fetchone()
+        try:
+            chunks = parse_and_chunk(blobs.get(sha), content_type=kind, url=url, parser=parser)
+            own = paragraphs(c.text for c in chunks)
+        except (BlobStoreError, ValueError, ParseError):
+            continue
+        if own and own <= asked:
+            page["read"] = page["repeats"] = True
+
+
 def _units_of_search(
     declared: Path, store: Path, con: sqlite3.Connection, known: Collection[int]
 ) -> dict[int, tuple[str, int]]:
@@ -10093,6 +10130,15 @@ def site_columns_cmd(
             " states the unit rule of a declared row.",
         ),
     ] = None,
+    repeat_pages: Annotated[
+        list[int] | None,
+        typer.Option(
+            "--repeat-pages",
+            help="With --search: an entity id whose stored pages without text may count as read if"
+            " their raw file only repeats text that was searched. Declare it only after checking"
+            " that the site did not answer other addresses with its start page.",
+        ),
+    ] = None,
 ) -> None:
     """Write ``statements.jsonl``, ``outcomes.jsonl`` and ``report.json`` under ``--out``.
 
@@ -10122,8 +10168,8 @@ def site_columns_cmd(
             f"{confirmer.setting} ({confirmer.model}) needs a family of its own, not"
             f" {confirmer.family or '?'!r}; extractor {extractor.family}, judge {judge.family}"
         )
-    if unit_rows is not None and not search:
-        refuse("--unit-rows needs --search")
+    if (unit_rows is not None or repeat_pages) and not search:
+        refuse("--unit-rows and --repeat-pages need --search")
     paid = [extractor, judge]
     if confirmer is not None and confirmer.provider != GATEWAY_PROVIDER:
         paid.append(confirmer)
@@ -10147,6 +10193,7 @@ def site_columns_cmd(
             "confirmer": f"{confirmer.provider}/{confirmer.model}",
             "confirm_passages_per_call": site_columns_mod.CONFIRM_PASSAGES,
             "confirm_chars_per_call": site_columns_mod.CONFIRM_CHARS,
+            "repeat_pages": sorted(set(repeat_pages or ())),
             "unit_rows": unit_rows and hashlib.sha256(unit_rows.read_bytes()).hexdigest(),
         }
     log_path = out / "outcomes.jsonl"
@@ -10294,12 +10341,15 @@ def site_columns_cmd(
                         confirmer=answers.wrap(confirm_llm), judge=answers.wrap(judge_llm),
                         run_id=run_id, catch=(LlmError,), stop=(LlmBudgetExceeded,),
                     )  # fmt: skip
+                    text = [p for g in groups for p in g]
+                    pages = _own_pages(con, eid, excluded)
+                    if eid in (repeat_pages or ()):
+                        _mark_repeat_pages(pages, text, con, excluded)
                     for column in site_columns_mod.COLUMNS:
                         # before the outcome, so that a provider kept by --resume has its records
                         record = site_columns_mod.search_record(
                             eid, column, searched_utc=datetime.now(UTC).isoformat(),
-                            pages=_own_pages(con, eid, excluded),
-                            text=[p for g in groups for p in g],
+                            pages=pages, text=text,
                             passes=passes, judge_model=judge.model, unit=units.get(eid),
                         )  # fmt: skip
                         records.write(json.dumps(record, ensure_ascii=False).encode() + b"\n")
