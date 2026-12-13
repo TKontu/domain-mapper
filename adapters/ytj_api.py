@@ -33,7 +33,7 @@ from adapters.ytj_json import API, _row
 
 DELAY_S: Final = 2.0
 TIMEOUT_S: Final = 30.0
-USER_AGENT: Final = "domain-mapper register reader"
+USER_AGENT: Final = "register-reader/1.0 (automated)"
 
 
 @dataclass(frozen=True)

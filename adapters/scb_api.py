@@ -50,7 +50,7 @@ API: Final = "https://apiafr.scb.se/v1/"
 KEY_ENV: Final = "SCB_API_KEY"
 DELAY_S: Final = 0.25
 TIMEOUT_S: Final = 30.0
-USER_AGENT: Final = "domain-mapper register reader"
+USER_AGENT: Final = "register-reader/1.0 (automated)"
 
 # Företagsstatus (Variabelbeskrivning API, "Företagsstatus").
 FTG_STAT: Final = {"0": "never active", "1": "active", "9": "inactive"}

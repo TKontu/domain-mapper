@@ -41,8 +41,10 @@ from sqlalchemy import Engine, text
 from adapters.crawl_policy import (
     MAX_ROBOTS_BYTES,
     ExcludedDomains,
+    RefusedHosts,
     RobotsPolicy,
     SiteExcludedError,
+    SiteRefusedError,
 )
 from core.dossier import (
     DossierPrice,
@@ -314,7 +316,9 @@ class LiveWeb:
     ``get_robots(url)`` returns ``(status, body, location)`` for one hop without following
     redirects, so :class:`RobotsPolicy` applies the RFC 9309 hop limit (DOSSIER-569 residual);
     without it robots.txt goes through ``get_bytes`` (no redirect handling of its own).
-    No address on an ``excluded`` domain is requested, robots.txt included (SITE-707).
+    No address on an ``excluded`` domain is requested, robots.txt included (SITE-707), and none
+    on a host that is in ``refused`` (CRAWL-719). A robots.txt refusal is entered there by the
+    policy; the three fetch functions enter theirs and raise :class:`SiteRefusedError`.
     """
 
     def __init__(
@@ -329,6 +333,7 @@ class LiveWeb:
         echo: Callable[[str], None],
         get_robots: Callable[[str], tuple[int, bytes, str | None]] | None = None,
         excluded: ExcludedDomains | None = None,
+        refused: RefusedHosts | None = None,
     ) -> None:
         self._ua = user_agent
         self._wait = wait
@@ -342,7 +347,10 @@ class LiveWeb:
         self._sitemaps: dict[str, list[str]] = {}
         self._delay_set: set[str] = set()
         self._excluded = excluded or ExcludedDomains()
-        self._policy = RobotsPolicy(self._fetch_robots, user_agent, excluded=self._excluded)
+        self.refused = refused or RefusedHosts()
+        self._policy = RobotsPolicy(
+            self._fetch_robots, user_agent, excluded=self._excluded, refused=self.refused
+        )
 
     def _fetch_robots(self, url: str) -> tuple[int, bytes, str | None]:
         """RobotsPolicy fetch, one hop: rate-limited; records ``Sitemap:`` lines of a 2xx body.
@@ -390,10 +398,11 @@ class LiveWeb:
     def admit(self, url: str) -> bool:
         """Whether ``url`` may be requested; if so, wait for its host's turn first."""
         if self._excluded.refuse(url):
-            self._echo(f"skipped {url} excluded")
+            self._echo(f"skipped {url} {self._excluded.why(url)}")
             return False
         if not self._check(url):
-            self._echo(f"skipped {url} robots")
+            reason = self.refused.leave_out(url)
+            self._echo(f"skipped {url} " + (f"not asked: {reason}" if reason else "robots"))
             return False
         self._wait(url)
         return True
@@ -403,6 +412,9 @@ class LiveWeb:
             return None
         try:
             status, body = self._get(url, MAX_SITEMAP_BYTES)
+        except SiteRefusedError as exc:
+            self._echo(f"skipped {url} {exc} refused")
+            return None
         except Exception as exc:  # noqa: BLE001 - a missing sitemap is not fatal
             self._echo(f"skipped {url} {type(exc).__name__}")
             return None
@@ -421,8 +433,11 @@ class LiveWeb:
             return None
         try:
             fetched = (self._pdf if is_pdf_url(url) else self._html)(url)
-        except SiteExcludedError:
-            self._echo(f"skipped {url} excluded")
+        except SiteExcludedError as exc:
+            self._echo(f"skipped {url} {exc}")
+            return None
+        except SiteRefusedError as exc:
+            self._echo(f"skipped {url} {exc} refused")
             return None
         except Exception as exc:  # noqa: BLE001 - report and continue
             self._echo(f"error {url} {type(exc).__name__}")

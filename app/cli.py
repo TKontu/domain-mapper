@@ -20,6 +20,8 @@ Each URL goes through the robots.txt check (CR-02), per-host rate limit,
 ``RAW_STORE_DIR`` and the entity's id as ``entity_id``. URLs run sequentially, one body in memory
 at a time. A fetched response whose status is outside 200-299 writes nothing; it prints
 ``skipped <url> status=<code>``, is not a failure, and the crawl continues with the next URL.
+A 403, a 429 or a challenge page, robots.txt included, ends that host for the run (CRAWL-719): its
+other addresses print ``skipped <url> not asked: <reason>`` and are never requested or retried.
 A transient fetcher transport error prints ``retry <url> <ErrorName>: <detail>``, sleeps
 :data:`CRAWL_RETRY_BACKOFF_S`, waits on the per-host limiter and fetches the URL once more; the
 second outcome is handled as above (or as an error).
@@ -130,9 +132,14 @@ from adapters.ch_api import OGL_NOTICE, ChApiRegister
 from adapters.crawl_policy import (
     ExcludedDomains,
     ExcludingFetcher,
+    FetchBarred,
     HostRateLimiter,
+    RefusalFetcher,
+    RefusedHosts,
     RobotsPolicy,
     SiteExcludedError,
+    SiteRefusedError,
+    refusal,
 )
 from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError, PageFetcher
 from adapters.embedding import Embedder, EmbeddingError, Reranker, build_embedder, build_reranker
@@ -636,7 +643,7 @@ def run_crawl(
         except ScopePackError as exc:  # its exclusions are unknown, so nothing is fetched
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(1) from None
-        with _excluded_domains(pack) as excluded:
+        with _fetch_barred(pack) as excluded:
             _crawl_urls(settings, urls, excluded, page_service)
         return
     _crawl_entities(scope, settings, limit, scheme, page_service)
@@ -650,6 +657,47 @@ def _echo_excluded(excluded: ExcludedDomains) -> None:
     """One stderr line counting the refused addresses, without naming a domain."""
     if excluded.refused:
         typer.echo(f"excluded domains: {excluded.refused} address(es) not used", err=True)
+
+
+def _echo_not_crawled(barred: FetchBarred) -> None:
+    """The same for the domains that are not crawled again (CRAWL-719)."""
+    if barred.refused:
+        typer.echo(f"sites not crawled again: {barred.refused} address(es) not asked", err=True)
+
+
+def _echo_refused(refused: RefusedHosts) -> None:
+    """One stderr line on the hosts this run stopped asking (CRAWL-719), without naming one."""
+    if reasons := refused.reasons():
+        listed = ", ".join(f"{reason} {count}" for reason, count in reasons.items())
+        typer.echo(
+            f"sites left alone for the rest of this run: {sum(reasons.values())} ({listed});"
+            f" {refused.not_asked} further address(es) not asked",
+            err=True,
+        )
+
+
+def _pack_fetch_barred(pack: ScopePack, excluded: ExcludedDomains) -> FetchBarred:
+    return FetchBarred(excluded, (e.domain for e in pack.scope.no_crawl_domains))
+
+
+@contextlib.contextmanager
+def _fetch_barred(pack: ScopePack) -> Iterator[FetchBarred]:
+    """:func:`_excluded_domains` and the domains not crawled again, for code that sends requests."""
+    with _excluded_domains(pack) as excluded:
+        barred = _pack_fetch_barred(pack, excluded)
+        try:
+            yield barred
+        finally:
+            _echo_not_crawled(barred)
+
+
+def _site_fetcher(inner: Fetcher, excluded: ExcludedDomains, refused: RefusedHosts) -> Fetcher:
+    """``inner`` without barred domains and ending a host at its first refusal (CRAWL-719)."""
+    return RefusalFetcher(
+        ExcludingFetcher(inner, excluded),
+        refused,
+        follows_redirects=isinstance(inner, FirecrawlFetcher),
+    )
 
 
 @contextlib.contextmanager
@@ -825,6 +873,8 @@ def _crawl_urls(
             # failed close names itself and never replaces the original exception (CR-17).
             _close_run_aborting(engine, run_id, exc)
             raise
+        finally:
+            _echo_refused(crawler.refused)
         _close_run(engine, run_id, FAILED if failed else FINISHED)
     except SQLAlchemyError as exc:  # CR-16: like entity mode, URL never echoed
         _exit_database_unavailable(engine, run_id, exc)
@@ -847,7 +897,7 @@ def _crawl_entities(
     except ScopePackError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from None
-    with _excluded_domains(pack) as excluded:
+    with _fetch_barred(pack) as excluded:
         _crawl_pack_entities(pack, settings, limit, scheme, excluded, page_service)
 
 
@@ -909,6 +959,8 @@ def _crawl_pack_entities(
             # open; a failed close names itself and never replaces the original exception.
             _close_run_aborting(engine, run_id, exc)
             raise
+        finally:
+            _echo_refused(crawler.refused)
         failed = crawler.failed
         _close_run(engine, run_id, FAILED if failed else FINISHED)
     except SQLAlchemyError as exc:  # a page read failed: bad setup, URL never echoed
@@ -1257,6 +1309,11 @@ class _Crawler:
 
     An address on an ``excluded`` domain, or a page that redirects to one, is printed as a skip
     and nothing of it is stored (SITE-707).
+
+    A 403, a 429 or a challenge page, robots.txt included, ends the host for this crawler
+    (:attr:`refused`, CRAWL-719): its other addresses are printed as ``not asked`` with the reason.
+    It is never retried. Like any non-2xx answer it is a skip and not a failure, so the entity's
+    unit is done and a later run with the same settings does not ask again.
     """
 
     def __init__(
@@ -1283,7 +1340,10 @@ class _Crawler:
             limiter.wait(robots_url)
             return get_robots(robots_url, user_agent=USER_AGENT, timeout_s=_ROBOTS_TIMEOUT_S)
 
-        self.robots = RobotsPolicy(fetch_robots, USER_AGENT, excluded=self.excluded)
+        self.refused = RefusedHosts()
+        self.robots = RobotsPolicy(
+            fetch_robots, USER_AGENT, excluded=self.excluded, refused=self.refused
+        )
         self.blob_store = FilesystemBlobStore(raw_store_root(os.environ))
         self.parser = _ParserByType(document_parser)
         self.failed = False
@@ -1314,7 +1374,7 @@ class _Crawler:
         returned for its links; nothing of it is stored, unless an earlier crawl stored a page with
         its final address and this one did not: then it is ingested as before, so that the old text
         does not stay current (CRAWL-711)."""
-        fetcher = ExcludingFetcher(fetcher or self.fetcher, self.excluded)
+        fetcher = _site_fetcher(fetcher or self.fetcher, self.excluded, self.refused)
         repeats: _RepeatFilter | None = None
         if taken is not None:
             fetcher = repeats = _RepeatFilter(
@@ -1322,10 +1382,11 @@ class _Crawler:
             )
         try:
             if self.excluded.refuse(url):
-                typer.echo(f"skipped {url} excluded")
+                typer.echo(f"skipped {url} {self.excluded.why(url)}")
                 return None
             if not self.admit(url):
-                typer.echo(f"skipped {url} robots")
+                reason = self.refused.leave_out(url)
+                typer.echo(f"skipped {url} " + (f"not asked: {reason}" if reason else "robots"))
                 return None
             try:
                 result = self._ingest(url, entity_id, fetcher)
@@ -1340,8 +1401,11 @@ class _Crawler:
         except DocumentSkippedError as exc:
             typer.echo(f"skipped {url} {exc.reason}")
             return None
-        except SiteExcludedError:
-            typer.echo(f"skipped {url} excluded")
+        except SiteExcludedError as exc:
+            typer.echo(f"skipped {url} {exc}")
+            return None
+        except SiteRefusedError as exc:
+            typer.echo(f"skipped {url} {exc} refused")
             return None
         except _RepeatedPageError as exc:
             assert taken is not None  # only _RepeatFilter raises it
@@ -7537,8 +7601,10 @@ def run_dossier_sources(
     settings = _load(scope)
     terms = tuple(filter(None, map(fold_link_term, pack.scope.crawl.priority_links)))
     excluded = _pack_exclusions(pack)
+    barred = _pack_fetch_barred(pack, excluded)  # for requests only: its stored pages are used
     if live and web is None:
-        web = _live_dossier_web(excluded, page_service)
+        web = _live_dossier_web(barred, page_service)
+    refused = getattr(web, "refused", None) or RefusedHosts()
     sitemaps = getattr(web, "sitemaps", None)
     engine = _open_engine(settings)
     out.mkdir(parents=True, exist_ok=True)
@@ -7566,6 +7632,8 @@ def run_dossier_sources(
     finally:
         engine.dispose()
         _echo_excluded(excluded)
+        _echo_not_crawled(barred)
+        _echo_refused(refused)
     summary = dossier_sources.summarise(
         reports,
         price,
@@ -7574,6 +7642,9 @@ def run_dossier_sources(
         output_tokens=output_tokens,
         prompt_overhead=prompt_overhead,
     )
+    if live:
+        summary["refused_hosts"] = refused.reasons()
+        summary["refused_not_asked"] = refused.not_asked
     if live and page_service is not None:
         summary["page_service"] = page_service.strip()
     (out / "report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -10948,23 +11019,38 @@ def _live_dossier_web(
     """The live :class:`app.dossier_sources.LiveWeb`: direct GETs that name this client; HTML
     through the page service only for the reason ``page_service``.
 
-    No redirect to an ``excluded`` domain is followed or, for HTML, used (SITE-707).
+    No redirect to an ``excluded`` domain is followed or, for HTML, used (SITE-707). A refusal
+    ends the host that answered, for pages, documents, sitemaps and robots.txt (CRAWL-719).
     """
+    refused = RefusedHosts()
     fetcher = _page_fetcher(page_service, lambda url: web.admit(url))
     parser = _ParserByType(None)
     limiter = HostRateLimiter(CRAWL_MIN_INTERVAL_S, time.monotonic, time.sleep)
 
     def get_bytes(url: str, limit: int) -> tuple[int, bytes]:
-        return get_capped(
+        answering = url
+
+        def accept(target: str) -> bool:
+            nonlocal answering
+            if excluded.refuse(target) or refused.reason(target):
+                return False
+            answering = target
+            return True
+
+        status, body = get_capped(
             url,
             user_agent=USER_AGENT,
             timeout_s=_ROBOTS_TIMEOUT_S,
             limit=limit,
-            accept_redirect=lambda target: not excluded.refuse(target),
+            accept_redirect=accept,
         )
+        if reason := refusal(status, body):
+            refused.end(answering, reason)
+            raise SiteRefusedError(reason)
+        return status, body
 
     def parsed(url: str, f: Fetcher, kind: str) -> dossier_sources.Page:
-        result = ExcludingFetcher(f, excluded).fetch(url)
+        result = _site_fetcher(f, excluded, refused).fetch(url)
         if not 200 <= result.status < 300:
             raise NonSuccessStatusError(result.status)
         doc = parser.parse(result.body_bytes, content_type=result.content_type, url=url)
@@ -10977,7 +11063,9 @@ def _live_dossier_web(
         documents = DocumentFetcher(
             user_agent=USER_AGENT,
             accept_redirect=lambda target: (
-                is_on_host(target, (host, www_counterpart(host))) and not excluded.refuse(target)
+                is_on_host(target, (host, www_counterpart(host)))
+                and not excluded.refuse(target)
+                and refused.reason(target) is None
             ),
         )
         return parsed(url, documents, "pdf")
@@ -10992,6 +11080,7 @@ def _live_dossier_web(
         echo=typer.echo,
         get_robots=lambda url: get_robots(url, user_agent=USER_AGENT, timeout_s=_ROBOTS_TIMEOUT_S),
         excluded=excluded,
+        refused=refused,
     )
     return web
 

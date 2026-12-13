@@ -115,7 +115,7 @@ def test_transient_twice_reports_error_and_fails_the_run(
     engine: sa.Engine, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fetcher = ScriptedFetcher(
-        [TransientFetchError("HTTP 429"), TransientFetchError("transport failed: TimeoutError")]
+        [TransientFetchError("HTTP 502"), TransientFetchError("transport failed: TimeoutError")]
     )
     sleeps: list[float] = []
     crawl = crawler(engine, fetcher, sleeps)
@@ -124,7 +124,7 @@ def test_transient_twice_reports_error_and_fails_the_run(
 
     lines = capsys.readouterr().out.splitlines()
     assert lines == [
-        f"retry {URL} TransientFetchError: HTTP 429",
+        f"retry {URL} TransientFetchError: HTTP 502",
         f"error {URL} TransientFetchError: transport failed: TimeoutError",
     ]
     assert len(fetcher.calls) == 2
