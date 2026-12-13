@@ -1,6 +1,6 @@
 # SITE-722: the purged site data, restored on copies (round 721 / A7)
 
-Base c95c55c, main b63b3ae merged in. Aggregates only (D-003). 0 USD, offline, no model call. No original was changed: the planner reviews the copies and puts them in place.
+Base c95c55c, main b63b3ae merged in. Aggregates only (D-003). 0 USD, offline, no model call. The executor changed no original; **the planner put the restored files in place on 2026-12-13:** 73 files, every checksum verified, and the map from the live files equals round 716 file for file.
 
 **Result: the two sites of SITE-719 are back on copies in all 20 stores, with every page and chunk. Of the provider group of SITE-707 no page text was found; only 18 derived export rows survive.**
 **The map from the restored copies is the map of round 716, file for file. The dropped provider row is back.**
@@ -18,7 +18,7 @@ Base c95c55c, main b63b3ae merged in. Aggregates only (D-003). 0 USD, offline, n
 
 - **Source:** older stores and exports that the purges did not reach. "Exact" means the sha256 recorded before the purge.
 - **Stores:** 7 are exact copies, 7 have their rows put back and equal the recorded counts, 6 are short. 1,135 rows per store return with their original ids, and 2 rewritten rows get their old values. There was no id conflict, no other row changed, and integrity and foreign keys are sound. On the 7 stores with an exact copy, the script gives the same rows in every table.
-- **Group:** the 18 rows come from the git history of the private pack. With them, 5 exports have their sha256 of before the first purge. One row holds two quotes whose page is lost, so it is left out of the files proposed for use. Quotes were not stored as pages.
+- **Group:** the 18 rows come from the git history of the private pack. With them, 5 exports have their sha256 of before the first purge. One row holds two quotes whose page is lost; the executor left it out, the planner kept it, so the 5 exports are exact with all 18 rows. Quotes were not stored as pages.
 
 ## Not recovered
 
@@ -47,6 +47,6 @@ Base c95c55c, main b63b3ae merged in. Aggregates only (D-003). 0 USD, offline, n
 - With the search records checked by GRID-720, 13 of the blank cells say 'not disclosed', as that round found. The two restored records add none: none of their 9 pages has a raw file to compare.
 
 ## Open
-- **The private pack still excludes all four domains.** Until that changes, screening and assessment skip the restored pages, and a new `site-purge` would remove them again.
-- The restore script also fits the stores of round 721 (dry run: 1,135 rows, no conflict). It must run on the final store of ASSESS-720.
+- **The private pack still lists all four domains.** Since SITE-721 that only stops requests: the restored pages are used, and `site-purge` no longer exists.
+- The restore script was run on the final store of ASSESS-720 too: 1,135 rows, no conflict; the result is `.agent-runs/721/live/assess/store-restored.sqlite`, sha256 `03f16a82f4946e9500aa4339f160e3f85c01c7ddee2167a223572e376d5195b2`.
 - The private script that puts the files in place was tested on a copy only: killed midway and started again it finishes, and it refuses a changed original.
