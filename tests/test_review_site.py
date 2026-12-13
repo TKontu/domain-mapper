@@ -97,7 +97,7 @@ def test_cards_page_shell_cards_legend_and_groups() -> None:
     assert re.findall(r'data-k="(\d+):(\d+)"', first)[0][1] == "0"
     # legend counts sum to providers x columns
     counts = [int(n) for n in re.findall(r'data-kind="state".*?<span class="n">(\d+)</span>', page)]
-    assert len(counts) == len(rs.STATES) and sum(counts) == len(cols) * len(PROVIDERS)
+    assert len(counts) == len(rs.STATE_WORDS) and sum(counts) == len(cols) * len(PROVIDERS)
     assert 'data-val="inferred"' in page and "Topic key" in page
     # grouped by country with a count per group
     assert re.search(r"<h2>XA</h2><span class=\"n\">1</span>", page)
@@ -222,7 +222,7 @@ def test_matrix_cells_carry_state() -> None:
     page = rs.matrix_page(cm.render_map(cols, PROVIDERS, title="Matrix"), cols, PROVIDERS)
     table = page.split('<table class="mx">', 1)[1].split("</table>", 1)[0]
     tds = re.findall(r'<td class="[^"]*\bk\b[^"]*"[^>]*>', table)
-    assert tds and all(re.search(r'data-s="(%s)"' % "|".join(rs.STATES), td) for td in tds)
+    assert tds and all(re.search(r'data-s="(%s)"' % "|".join(rs.STATE_WORDS), td) for td in tds)
     assert any('data-s="offers"' in td for td in tds)
 
 
