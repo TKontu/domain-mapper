@@ -52,7 +52,7 @@ class CrawlRobotsRedirectTest(unittest.TestCase):
         return base
 
     def crawl(self, *urls: str):
-        args = ["crawl", "--scope", EXAMPLE_SCOPE]
+        args = ["crawl", "--scope", EXAMPLE_SCOPE, "--page-service", "offline fake"]
         for url in urls:
             args += ["--url", url]
         return CliRunner().invoke(app, args)

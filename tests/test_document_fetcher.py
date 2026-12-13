@@ -12,6 +12,7 @@ import pytest
 from adapters import document_fetcher
 from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError, PageFetcher
 from adapters.fetcher import Fetcher, TransientFetchError
+from adapters.html_parser import HtmlParser
 
 PDF = b"%PDF-1.7\n\x00\xff\xfe binary \x80 body"
 HOST = "http://docs.example.com"
@@ -40,6 +41,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif self.path == "/html.pdf":
             self._send(b"<html>not found</html>", "text/html")
+        elif self.path == "/meta-charset":
+            self._send(b'<html><meta charset="ISO-8859-1"><p>k\xe4ytt\xf6</p></html>', "text/html")
         elif self.path == "/lying.pdf":
             self._send(b"<html>not found</html>", "application/pdf")
         elif self.path == "/typed-html.pdf":
@@ -193,3 +196,11 @@ def test_a_page_fetch_skips_other_types_and_oversized_bodies() -> None:
 
     assert skipped("/a.pdf", 1000) == "not_html"
     assert skipped("/html.pdf", 5) == "too_large"
+
+
+def test_a_page_that_names_its_charset_only_inside_gets_it_in_the_type() -> None:
+    client = PageFetcher(user_agent="a", accept_redirect=lambda url: True)
+    result = client.fetch(f"{HOST}/meta-charset")
+    assert result.content_type == "text/html; charset=iso8859-1"
+    page = HtmlParser().parse(result.body_bytes, content_type=result.content_type, url=result.final_url)
+    assert "k\u00e4ytt\u00f6" in page.markdown

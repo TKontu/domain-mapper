@@ -210,7 +210,7 @@ def entity(i: int, domain: str) -> Entity:
 def test_crawl_urls_skips_and_counts(world: World, tmp_path: Path) -> None:
     world.fetcher.final["https://ok.test/r"] = "https://example.org/r"
     result = world.run(
-        "crawl", "--scope", str(pack(tmp_path)),
+        "crawl", "--page-service", "offline fake", "--scope", str(pack(tmp_path)),
         "--url", "https://example.org/a", "--url", "https://ok.test/r",
         "--url", "https://notexample.org/a",
     )  # fmt: skip
@@ -224,7 +224,7 @@ def test_crawl_urls_skips_and_counts(world: World, tmp_path: Path) -> None:
 
 def test_crawl_entities_leaves_out_the_excluded_one(world: World, tmp_path: Path) -> None:
     world.add(entity(1, "www.example.org"), entity(2, "ok.test"))
-    result = world.run("crawl", "--scope", str(pack(tmp_path, max_pages=1)))
+    result = world.run("crawl", "--page-service", "offline fake", "--scope", str(pack(tmp_path, max_pages=1)))
     assert world.fetcher.asked == ["https://ok.test/"]
     assert "excluded domains: 1 address(es) not used" in result.stderr
     with world.engine.connect() as conn:  # no unit: lifting the exclusion crawls it
@@ -252,7 +252,7 @@ def test_crawl_document_redirect_to_excluded_host(
     monkeypatch.setattr(cli, "_make_document_parser", lambda: None)
     monkeypatch.setattr(cli, "is_on_host", lambda url, hosts: True)  # only the exclusion is left
     world.add(entity(1, "ok.test"))
-    world.run("crawl", "--scope", str(pack(tmp_path, max_pages=1, max_documents=1)))
+    world.run("crawl", "--page-service", "offline fake", "--scope", str(pack(tmp_path, max_pages=1, max_documents=1)))
     assert accepted == [False]
     assert not any("example.org" in u for u in world.robots)
 
@@ -386,7 +386,7 @@ def test_live_dossier_web_is_built_with_the_exclusion(
 
     monkeypatch.setattr(cli, "get_capped", capped)
     world.fetcher.final["https://ok.test/r"] = "https://example.org/r"
-    web = cli._live_dossier_web(ExcludedDomains(["example.org"]))
+    web = cli._live_dossier_web(ExcludedDomains(["example.org"]), "offline fake")
     assert web.get("https://ok.test/s.xml") == b""
     assert seen == {"ok": True, "excluded": False}
     assert web.page("https://ok.test/r") is None
