@@ -34,16 +34,16 @@ Rules, questions, samples and seeds are stored with sha256. Question: does this 
 - **Second judge** (MiniMax-M3.1-Flash, low effort, a comment only): supports 58 of 60 accepted pairs and 43 of 60 refused ones. All 17 that it refuses too belong to rule 7 (17 of 22).
 - **My reading** (Claude Opus 5.5, same family as the rules' author, so not independent) of 60 refused pairs: 8 wrong, all rule 7; 3 debatable; 49 right, many of them plain instances of the label.
 
-Rule 7 links laboratory tests to a label that names inspection. The share for the other rules, 93 of 827 (11.2%), is best read as an upper bound.
+Rule 7 links lines of one kind of service to a label that names another kind. The share for the other rules, 93 of 827 (11.2%), is best read as an upper bound.
 
 ## Missed lines
 Sample of the main provider 152 of 200 (76.0%, 69.6-81.4), others 3 of 5; estimate for all 528 lines 75.8% (69.5-81.2). 111 of the 200 support the broad testing column of rule 1
-(about 290 lines), 23 the column of rule 25, 13 that of rule 7; the rest is scattered. Some are generous: aerodynamic and acoustic tests count as materials testing, and lines of a notified testing
-laboratory as product certification. The second judge did not see this part.
+(about 290 lines), 23 the column of rule 25, 13 that of rule 7; the rest is scattered. Some are generous: lines count for the broad column
+though another kind of service fits them better. The second judge did not see this part.
 
 ## Correction (a copy; the rule file in use is unchanged)
-Written from the development half of the texts only, one attempt: rule 7 loses its test term (70 links, of which the judge supports 18), rule 1 gets five fields, rule 8 one, rules 9 and 12 one more material
-group. Unlinked lines go from 528 to 315.
+Written from the development half of the texts only, one attempt: rule 7 loses its test term (70 links, of which the judge supports 18), rule 1 gets five fields, rule 8 one, rules 9 and 12 one more
+object group. Unlinked lines go from 528 to 315.
 
 | Held-out half | Before | After |
 | --- | ---: | ---: |
@@ -57,7 +57,7 @@ group. Unlinked lines go from 528 to 315.
 
 ## Recommendation
 The condition set beforehand for adopting the copy (held-out wrong links within the limit) is not met. As a judgment outside that rule: the copy is better on both errors and costs no cell, and
-rule 7 should lose its test term in any case. The planner decides. Only 1 of the 58 provider-column cells has no line that the judge supports (one line, split; the second judge supports it).
+rule 7 should lose its test term in any case. Planner decision (round 709): only that term is removed (rule file v2; map again 469 filled cells, 0 gained, 0 lost, one register receipt less); the rest of the copy is not used, since its condition was not met. Only 1 of the 58 provider-column cells has no line that the judge supports (one line, split; the second judge supports it).
 
 ## Limits
 1. The cheap judge without reasoning is noisy; counting every split as wrong makes that noise a rule failure. A better judge on all pairs would cost about 0.95 USD.
