@@ -339,3 +339,29 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   last live run matched 33 of 938 awards to providers, by identifier (TEDM1-592), so (2) builds on it. For (3), the scope's source notes
   say that the terms of the main international certificate database bar automated lookups; such a source stays manual or is left out.
 - **Carried in:** `todo.md` rows added when round 712 is reconciled.
+
+## Op 2026-12-13 General sourcing rule: public sources may be queried unless explicitly forbidden (operator, relayed by the loop manager; drafted by planner, operator-owned per D-002)
+
+- **Context:** CERT-713 read the terms of 15 public certificate sources: 7 bar automated use, 8 are silent, unclear or could not be
+  read, none clearly allows it. Its rule treated unclear as not allowed, as earlier rounds had done for other sources. The loop
+  manager first relayed that certificate databases are left out for now (`cert-sources-r713`); this ruling replaces that relay.
+- **Ruling, for every source category** (registers, procurement notices, certificate databases, directories, associations, provider
+  websites and the rest): a public source may be queried automatically unless its terms or robots.txt explicitly forbid it. Silence
+  or unclear terms are not a bar, and an open licence needs no separate consent unless it explicitly forbids the use.
+- **Conditions:** robots.txt and rate limits are respected; the client identifies itself honestly; no login or paywall is
+  circumvented; public data only; one receipt is kept per lookup. New columns keep the 70% precision bar.
+- **Explicit bans still hold,** for example the main international certificate database, which bars automated lookups, and the barred
+  provider site. The conditions for person-level registers are unchanged.
+- **Reopened** (re-check of the records on 2026-12-13, no new page read; sources by role, names in the private list):
+  - certificates: the 8 unclear sources of CERT-713, each with a recorded reason before use. One of them forbids storing its content
+    without consent, which may be an explicit ban. Three refused automated reading; such a refusal is not worked around;
+  - award notices: the yearly open files of the home country, with no consent step, and the open files, statistics or notice sites of
+    the four other countries of the tender query;
+  - the business directories and certificate sites that UNIT-700 left out because no terms were recorded;
+  - catalogue entries still marked 'to confirm': association member lists, further accreditation registers, company registers, exhibitor
+    lists, expert lists and one more national notice service.
+- **Read again:** the trade association of UNIT-700, whose terms restrict commercial use.
+- **Not reopened:** the 7 barred certificate sources, the barred provider site, social networks excluded by their terms, paid
+  databases, and the home country's notice API, which needs an account and acceptance of its terms by the operator.
+- **Order:** award notices still follow the lost-bid fix (TENDER-714) (loop manager, 2026-12-13, under Op r471).
+- **Carried in:** `todo.md` rows CERT-715, TENDER-714, TENDER-715 and SOURCE-714.
