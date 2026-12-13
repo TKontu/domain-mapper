@@ -7,22 +7,16 @@ then excluded. After `site-purge` both still had that name with the base code; w
 ## Names
 
 - Before: the purge deleted the `entity_name_origin` row of an excluded page and left the name. With the row went the only record of the old name.
-- Now the old name of that row is put back if its new name is the current one, and the row still goes. The old name is a page title, so `entity-names`
-  derives a name again from the pages that are left (shown by a test; the two real entities have no other page and were flagged).
+- Now the old name is put back if the taken one is current, and the row still goes. The old name is a page title, so `entity-names` derives
+  a name again from the pages that are left (shown by a test; the two real entities have no other page and were flagged).
 - A chain of renames is walked back until a name that is not from an excluded page. A row that stays, but has a taken name as its old name, gets the one before it.
 - A name changed since, by hand or from a page that stays, is left and counted. A merged entity gets its name back too.
 - Snapshot no longer stored: treated as excluded if the entity has excluded pages, as `site-purge` does for chunks; otherwise the name stays and the entity is listed.
 - The list shows this under `names` as ids and counts. Without such names there is no such key: same list and result as before.
   So a list of the previous version still holds for those stores, and is refused ("differs from the list") for a store with such names.
 
-| Copies of the real store, two excluded domains (166 snapshots) | After `entity-names` | Purged, base | Purged, now |
-| --- | ---: | ---: | ---: |
-| Entities with a name taken from an excluded page | 2 | 2 | 0 |
-| Origin rows with such a name | 2 | 0 | 0 |
-
-**Copies of the name.** A search of every text column for the two names found, after the purge, only discovery candidates, the put-back titles, domains, and
-register data (one legal name, two check results). None is written from `entity.name`. Not covered: a rationale that a model wrote from pages that stay, after the
-rename, can repeat the name, and so can exported files such as cell flags.
+**Copies of the name.** After the purge, a search of every text column for the two names found only discovery candidates, the put-back titles, a domain and
+register data (one legal name, two check results). Not covered: a rationale written after the rename from pages that stay, and exported files such as cell flags.
 
 ## What other commands still sent from excluded pages (fake models, same two domains)
 
