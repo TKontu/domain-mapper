@@ -28,6 +28,11 @@ each page with the visible text of its raw file, and the state is refused for a 
 notice only or far shorter than its raw page. ``site-columns --check-pages`` adds the check to
 older records.
 
+TEXT-723, linked pages that are not stored: :class:`MissingLinks` collects the links of the same raw
+files that lead to a page or document of the provider's own site that is not stored. One whose
+address or link text names the column's subject refuses the state; the others are counted in the
+cell's note.
+
 Production callers: ``landscape site-columns`` (extraction) and ``landscape capability-map``.
 """
 
@@ -37,6 +42,7 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -46,6 +52,7 @@ from functools import lru_cache
 from html.parser import HTMLParser
 from threading import Lock
 from typing import Any, BinaryIO, Final
+from urllib.parse import unquote, urljoin, urlsplit
 
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, _neutralise
 from core.capability_map import (
@@ -796,6 +803,164 @@ def count_checks(pages: Iterable[Mapping[str, object]]) -> dict[str, int]:
     return dict(sorted(Counter(str(p["text_check"]) for p in pages if "text_check" in p).items()))
 
 
+# --- linked pages that are not stored ---------------------------------------------------------
+
+MAX_MISSING_LINKS: Final = 5_000  # addresses kept per provider; the most seen was about 1,500
+MAX_NAMING_LINKS: Final = 20  # addresses kept per provider and column: one already refuses
+
+# What a linked page or document is called when it may hold the answer, in the languages of
+# TIME_RE and PRICE_RE, without accents and as whole words. General words only. Left out on
+# purpose: "quote" and "quotation" alone (a form to ask for a price), "terms" alone, "rate" and
+# "cost" (mostly other senses) and "delivery" without "time".
+_SUBJECT_WORDS: Final[Mapping[str, str]] = {
+    PRICE: (
+        "price|prices|pricing|pricelist|fee|fees|rates|tariff|tariffs|brochures?|catalog(?:ue)?s?"
+        "|quotation terms|terms of quotation"
+        "|hinta|hinnat|hinnasto|hinnastot|hinnoittelu|hintaluettelo|esite|esitteet|luettelo"
+        "|pris|priser|prislista|prislistor|prisliste|prislister|avgift|avgifter|taxa|taxor"
+        "|takster|gebyrer|broschyr|broschyrer|brosjyre|brosjyrer|brochurer|katalog|kataloger"
+        "|preis|preise|preisliste|preislisten|gebuhren|gebuehren|tarife?|broschuren?|broschueren?"
+        "|kataloge|prix|tarifs|plaquette|prijs|prijzen|prijslijst|tarieven|catalogus"
+    ),
+    TURNAROUND: (
+        "turnaround|turnarounds|lead times?|leadtimes?|delivery times?|processing times?"
+        "|toimitusaika|toimitusajat|lapimenoaika|lapimenoajat|kasittelyaika|kasittelyajat"
+        "|leveranstid|leveranstider|ledtid|ledtider|handlaggningstid|handlaggningstider"
+        "|leveringstid|leveringstider|behandlingstid|behandlingstider"
+        "|lieferzeit|lieferzeiten|bearbeitungszeit|bearbeitungszeiten|durchlaufzeit"
+        "|durchlaufzeiten|delais?|levertijd|levertijden|doorlooptijd|doorlooptijden"
+    ),
+}
+_SUBJECT_RE: Final = {k: re.compile(rf"\b(?:{v})\b") for k, v in _SUBJECT_WORDS.items()}
+_SUBJECT_NAME: Final[Mapping[str, str]] = {PRICE: "a price", TURNAROUND: "a turnaround time"}
+_NO_PAGE: Final = re.compile(  # images, film, sound, styles, scripts, feeds, hidden mail addresses
+    r"\.(?:jpe?g|png|gif|svg|webp|avif|bmp|ico|tiff?|mp[34]|m4[av]|mov|avi|webm|wav|ogg|css|m?js"
+    r"|woff2?|xml|rss|atom)$|/feed/?$|/cdn-cgi/",
+    re.I,
+)
+_FEED_QUERY: Final = re.compile(r"(?:^|&)feed=", re.I)
+
+
+def on_site(url: str, domain: str) -> bool:
+    """True when ``url`` is on the provider's ``domain`` or a subdomain of it."""
+    host = (urlsplit(url).hostname or "").lower()
+    return bool(domain) and (host == domain or host.endswith(f".{domain}"))
+
+
+def _link_key(url: str) -> str:
+    """:func:`url_key` without the scheme and ``www.``: a site answers both with one page."""
+    return url_key(url).partition("://")[2].removeprefix("www.")
+
+
+class _Links(HTMLParser):
+    """Collect the address and text of each link and frame; image texts and titles are text."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base = ""
+        self.found: list[tuple[str, list[str]]] = []
+        self._open: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        given = {k: v or "" for k, v in attrs}
+        told = [f" {given[k]} " for k in ("title", "aria-label", "alt") if given.get(k)]
+        if tag == "base":
+            self.base = self.base or given.get("href", "")
+        elif tag in ("a", "area", "iframe"):
+            self.found.append((given.get("src" if tag == "iframe" else "href", ""), told))
+            if tag == "a":
+                self._open = told
+        elif self._open is not None:
+            self._open += told if tag in _INLINE_TAGS else [" ", *told]
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self._open = None
+        elif self._open is not None and tag not in _INLINE_TAGS:
+            self._open.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._open is not None:
+            self._open.append(data)
+
+
+class MissingLinks:
+    """The links of one provider's raw pages to pages of its own site that are not stored.
+
+    ``stored`` are the requested and the final addresses of its stored pages, so that a link that
+    was followed to another address is not missing. A link to an address that redirects to a stored
+    page without ever having been requested does count as missing.
+
+    Scale: of each page only such links are kept, at most :data:`MAX_MISSING_LINKS` addresses per
+    provider and :data:`MAX_NAMING_LINKS` per column with their text.
+    """
+
+    def __init__(self, domain: str, stored: Iterable[str]) -> None:
+        self._domain = domain
+        self._stored = {_link_key(u) for u in stored}
+        self._missing: set[str] = set()
+        self._more = False
+        self._naming: dict[str, dict[str, dict[str, str]]] = {c: {} for c in COLUMNS}
+
+    def add(self, page_url: str, raw_html: str) -> None:
+        """Take the links of one raw page."""
+        reader = _Links()
+        reader.feed(raw_html)
+        reader.close()
+        for href, texts in reader.found:
+            if not href.strip() or href.strip().startswith("#"):
+                continue
+            try:
+                url = urljoin(urljoin(page_url, reader.base), href.strip()).partition("#")[0]
+                parts = urlsplit(url)
+                if parts.scheme not in ("http", "https") or not on_site(url, self._domain):
+                    continue
+                key = _link_key(url)
+            except ValueError:  # not an address
+                continue
+            if key in self._stored or _NO_PAGE.search(parts.path):
+                continue
+            if _FEED_QUERY.search(parts.query):
+                continue
+            if key in self._missing or len(self._missing) < MAX_MISSING_LINKS:
+                self._missing.add(key)
+            else:
+                self._more = True
+            text = " ".join("".join(texts).split())
+            said = _unaccented(f"{unquote(parts.path)} {unquote(parts.query)} {text}")
+            for column, pattern in _SUBJECT_RE.items():
+                naming = self._naming[column]
+                if len(naming) < MAX_NAMING_LINKS and pattern.search(said):
+                    naming.setdefault(key, {"url": url, "text": text[:200]})
+
+    def record(self, column: str) -> dict[str, object]:
+        """For a search record: how many such ``pages``, whether there are ``more`` than were
+        kept, and those ``naming`` the subject of ``column``."""
+        return {"pages": len(self._missing), "more": self._more,
+                "naming": list(self._naming[column].values())}  # fmt: skip
+
+
+def _unaccented(text: str) -> str:
+    letters = unicodedata.normalize("NFKD", text)
+    return _plain("".join(c for c in letters if not unicodedata.combining(c)))
+
+
+def _links_gap(record: Mapping[str, Any]) -> str:
+    """Why the links of :class:`MissingLinks` do not let ``record`` give the state."""
+    links = record.get("missing_links")
+    naming = links.get("naming") if isinstance(links, Mapping) else None
+    if not isinstance(links, Mapping) or type(links.get("pages")) is not int:
+        naming = None
+    if not isinstance(naming, list):
+        return "linked pages that are not stored were not looked for (site-columns --check-pages)"
+    if not naming:
+        return ""
+    subject = _SUBJECT_NAME[record["kind"]]
+    if len(naming) == 1:
+        return f"1 linked page or document that is not stored names {subject}"
+    return f"{len(naming)} linked pages or documents that are not stored name {subject}"
+
+
 # --- search record ----------------------------------------------------------------------------
 
 
@@ -809,6 +974,7 @@ def search_record(
     passes: Sequence[SearchPass],
     judge_model: str,
     unit: tuple[str, int] | None,
+    missing_links: Mapping[str, object] | None,
 ) -> dict[str, object]:
     """The record of one provider and column: what was read, who was asked, what they answered.
 
@@ -817,7 +983,8 @@ def search_record(
     whether it is on the provider's own domain, not for example on a register's; and the outcome of
     :func:`check_pages`, counted in ``page_checks``. ``text`` is what
     there was to ask: their :func:`distinct_passages`. ``unit`` is, for a declared unit row,
-    the digest of its declaration and how many of the pages count for the unit.
+    the digest of its declaration and how many of the pages count for the unit. ``missing_links``
+    is :meth:`MissingLinks.record` of the column, ``None`` when the raw pages were not looked at.
     """
     return {
         "entity_id": entity_id,
@@ -829,6 +996,7 @@ def search_record(
         "text_sha256": text_digest(text),
         "pages": [dict(p) for p in pages],
         "page_checks": count_checks(pages),
+        "missing_links": missing_links,
         "passes": [
             {"role": p.role, "model": p.model, "calls": p.calls, "answered": p.answered,
              "chars": p.chars, **p.columns[column]}
@@ -907,7 +1075,7 @@ def search_gap(
         return "stored pages are newer than the search"
     if record.get("text_sha256") != text_now:
         return "the stored text is not the one that was searched"
-    return _page_check_gap(pages)
+    return _page_check_gap(pages) or _links_gap(record)
 
 
 def not_disclosed_cell(record: Mapping[str, Any]) -> Cell:
@@ -924,6 +1092,17 @@ def not_disclosed_cell(record: Mapping[str, Any]) -> Cell:
             f"; the stored text of {unseen} of them could not be compared with the raw page"
             f" ({checks.get(RAW_MISSING, 0)} without a raw file, {checks.get(NOT_CHECKABLE, 0)}"
             " PDF or otherwise not comparable)"
+        )
+    links = record["missing_links"]
+    if n := links["pages"]:
+        what, are, they = (
+            ("page or document", "is", "it was")
+            if n == 1
+            else ("pages or documents", "are", "they were")
+        )
+        why += (
+            f"; {'at least ' if links.get('more') else ''}{n} other {what} of its own site {are}"
+            f" linked but not stored, so {they} not read"
         )
     detail = {"rule": "full search of the provider's stored own pages", "check_date": day,
               "judge_model": record["judge_model"], "why": why}  # fmt: skip
