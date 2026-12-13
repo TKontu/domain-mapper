@@ -7,6 +7,7 @@ function $$(s,el){return Array.prototype.slice.call((el||document).querySelector
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 var WORDS={offers:'Offers / listed',inferred:'Inferred',not_stated:'Not stated',na:'n/a',unverified:'Unverified'};
+/*op[*/WORDS.operator='Operator statement';WORDS.not_offered='Not offered (operator)';/*]op*/
 var D=null;var el=document.getElementById('cap-data');if(el){D=JSON.parse(el.textContent);}
 window.rsTheme=function(){var d=root.dataset.theme==='dark'?'light':'dark';root.dataset.theme=d;
   try{localStorage.setItem('rs-theme',d);}catch(e){}};
@@ -39,6 +40,10 @@ function openKey(k){
   h+='</dl>';
   (d.matches||[]).forEach(function(m){h+='<blockquote><b>'+esc(m.register)+'</b> '+esc(m.register_id||'')+' '+esc(m.status||'')
     +'<br>'+esc(m.scope||'')+'<br>'+link(m.source_url)+'</blockquote>';});
+/*op[*/  if(d.operator){h+='<h3>Operator statement (not evidence found by a model)</h3>'+(c.n?'<p>'+esc(c.n)+'</p>':'');
+    (d.operator.statements||[]).forEach(function(s){h+='<blockquote>\u201c'+esc(s.verbatim)+'\u201d<br><small>'+esc(s.date)
+      +(s.detail?' \u00b7 '+esc(s.detail):'')+' \u00b7 receipt '+esc(s.receipt)+', sha256 '+esc(s.sha256)+'</small></blockquote>';});}
+/*]op*/
   var qs=d.quotes||[];
   if(qs.length){h+='<h3>Quotes'+(d.shown?': '+esc(d.shown):' ('+qs.length+')')+'</h3>';}
   qs.forEach(function(q){h+='<blockquote>\u201c'+marked(q.quote,d.statement||c.v)+'\u201d<br><small>'+link(q.url)
@@ -52,7 +57,7 @@ window.rsOpen=openKey;
 document.addEventListener('mouseover',function(e){var t=e.target.closest&&e.target.closest('[data-k]');
   if(!t||!D){tip.style.display='none';return;}
   var k=t.getAttribute('data-k'),c=cellOf(k)||{s:'not_stated'},col=colOf(k),d=c.d||{},q=(d.quotes||[])[0];
-  tip.innerHTML='<b>'+esc(col.label)+'</b>'+esc(WORDS[c.s])+(c.v?': '+esc(c.v):'')+(d.statements?' \u00b7 '+esc(d.statements):'')
+  tip.innerHTML='<b>'+esc(col.label)+'</b>'+esc(WORDS[c.s])+(c.v?': '+esc(c.v):'')/*op[*/+(c.n?' \u00b7 '+esc(c.n):'')/*]op*/+(d.statements?' \u00b7 '+esc(d.statements):'')
     +(q?'<q>\u201c'+esc(String(q.quote).slice(0,160))+'\u201d</q><small>'+esc(host(q.url))+'</small>':'');
   tip.style.display='block';});
 document.addEventListener('mousemove',function(e){if(tip.style.display==='block'){
@@ -100,7 +105,7 @@ function drawCompare(){if(!cmp||!D)return;var ids=$$('select.pick').map(function
   var last='';D.order.forEach(function(i){var col=D.cols[i];var ss=ids.map(function(id){var c=D.cells[id+':'+i];return c?c.s:'not_stated';});
     if(only&&ss.every(function(s){return s===ss[0];}))return;
     h+='<tr><th>'+(col.row_label!==last?esc(col.row_label):'')+'</th><th>'+esc(col.label)+'</th>';last=col.row_label;
-    ids.forEach(function(id,j){var c=D.cells[id+':'+i];h+='<td class="k" data-k="'+esc(id+':'+i)+'" data-s="'+ss[j]+'" data-r="'+esc(col.row)+'"><span class="sq st-'+ss[j]+'"></span><span class="v">'+esc(c?c.v:'')+'</span></td>';});
+    ids.forEach(function(id,j){var c=D.cells[id+':'+i];h+='<td class="k" data-k="'+esc(id+':'+i)+'" data-s="'+ss[j]+'" data-r="'+esc(col.row)+'"><span class="sq st-'+ss[j]+'"></span><span class="v">'+esc(c?c.v:'')/*op[*/+(c&&c.n?' \u00b7 '+esc(c.n):'')/*]op*/+'</span></td>';});
     h+='</tr>';});
   cmp.innerHTML=h+'</tbody></table>';}
 $$('select.pick').forEach(function(s){s.addEventListener('change',drawCompare);});

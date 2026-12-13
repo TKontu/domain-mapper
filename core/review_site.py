@@ -17,7 +17,7 @@ Pure HTML builders (static HTML, inline CSS/JS, no external resources):
 * :func:`render_compare` and :func:`render_method` built from the same data, and
   :func:`capabilities_section`, the per-provider evidence list inserted into entity pages.
 
-Square states: offers/listed, inferred, not stated, n/a, unverified (:data:`STATES`). Every
+Square states: offers/listed, inferred, not stated, n/a, unverified (:data:`STATE_WORDS`). Every
 state word is derived from the cell, never from a model score.
 
 Production caller: ``landscape capability-map`` (``app/cli.py``).
@@ -38,14 +38,20 @@ from core.capability_map import (
     GROUPS,
     MAX_QUOTES,
     NOT_DISCLOSED,
+    NOT_OFFERED,
+    OPERATOR,
+    OPERATOR_DETAIL,
     OTHER_FAMILY,
     PROFILE_MARKER,
     SCOPE_GROUP,
     SITE_COLUMN_KEYS,
+    Cell,
     Column,
     Provider,
     fill_counts,
+    has_operator,
     not_disclosed_count,
+    operator_note,
     provider_facets,
     safe_url,
     square_state,
@@ -69,13 +75,17 @@ SITE_MARK: Final = "<!-- review-site -->"
 CAPS_MARKER: Final = "<!-- capability-evidence -->"
 FLAG_ACTION: Final = "/api/flag"
 
-STATES: Final = ("offers", "inferred", "not_stated", "na", "unverified")
 STATE_WORDS: Final[Mapping[str, str]] = {
     "offers": "Offers / listed",
     "inferred": "Inferred",
     "not_stated": "Not stated",
     "na": "n/a",
     "unverified": "Unverified",
+}
+# OPFACT-721: in legends only when the map has such a cell
+OPERATOR_STATES: Final[Mapping[str, str]] = {
+    OPERATOR: "Operator statement",
+    NOT_OFFERED: "Not offered (operator)",
 }
 _FILLED: Final = frozenset({"offers", "inferred"})
 
@@ -99,9 +109,17 @@ def _e(value: object) -> str:
 
 # --- style and behaviour ----------------------------------------------------------------------
 
-CSS: Final = (_HERE / "review_site.css").read_text(encoding="utf-8")
+_OPTIONAL_RE: Final = re.compile(r"/\*op\[\*/(.*?)/\*\]op\*/(\n?)", re.S)
 
-JS: Final = (_HERE / "review_site.js").read_text(encoding="utf-8")
+
+def _asset(name: str) -> tuple[str, str]:
+    """A shared file without and with its parts for operator statements (``/*op[*/../*]op*/``)."""
+    text = (_HERE / name).read_text(encoding="utf-8")
+    return _OPTIONAL_RE.sub("", text), _OPTIONAL_RE.sub(r"\1\2", text)
+
+
+CSS, OPERATOR_CSS = _asset("review_site.css")
+JS, OPERATOR_JS = _asset("review_site.js")
 
 
 # --- shell ------------------------------------------------------------------------------------
@@ -123,12 +141,23 @@ def topbar(active: str, *, title: str = PRODUCT, href: Href = served_href) -> st
     )
 
 
-def wrap(page_html: str, active: str, *, title: str = PRODUCT, href: Href = served_href) -> str:
-    """``page_html`` with the site style, top bar and script injected (earlier copies replaced)."""
+def wrap(
+    page_html: str,
+    active: str,
+    *,
+    title: str = PRODUCT,
+    href: Href = served_href,
+    operator: bool = False,
+) -> str:
+    """``page_html`` with the site style, top bar and script injected (earlier copies replaced).
+
+    ``operator``: the page shows operator statements, so it gets the parts for them too.
+    """
+    css, js = (OPERATOR_CSS, OPERATOR_JS) if operator else (CSS, JS)
     text = re.sub(re.escape(SITE_MARK) + ".*?" + re.escape(SITE_MARK), "", page_html, flags=re.S)
-    style = f"{SITE_MARK}<style>{CSS}</style>{SITE_MARK}"
+    style = f"{SITE_MARK}<style>{css}</style>{SITE_MARK}"
     bar = f"{SITE_MARK}{topbar(active, title=title, href=href)}{SITE_MARK}"
-    script = f"{SITE_MARK}<script>{JS}</script>{SITE_MARK}"
+    script = f"{SITE_MARK}<script>{js}</script>{SITE_MARK}"
     if "class='site-main'" not in text:  # legacy pages (mosaic, entity): one padded column
         text = re.sub(r"(<body[^>]*>)", r"\1<main class='site-main'>", text, count=1)
         text = text.replace("</body>", "</main></body>", 1)
@@ -139,14 +168,16 @@ def wrap(page_html: str, active: str, *, title: str = PRODUCT, href: Href = serv
     return text[:idx] + script + text[idx:] if idx >= 0 else text + script
 
 
-def _page(title: str, body: str, active: str, *, href: Href, product: str) -> str:
+def _page(
+    title: str, body: str, active: str, *, href: Href, product: str, operator: bool = False
+) -> str:
     doc = (
         "<!doctype html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{_e(title)}</title></head>"
         f"<body><main class='site-main'>{body}</main></body></html>"
     )
-    return wrap(doc, active, title=product, href=href)
+    return wrap(doc, active, title=product, href=href, operator=operator)
 
 
 # --- data -------------------------------------------------------------------------------------
@@ -195,6 +226,7 @@ def site_data(
                 "t": cell.title,
                 "h": safe_url(cell.href),
                 "d": dict(cell.detail),
+                **({"n": note} if (note := operator_note(cell)) else {}),
             }
     return {
         "flag": flag_action,
@@ -230,7 +262,7 @@ def _search_text(columns: Sequence[Column], p: Provider) -> str:
     words = [p.name]
     for c in columns:
         cell = c.cells.get(p.entity_id)
-        if cell is not None and cell.state != NOT_DISCLOSED:
+        if cell is not None and cell.state not in (NOT_DISCLOSED, NOT_OFFERED):
             words += [c.label, row_label(c)]
     return " ".join(dict.fromkeys(words))
 
@@ -253,11 +285,16 @@ def _filter_select(columns: Sequence[Column], providers: Sequence[Provider]) -> 
     return f'<label>Filter<select id="rs-filter">{"".join(opts)}</select></label>'
 
 
+def _state_words(counts: Mapping[str, int]) -> dict[str, str]:
+    """The states of a legend: those of every map, and the operator's where a cell has one."""
+    return {**STATE_WORDS, **{s: w for s, w in OPERATOR_STATES.items() if counts.get(s)}}
+
+
 def _legend(counts: Mapping[str, int]) -> str:
     items = "".join(
         f'<button data-kind="state" data-val="{s}"><span class="sq st-{s}"></span>'
-        f'{_e(STATE_WORDS[s])} <span class="n">{counts.get(s, 0)}</span></button>'
-        for s in STATES
+        f'{_e(word)} <span class="n">{counts.get(s, 0)}</span></button>'
+        for s, word in _state_words(counts).items()
     )
     return f'<div><label>Status (click to highlight)</label><div class="legend">{items}</div></div>'
 
@@ -366,7 +403,9 @@ def render_cards(
         "</div>",
         _json_script(site_data(columns, providers)),
     ]
-    return _page(title, "".join(body), CARDS_ID, href=href, product=product)
+    return _page(
+        title, "".join(body), CARDS_ID, href=href, product=product, operator=has_operator(columns)
+    )
 
 
 def matrix_page(
@@ -383,7 +422,7 @@ def matrix_page(
     text = text.replace("<body>", "<body><main class='site-main'>", 1)
     text = text.replace('<div class="filters">', '<div class="filters controls">', 1)
     text = text.replace("</body>", _json_script(site_data(columns, providers)) + "</main></body>")
-    return wrap(text, MATRIX_ID, title=product, href=href)
+    return wrap(text, MATRIX_ID, title=product, href=href, operator=has_operator(columns))
 
 
 def render_compare(
@@ -412,7 +451,9 @@ def render_compare(
         '</div><div class="tablewrap" id="rs-compare"></div>'
         + _json_script(site_data(columns, providers))
     )
-    return _page("Compare", body, COMPARE_ID, href=href, product=product)
+    return _page(
+        "Compare", body, COMPARE_ID, href=href, product=product, operator=has_operator(columns)
+    )
 
 
 def render_method(
@@ -436,9 +477,9 @@ def render_method(
         square_state(c.cells.get(p.entity_id)) for c in columns for p in providers
     )
     states = "".join(
-        f'<li><span class="sq st-{s}"></span> <b>{_e(STATE_WORDS[s])}</b> ({counts.get(s, 0)}):'
+        f'<li><span class="sq st-{s}"></span> <b>{_e(word)}</b> ({counts.get(s, 0)}):'
         f" {_e(_STATE_MEANING[s])}</li>"
-        for s in STATES
+        for s, word in _state_words(counts).items()
     )
     body = (
         '<div class="method"><h1>Method</h1>'
@@ -452,6 +493,7 @@ def render_method(
         )
         + (f"<li>{_e(SITE_COLUMNS_NOTE)}</li>" if _has_site_columns(columns) else "")
         + (f"<li>{_e(NOT_DISCLOSED_NOTE)}</li>" if not_disclosed_count(columns, providers) else "")
+        + (f"<li>{_e(OPERATOR_NOTE)}</li>" if has_operator(columns) else "")
         + (f"<li>{_e(link_check_note(check))}</li>" if check is not _NO_LINKS else "")
         + f"</ul><p>Selection rule: {_e(report.get('rule', ''))}.</p>"
         + f"<p>{_e(STATEMENTS_NOTE)}</p>"
@@ -467,7 +509,9 @@ def render_method(
         " accreditation. Pages with a rubric assessment add the not-stated search receipts and"
         " the questions to ask.</p></div>"
     )
-    return _page("Method", body, METHOD_ID, href=href, product=product)
+    return _page(
+        "Method", body, METHOD_ID, href=href, product=product, operator=has_operator(columns)
+    )
 
 
 def _model_lines(report: Mapping[str, object]) -> str:
@@ -559,10 +603,21 @@ def fill_note(columns: Sequence[Column], providers: Sequence[Provider]) -> str:
     """GRID-708: the fill of the map as three counts, in words."""
     n = fill_counts(columns, providers)
     named = not_disclosed_count(columns, providers)
+    said, refused = n.get("operator_statement", 0), n.get("not_offered", 0)
+    operator = ""
+    if has_operator(columns):
+        noted = sum(1 for c in columns for cell in c.cells.values() if operator_note(cell))
+        operator = (
+            f" Apart from these, {said} rest{'s' if said == 1 else ''} only on an operator"
+            f" statement and {refused} say{'s' if refused == 1 else ''} 'not offered' on the"
+            f" operator's word; without the operator's statements {n['blank'] + said + refused}"
+            f" cells are blank. Cells with evidence that also have an operator statement: {noted}."
+        )
     return (
         f"Of {sum(n.values())} cells, {n['value_or_listed']} show a value or a register listing,"
         f" {n['checked_not_listed']} say 'checked, not listed' and {n['blank']} are blank"
         + (f", {named} of them marked 'not disclosed'." if named else ".")
+        + operator
     )
 
 
@@ -578,6 +633,12 @@ NOT_DISCLOSED_NOTE: Final = (
     " put to two models of different families and neither found a statement that a judge model"
     " accepted."
     " It holds for those pages on the date shown; the provider may state it elsewhere."
+)
+# OPFACT-721: shown only when the map has an operator statement.
+OPERATOR_NOTE: Final = (
+    "An operator statement is what the operator of this map says about a provider, shown with its"
+    " date and the digest of the file it came in; it is not evidence found by a model. It does not"
+    " count when the columns are chosen, and evidence that says otherwise stays visible beside it."
 )
 # PAGE-715: shown only when the map was built with --scope-lines, whose rules link lines to columns.
 LINK_CHECK_LABEL: Final = "Check of the links between accredited scope lines and columns"
@@ -631,6 +692,8 @@ _STATE_MEANING: Final[Mapping[str, str]] = {
     " provider is shown here, with the check date)",
     "na": "the column does not apply to this provider",
     "unverified": "a value exists but its support was not confirmed",
+    OPERATOR: "only the operator of this map states it",
+    NOT_OFFERED: "the operator of this map says that the provider does not offer it",
 }
 _GROUP_SOURCE: Final[Mapping[str, str]] = {
     "services": "dossier items accepted by a judge model and grounded verbatim in a quote,"
@@ -691,6 +754,7 @@ def capabilities_section(columns: Sequence[Column], entity_id: int) -> str:
                 f'<li><span class="chip"><span class="sq st-{state}"></span>{_e(c.label)}</span>'
                 f" {_e(cell.text)}{' · ' + _e(d['shown']) if d.get('shown') else ''}{src}"
                 + (f'<div class="src">{how}</div>' if how else "")
+                + _operator_block(cell)
                 + (
                     f'<div class="src">{_e(cell.title)}</div>'
                     if not quotes and cell.title and not how
@@ -705,6 +769,20 @@ def capabilities_section(columns: Sequence[Column], entity_id: int) -> str:
     out.append("</section>")
     out.append(CAPS_MARKER)
     return "".join(out)
+
+
+def _operator_block(cell: Cell) -> str:
+    """What the operator said about ``cell``, with date and receipt; empty without a statement."""
+    said = cell.detail.get(OPERATOR_DETAIL)
+    if not isinstance(said, Mapping):
+        return ""
+    head = operator_note(cell) or "operator statement, not evidence found by a model"
+    return f'<div class="src">{_e(head)}</div>' + "".join(
+        f"<blockquote>\u201c{_e(s['verbatim'])}\u201d<br>"
+        f'<span class="src">{_e(s["date"])}{" · " + _e(s["detail"]) if s["detail"] else ""}'
+        f" · receipt {_e(s['receipt'])}, sha256 {_e(s['sha256'])}</span></blockquote>"
+        for s in said["statements"]
+    )
 
 
 def insert_section(page_html: str, section: str, marker: str = CAPS_MARKER) -> str:
@@ -734,4 +812,4 @@ def entity_page(
 ) -> str:
     """An entity page with its capability evidence and the site shell."""
     text = insert_section(page_html, capabilities_section(columns, entity_id))
-    return wrap(text, "", title=product, href=href)
+    return wrap(text, "", title=product, href=href, operator=has_operator(columns, entity_id))

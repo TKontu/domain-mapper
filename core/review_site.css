@@ -108,3 +108,7 @@ ul.legend{display:flex;flex-wrap:wrap;gap:4px 18px;list-style:none;padding:0;fon
 td.cell form.flag{display:none}.drawer form.flag{display:flex}
 td.cell{min-width:7em;max-width:14em}
 td.cell[style]{filter:saturate(.6) brightness(1.08)}
+/*op[*/.st-operator{background:#8a63c4}.st-not_offered{background:transparent;border:2px solid #b5483c}
+.mx td.operator{background:color-mix(in srgb,#8a63c4 18%,transparent)}
+.mx td.not_offered{background:color-mix(in srgb,#b5483c 14%,transparent)}
+/*]op*/
