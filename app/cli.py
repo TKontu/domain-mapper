@@ -207,6 +207,7 @@ from core import presence_extract as presence_extract_module
 from core import scope_lines as scope_lines_mod
 from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
+from core import site_columns as site_columns_mod
 from core import support_check as support_check_mod
 from core import understand as understand_mod
 from core import understand_mapreduce as mapreduce_mod
@@ -9924,6 +9925,315 @@ def _scope_document_rows(
     ]  # fmt: skip
 
 
+def _newest_pages(con: sqlite3.Connection, entity_id: int) -> Iterator[tuple[int, str, str, str]]:
+    """(snapshot with the text, address, sha256, date) of the newest stored text of each own page.
+
+    An identical later snapshot has no text of its own: the text is then read from the earlier one
+    and dated by the later one. A page whose newest content has no text gives its older one.
+    """
+    done: set[str] = set()
+    for url, sha, fetched in con.execute(
+        "SELECT COALESCE(final_url, url), sha256, MAX(fetched_at) FROM snapshot"
+        " WHERE entity_id = ? AND source_kind = ? GROUP BY 1, 2 ORDER BY 3 DESC, 1",
+        (entity_id, _SOURCE_KIND),
+    ).fetchall():
+        key = unit_rows_mod.url_key(url)
+        if key in done:
+            continue
+        (with_text,) = con.execute(
+            "SELECT MIN(s.id) FROM snapshot s WHERE COALESCE(s.final_url, s.url) = ?"
+            " AND s.sha256 = ? AND EXISTS (SELECT 1 FROM chunk c WHERE c.snapshot_id = s.id)",
+            (url, sha),
+        ).fetchone()
+        if with_text is not None:
+            done.add(key)
+            yield int(with_text), str(url), str(sha), str(fetched)
+
+
+def _page_passages(
+    con: sqlite3.Connection, entity_id: int, excluded: ExcludedDomains, seen: Counter[str]
+) -> Iterator[dossier_extract_mod.BundlePage]:
+    """The stored passages of the newest version of each own page; ``seen`` counts them."""
+    for sid, url, sha, fetched in _newest_pages(con, entity_id):
+        if excluded.refuse(url):
+            continue
+        seen["pages"] += 1
+        for (text,) in con.execute(
+            "SELECT text FROM chunk WHERE snapshot_id = ? ORDER BY seq", (sid,)
+        ):
+            seen["passages"] += 1
+            seen["chars"] += len(text)
+            yield dossier_extract_mod.BundlePage(url, fetched, sha, str(text))
+
+
+SITE_EXTRACT_MAX_TOKENS = 16_000
+# Expected cost basis: means per extractor call of the first run (37 extractor and 9 judge calls,
+# docs/runs/GRID-708.md), rounded up. Other models or sites with more prices can cost more.
+SITE_EXPECTED_EXTRACT_OUT = 700
+SITE_EXPECTED_JUDGE_IN = 500
+SITE_EXPECTED_JUDGE_OUT = 150
+
+
+@app.command(
+    name="site-columns",
+    help="GRID-708: find stated turnaround times and service prices in the stored own pages of the"
+    " providers, for capability-map --site-columns. A dry run unless --live (paid).",
+)
+def site_columns_cmd(
+    scope: ScopeOpt,
+    store: Annotated[
+        Path, typer.Option("--store", help="sqlite store with the page text (opened read-only).")
+    ],
+    out: Annotated[Path, typer.Option("--out", help="Output directory (gitignored).")],
+    entity: Annotated[
+        list[int] | None, typer.Option("--entity", help="Only these entity ids.")
+    ] = None,
+    live: Annotated[
+        bool, typer.Option("--live", help="Call the models; else print calls and cost only.")
+    ] = False,
+    max_usd: Annotated[
+        float,
+        typer.Option(
+            "--max-usd",
+            help="Spend cap (USD) of this invocation: no call starts once it is reached. Refused"
+            " if the expected cost is above it.",
+        ),
+    ] = 1.0,
+    passages_per_call: Annotated[
+        int, typer.Option("--passages-per-call", min=1, help="Passages per extractor call.")
+    ] = 10,
+    chars_per_call: Annotated[
+        int, typer.Option("--chars-per-call", min=1_000, help="Characters per extractor call.")
+    ] = 24_000,
+    judge_max_tokens: Annotated[
+        int, typer.Option("--judge-max-tokens", min=256, help="Judge output token limit.")
+    ] = 8_000,
+    resume: Annotated[
+        bool,
+        typer.Option(
+            "--resume",
+            help="Continue the run in --out: the answers of error-free providers are kept unpaid.",
+        ),
+    ] = False,
+) -> None:
+    """Write ``statements.jsonl``, ``outcomes.jsonl`` and ``report.json`` under ``--out``.
+
+    One provider's passages are in memory at a time. Exit 2 on bad setup or cost, 1 when the
+    spend cap or a failed call left a provider undone; ``--resume`` then asks only those.
+    """
+
+    def refuse(why: object) -> NoReturn:
+        typer.echo(f"error: {why}", err=True)
+        raise typer.Exit(2)
+
+    pack = _load_pack_or_exit(scope)
+    settings = _load(scope)
+    try:
+        judge = model_routing.check_independence(settings, model_routing.JUDGE)[0]
+        extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
+        model_routing.require_explicit_provider(settings, [extractor, judge])
+    except model_routing.ModelRoutingError as exc:
+        refuse(exc)
+    for m in (extractor, judge):
+        if m.rate_in <= 0 or m.rate_out <= 0:
+            refuse(f"{m.setting} ({m.model}) needs DM_MODEL_RATES > 0")
+    names = _private_entity_names(store, [out])
+    unknown = sorted(set(entity or ()) - set(map(int, names)))
+    if unknown:
+        refuse(f"not in the store: entity {_comma(unknown)}")
+    ids = sorted(set(entity or map(int, names)))
+    params: dict[str, object] = {
+        "extractor": f"{extractor.provider}/{extractor.model}",
+        "judge": f"{judge.provider}/{judge.model}",
+        "prompt_version": site_columns_mod.PROMPT_VERSION,
+        "passages_per_call": passages_per_call,
+        "chars_per_call": chars_per_call,
+    }
+    log_path = out / "outcomes.jsonl"
+    if live and not resume and log_path.exists():
+        refuse(f"{log_path} holds an earlier run; use --resume or a new --out")
+    stored, log_end = _dossier_stored(out) if resume else ({}, 0)
+    if any(s.params != params for s in stored.values()):
+        refuse("--resume with other models, prompt or call sizes than the stored answers")
+    excluded = _pack_exclusions(pack)
+    con = sqlite3.connect(f"file:{str(store).removeprefix('sqlite:///')}?mode=ro", uri=True)
+    try:
+
+        def calls_of(
+            entity_id: int, seen: Counter[str]
+        ) -> list[list[dossier_extract_mod.BundlePage]]:
+            found = site_columns_mod.passages_with_figures(
+                _page_passages(con, entity_id, excluded, seen)
+            )
+            return list(
+                site_columns_mod.batches(
+                    found, per_call=passages_per_call, max_chars=chars_per_call
+                )
+            )
+
+        seen: Counter[str] = Counter()
+        tokens: list[int] = []
+        calls: list[int] = []
+        digests: dict[int, str] = {}  # providers still to ask
+        full_calls = 0
+        for eid in ids:
+            before = seen["chars"]
+            groups = calls_of(eid, seen)
+            full_calls += -(-(seen["chars"] - before) // chars_per_call)
+            digest = dossier_extract_mod.bundle_digest([p for g in groups for p in g])
+            old = stored.get(eid)
+            if old is not None and old.summary.error is None and old.bundle == digest:
+                continue
+            digests[eid] = digest
+            seen["asked"] += sum(map(len, groups))
+            tokens.append(sum(estimate_tokens(p.text) for g in groups for p in g))
+            calls.append(len(groups))
+        _echo_excluded(excluded)
+        rates = {
+            "extract_rates": (extractor.rate_in, extractor.rate_out),
+            "judge_rates": (judge.rate_in, judge.rate_out),
+        }
+
+        def cost_of(*, ext_out: int, judge_in: int, judge_out: int, judged: int) -> float:
+            return dossier_extract_mod.estimate_usd(
+                tokens, input_cap=10**9, prompt_overhead=800, extract_calls=calls,
+                extract_out=ext_out, judge_out=judge_out, judge_calls=judged, judge_in=judge_in,
+                **rates,
+            )  # fmt: skip
+
+        upper = cost_of(
+            ext_out=SITE_EXTRACT_MAX_TOKENS, judge_in=2_500, judge_out=judge_max_tokens,
+            judged=site_columns_mod.JUDGE_CALLS_PER_EXTRACT,
+        )  # fmt: skip
+        expected = cost_of(
+            ext_out=SITE_EXPECTED_EXTRACT_OUT, judge_in=SITE_EXPECTED_JUDGE_IN,
+            judge_out=SITE_EXPECTED_JUDGE_OUT, judged=1,
+        )  # fmt: skip
+        typer.echo(
+            f"{len(ids)} providers, {seen['pages']} pages, {seen['passages']} passages"
+            f" ({seen['chars']} characters); to ask: {len(digests)} providers, {seen['asked']}"
+            f" passages with a time or an amount, {sum(calls)} extractor calls and"
+            f" judge calls for what they find; up to {upper:.4f} USD, expected {expected:.4f} USD;"
+            f" extractor {params['extractor']} (family {extractor.family}), judge"
+            f" {params['judge']} (family {judge.family}); cap {max_usd:.4f} USD. All"
+            f" stored text would be about {full_calls} extractor calls"
+        )
+        if not live:
+            return
+        if expected > max_usd:
+            refuse(f"expected cost {expected:.4f} USD exceeds --max-usd {max_usd:.4f}")
+        spend = RunSpend()
+        out.mkdir(parents=True, exist_ok=True)
+        left: list[int] = []
+        if digests:
+            engine = _open_engine(settings)
+            try:
+                try:
+                    ext_llm = _make_dossier_llm(
+                        settings, engine, extractor, budget_usd=max_usd, spend=spend,
+                        max_tokens=SITE_EXTRACT_MAX_TOKENS,
+                    )  # fmt: skip
+                    judge_llm = _make_dossier_llm(
+                        settings, engine, judge, budget_usd=max_usd, spend=spend,
+                        max_tokens=judge_max_tokens,
+                    )  # fmt: skip
+                except (ValueError, LlmError) as exc:
+                    refuse(exc)
+                run_id = _open_run(engine, site_columns_mod.EXTRACT_PURPOSE)
+                try:
+                    with dossier_extract_mod.open_outcome_log(log_path, log_end) as log:
+                        for eid, digest in digests.items():
+                            outcome = site_columns_mod.run_provider(
+                                eid, calls_of(eid, Counter()), extractor=ext_llm, judge=judge_llm,
+                                run_id=run_id, catch=(LlmError,), stop=(LlmBudgetExceeded,),
+                            )  # fmt: skip
+                            dossier_extract_mod.append_outcome(
+                                log, outcome, params=params, bundle=digest
+                            )
+                            typer.echo(
+                                f"entity={eid} proposed={outcome.proposed}"
+                                f" grounded={outcome.grounded} accepted={outcome.accepted}"
+                                + (f" error={outcome.error}" if outcome.error else "")
+                            )
+                            if outcome.error:
+                                left.append(eid)
+                            if outcome.stopped:
+                                left += [e for e in digests if e > eid]
+                                break
+                except BaseException as exc:
+                    _close_run_aborting(engine, run_id, exc)
+                    raise
+                _close_run(engine, run_id, FAILED if left else FINISHED)
+            finally:
+                engine.dispose()
+    except sqlite3.Error as exc:
+        refuse(f"cannot read page text: {exc}")
+    finally:
+        con.close()
+    final, _ = dossier_extract_mod.read_outcomes(log_path)
+    final = {e: s for e, s in final.items() if e in ids}
+    _write_lines_atomic(
+        out / "statements.jsonl",
+        (
+            json.dumps(r, ensure_ascii=False) + "\n"
+            for r in dossier_extract_mod.stored_item_rows(log_path, final)
+        ),
+    )
+    done = [s.summary for s in final.values()]
+    report = {
+        **params,
+        "providers": len(done),
+        "proposed": sum(o.proposed for o in done),
+        "invalid": sum(o.invalid for o in done),
+        "grounded": sum(o.grounded for o in done),
+        "accepted": sum(o.accepted for o in done),
+        "tokens_in": sum(o.tokens_in for o in done),
+        "tokens_out": sum(o.tokens_out for o in done),
+        "spend_usd": round(spend.total, 4),
+        "not_done": left,
+    }
+    _write_atomic(out / "report.json", json.dumps(report, indent=2) + "\n")
+    typer.echo(json.dumps(report, indent=2))
+    if left:
+        typer.echo(f"error: not done: entity {_comma(left)}; --resume asks them again", err=True)
+        raise typer.Exit(1)
+
+
+def _map_site_columns(
+    path: Path,
+    unit_rows: Path | None,
+    accepted_documents: Path | None,
+    entity_names_db: Path | None,
+    names: Mapping[str, tuple[str, str]],
+    ids: Sequence[int],
+) -> tuple[list[capability_map_mod.Column], dict[str, object]]:
+    """The two columns of a ``site-columns`` file for the providers ``ids``, and their report.
+
+    The unit rule and the document rule apply to its statements as to dossier items.
+    """
+    try:
+        found, values = site_columns_mod.load_statements(
+            path.read_text(encoding="utf-8").splitlines()
+        )
+    except (OSError, ValueError) as exc:
+        typer.echo(f"error: --site-columns: {exc}", err=True)
+        raise typer.Exit(2) from None
+    shown = set(ids)
+    found = [i for i in found if i.entity_id in shown]
+    report: dict[str, object] = {"accepted": len(found)}
+    if unit_rows is not None:
+        found, report["unit_rows"], _ = _apply_unit_rows(unit_rows, entity_names_db, ids, found)
+    if entity_names_db is not None:
+        found, report["pdf_owner"], held = _hold_unnamed_pdfs(
+            accepted_documents, entity_names_db, names, ids, found
+        )
+        report["held"] = sum(map(len, held.values()))
+    columns = site_columns_mod.site_columns(found, values)
+    report["counted"] = len(found)
+    report["providers"] = {c.key: len(c.cells) for c in columns}
+    return columns, report
+
+
 @app.command(
     name="capability-map",
     help="CAPMAP-582: write the buyer capability map grid and entity-page profiles.",
@@ -9986,6 +10296,14 @@ def capability_map_cmd(
             help='Private JSON {"columns": [{"label", "group": "services"|"scope", "any": [terms],'
             ' "not": [terms], "in": [fields], "where": {field: [terms]}}]}: which words of a line'
             " support which column.",
+        ),
+    ] = None,
+    site_columns: Annotated[
+        Path | None,
+        typer.Option(
+            "--site-columns",
+            help="statements.jsonl of site-columns: adds the stated turnaround time and service"
+            " price as two columns, under the same unit and document rules as --items.",
         ),
     ] = None,
 ) -> None:
@@ -10111,6 +10429,12 @@ def capability_map_cmd(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
         columns += new_columns
+    site_report: dict[str, object] | None = None
+    if site_columns is not None:
+        new_columns, site_report = _map_site_columns(
+            site_columns, unit_rows, accepted_documents, entity_names_db, names, ids
+        )
+        columns += new_columns
     capability_map_mod.assign_families(columns, dict(tax.get("families") or {}))
     kept = capability_map_mod.select_columns(columns, providers)
     # providers that lost items to the unit rule or the PDF rule
@@ -10174,6 +10498,8 @@ def capability_map_cmd(
         f"services/sectors >= {capability_map_mod.MIN_PROVIDERS} providers;"
         f" facts/accreditation min_share {capability_map_mod.MIN_SHARE}"
     )
+    if site_report is not None:
+        rule += f"; turnaround time/service price >= {capability_map_mod.MIN_PROVIDERS} providers"
     if scope_report is not None:
         rule += f"; accredited capabilities >= {capability_map_mod.MIN_PROVIDERS} accredited"
     site_pages = {
@@ -10221,6 +10547,8 @@ def capability_map_cmd(
         report["scope_lines"] = {**scope_report, "scope_group_cells": dict(states)}
         without = [c for c in kept if c.group != capability_map_mod.SCOPE_GROUP]
         report["after_without_scope_group"] = capability_map_mod.fill(without, providers)["overall"]
+    if site_report is not None:
+        report["site_columns"] = site_report
     if unit_counts:
         report["unit_rows"] = {str(e): n for e, n in sorted(unit_counts.items())}
     if pdf_owner is not None:

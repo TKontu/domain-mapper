@@ -164,7 +164,8 @@ def test_map_html_has_filters_and_fill() -> None:
     assert "capFilter" in page and 'data-country="[&quot;FI&quot;]"' in page
     assert 'data-accredited="[&quot;yes&quot;]"' in page
     stats = cm.fill(cols, providers)
-    assert stats["overall"] == {"columns": 3, "cells": 12, "filled": 4, "pct": 33.3}
+    three = {"value_or_listed": 4, "checked_not_listed": 0, "blank": 8}  # GRID-708
+    assert stats["overall"] == {"columns": 3, "cells": 12, **three, "filled": 4, "pct": 33.3}
     groups = stats["groups"]
     assert isinstance(groups, dict) and groups["facts"]["pct"] == 50.0
 

@@ -40,8 +40,10 @@ from core.capability_map import (
     OTHER_FAMILY,
     PROFILE_MARKER,
     SCOPE_GROUP,
+    SITE_COLUMN_KEYS,
     Column,
     Provider,
+    fill_counts,
     provider_facets,
     safe_url,
     square_state,
@@ -342,6 +344,7 @@ def render_cards(
         '<p class="lede">One card per provider; one square per column in a fixed order, one row'
         " per topic family. Hover a square for its value and quote; click it for the evidence."
         " Click a status or topic to highlight it across cards.</p>",
+        f"<p>{_e(fill_note(columns, providers))}</p>",
         '<div class="controls">',
         _filter_select(columns, providers),
         '<label>Group by<select id="rs-group"><option value="country">Country</option>'
@@ -435,12 +438,13 @@ def render_method(
         '<div class="method"><h1>Method</h1>'
         f'<p class="lede">{len(providers)} providers, {len(columns)} columns. Statuses are'
         " LLM-built from public sources and mechanically checked; nothing here is an expert"
-        " judgment.</p><h2>Columns</h2><ul>"
+        f" judgment.</p><p>{_e(fill_note(columns, providers))}</p><h2>Columns</h2><ul>"
         + "".join(
             f"<li><b>{_e(GROUP_LABELS[g])}</b> ({groups.get(g, 0)}): {_e(_GROUP_SOURCE[g])}</li>"
             for g in GROUPS
             if g != SCOPE_GROUP or groups.get(g)  # only a map made with --scope-lines has it
         )
+        + (f"<li>{_e(SITE_COLUMNS_NOTE)}</li>" if _has_site_columns(columns) else "")
         + f"</ul><p>Selection rule: {_e(report.get('rule', ''))}.</p>"
         + f"<p>{_e(STATEMENTS_NOTE)}</p>"
         + (f"<p>{_e(UNIT_ROWS_NOTE)}</p>" if report.get("unit_rows") else "")
@@ -539,6 +543,25 @@ def documents_note(owner: object) -> str:
     return note
 
 
+def _has_site_columns(columns: Sequence[Column]) -> bool:
+    return any(c.key in SITE_COLUMN_KEYS for c in columns)
+
+
+def fill_note(columns: Sequence[Column], providers: Sequence[Provider]) -> str:
+    """GRID-708: the fill of the map as three counts, in words."""
+    n = fill_counts(columns, providers)
+    return (
+        f"Of {sum(n.values())} cells, {n['value_or_listed']} show a value or a register listing,"
+        f" {n['checked_not_listed']} say 'checked, not listed' and {n['blank']} are blank."
+    )
+
+
+# GRID-708: shown only when the map was built with --site-columns and shows one of its columns.
+SITE_COLUMNS_NOTE: Final = (
+    "Turnaround time and service price: read by a model from the stored pages of the provider's own"
+    " site, quoted verbatim and accepted by a judge model of another family. Only a stated time or"
+    " amount counts; a blank cell does not mean that the provider discloses none."
+)
 # MAP-702: what the count in hover titles, drill-down and entity pages means.
 STATEMENTS_NOTE: Final = (
     "The number of statements given for a service or sector is the number of different quotes"

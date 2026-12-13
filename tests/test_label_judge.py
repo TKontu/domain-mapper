@@ -467,7 +467,8 @@ def test_map_shows_an_item_under_every_judged_service_label(jc: _Cli) -> None:
     res = _map(jc, jc.out)
     assert res.exit_code == 0, res.output
     services = json.loads((jc.dir / "map" / "fill.json").read_text())["after"]["groups"]["services"]
-    assert services == {"columns": 2, "cells": 4, "filled": 4, "pct": 100.0}
+    three = {"value_or_listed": 4, "checked_not_listed": 0, "blank": 0}  # GRID-708
+    assert services == {"columns": 2, "cells": 4, **three, "filled": 4, "pct": 100.0}
     matrix = (jc.dir / "map" / "pages" / "capability-matrix.html").read_text()
     data = json.loads(matrix.split('id="cap-data">', 1)[1].split("</script>", 1)[0])
     cols = {c["label"]: n for n, c in enumerate(data["cols"])}
