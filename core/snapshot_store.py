@@ -30,9 +30,10 @@ caller.
 
 Hidden snapshots (SITE-708): inside :func:`hide_snapshots` every reader that selects pages through
 :func:`latest_snapshot_ids` or :func:`not_hidden` reads the store as if the given snapshots were
-not in it. ``landscape screen``, ``understand`` and ``assess`` hide the pages of the domains their
-pack excludes (:func:`excluded_snapshots`). Outside it every statement is as before. The setting
-belongs to the calling thread; a thread it starts does not have it, so read the store before.
+not in it. The commands that send page text to a model or embedding service hide the pages of the
+domains their pack excludes (:func:`excluded_snapshots`, SITE-709). Outside it every statement is
+as before. The setting belongs to the calling thread; a thread it starts does not have it, so read
+the store before.
 """
 
 from __future__ import annotations

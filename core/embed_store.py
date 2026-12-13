@@ -1,14 +1,15 @@
 """Fill ``chunk.embedding`` for pending chunks (IX-01, ARCHITECTURE.md §6 Index).
 
 :func:`embed_pending_chunks` embeds every chunk whose ``embedding_model`` is NULL
-or differs from ``model``. It is **unwired by design** until IX-02 (CLI
-``landscape index --scope``).
+or differs from ``model``. Production caller: ``landscape index`` (IX-02).
 
 Semantics:
 
 * Keyset paging by ``chunk.id`` ascending, ``batch_size`` rows per page; one
   ``embed`` call and one transaction per batch. Memory is bounded to one batch
   of texts and vectors.
+* Chunks of snapshots hidden by :func:`core.snapshot_store.hide_snapshots` (SITE-709) are not
+  pending: they are neither embedded nor counted.
 * ``limit`` caps the total chunks embedded (None = all).
 * The embedder must return one vector per text, and every vector in a run must
   share one non-zero dimension of finite floats; otherwise
@@ -31,12 +32,21 @@ from sqlalchemy.orm import Session
 
 from adapters.embedding import Embedder
 from core.chunk_store import ChunkRow
+from core.snapshot_store import not_hidden
 
 DEFAULT_BATCH_SIZE: Final = 64
 
 
 class EmbedStoreError(RuntimeError):
     """The embedder's output cannot be stored; names chunk ids, never text."""
+
+
+def pending_chunks(model: str) -> sa.ColumnElement[bool]:
+    """Whether a chunk lacks a ``model`` embedding and its snapshot is not hidden."""
+    return sa.and_(
+        sa.or_(ChunkRow.embedding_model.is_(None), ChunkRow.embedding_model != model),
+        *not_hidden(ChunkRow.snapshot_id),
+    )
 
 
 @dataclass(frozen=True)
@@ -65,7 +75,7 @@ def embed_pending_chunks(
     batches = 0
     last_id = 0
     dim: int | None = None
-    pending = sa.or_(ChunkRow.embedding_model.is_(None), ChunkRow.embedding_model != model)
+    pending = pending_chunks(model)
     while limit is None or embedded < limit:
         size = batch_size if limit is None else min(batch_size, limit - embedded)
         with Session(engine) as session, session.begin():

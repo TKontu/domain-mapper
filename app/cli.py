@@ -105,7 +105,7 @@ from typing import Annotated, Any, Final, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
 import typer
-from sqlalchemy import func, inspect, or_, select, update
+from sqlalchemy import func, inspect, select, update
 from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
@@ -200,6 +200,7 @@ from core.assessment_store import (
     PIPELINE_STAGED,
     AssessmentVoteRow,
     CurrentAssessment,
+    Withheld,
     current_assessments,
     iter_current_assessments,
     record_assessment,
@@ -253,7 +254,7 @@ from core.discovery_recall import (
     load_reference,
 )
 from core.dossier import DossierPrice, estimate_tokens
-from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks
+from core.embed_store import EmbedStats, EmbedStoreError, embed_pending_chunks, pending_chunks
 from core.entity_identifier_store import (
     CONFIDENCES,
     EntityIdentifierRow,
@@ -617,11 +618,22 @@ def _hide_excluded_pages(
     """Until ``stack`` closes, read ``engine`` without the stored pages of the pack's excluded
     domains (SITE-708), of ``entity_id`` or of every entity; closing says how many there were.
 
-    Used by ``screen``, ``understand`` and ``assess``. No query for a pack that excludes nothing."""
+    Used by every command that sends page text to a model or embedding service (SITE-709), except
+    ``capability-*``. No query for a pack that excludes nothing."""
     excluded = stack.enter_context(_excluded_domains(pack))
     if excluded:
         ids = excluded_snapshots(engine, excluded.refuse, entity_id)
         stack.enter_context(hide_snapshots(ids))
+
+
+def _echo_withheld(withheld: Withheld) -> None:
+    """SITE-709: one stderr line for stored verdicts left out for a quote of an excluded page."""
+    if withheld.cells:
+        typer.echo(
+            f"excluded domains: {withheld.cells} stored verdict(s) with {withheld.quotes} quote(s)"
+            " from them left out; landscape site-purge removes such quotes",
+            err=True,
+        )
 
 
 def _make_fetcher() -> FirecrawlFetcher:
@@ -1808,10 +1820,9 @@ def _run_index_unit(
     stats = EmbedStats(embedded=0, batches=0)
 
     def units() -> Iterator[tuple[str, str]]:
-        pending = or_(ChunkRow.embedding_model.is_(None), ChunkRow.embedding_model != model)
         with engine.connect() as conn:
             n, top = conn.execute(
-                select(func.count(ChunkRow.id), func.max(ChunkRow.id)).where(pending)
+                select(func.count(ChunkRow.id), func.max(ChunkRow.id)).where(pending_chunks(model))
             ).one()
         # Pending chunks never match a done unit (a model switch can recreate an old pending
         # state); with none pending the hash is stable so an unchanged rerun skips.
@@ -1829,8 +1840,11 @@ def _run_index_unit(
     return stats, summary.skipped
 
 
-def run_index(model: str, batch_size: int, limit: int | None) -> None:
+def run_index(scope: Path, model: str, batch_size: int, limit: int | None) -> None:
     """Embed pending chunks via the configured embedding service inside a ``run`` row (IX-02).
+
+    Chunks of pages on a domain that ``scope``'s pack excludes are left out (SITE-709); every other
+    chunk of the store is embedded, whichever scope its entity is in.
 
     Prints ``embedded <n> batches <m>`` on success; ``EmbeddingError``/``EmbedStoreError`` print
     ``error <ErrorName>: <message>`` on stderr with the run ``failed`` and exit 1. The embedder is
@@ -1849,10 +1863,13 @@ def run_index(model: str, batch_size: int, limit: int | None) -> None:
     if limit is not None and limit < 0:
         typer.echo("error: --limit must be non-negative", err=True)
         raise typer.Exit(2)
-    settings = load_settings()
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
     engine = _open_engine(settings)
+    stack = contextlib.ExitStack()
     run_id: int | None = None
     try:
+        _hide_excluded_pages(stack, engine, pack)
         try:
             embedder = _make_embedder(settings, model)
         except ValueError as exc:  # unbuildable backend: bad setup, exit 2, no run row
@@ -1878,6 +1895,7 @@ def run_index(model: str, batch_size: int, limit: int | None) -> None:
     except SQLAlchemyError as exc:  # URL never echoed; a failed close stays silent (AB-01)
         _exit_database_unavailable(engine, run_id, exc)
     finally:
+        stack.close()
         engine.dispose()
 
 
@@ -3162,7 +3180,8 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
     snapshots S chunks_before B chunks_after A stripped K``. ``--dry-run`` prints ``dry-run: no
     writes`` first and writes nothing (``stripped`` is 0). Exit 1 if any entity was refused or any
     blob was missing. With ``MINERU_URL`` set, stored PDFs are parsed by that service (SO-01), also
-    in a dry run; without it they are parse errors and keep their chunks.
+    in a dry run; without it they are parse errors and keep their chunks. Pages of the pack's
+    excluded domains are not sent there (SITE-709): they are left as they are and not counted.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -3192,7 +3211,9 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
     totals = [0, 0, 0, 0, 0]
     if dry_run:
         typer.echo("dry-run: no writes")
+    stack = contextlib.ExitStack()
     try:
+        _hide_excluded_pages(stack, engine, pack)
         ids: Iterable[int]
         if entity_ids:
             ids = sorted(set(entity_ids))
@@ -3226,6 +3247,7 @@ def run_rechunk(scope: Path, entity_ids: list[int] | None, dry_run: bool) -> Non
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
     finally:
+        stack.close()
         engine.dispose()
     typer.echo(
         f"total entities {totals[0]} snapshots {totals[1]} chunks_before {totals[2]} "
@@ -3245,14 +3267,18 @@ def run_entity_names(scope: Path, apply: bool) -> None:
     (ids only, no names), then ``dry run: `` (unless ``--apply``) ``entities E title_form T
     renamed R flagged F missing_raw M``. With ``--apply`` a run row is opened, the name is
     replaced and one ``entity_name_origin`` row is written per title-form entity (flags too).
+    Pages of the pack's excluded domains are not read (SITE-709); an entity without other pages
+    prints ``entity <id> skipped no-pages`` and gets neither a name nor a flag.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
     engine = _open_engine(settings)
     blob_store = FilesystemBlobStore(raw_store_root(os.environ))
     counts = dict.fromkeys(("entities", "title_form", "renamed", "flagged", "missing_raw"), 0)
+    stack = contextlib.ExitStack()
     run_id: int | None = None
     try:
+        _hide_excluded_pages(stack, engine, pack)
         if apply:
             run_id = _open_run(engine, "entity-names")
         for ref in iter_entities(engine, pack.scope.id):
@@ -3264,10 +3290,13 @@ def run_entity_names(scope: Path, apply: bool) -> None:
                 snaps = list(
                     session.execute(
                         select(SnapshotRow.id, SnapshotRow.sha256)
-                        .where(SnapshotRow.entity_id == ref.id)
+                        .where(SnapshotRow.entity_id == ref.id, *not_hidden(SnapshotRow.id, ref.id))
                         .order_by(SnapshotRow.fetched_at, SnapshotRow.id)
                     )
                 )
+            if not snaps and hidden_snapshots(ref.id):
+                typer.echo(f"entity {ref.id} skipped no-pages")
+                continue
 
             def pages(snaps: list[Any] = snaps) -> Iterator[tuple[int, bytes]]:
                 for sid, digest in snaps:
@@ -3299,6 +3328,7 @@ def run_entity_names(scope: Path, apply: bool) -> None:
             _close_run_aborting(engine, run_id, exc)
         raise
     finally:
+        stack.close()
         engine.dispose()
     line = " ".join(f"{k} {v}" for k, v in counts.items())
     typer.echo(line if apply else f"dry run: {line}")
@@ -3337,6 +3367,9 @@ def run_presence_extract(
     ``extra_terms`` (``--term CC:TERM``, UK01-GB-650) adds literal terms for this run to the
     pack's ``presence_terms``, for packs kept in a separate private repository; matches are
     recorded with the same stated basis and cited chunk, and the terms enter the unit input hash.
+
+    Chunks of the pack's excluded domains are not read (SITE-709). An entity without other chunks
+    gets no unit and prints ``entity E skipped no-chunks``.
     """
     extra = _parse_extra_terms(extra_terms)
     settings = _load(scope)
@@ -3356,8 +3389,10 @@ def run_presence_extract(
         raise typer.Exit(2)
     compiled = compile_terms(terms)
     engine = _open_engine(settings)
+    stack = contextlib.ExitStack()
     if not dry_run:
         try:
+            _hide_excluded_pages(stack, engine, pack)
             ids: Iterable[int] | None = None
             if entity_ids:
                 ids = sorted(set(entity_ids))
@@ -3372,12 +3407,14 @@ def run_presence_extract(
         except SQLAlchemyError as exc:
             _exit_database_unavailable(engine, None, exc)
         finally:
+            stack.close()
             engine.dispose()
         typer.echo(f"extracted {extracted} incidental_skipped {incidental}")
         if skipped:
             typer.echo(f"skipped {skipped}")
         return
     try:
+        _hide_excluded_pages(stack, engine, pack)
         with Session(engine) as session, session.begin():
             if entity_ids:
                 ids = sorted(set(entity_ids))
@@ -3392,6 +3429,7 @@ def run_presence_extract(
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
     finally:
+        stack.close()
         engine.dispose()
     for m in matches:
         typer.echo(f"entity {m.entity_id} country {m.country} chunk {m.chunk_id}")
@@ -3410,8 +3448,8 @@ def _run_presence_extract_units(
 
     Stage ``presence-extract``, unit key ``"<entity_id>:<presence_type>"``, input hash = sha256
     over the scope id, the type, the canonical JSON of the effective ``presence_terms`` and the
-    entity's chunk count + max chunk id (one aggregate query per unit) and the incidental
-    markers. Entity ids stream via
+    entity's chunk count + max chunk id (one aggregate query per unit), the incidental
+    markers and, only when there are any, the hidden snapshot ids (SITE-709). Entity ids stream via
     :func:`iter_entities` when ``entity_ids`` is ``None``. A unit already ``done`` for the same
     hash is skipped; each executed unit extracts and records (idempotent) in its own transaction
     and prints its match lines. Returns ``(extracted, skipped, incidental_skipped)``.
@@ -3435,11 +3473,18 @@ def _run_presence_extract_units(
                 n, top = conn.execute(
                     select(func.count(ChunkRow.id), func.max(ChunkRow.id))
                     .join(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id)
-                    .where(SnapshotRow.entity_id == entity_id)
+                    .where(
+                        SnapshotRow.entity_id == entity_id,
+                        *not_hidden(SnapshotRow.id, entity_id),
+                    )
                 ).one()
-            digest = hashlib.sha256(
-                f"{pack.scope.id}\0{presence_type}\0{terms}\0{n}\0{top}\0{markers}".encode()
-            ).hexdigest()
+            key = f"{pack.scope.id}\0{presence_type}\0{terms}\0{n}\0{top}\0{markers}"
+            if hidden := hidden_snapshots(entity_id):  # SITE-709
+                if not n:
+                    typer.echo(f"entity {entity_id} skipped no-chunks")
+                    continue
+                key += f"\0{sorted(hidden)}"  # n and top do not say which pages were read
+            digest = hashlib.sha256(key.encode()).hexdigest()
             yield f"{entity_id}:{presence_type}", digest
 
     def handle(key: str) -> None:
@@ -6491,6 +6536,9 @@ def _run_attributes_extract_batch(
                 current = current_attribute_values_many(session, [entity.id for entity in entities])
         fingerprints = _chunk_fingerprints(engine, [entity.id for entity in entities])
         for entity in entities:
+            if entity.id not in fingerprints and hidden_snapshots(entity.id):  # SITE-709
+                typer.echo(f"entity {entity.id} skipped no-chunks")
+                continue
             for attribute in attributes:
                 pairs += 1
                 if skip_existing and attribute.id in current.get(entity.id, {}):
@@ -6786,7 +6834,8 @@ def run_attributes_candidates(scope: Path, attribute_id: str, limit: int, k: int
     kept in a min-heap bounded at ``limit``. Entities with no hit are omitted. Prints ``entity E
     score X chunk C`` (score desc, ties by entity id asc) then ``entities K``. Exit 2 on an
     unknown attribute, ``--limit < 1`` or ``--k < 1``. SC-05: undecided entities of the scope are
-    not ranked; one stderr line counts them per status.
+    not ranked; one stderr line counts them per status. Pages of the pack's excluded domains are
+    not searched (SITE-709).
     """
     settings = _load(scope)
     if limit < 1:
@@ -6805,17 +6854,19 @@ def run_attributes_candidates(scope: Path, attribute_id: str, limit: int, k: int
     _echo_undecided(engine, pack.scope.id, "screen them again or use attributes-extract --entity")
     # heap key (score, -entity_id): the root is the worst kept (lowest score, highest id)
     heap: list[tuple[float, int, int]] = []
-    for entity in iter_entities(
-        engine, pack.scope.id, status=STATUS_IN_SCOPE, batch=ATTRIBUTE_EXTRACT_PAGE
-    ):
-        hits = search_chunks(engine, query, limit=k, entity_id=entity.id)
-        if not hits:
-            continue
-        item = (hits[0].score, -entity.id, hits[0].chunk_id)
-        if len(heap) < limit:
-            heapq.heappush(heap, item)
-        elif item > heap[0]:
-            heapq.heapreplace(heap, item)
+    with contextlib.ExitStack() as stack:
+        _hide_excluded_pages(stack, engine, pack)
+        for entity in iter_entities(
+            engine, pack.scope.id, status=STATUS_IN_SCOPE, batch=ATTRIBUTE_EXTRACT_PAGE
+        ):
+            hits = search_chunks(engine, query, limit=k, entity_id=entity.id)
+            if not hits:
+                continue
+            item = (hits[0].score, -entity.id, hits[0].chunk_id)
+            if len(heap) < limit:
+                heapq.heappush(heap, item)
+            elif item > heap[0]:
+                heapq.heapreplace(heap, item)
     ranked = sorted(heap, reverse=True)
     for score, neg_id, chunk_id in ranked:
         typer.echo(f"entity {-neg_id} score {score:.4f} chunk {chunk_id}")
@@ -6875,6 +6926,9 @@ def run_attributes_extract(
     RT-01: single mode runs its pair as one StageRunner unit (:func:`_run_attribute_unit`,
     same stage, key and hash as the batch); an unchanged pair already ``done`` prints
     ``skipped 1``, exits 0 and closes the run ``finished``.
+
+    SITE-709: pages of the pack's excluded domains are not read. An entity without other chunks
+    prints ``entity E skipped no-chunks`` and gets no unit; its pairs are not in ``pairs``.
     """
     settings = _load(scope)
     if skip_existing and not all_entities:
@@ -6916,8 +6970,17 @@ def run_attributes_extract(
         raise typer.Exit(2)
 
     engine = _open_engine(settings)
+    stack = contextlib.ExitStack()
     run_id: int | None = None
     try:
+        _hide_excluded_pages(stack, engine, pack, entity_id)
+        if (
+            entity_id is not None
+            and hidden_snapshots(entity_id)
+            and not _has_chunks(engine, entity_id)
+        ):
+            typer.echo(f"entity {entity_id} skipped no-chunks")
+            return
         try:
             llm = _make_assess_llm(settings, engine, cloud=cloud)
         except (ValueError, LlmError) as exc:  # unbuildable backend: bad setup, exit 2
@@ -6976,6 +7039,7 @@ def run_attributes_extract(
     except SQLAlchemyError as exc:  # URL never echoed
         _exit_database_unavailable(engine, run_id, exc)
     finally:
+        stack.close()
         engine.dispose()
 
     if pair is None:
@@ -10153,12 +10217,13 @@ def assess(
 
 @app.command(name="index", help="Embed pending chunks with the configured embedding service.")
 def index(
+    scope: ScopeOpt,
     model: IndexModelOpt,
     batch_size: IndexBatchSizeOpt = 64,
     limit: IndexLimitOpt = None,
 ) -> None:
     """Embed pending chunks via ``embed_pending_chunks``; prints ``embedded <n> batches <m>``."""
-    run_index(model, batch_size, limit)
+    run_index(scope, model, batch_size, limit)
 
 
 @app.command(name="search", help="Search stored chunks with BM25 and print one line per hit.")
@@ -11289,7 +11354,8 @@ def run_gold_pick(
     run row (the FK target ``cost-report`` groups by). Before every call the cumulative logged
     spend plus the call's worst case must stay within ``DM_LLM_BUDGET_USD``; a zero budget or
     zero cloud rates refuse to start. Argument, budget and pack errors exit 2; nothing is
-    written on a refusal.
+    written on a refusal. Cells that quote a page of an excluded domain are no candidates, with or
+    without ``--clean``; stderr counts them (SITE-709).
     """
     settings = _load(scope)
     if db is not None:
@@ -11331,16 +11397,19 @@ def run_gold_pick(
             )
             run_id = _open_run(engine, GOLD_PICK_STAGE)
             holder["run"] = run_id
-        result = pick_cells(
-            engine,
-            pack.scope.id,
-            criteria,
-            entities=entities,
-            per_entity=per_entity,
-            judge=judge,
-            max_judge_calls=2 * entities * per_entity if clean else None,
-            min_evidence_chars=min_evidence_chars,
-        )
+        with contextlib.ExitStack() as stack:
+            _hide_excluded_pages(stack, engine, pack)
+            result = pick_cells(
+                engine,
+                pack.scope.id,
+                criteria,
+                entities=entities,
+                per_entity=per_entity,
+                judge=judge,
+                max_judge_calls=2 * entities * per_entity if clean else None,
+                min_evidence_chars=min_evidence_chars,
+            )
+        _echo_withheld(result.withheld)
     except (GoldPickError, ValueError) as exc:
         if run_id is not None:
             _close_run(engine, run_id, FAILED)
@@ -12176,6 +12245,8 @@ def run_silent_audit(
     written as usual (the line ends with ``not_done D``, the record has ``cap_stop``), the run
     closes ``failed``, one stderr line gives the cap, the spend and the cells, and the exit is 1.
     Answers are not stored, so there is no resume: a rerun audits the sample from its start.
+    SITE-709: pages of excluded domains are not retrieved; a cell of an entity without other chunks
+    is left out of every count, not called ``no_evidence``, and stderr says how many there were.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -12198,8 +12269,21 @@ def run_silent_audit(
         except (ValueError, LlmError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
-        cells = silent_audit_mod.sample_cells(engine, run, sample, seed)
-        items = silent_audit_mod.prepare(engine, pack.rubric, cells)
+        with contextlib.ExitStack() as stack:
+            _hide_excluded_pages(stack, engine, pack)
+            cells = silent_audit_mod.sample_cells(engine, run, sample, seed)
+            searched = [
+                c
+                for c in cells
+                if not hidden_snapshots(c.entity_id) or _has_chunks(engine, c.entity_id)
+            ]
+            items = silent_audit_mod.prepare(engine, pack.rubric, searched)
+        if len(searched) < len(cells):
+            typer.echo(
+                f"excluded domains: {len(cells) - len(searched)} sampled cell(s) left out, their"
+                " entity has no other page",
+                err=True,
+            )
         projected = sum(
             understand_mod.worst_case_cost(
                 silent_audit_mod.build_prompt(crit, chunks),
@@ -12408,6 +12492,8 @@ def run_support_check(
     everything is printed and written as usual (the count line ends with ``not_done D``, the record
     has ``cap_stop``), the run closes ``failed``, one stderr line gives the cap, the spend and the
     cells, and the exit is 1. The same command judges the rest.
+    SITE-709: a cell with a grounded quote from a page of an excluded domain is left out whole: not
+    estimated, judged or in the verdict counts. stderr (``cells_left_out`` in ``out``) counts them.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -12463,6 +12549,7 @@ def run_support_check(
         )
         raise typer.Exit(2)
     engine = _open_engine(settings)
+    stack = contextlib.ExitStack()
     run_id: int | None = None
     estimate: float | None = None
     cost: float | None = None
@@ -12479,6 +12566,7 @@ def run_support_check(
         else "local verifier"
     )
     try:
+        _hide_excluded_pages(stack, engine, pack)
         if cells:
             known = {
                 i.assessment_id
@@ -12488,7 +12576,12 @@ def run_support_check(
             if unknown:
                 typer.echo(
                     "error: --cell not a current cell with a grounded quote: "
-                    + " ".join(str(u) for u in unknown),
+                    + " ".join(str(u) for u in unknown)
+                    + (
+                        " (one that quotes an excluded domain is left out; see site-purge)"
+                        if hidden_snapshots()
+                        else ""
+                    ),
                     err=True,
                 )
                 raise typer.Exit(2)
@@ -12587,7 +12680,9 @@ def run_support_check(
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, run_id, exc)
     finally:
+        stack.close()
         engine.dispose()
+    _echo_withheld(summary.withheld)
     typer.echo(counts.line())
     typer.echo(summary.line())
     if cloud or named is not None:
@@ -12623,6 +12718,8 @@ def run_support_check(
             "verdicts": summary.verdicts,
             "refuted": [{"assessment_id": a, "criterion_id": c} for a, c in summary.refuted],
         }
+        if summary.withheld.cells:
+            record["cells_left_out"] = summary.withheld.cells
         if counts.not_done:
             record["cap_stop"] = {
                 "cap_usd": run_cap,

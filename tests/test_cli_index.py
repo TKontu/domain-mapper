@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -16,6 +17,8 @@ from app import cli
 from core.chunk_store import ChunkRow
 from core.embed_store import EmbedStoreError
 from core.runs import Run, create_all
+
+EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
 
 
 @pytest.fixture
@@ -93,7 +96,7 @@ class FakeEmbedder:
 
 
 def invoke(*args: str):
-    return CliRunner().invoke(cli.app, ["index", *args])
+    return CliRunner().invoke(cli.app, ["index", "--scope", str(EXAMPLE_SCOPE), *args])
 
 
 def use_embedder(monkeypatch, embedder: FakeEmbedder) -> None:
