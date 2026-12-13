@@ -339,3 +339,18 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   last live run matched 33 of 938 awards to providers, by identifier (TEDM1-592), so (2) builds on it. For (3), the scope's source notes
   say that the terms of the main international certificate database bar automated lookups; such a source stays manual or is left out.
 - **Carried in:** `todo.md` rows added when round 712 is reconciled.
+
+## Op PROPOSED: accredited links closed with one judge (PROPOSAL awaiting the operator; 2026-12-13; drafted by planner, operator-owned per D-002)
+
+- **Status:** PROPOSAL. Nothing here is decided until the operator merges it.
+- **Context:** the ruling of 2026-12-13 (next fill work, item 1) asks that the links between accredited scope lines and columns
+  are fixed until they pass the independent check. One LLM judge, the only one of seven candidates that qualified on the 125 controls,
+  supports 833 of the 834 links (0.1% wrong, 95% interval 0.0-0.7, limit 5%; held-out half 1 of 398). The rule set beforehand also
+  asks for a qualified second judge of another model family. None was found (SCOPE-713, SCOPE-714, SCOPE-715), so the check is not
+  passed under that rule.
+- **Proposed ruling:** item 1 is closed with this gap named. The accreditation columns keep counting as they do now, no further judge
+  is tried, and every statement about these links says that one LLM judge checked them, without a qualified second judge or an expert.
+- **Alternative 1:** the one known candidate that may still qualify, with its reasoning on, for about 10 to 20 USD; this is over the 6 USD limit per run.
+- **Alternative 2:** the 41 accredited cells are left out of the counts until a second judge qualifies.
+- **Effect on fill:** none under the proposed ruling.
+- **Carried in:** `todo.md` SCOPE-715 and PAGE-715 rows.
