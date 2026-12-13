@@ -112,7 +112,7 @@ def _record(**more: Any) -> dict[str, Any]:
     return {
         "entity_id": 1, "kind": "price", "searched_utc": f"{DAY}T10:00:00+00:00",
         "prompt_version": "v2", "judge_model": "j", "chars": 50, "text_sha256": "t",
-        "pages": [{"url": OTHER, "sha256": "b1", "retrieved_utc": "2026-01-01", "read": True}],
+        "pages": [{"url": OTHER, "sha256": "b1", "retrieved_utc": "2026-01-01", "read": True, "own_site": True}],
         "passes": [{"role": "extractor", "model": "e", **one},
                    {"role": "confirmer", "model": "c", **one}],
         "unit_rule": {"declaration": None, "pages": None}, **more,
@@ -133,7 +133,8 @@ def test_a_complete_record_gives_the_state() -> None:
     [
         (("searched_utc",), None), (("searched_utc",), "soon"), (("judge_model",), ""),
         (("pages",), []), (("pages", 0, "retrieved_utc"), ""), (("pages", 0, "sha256"), None),
-        (("pages", 0, "read"), False), (("chars",), 0), (("chars",), None),
+        (("pages", 0, "read"), False),
+        (("pages", 0, "own_site"), False), (("pages", 0, "own_site"), None), (("chars",), 0), (("chars",), None),
         (("text_sha256",), None),
         (("passes", 1), None), (("passes", 1, "model"), "e"), (("passes", 1, "model"), ""),
         (("passes", 1, "role"), "extractor"), (("passes", 0, "answered"), 1),
@@ -214,7 +215,7 @@ def _dated(store: Path) -> None:
 
 def _cee(**more: object) -> dict[str, Any]:
     page = {"url": "https://cee.example/", "sha256": "c1", "retrieved_utc": "2026-01-01",
-            "read": True}  # fmt: skip
+            "read": True, "own_site": True}  # fmt: skip
     text = sc.text_digest([_page("We print")])
     return _record(**{"entity_id": 3, "text_sha256": text, "pages": [page], **more})
 
@@ -411,6 +412,28 @@ def test_cli_search_reads_a_page_that_only_repeats_a_searched_one_if_declared(
     assert "not read" in gap(ask("more", more, *declared))  # text stored nowhere else
     assert "not read" in gap(ask("empty", "<html><body></body></html>", *declared))
     assert "not read" in gap(ask("gone", None, *declared))
+
+
+def test_cli_search_tells_the_own_site_from_pages_about_the_provider(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _cli_setup(monkeypatch, engine)
+    con = sqlite3.connect(_store(tmp_path / "s.db"))
+    con.execute("UPDATE snapshot SET url = 'https://www.acme.example/p', final_url = NULL"
+                " WHERE id = 1")  # fmt: skip
+    con.execute("UPDATE snapshot SET url = 'https://register.example/acme.example' WHERE id = 2")
+    con.commit()
+    con.close()
+    (tmp_path / "u.json").write_text(json.dumps({"1": {"names": ["About Acme Oy"]}}))
+    fakes = _fakes([EMPTY], [EMPTY], [])
+    res = _run(tmp_path, monkeypatch, fakes, "--live", "--entity", "1", "--unit-rows",
+               str(tmp_path / "u.json"))  # fmt: skip
+    assert res.exit_code == 0, res.output
+    row = json.loads((tmp_path / "o" / "search.jsonl").read_text().splitlines()[0])
+    own = {p["url"]: p["own_site"] for p in row["pages"]}
+    assert own == {"https://www.acme.example/p": True,
+                   "https://register.example/acme.example": False}  # fmt: skip
+    assert row["unit_rule"]["pages"] == 1  # the register page names the unit too, but is not its
 
 
 def test_cli_search_keeps_every_paid_answer_after_a_stop(

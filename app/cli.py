@@ -9988,12 +9988,16 @@ def _page_passages(
 def _own_pages(
     con: sqlite3.Connection, entity_id: int, excluded: ExcludedDomains | None = None
 ) -> list[dict[str, object]]:
-    """The newest version of each stored own page: address, digest, date, and ``read``.
+    """The newest version of each stored page: address, digest, date, ``own_site`` and ``read``.
+
+    ``own_site`` is True on the entity's primary domain; a stored page can also be a register's.
 
     ``read`` is False when that version has no stored text, also where :func:`_newest_pages` gives
     an older one, and for a page of an ``excluded`` domain.
     """
     with_text = {(url, sha) for _, url, sha, _ in _newest_pages(con, entity_id)}
+    row = con.execute("SELECT primary_domain FROM entity WHERE id = ?", (entity_id,)).fetchone()
+    domain = str(row[0] or "").lower() if row else ""
     done: set[str] = set()
     pages: list[dict[str, object]] = []
     for url, sha, fetched in con.execute(_OWN_PAGES_SQL, (entity_id, _SOURCE_KIND)):
@@ -10002,7 +10006,12 @@ def _own_pages(
             continue
         done.add(key)
         read = (url, sha) in with_text and not (excluded and excluded.refuse(url))
-        pages.append({"url": url, "sha256": sha, "retrieved_utc": fetched, "read": read})
+        host = (urlsplit(url).hostname or "").lower()
+        own_site = bool(domain) and (host == domain or host.endswith(f".{domain}"))
+        pages.append(
+            {"url": url, "sha256": sha, "retrieved_utc": fetched, "own_site": own_site,
+             "read": read}
+        )  # fmt: skip
     return pages
 
 
@@ -10046,7 +10055,7 @@ def _mark_repeat_pages(
 def _units_of_search(
     declared: Path, store: Path, con: sqlite3.Connection, known: Collection[int]
 ) -> dict[int, tuple[str, int]]:
-    """Per declared unit row: the digest of its declaration, and its stored pages that count."""
+    """Per declared unit row: the digest of its declaration, and its own-site pages that count."""
 
     def count(
         units: Mapping[int, unit_rows_mod.UnitRow],
@@ -10054,7 +10063,11 @@ def _units_of_search(
     ) -> dict[int, tuple[str, int]]:
         found = {}
         for eid, unit in units.items():
-            pages = [(str(p["url"]), str(p["sha256"])) for p in _own_pages(con, eid) if p["read"]]
+            pages = [
+                (str(p["url"]), str(p["sha256"]))
+                for p in _own_pages(con, eid)
+                if p["read"] and p["own_site"]
+            ]
             n = sum(unit.counts(u, partial(page_text, u, sha, None)) is True for u, sha in pages)
             found[eid] = (unit_rows_mod.declaration_digest({eid: unit}), n)
         return found

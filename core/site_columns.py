@@ -631,8 +631,9 @@ def search_record(
     """The record of one provider and column: what was read, who was asked, what they answered.
 
     ``pages`` are all stored own pages, each with its address, digest, date and ``read``: whether
-    the text of its newest version was among what was asked, or only ``repeats`` it. ``text`` is
-    what there was to ask: their :func:`distinct_passages`. ``unit`` is, for a declared unit row,
+    the text of its newest version was among what was asked, or only ``repeats`` it; ``own_site``:
+    whether it is on the provider's own domain, not for example on a register's. ``text`` is what
+    there was to ask: their :func:`distinct_passages`. ``unit`` is, for a declared unit row,
     the digest of its declaration and how many of the pages count for the unit.
     """
     return {
@@ -696,6 +697,8 @@ def search_gap(
         return "a page without address, digest or date"
     if not all(p.get("read") is True for p in pages):
         return "a stored page whose text was not read"
+    if not any(p.get("own_site") is True for p in pages):
+        return "no stored page of the provider's own site"
     if not record.get("judge_model"):
         return "no judge model"
     chars = record.get("chars")
