@@ -30,6 +30,7 @@ import copy
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -271,6 +272,19 @@ def reasoning_fields(provider: str, reasoning: Reasoning | ReasoningEffort) -> M
             f" {', '.join(known)}"
         )
     return known[reasoning]
+
+
+# The whole answer is one code fence, untagged or tagged json (LLM-714).
+_JSON_FENCE: Final = re.compile(r"\s*```(?:json)?\r?\n(.*)\n```\s*", re.DOTALL | re.IGNORECASE)
+
+
+def _unfenced(text: str) -> str:
+    """The content of the one fence around ``text``, else ``text`` unchanged.
+
+    Text between two fences stays in the content, where :func:`_parse_structured` refuses it.
+    """
+    match = _JSON_FENCE.fullmatch(text)
+    return text if match is None else match.group(1)
 
 
 def _parse_structured(text: str, *, source: str) -> dict[str, object]:
@@ -551,6 +565,8 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
                     f"{self._max_tokens})"
                 )
             text = self._text(payload)
+            if json_schema is not None:
+                text = _unfenced(text)
             parsed = (
                 _parse_structured(text, source="model output") if json_schema is not None else None
             )
