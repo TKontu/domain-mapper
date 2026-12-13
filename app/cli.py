@@ -5561,6 +5561,13 @@ class _AssessUnitFailed(Exception):
     """Raised by the assess unit handler (error already printed) so the unit and run fail."""
 
 
+class _AssessUnitDeferred(Exception):
+    """ASSESS-719: the stale brief lacks the offering the pair needs; nothing asked or stored."""
+
+
+_ASSESS_DEFERRED = "deferred: profile is stale, rebuild it with landscape understand"
+
+
 _AssessOutcome = tuple[list[Any], Any, Any, int, str | None]
 
 
@@ -5608,18 +5615,18 @@ def _brief_stale_warn(pack: ScopePack, brief: Any, digest_sha: str | None = None
 
     BO-15: with ``digest_sha`` (the entity's current digest), a brief built from another digest
     is stale too. A brief without a stored offering hash (built before BO-10) and a matching
-    digest is unknown: warn, keep the gate."""
+    digest is unknown: warn, keep the gate. The gate defers what a stale brief cannot decide
+    (ASSESS-719)."""
     digest_mismatch = digest_sha is not None and assess_staged.digest_stale(brief, digest_sha)
     stale = assess_staged.brief_stale(
         brief, understand_mod.offering_hash(pack.rubric.offerings), digest_sha
     )
     if stale is not False and brief.id not in _STALE_WARNED:
         _STALE_WARNED.add(brief.id)
-        why = "is stale (built against another offering list; inventory gate skipped)"
+        why = "is stale (built against another offering list)"
         if digest_mismatch:
             why = (
-                "is stale (digest mismatch: built from another site digest than the current"
-                " chunks; inventory gate skipped)"
+                "is stale (digest mismatch: built from another site digest than the current chunks)"
             )
         elif stale is None:
             why = "has no stored offering hash (staleness unknown; inventory gate kept)"
@@ -5891,6 +5898,8 @@ def _run_assess_unit(
     With ``batch`` (CV-07 batched criteria) the hash also covers the batch prompt version and a
     gated-in unit stores ``batched`` (a :class:`core.assess_staged.StagedOutcome` from
     :func:`core.assess_staged.assess_staged_batch`, or the exception it raised) instead of a call.
+    A pair the gate defers (stale brief, ASSESS-719) raises :class:`_AssessUnitDeferred`: no unit is
+    written or reopened, so the pair runs once the brief is rebuilt.
     """
     key = f"{entity_id}:{criterion.id}"
     outcome: _AssessOutcome | None = None
@@ -5909,6 +5918,8 @@ def _run_assess_unit(
             extractor_model=llm.model, verifier_model=verify_llm.model,
             default_models=default_models,
         )  # fmt: skip
+        if gated is not None and gated.deferred:
+            return
         relabelled = functools.partial(
             _assessment_labels_changed, engine, pack, entity_id, criterion.id
         )
@@ -6058,6 +6069,8 @@ def _run_assess_unit(
         outcome = (chunks, extraction, routed, assessment_id, None)
 
     summary = StageRunner(engine).run("assess", units(), handle, run_id=run_id, catch=())
+    if gated is not None and gated.deferred:
+        raise _AssessUnitDeferred
     return None if summary.skipped else outcome
 
 
@@ -6125,6 +6138,7 @@ def _assess_batch_owed(
 ) -> list[tuple[Any, Any]]:
     """``(criterion, gate result)`` of each criterion of the entity whose batch unit is not done.
 
+    Deferred criteria (stale brief, ASSESS-719) are left out: this run does not do them.
     No model call. ``hash_kw``: the other arguments of :func:`_assess_unit_hash`.
     """
     owed: list[tuple[Any, Any]] = []
@@ -6133,6 +6147,8 @@ def _assess_batch_owed(
             engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
             staged=True, batch=True, **hash_kw,
         )  # fmt: skip
+        if gated.deferred:
+            continue
         key = f"{entity_id}:{criterion.id}"
         relabelled = functools.partial(
             _assessment_labels_changed, engine, pack, entity_id, criterion.id
@@ -6181,15 +6197,17 @@ def _run_assess_batch(
     partial_support: bool = False,
     entity_identity: bool = False,
     default_models: tuple[str, str] | None = None,
-) -> tuple[int, int, list[str]]:
+) -> tuple[int, int, int, list[str]]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
 
     Gated-out criteria are stored with their abstain reason and no call; units already ``done``
-    for their (batch) hash are skipped. Prints ``criterion ID skipped|failed`` or ``criterion ID
-    status S route KIND assessment N`` per criterion, then ``skipped N``. Returns ``(failed,
-    adjudicated, not_done)``: the failed-unit count, the count of stored outcomes whose checks
-    failed or that route ``adjudicate``, and the ids of the criteria the spend cap left undone; a
+    for their (batch) hash are skipped. Prints ``criterion ID skipped|failed``, ``criterion ID
+    deferred: ...`` (stale brief, ASSESS-719: nothing asked or stored, not failed) or ``criterion ID
+    status S route KIND assessment N`` per criterion, then ``skipped N``, with ``deferred M`` when
+    M > 0. Returns ``(failed, adjudicated, deferred, not_done)``: the failed-unit count, the count
+    of stored outcomes whose checks failed or that route ``adjudicate``, the count of deferred
+    criteria, and the ids of the criteria the spend cap left undone; a
     batch ``AssessError``/``LlmError``/``EmbeddingError`` fails every gated-in unit.
 
     CAP-701: after ``LlmBudgetExceeded`` the outcomes finished before it are stored, and so are
@@ -6238,7 +6256,7 @@ def _run_assess_batch(
     except (AssessError, LlmError, EmbeddingError) as exc:
         typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
         error = AssessError(f"batch failed: {type(exc).__name__}")
-    failed = skipped = adjudicated = 0
+    failed = skipped = adjudicated = deferred = 0
     for criterion in criteria:
         if criterion.id in not_done:
             continue
@@ -6259,6 +6277,10 @@ def _run_assess_batch(
             failed += 1
             typer.echo(f"criterion {criterion.id} failed")
             continue
+        except _AssessUnitDeferred:
+            deferred += 1
+            typer.echo(f"criterion {criterion.id} {_ASSESS_DEFERRED}")
+            continue
         if outcome is None:
             skipped += 1
             typer.echo(f"criterion {criterion.id} skipped")
@@ -6270,8 +6292,13 @@ def _run_assess_batch(
             f"criterion {criterion.id} status {extraction.status} route {routed.kind} "
             f"assessment {assessment_id} omitted {extraction.omitted}"
         )
-    typer.echo(f"skipped {skipped}" + _left(not_done))
-    return failed, adjudicated, not_done
+    typer.echo(f"skipped {skipped}" + _deferred(deferred) + _left(not_done))
+    return failed, adjudicated, deferred, not_done
+
+
+def _deferred(count: int) -> str:
+    """`` deferred N`` for a count line, empty when nothing was deferred (ASSESS-719)."""
+    return f" deferred {count}" if count else ""
 
 
 ASSESS_ALL_PAGE = 500  # entity ids per briefs page in ``assess --all`` (CV-07-ALL)
@@ -6326,15 +6353,16 @@ def _run_assess_all(
     brief rests on pages of an excluded domain ``skipped brief-with-excluded-pages``; entities
     without a brief are not visited, but their count prints last as ``entities without brief N``
     (omitted when N is 0). Per entity prints ``entity ID criteria N failed F
-    adjudicated A``, at the end ``entities N failed F adjudicated A``; ``limit`` caps the
-    entities processed. Returns the summed ``(failed, adjudicated)`` and ``not_done``.
+    adjudicated A``, at the end ``entities N failed F adjudicated A``, both with ``deferred D``
+    when criteria were deferred (stale brief, ASSESS-719); ``limit`` caps the entities processed.
+    Returns the summed ``(failed, adjudicated)`` and ``not_done``.
 
     CAP-701: a cap stop in one entity ends the assessing. The later entities are only read, without
     a model call or an output line, to count what this run would still have done: ``not_done`` has
     the entity id once per criterion left undone.
     """
     criteria = sum(len(t.criteria) for t in pack.rubric.topics)
-    visited = done = failed = adjudicated = 0
+    visited = done = failed = adjudicated = deferred = 0
     not_done: list[int] = []
     owed_kw = {key: v for key, v in kw.items() if key not in _NOT_HASHED}
     models = {"extractor_model": kw["llm"].model, "verifier_model": kw["verify_llm"].model}
@@ -6358,18 +6386,24 @@ def _run_assess_all(
                 )
                 not_done.extend([brief.entity_id] * len(owed))
                 continue
-            f, a, left = _run_assess_batch(
+            f, a, d, left = _run_assess_batch(
                 engine, run_id, pack, brief.entity_id, n, k, brief=brief, **kw
             )
             done, failed, adjudicated = done + 1, failed + f, adjudicated + a
+            deferred += d
             typer.echo(
                 f"entity {brief.entity_id} criteria {criteria} failed {f} adjudicated {a}"
+                + _deferred(d)
                 + _left(left)
             )
             not_done.extend([brief.entity_id] * len(left))
         if limit is not None and visited >= limit:
             break
-    typer.echo(f"entities {done} failed {failed} adjudicated {adjudicated}" + _left(not_done))
+    typer.echo(
+        f"entities {done} failed {failed} adjudicated {adjudicated}"
+        + _deferred(deferred)
+        + _left(not_done)
+    )
     no_brief = _count_entities_without_brief(engine)
     if no_brief:
         typer.echo(f"entities without brief {no_brief}")
@@ -6439,6 +6473,8 @@ def run_assess(
     shows the same context.
     RT-01: the body runs as one StageRunner unit (:func:`_run_assess_unit`); an unchanged pair
     already ``done`` prints ``skipped 1``, exits 0 and closes the run ``finished``.
+    ASSESS-719: so does a pair whose required offering is missing from a stale brief, printing
+    ``deferred: ... 1``; it has no unit and no answer row, and the earlier answer stays the latest.
     CV-07: ``staged`` runs step 7c (gate, conditioned prompt, blind criterion verifier) and stores
     ``pipeline = staged`` with ``abstain_reason`` and ``entity_brief_id``. An entity with stored
     chunks but no entity brief exits 2 before any run row (run ``landscape understand`` first);
@@ -6651,7 +6687,7 @@ def run_assess(
         assert entity_id is not None
         if batch:
             try:
-                failed, adjudicated, undone = _run_assess_batch(
+                failed, adjudicated, _, undone = _run_assess_batch(
                     engine, run_id, pack, entity_id, n, k, llm=llm, verify_llm=verify_llm,
                     embedder=embedder, embedding_model=embedding_model, reranker=reranker,
                     rerank_model=rerank_model, brief=brief, gate_confidence=gate_level,
@@ -6713,6 +6749,10 @@ def run_assess(
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
             raise typer.Exit(1) from None
+        except _AssessUnitDeferred:
+            _close_run(engine, run_id, FINISHED)
+            typer.echo(f"{_ASSESS_DEFERRED} 1")
+            return
         except SQLAlchemyError:
             raise  # the outer handler closes the run best-effort and prints one line (AB-01)
         except BaseException as exc:

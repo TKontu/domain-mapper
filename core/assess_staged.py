@@ -6,7 +6,8 @@ Design ``docs/reviews/convergence-design-236.md`` §3.4, §6.1-§6.3. Opt-in beh
 - :func:`gate` (§3.4.1): a criterion with ``requires`` passes only when the current brief holds
   an item for a required offering with relation in ``delivery`` and confidence at least
   ``medium``; otherwise a ``silent`` outcome with an abstain reason and no model call. A brief
-  flagged ``not_a_provider`` (``coverage_json``) abstains for every criterion. Criteria without
+  flagged ``not_a_provider`` (``coverage_json``) abstains for every criterion. A required offering
+  missing from a stale brief defers the pair: no call and no outcome (ASSESS-719). Criteria without
   ``requires`` pass with no items (§3.4.5, profile context only).
 - :func:`order_evidence` (§3.4.2): the gated items' quoted chunks first, then retrieval chunks.
 - :func:`build_staged_prompt` (§3.4.3): a new prompt version with a not-quotable context block
@@ -84,11 +85,14 @@ class GateResult:
 
     ``ceiling`` is set only under ``--gate-ceiling`` (:func:`gate_ceiling`) for a soft failure
     that runs the extractor anyway; ``None`` otherwise.
+    ``deferred`` (ASSESS-719): a stale brief can neither open nor close the question, so the caller
+    must not ask it and must not record an answer; ``reason`` is ``None`` then.
     """
 
     reason: str | None
     items: tuple[CurrentOffering, ...] = ()
     ceiling: Ceiling | None = None
+    deferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -184,8 +188,9 @@ def gate(
     accepts medium and high); any other value, including the removed ``low``, raises ``ValueError``.
     ``own_service`` (CV-10, opt-in): a required offering that would cause ``not_self_delivered`` or
     ``weak_delivery_evidence`` is accepted when :func:`own_service_marked`; stored data only.
-    ``stale`` (BO-10, see :func:`brief_stale`): the inventory was built against another offering
-    list, so a required offering missing from it is not ``not_in_inventory`` (gate passes).
+    ``stale`` (BO-10, BO-15, see :func:`brief_stale`): the inventory was built from another offering
+    list or site digest, so a required offering missing from it is not ``not_in_inventory``. It does
+    not open the question either: the result is ``deferred`` (ASSESS-719).
     """
     if confidence not in _GATE_ACCEPTED:
         raise ValueError(f"unknown gate confidence {confidence!r}")
@@ -196,7 +201,7 @@ def gate(
         return GateResult(None)
     required = [o for o in brief.offerings if o.offering_id in criterion.requires]
     if not required:
-        return GateResult(None) if stale else GateResult(NOT_IN_INVENTORY)
+        return GateResult(None, deferred=True) if stale else GateResult(NOT_IN_INVENTORY)
     delivered = [o for o in required if o.relation in criterion.delivery]
     if own_service:
         accepted = tuple(
