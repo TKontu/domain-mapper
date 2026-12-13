@@ -28,8 +28,11 @@ EXPORT-706: of the facts of a declared row only register values count, in all th
 for exported and stored facts alike (:func:`filter_facts`). The rule of :mod:`core.document_owner`
 for assessments shares :func:`without_status`, :func:`with_reservation` and :func:`withhold_scores`.
 
+ASSESS-724: ``landscape export --publish-gate`` applies the page rule to the answers the gate would
+publish (:func:`publish_reasons`), so that judges who accept a group page cannot publish it.
+
 Pure helpers; the caller reads the page text. Production callers: ``landscape capability-map``,
-``landscape mosaic`` and ``landscape compare``, each with ``--unit-rows``.
+``landscape mosaic``, ``landscape compare`` and ``landscape export``, each with ``--unit-rows``.
 """
 
 from __future__ import annotations
@@ -72,6 +75,8 @@ UNIT_REASON_WORDS: Final[Mapping[str, str]] = {
     " the status may rest on it",
 }
 """Why a declared row's criterion shows no status, or a status with a reservation."""
+PUBLISH_REASONS: Final = (GROUP_EVIDENCE, NO_PAGE_TEXT, NO_EVIDENCE)
+"""Those that withhold an answer from publication (``landscape export --unit-rows``)."""
 WITHHELD_WORDS: Final[Mapping[str, str]] = {
     "unit_withheld": "evidence not tied to the unit",
     "document_withheld": "a document that does not name the provider",
@@ -466,6 +471,21 @@ def filter_assessments(
             new["facts"] = kept_facts
         out.append(new)
     return out, counts, hit
+
+
+def publish_reasons(
+    rows: Iterable[Mapping[str, Any]],
+    units: Mapping[int, UnitRow],
+    page_text: Callable[[str, int | None], str | None],
+) -> dict[int, str | None]:
+    """Assessment id -> reason id of each of ``rows``; ``None``: it rests on the unit's pages only.
+
+    One of :data:`PUBLISH_REASONS` when none of the row's evidence counts,
+    :data:`PARTLY_GROUP_EVIDENCE` when part of it does, as :func:`filter_assessments` decides.
+    ``rows`` have an ``id``, a status that states something and the evidence that status rests on.
+    """
+    found, _, _ = filter_assessments(rows, units, page_text, ())
+    return {int(r["id"]): r.get("unit_reason") or r.get("abstain_reason") for r in found}
 
 
 def withhold_scores(
