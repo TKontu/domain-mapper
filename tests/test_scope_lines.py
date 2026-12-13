@@ -6,11 +6,13 @@ import io
 import json
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from adapters.scope_document import read_pages
 from core import capability_map as cm
+from core import review_site as rs
 from core import scope_lines as sl
 
 LAYOUT = {
@@ -343,6 +345,84 @@ def test_the_scope_group_counts_listed_providers_for_the_two_provider_rule() -> 
     assert cm.select_columns([one, two], providers) == [two]
 
 
+# --- PAGE-715: how the links were checked ---------------------------------------------------------
+
+
+def _links(check: object) -> str:
+    return json.dumps({**RULES, "links_checked": check})
+
+
+def _method(**report: object) -> str:
+    return rs.render_method([], [cm.Provider(1, "One")], {"rule": "r1", **report})
+
+
+def test_the_method_page_states_the_recorded_check_with_its_figures() -> None:
+    text = _links({"judges": 1, "expert": False, "links": 40, "not_supported": 3})
+    assert len(sl.load_column_rules(text)) == 2  # the rules are read as before
+    page = _method(link_check=sl.load_link_check(text))
+    assert (
+        "one LLM judge checked them; no qualified second judge confirmed them. No expert has read"
+        " them. Links judged: 40, of which not supported: 3." in page
+    )
+
+
+def test_the_method_page_gives_no_figure_that_the_file_does_not_give() -> None:
+    page = _method(link_check=sl.load_link_check(_links({"judges": 1, "expert": False})))
+    assert "No expert has read them.</li>" in page and "Links judged" not in page
+
+
+@pytest.mark.parametrize(
+    ("check", "words"),
+    [
+        ({"judges": 2, "expert": False}, "2 LLM judges each checked them. No expert has read them"),
+        ({"judges": 0, "expert": True}, "no LLM judge checked them. An expert has read them"),
+    ],
+)
+def test_the_method_page_follows_the_record(check: object, words: str) -> None:
+    page = _method(link_check=sl.load_link_check(_links(check)))
+    assert words in page and "second judge" not in page
+
+
+def test_a_file_without_the_field_is_said_to_record_no_check() -> None:
+    check = sl.load_link_check(json.dumps(RULES))
+    assert check is None
+    page = _method(link_check=check)
+    assert "records no check" in page and "LLM judge" not in page
+
+
+def test_a_map_without_scope_lines_says_nothing_about_links() -> None:
+    page = _method()
+    assert rs.LINK_CHECK_LABEL not in page
+    added = f"<li>{rs.link_check_note(None)}</li>"
+    assert _method(link_check=None).replace(added, "") == page
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        None,
+        "one judge",
+        {},
+        {"judges": 1},
+        {"expert": False},
+        {"judges": 0, "expert": False},
+        {"judges": -1, "expert": True},
+        {"judges": True, "expert": False},
+        {"judges": 1, "expert": "no"},
+        {"judges": 1, "expert": False, "links": 40},
+        {"judges": 1, "expert": False, "not_supported": 3},
+        {"judges": 1, "expert": False, "links": 0, "not_supported": 0},
+        {"judges": 1, "expert": False, "links": 40, "not_supported": 41},
+        {"judges": 1, "expert": False, "links": 40, "not_supported": -1},
+        {"judges": 1, "expert": False, "links": 40.0, "not_supported": 3},
+        {"judges": 1, "expert": False, "date": "2026-01-01"},
+    ],
+)
+def test_a_malformed_record_of_the_check_is_refused(check: object) -> None:
+    with pytest.raises(sl.ScopeLinesError, match="links_checked"):
+        sl.load_link_check(_links(check))
+
+
 # --- commands ------------------------------------------------------------------------------------
 
 
@@ -433,6 +513,28 @@ def test_scope_lines_command_and_map(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert fill["scope_lines"]["scope_group_cells"] == {}  # one accredited provider: no column
     assert fill["after_without_scope_group"]["filled"] == fill["after"]["overall"]["filled"]
     assert "accredited" in (tmp_path / "o" / "capability-map.html").read_text()
+    method = Path("pages") / f"{rs.METHOD_ID}.html"
+    assert "records no check" in (tmp_path / "o" / method).read_text()
+
+    def with_check(name: str, check: object) -> Any:  # PAGE-715
+        (tmp_path / "checked.json").write_text(_links(check))
+        return CliRunner().invoke(
+            cli.app,
+            [*base, "--out", str(tmp_path / name), "--scope-lines", str(out), "--scope-columns",
+             str(tmp_path / "checked.json")],
+        )  # fmt: skip
+
+    ran = with_check("c", {"judges": 1, "expert": False, "links": 40, "not_supported": 3})
+    assert ran.exit_code == 0, ran.output
+    assert "Links judged: 40, of which not supported: 3." in (tmp_path / "c" / method).read_text()
+    assert (tmp_path / "c" / "fill.json").read_text() == (tmp_path / "o/fill.json").read_text()
+    ran = with_check("d", {"judges": "one", "expert": False})
+    assert ran.exit_code == 2 and "links_checked" in ran.output
+    assert not (tmp_path / "d").exists()
+    ran = CliRunner().invoke(cli.app, [*base, "--out", str(tmp_path / "n")])
+    assert ran.exit_code == 0, ran.output
+    assert rs.LINK_CHECK_LABEL not in (tmp_path / "n" / method).read_text()
+
     ran = CliRunner().invoke(
         cli.app, [*base, "--out", str(tmp_path / "p"), "--scope-lines", str(out)]
     )

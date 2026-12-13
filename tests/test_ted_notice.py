@@ -9,12 +9,12 @@ from core.tender_match import MatchEntity, award_outcome
 from tests.ted_notice_files import notice_xml
 
 WINNER = MatchEntity(1, "Beta Words Oy", ("1111111-1",))
-LOSER = MatchEntity(2, "Delta Phrase", ("2222222-2",))
+LOSER = MatchEntity(2, "Delta Phrase AB", ("2222222-2",))
 MEMBER = MatchEntity(3, "Gamma Text AB", ("3333333-3",))
 ORGS = {
-    "ORG-1": ("Beta Words", "FI11111111"),
+    "ORG-1": ("Beta Words Oy", "FI11111111"),
     "ORG-2": ("Delta Phrase Ab", "2222222-2"),
-    "ORG-3": ("Gamma Text", "3333333-3"),
+    "ORG-3": ("Gamma Text Ab", "3333333-3"),
 }
 PARTIES = {"TPA-1": ["ORG-1", "ORG-3"], "TPA-2": ["ORG-2"]}
 
@@ -37,7 +37,7 @@ def test_winner_consortium_member_and_loser(matched_by: str) -> None:
 
 
 def test_identifier_match_is_not_compared_by_name() -> None:
-    namesake = MatchEntity(9, "Beta Words", ("9999999-9",))
+    namesake = MatchEntity(9, "Beta Words Oy", ("9999999-9",))
     assert outcome(one_lot([["TEN-1"]]), namesake, "id") == "not_known"
     assert outcome(one_lot([["TEN-1"]]), namesake, "name") == "won"
 

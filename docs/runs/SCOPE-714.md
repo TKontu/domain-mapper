@@ -1,5 +1,7 @@
 # SCOPE-714: second judge for the links between accredited scope lines and columns (round 714 / A3)
 
+> Note of round 715: the links between accredited scope lines and columns were checked by one LLM judge only (1 of 834 not supported, 0.1%, 95% interval 0.0-0.7); no qualified second judge confirmed them, and no expert has read them ([SCOPE-715](SCOPE-715.md)).
+
 Base c6393ee. Aggregates only (D-003). Every verdict is LLM-built, no expert. Candidate letters as in [SCOPE-713](SCOPE-713.md).
 **Result: no qualified second judge, stopped on cost after the probe. Candidate D (kimi-k2.6, default reasoning) can answer with smaller batches and a higher limit, but controls plus sample
 would cost about 20 USD by the forecast rule set beforehand, and about 10 USD if every answer were usable (limit 4.00). The 125 controls and the 300 links were not run, so D is neither qualified nor

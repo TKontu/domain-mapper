@@ -9,9 +9,14 @@ from pathlib import Path
 import pytest
 import yaml
 
+from adapters.ted_notice import Bidder as TenderBidder
+from adapters.ted_notice import NoticeTenders as TenderNotice
+from adapters.ted_notice import Tender as NoticeTender
 from core.scope_pack import ScopePackError, load_scope_pack
 from core.tender_match import (
+    Match,
     MatchEntity,
+    award_outcome,
     in_window,
     match_award,
     normalise_supplier,
@@ -88,9 +93,90 @@ def test_identifier_match_wins_over_name() -> None:
 
 def test_name_match_with_legal_form_normalisation() -> None:
     assert normalise_supplier("WIDGET WORKS, OYJ") == "widget works"
-    m = match_award("widget-works oyj", [], ENTITIES)
+    m = match_award("widget-works OY", [], ENTITIES)
     assert (m.outcome, m.entity_ids) == ("name", (1,))
-    assert match_award("Gadget Ltd.", [], ENTITIES).entity_ids == (2,)
+
+
+# TENDER-716: a name is credited only when the legal forms agree.
+
+
+@pytest.mark.parametrize(
+    ("supplier", "entity"),
+    [
+        ("Gadget Ltd.", "Gadget AB"),
+        ("Gadget AB", "Gadget Oy"),
+        ("Gadget Oyj", "Gadget Oy"),
+        ("Gadget Aktiebolag", "Gadget Oy"),
+        ("AB Gadget", "Gadget Osakeyhtiö"),
+        ("Gadget B.V.", "Gadget S.A."),
+    ],
+)
+def test_another_legal_form_is_another_company(supplier: str, entity: str) -> None:
+    assert match_award(supplier, [], [MatchEntity(1, entity)]).outcome == "unmatched"
+
+
+@pytest.mark.parametrize(
+    ("supplier", "entity"),
+    [
+        ("GADGET OY", "Gadget Oy"),
+        ("Oy Gadget", "Gadget Oy"),
+        ("Gadget, O.Y.", "Gadget Oy"),
+        ("Gadget osakeyhtiö", "Oy Gadget"),
+        ("Aktiebolaget Gadget", "Gadget AB (publ)"),
+        ("Gadget Limited", "Gadget Ltd."),
+        ("Gadget A/S", "Gadget AS"),
+        ("Gadget B.V.", "Gadget BV"),
+        ("Gadget Sp. z o.o.", "Gadget sp zoo"),
+        ("Gadget Gesellschaft mit beschränkter Haftung", "Gadget GmbH"),
+        ("Gadget GmbH & Co. KG", "Gadget GmbH & Co KG"),
+        ("Gadget", "GADGET"),  # neither states a form
+    ],
+)
+def test_one_legal_form_written_differently_matches(supplier: str, entity: str) -> None:
+    for a, b in ((supplier, entity), (entity, supplier)):
+        assert match_award(a, [], [MatchEntity(1, b)]) == Match("name", (1,))
+
+
+@pytest.mark.parametrize(
+    ("supplier", "entity"),
+    [
+        ("Gadget", "Gadget Oy"),
+        ("Gadget (fictional)", "Gadget B.V."),
+        ("Gadget GmbH", "Gadget GmbH & Co. KG"),  # some forms in common, not all
+        ("Oy Gadget Ab", "Gadget AB"),
+    ],
+)
+def test_missing_or_partly_equal_legal_form_is_ambiguous(supplier: str, entity: str) -> None:
+    for a, b in ((supplier, entity), (entity, supplier)):
+        assert match_award(a, [], [MatchEntity(1, b)]) == Match("ambiguous", (1,))
+
+
+def test_legal_form_decides_between_entities_of_one_name() -> None:
+    sisters = [MatchEntity(1, "Gadget AB"), MatchEntity(2, "Gadget Oy")]
+    assert match_award("Gadget Oy", [], sisters) == Match("name", (2,))
+    assert match_award("Gadget", [], sisters) == Match("ambiguous", (1, 2))
+    # An entity without a form could be the same company as the exact one: not decided.
+    unclear = [*sisters, MatchEntity(3, "Gadget")]
+    assert match_award("Gadget Oy", [], unclear) == Match("ambiguous", (2, 3))
+
+
+def test_identifier_decides_before_the_legal_form() -> None:
+    assert match_award("Widget Works AB", ["1234567-8"], ENTITIES) == Match("id", (1,))
+
+
+def test_initials_before_a_name_are_no_legal_form() -> None:
+    assert match_award("A.B. Gadget", [], [MatchEntity(1, "Gadget AB")]).outcome == "unmatched"
+
+
+def test_sister_company_winning_the_notice_is_no_win_by_name() -> None:
+    def notice(winner: str) -> TenderNotice:
+        bidders = (TenderBidder((winner,), ()),)
+        return TenderNotice((NoticeTender(("LOT-1",), bidders, True),), True)
+
+    entity = MatchEntity(2, "Gadget AB")
+    assert award_outcome(notice("Gadget Oy"), entity, "name") == "not_known"
+    assert award_outcome(notice("Gadget"), entity, "name") == "not_known"
+    assert award_outcome(notice("Gadget Aktiebolag"), entity, "name") == "won"
 
 
 def test_ambiguous_name_is_not_matched() -> None:

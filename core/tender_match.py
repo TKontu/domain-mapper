@@ -3,9 +3,10 @@
 Loop-manager ruling r581: an award winner is matched to an entity by a checkable business id
 first, then by normalized name; only awards dated within the window (default five years) count;
 the source tier is ``third_party``. :func:`match_award` is pure (no I/O): an exact identifier
-match wins; otherwise the supplier name, folded by :func:`normalise_supplier` (case, punctuation,
-legal-form suffixes such as oy/oyj/ab/ltd/gmbh), must equal exactly one entity's folded name. A
-name shared by several entities is ``ambiguous`` and never guessed.
+match wins; otherwise the supplier name without its legal form must equal exactly one entity's,
+and the legal forms must agree (TENDER-716, :func:`same_company`): two different forms are two
+companies, and a form only one side states is ``ambiguous``, as is a name of several entities. An
+ambiguous name is never guessed.
 
 :class:`TenderAwardMatchRow` is an additive table (``core.runs.create_all`` adds it, no
 destructive migration): one row per ``(entity_id, notice_id)``, so a rerun stores nothing new.
@@ -38,8 +39,18 @@ LEGAL_FORMS: Final = frozenset(
         "sp", "zoo", "oü", "uab", "sia", "ehf",
     }
 )  # fmt: skip
+_SPELLED_FORMS: Final[Mapping[str, str]] = {
+    "osakeyhtiö": "oy", "julkinen osakeyhtiö": "oyj", "kommandiittiyhtiö": "ky",
+    "avoin yhtiö": "ay", "aktiebolag": "ab", "aktiebolaget": "ab", "aksjeselskap": "as",
+    "aktieselskab": "as", "allmennaksjeselskap": "asa", "anpartsselskab": "aps",
+    "limited": "ltd", "public limited company": "plc", "incorporated": "inc",
+    "corporation": "corp", "company": "co", "gesellschaft mit beschränkter haftung": "gmbh",
+    "aktiengesellschaft": "ag", "kommanditgesellschaft": "kg", "sp z o o": "sp zoo",
+}  # fmt: skip
+"""Legal forms in full, as folded words, and the :data:`LEGAL_FORMS` words they stand for."""
 _PUNCT = re.compile(r"[^\w]+")
 
+NameAgreement = Literal["same", "unclear", "different"]
 Outcome = Literal["id", "name", "ambiguous", "unmatched"]
 AwardOutcome = Literal["won", "lost", "not_known"]
 
@@ -61,16 +72,65 @@ class Match:
     entity_ids: tuple[int, ...] = ()
 
 
-def normalise_supplier(name: str) -> str:
-    """Fold a company name: NFKC casefold, punctuation to space, trailing legal forms dropped."""
+def _words(name: str) -> list[str]:
     text = unicodedata.normalize("NFKC", name).casefold()
     text = re.sub(r"\([^)]*\)", " ", text)  # "(fictional)", "(publ)"
-    words = _PUNCT.sub(" ", text).split()
+    return _PUNCT.sub(" ", text).split()
+
+
+def normalise_supplier(name: str) -> str:
+    """Fold a company name: NFKC casefold, punctuation to space, outer legal forms dropped.
+
+    Two names with one fold can be two companies; :func:`same_company` compares the forms too.
+    """
+    words = _words(name)
     while len(words) > 1 and words[-1] in LEGAL_FORMS:
         words.pop()
     while len(words) > 1 and words[0] in LEGAL_FORMS:
         words.pop(0)
     return " ".join(words)
+
+
+def _form(words: Sequence[str]) -> str | None:
+    """The legal form these words are: in full, abbreviated, or as single letters ("b.v.")."""
+    text = " ".join(words)
+    if text in _SPELLED_FORMS:
+        return _SPELLED_FORMS[text]
+    if len(words) > 1:
+        text = "".join(words) if all(len(w) == 1 for w in words) else ""
+    return text if text in LEGAL_FORMS else None
+
+
+def split_legal_form(name: str) -> tuple[str, frozenset[str]]:
+    """The folded name without its outer legal forms, and those forms abbreviated.
+
+    Before the name only one word counts as a form: "A.B. Gadget" starts with initials.
+    """
+    words = _words(name)
+    forms: set[str] = set()
+    size = 4  # words of the longest form
+    while size:
+        form = _form(words[-size:]) if len(words) > size else None
+        if form is None:
+            size -= 1
+            continue
+        forms.update(form.split())
+        del words[-size:]
+        size = 4
+    while len(words) > 1 and (form := _form(words[:1])):
+        forms.update(form.split())
+        words.pop(0)
+    return " ".join(words), frozenset(forms)
+
+
+def same_company(a: tuple[str, frozenset[str]], b: tuple[str, frozenset[str]]) -> NameAgreement:
+    """Compare two names split by :func:`split_legal_form`.
+
+    ``unclear``: one name, but only one side states a form, or the forms agree only in part.
+    """
+    if not a[0] or a[0] != b[0] or (a[1] and b[1] and not a[1] & b[1]):
+        return "different"
+    return "same" if a[1] == b[1] else "unclear"
 
 
 _FI_VAT = re.compile(r"fi(\d{8})")
@@ -89,7 +149,7 @@ def normalise_identifier(value: str) -> str:
 def match_award(
     supplier: str | None, winner_ids: Sequence[str], entities: Sequence[MatchEntity]
 ) -> Match:
-    """Match one award winner to entities: identifier first, then normalized name."""
+    """Match one award winner to entities: identifier first, then name and legal form."""
     wanted = {normalise_identifier(v) for v in winner_ids if v.strip()}
     if wanted:
         by_id = sorted(
@@ -99,15 +159,14 @@ def match_award(
             return Match("id", (by_id[0],))
         if len(by_id) > 1:
             return Match("ambiguous", tuple(by_id))
-    folded = normalise_supplier(supplier or "")
-    if not folded:
+    name = split_legal_form(supplier or "")
+    compared = [(e.id, same_company(name, split_legal_form(e.name))) for e in entities]
+    by_name = sorted({i for i, agreement in compared if agreement != "different"})
+    if not by_name:
         return Match("unmatched")
-    by_name = sorted({e.id for e in entities if normalise_supplier(e.name) == folded})
-    if len(by_name) == 1:
+    if len(by_name) == 1 and (by_name[0], "same") in compared:
         return Match("name", (by_name[0],))
-    if by_name:
-        return Match("ambiguous", tuple(by_name))
-    return Match("unmatched")
+    return Match("ambiguous", tuple(by_name))
 
 
 class Bidder(Protocol):
@@ -147,18 +206,18 @@ def award_outcome(
 ) -> AwardOutcome:
     """Say whether ``entity`` won: its tender, alone or in a consortium, is in a signed contract.
 
-    Bidders are compared by identifier, or by folded name when the match itself was by name.
+    Bidders are compared by identifier, or by name and legal form when the match itself was by name.
     ``lost`` needs proof: every signed contract resolves to its parties and one covers a lot the
     entity tendered for. Anything else is ``not_known``.
     """
     if notice is None:
         return "not_known"
     ids = {normalise_identifier(i) for i in entity.identifiers} - {""}
-    name = normalise_supplier(entity.name)
+    name = split_legal_form(entity.name)
 
     def same(bidder: Bidder) -> bool:
         if matched_by == "name":
-            return bool(name) and any(normalise_supplier(n) == name for n in bidder.names)
+            return any(same_company(name, split_legal_form(n)) == "same" for n in bidder.names)
         return any(normalise_identifier(i) in ids for i in bidder.identifiers)
 
     mine = [t for t in notice.tenders if any(same(b) for b in t.bidders)]
