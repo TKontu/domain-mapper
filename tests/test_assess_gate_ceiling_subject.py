@@ -80,7 +80,6 @@ def test_default_schema_has_no_subject_field() -> None:
 @pytest.mark.parametrize(
     ("b", "status", "n_items"),
     [
-        (brief(), "weak", 0),  # not_in_inventory: lowest positive status (BO-16)
         (brief(item(relation="mentioned_only")), "standard", 1),  # listed but lowered
         (brief(item(relation="unclear")), "standard", 1),
         (brief(item(confidence="low")), "standard", 1),  # weak_delivery_evidence
@@ -126,11 +125,9 @@ def test_apply_ceiling_caps_and_keeps_reason() -> None:
     assert "gate ceiling red_flag" in capped.route.reason
 
 
-def test_not_in_inventory_ceiling_keeps_red_flag_and_caps_standard() -> None:
-    """BO-16: the cap is never a value <= 0 status; it only lowers."""
-    b = brief()
-    ceiling = assess_staged.gate_ceiling(RUBRIC, ISO, b, assess_staged.gate(ISO, b))
-    assert ceiling is not None and ceiling.status == "weak"
+def test_ceiling_keeps_red_flag_and_caps_higher_statuses() -> None:
+    """BO-16: the ceiling only lowers, so a flag status stays."""
+    ceiling = assess_staged.Ceiling("weak_delivery_evidence", "weak")
     out = assess_staged.gated_outcome("x")
     for status, expected in (("standard", "weak"), ("strong", "weak"), ("red_flag", "red_flag")):
         cell = out.__class__(
@@ -138,12 +135,6 @@ def test_not_in_inventory_ceiling_keeps_red_flag_and_caps_standard() -> None:
             out.route.__class__("accept", "high", "ok"), None, None, (),
         )  # fmt: skip
         assert assess_staged.apply_ceiling(RUBRIC, cell, ceiling).extraction.status == expected
-
-
-def test_lowest_positive_falls_back_without_positive_status() -> None:
-    scale = tuple(s for s in RUBRIC.status_scale if s.value is None or s.value <= 0)
-    rubric = RUBRIC.__class__(**{**RUBRIC.__dict__, "status_scale": scale})
-    assert assess_staged._lowest_positive(rubric) == assess_staged._lowest(rubric) == "red_flag"
 
 
 def test_apply_ceiling_keeps_subject_not_direct() -> None:
@@ -203,7 +194,7 @@ def test_cli_gate_ceiling_keeps_hard_abstention(engine) -> None:  # noqa: F811
 
 def test_cli_batch_gate_ceiling_caps(engine) -> None:  # noqa: F811
     eid, ids = seed(engine, "acme", [TEXT])
-    store_brief(engine, eid, [])  # not_in_inventory for iso17100
+    store_brief(engine, eid, [offering(ids[0], confidence="low")])  # listed but weak
     answer = {"answers": [{"criterion_id": ISO.id, **_strong(ids[0])},
                           {"criterion_id": TERMS.id, "status": SILENT, "quotes": [],
                            "rationale": "No."}]}  # fmt: skip
@@ -213,7 +204,9 @@ def test_cli_batch_gate_ceiling_caps(engine) -> None:  # noqa: F811
     )
     assert llm.prompts, result.output
     rows = {r.criterion_id: r for r in assessments(engine)}
-    assert (rows[ISO.id].status, rows[ISO.id].abstain_reason) == ("weak", "not_in_inventory")
+    assert (rows[ISO.id].status, rows[ISO.id].abstain_reason) == (
+        "standard", "weak_delivery_evidence",
+    )  # fmt: skip
 
 
 # --- Proposal 2: subject match ------------------------------------------------------------------
@@ -384,7 +377,7 @@ def test_apply_ceiling_keeps_pre_cap_status() -> None:
 
 def test_cli_gate_ceiling_stores_pre_cap_status(engine) -> None:  # noqa: F811
     eid, ids = seed(engine, "acme", [TEXT])
-    store_brief(engine, eid, [])  # not_in_inventory: capped at weak
+    store_brief(engine, eid, [offering(ids[0], relation="mentioned_only")])  # one below top
     result = invoke(
         FakeLLM(_strong(ids[0])), FakeLLM(VERIFIER), "--entity", str(eid), "--criterion",
         "iso17100", *BARE_STAGED, "--gate-ceiling",
@@ -392,4 +385,4 @@ def test_cli_gate_ceiling_stores_pre_cap_status(engine) -> None:  # noqa: F811
     assert result.exit_code == 0, result.output
     [row] = assessments(engine)
     assert (row.status, row.precap_status, row.cap_reason) == (
-        "weak", "strong", "gate_ceiling:not_in_inventory")  # fmt: skip
+        "standard", "strong", "gate_ceiling:not_self_delivered")  # fmt: skip
