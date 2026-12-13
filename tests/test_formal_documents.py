@@ -125,8 +125,8 @@ LONG_TEXT = " ".join(["word"] * 320) + "."
         ("/a.pdf", [(1, "Our story"), (1, "Price list"), (0, BODY)], MARKETING),
         ("/a.pdf", [(1, "X"), (1, "Price list"), (0, BODY)], MARKETING),
         ("/a.pdf", [(0, BODY), (1, "Price list"), (0, BODY)], MARKETING),
-        # known miss: short sections are merged, so the store does not show that the title is first
-        ("/a.pdf", [(1, "Price list"), (2, "A"), (0, BODY), (2, "B"), (0, BODY)], MARKETING),
+        # merged short sections: the chunk starts at the line of "A", so the title is known to be first
+        ("/a.pdf", [(1, "Price list"), (2, "A"), (0, BODY), (2, "B"), (0, BODY)], FORMAL),
         ("/a.pdf", [None, (1, "Price list"), (0, BODY)], MARKETING),  # first text is on page 2
         ("/a.pdf", [(0, "Price list"), (0, BODY)], MARKETING),  # body text, not a heading
     ],

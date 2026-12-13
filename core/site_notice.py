@@ -16,14 +16,16 @@ chunks, in the language of the site. :func:`is_site_notice` flags these shapes o
 * **List**: at least :data:`MIN_LIST_MARKS` cookie or browser-storage marks, at least one per
   :data:`MAX_WORDS_PER_LIST_MARK` words, and at least :data:`MIN_LIST_THEMES` themes.
 
-The words are about notices only; they name no scope, provider or site. Chunking does not use this
-module: a change here changes no chunk. Pure, O(len(text)).
+The words are about notices only; they name no scope, provider or site. Chunking starts a new
+chunk at the first notice of a page, so a change here can move chunk boundaries, but no text is
+dropped by it there. Pure, O(len(text)).
 
 Residuals: languages outside the word lists, single buttons and headings ("Show details") and the
 cut-off ends of a list are kept; the sampler counts each of them once. A text that itself explains
 cookie notices can be flagged.
 
-Production caller: ``_is_skipped`` in :mod:`core.screen_store`.
+Production callers: ``_is_skipped`` in :mod:`core.screen_store`, ``_word_sections`` in
+:mod:`core.chunking`.
 """
 
 from __future__ import annotations

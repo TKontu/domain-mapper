@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import sys
+from types import FrameType
+from typing import Any
+
 import pytest
 
+from adapters import html_parser
 from adapters.html_parser import HtmlParser
 from adapters.parser import ParseError, Parser
 from core.parse_chunk import parse_and_chunk
@@ -343,3 +348,76 @@ def test_form_holding_the_main_heading_is_kept() -> None:
 )
 def test_form_without_its_own_main_heading_stays_dropped(body: bytes) -> None:
     assert parse(body).markdown == "after"
+
+
+@pytest.mark.parametrize("outer", ["main", "article"])
+def test_header_and_aside_of_the_content_are_kept(outer: str) -> None:
+    """The HTML standard: only a ``header`` outside the content is the site's (TEXT-721)."""
+    body = (
+        f"<body><header>site menu</header><{outer}><header><h1>Widget checks</h1><p>On site.</p>"
+        f"<nav>crumbs</nav></header><p>Text.</p><aside>Result: 5 days</aside>"
+        f"<footer>tags</footer></{outer}><aside>site news</aside></body>"
+    )
+    assert parse(body.encode()).markdown.split("\n\n") == [
+        "# Widget checks",
+        "On site.",
+        "Text.",
+        "Result: 5 days",
+    ]
+
+
+def _filter_form(links: int) -> bytes:
+    items = "".join(f"<p><a href='/n/{i}'>News {i}</a></p>" for i in range(links))
+    return f"<body><form><nav><a href='/'>x</a></nav>{items}</form><p>after</p></body>".encode()
+
+
+def test_form_around_a_list_of_results_is_kept() -> None:
+    assert parse(_filter_form(5)).markdown.startswith("[News 0](/n/0)\n\n[News 1](/n/1)")
+
+
+def test_form_with_a_few_links_stays_dropped() -> None:
+    assert parse(_filter_form(4)).markdown == "after"
+
+
+_UNCLOSED = {
+    "li-in-form": ("<form><ul>", "<li><a href='/x'>item</a>", "</ul></form>"),
+    "p-in-form": ("<main><form>", "<p>t<a href='/x'>item</a>", "</form></main>"),
+    "header-in-form": ("<main><form>", "<header><a href='/x'>i</a>", "</form></main>"),
+    "form-in-form": ("<main>", "<form><h1><a href='/x'>i</a>", "</main>"),
+    "stray-end-tags": ("<form><h1>t</h1>", "<p>t</b>", "</form>"),
+}
+
+
+@pytest.mark.parametrize("shape", _UNCLOSED)
+def test_work_grows_in_line_with_unclosed_tags(shape: str) -> None:
+    """Executed lines of the parser module are counted, not time, so a busy box changes nothing."""
+    before, repeated, after = _UNCLOSED[shape]
+
+    def lines(count: int) -> int:
+        body = f"<html><body>{before}{repeated * count}{after}".encode()
+        seen = 0
+
+        def trace(frame: FrameType, event: str, arg: object) -> Any:
+            nonlocal seen
+            if frame.f_code.co_filename != html_parser.__file__:
+                return None
+            seen += event == "line"
+            return trace
+
+        old = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            parse(body)
+        finally:
+            sys.settrace(old)
+        return seen
+
+    assert lines(400) < 2.2 * lines(200)
+
+
+def test_links_and_heading_of_an_inner_form_count_for_the_outer_one() -> None:
+    links = "<a href='/x'>x</a>" * 5
+    text = parse(f"<body><form>A<div><form>{links}</form></div>C</form></body>".encode()).markdown
+    assert text.split("\n\n") == ["A", "[x](/x)" * 5, "C"]
+    body = "<body><form>A<div><form><h1>T</h1></form></div>C</form></body>"
+    assert parse(body.encode()).markdown.split("\n\n") == ["A", "# T", "C"]

@@ -4,12 +4,16 @@ Ported from the operator's TKontu/raappa ``src/services/extraction/content_clean
 Two layers, language- and template-agnostic and deliberately conservative:
 
 * Layer 1 (:data:`UNIVERSAL_PATTERNS`): structural patterns that are never real content —
-  empty-alt images, skip-to-content links, bare link list items and bare image lines.
+  empty-alt images, skip-to-content links, bare link list items with a label of less than
+  40 characters (a longer one is the title of a page, not a menu label) and bare image lines.
 * Layer 2 (:func:`find_content_by_line_density`): scans from the top for the first run of
   ``min_content_lines`` low-link-density lines and treats everything before it as preamble
   (navigation). Returns 0 (keep everything) when no clear region is found.
-  :func:`removed_spans` applies that preamble only when it contains at least one link-dense
-  line, so short leading non-link lines ("Intro", "Price: 5") ahead of prose are kept.
+  :func:`removed_spans` applies that preamble only when it contains at least one menu
+  line, so short leading non-link lines ("Intro", "Price: 5") ahead of prose are kept. Of the
+  preamble only menu lines go, and the headings and short lines between two of them: on a short
+  page the first run of long lines can be the cookie notice at its end, and the page's own text
+  stands before it (TEXT-721).
 
 :func:`removed_spans` is the offset-preserving form the chunker uses: it returns the
 ``(start, end)`` ranges of the *original* text that the two layers would remove, so chunk
@@ -38,7 +42,7 @@ UNIVERSAL_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"^\[Skip to [^\]]*\]\([^)]*\)\s*\n?", re.MULTILINE | re.IGNORECASE),
     # Bare link list items: "* [Link](url)" with nothing after (described items are kept).
     re.compile(
-        r"^(?:[\*\-]\s+)\[([^\]]{1,80})\]\([^)]*(?:\([^)]*\)[^)]*)*\)\s*$",
+        r"^(?:[\*\-]\s+)\[([^\]]{1,39})\]\([^)]*(?:\([^)]*\)[^)]*)*\)\s*$",
         re.MULTILINE,
     ),
     # Bare image lines: "![alt](url)" alone on a line.
@@ -59,13 +63,17 @@ def compute_line_link_density(line: str) -> float:
 
 
 _DENSITY_THRESHOLD: Final = 0.4
+_MIN_LINE_LENGTH: Final = 20
+_MIN_TEXT_BESIDE_LINKS: Final = 60  # characters; a breadcrumb or a button row has less
+_TITLE_ITEM: Final = re.compile(r"[*-]\s+\[[^\]]{40,}\]\([^)]*\)$")  # what layer 1 keeps
+_HEADING: Final = re.compile(r"#{1,6}\s+\S")
 
 
 def find_content_by_line_density(
     content: str,
     min_content_lines: int = 3,
     density_threshold: float = _DENSITY_THRESHOLD,
-    min_line_length: int = 20,
+    min_line_length: int = _MIN_LINE_LENGTH,
     max_scan_lines: int = 200,
 ) -> int:
     """Return the character offset where real content begins, or 0 when unclear.
@@ -130,6 +138,44 @@ def _blank_spans(content: str, spans: list[tuple[int, int]]) -> str:
     return "".join(parts)
 
 
+def _beside_links(line: str) -> int:
+    """Characters of a stripped line outside its links."""
+    return len(_BARE_URL.sub("", _MD_LINK.sub("", line)).strip())
+
+
+def _is_menu_line(line: str) -> bool:
+    """Whether a stripped line is mostly links, with neither a sentence nor a title in it."""
+    if compute_line_link_density(line) < _DENSITY_THRESHOLD or _TITLE_ITEM.match(line):
+        return False
+    return _beside_links(line) < _MIN_TEXT_BESIDE_LINKS
+
+
+def _menu_spans(content: str, end: int) -> list[tuple[int, int]]:
+    """The menu lines of ``content[:end]`` and the short lines and headings that belong to them.
+
+    A heading or short line is menu only when the next longer lines on both sides are menu.
+    """
+    spans: list[tuple[int, int]] = []
+    between: list[tuple[int, int]] = []  # headings and short lines since the last longer line
+    after_menu = False
+    start = 0
+    for line in content[:end].splitlines(keepends=True):
+        stripped = line.strip()
+        span = (start, start + len(line))
+        start = span[1]
+        menu = _is_menu_line(stripped)
+        title = _HEADING.match(stripped) and _beside_links(stripped) < _MIN_TEXT_BESIDE_LINKS
+        if title or (not menu and len(stripped) < _MIN_LINE_LENGTH):
+            between.append(span)
+            continue
+        if menu:
+            spans.append(span)
+            if after_menu:
+                spans.extend(between)
+        between, after_menu = [], menu
+    return _merge(spans)
+
+
 def removed_spans(content: str) -> list[tuple[int, int]]:
     """Sorted, non-overlapping ``(start, end)`` ranges of ``content`` layers 1 and 2 remove.
 
@@ -141,11 +187,8 @@ def removed_spans(content: str) -> list[tuple[int, int]]:
     spans = _pattern_spans(content)
     blanked = _blank_spans(content, spans)
     offset = find_content_by_line_density(blanked)
-    if offset > 0 and any(
-        line.strip() and compute_line_link_density(line.strip()) >= _DENSITY_THRESHOLD
-        for line in blanked[:offset].split("\n")
-    ):
-        spans = _merge([*spans, (0, offset)])
+    if offset > 0 and any(_is_menu_line(line.strip()) for line in blanked[:offset].split("\n")):
+        spans = _merge([*spans, *_menu_spans(blanked, offset)])
     return spans
 
 

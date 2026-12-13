@@ -217,3 +217,56 @@ def test_chunking_short_leading_lines_byte_identical(monkeypatch: pytest.MonkeyP
     without = list(chunk_document(_doc(text), max_tokens=200, min_tokens=5))
     assert with_cleaner == without
     assert any("Intro" in c.text for c in with_cleaner)
+
+
+# TEXT-721: the page's own text ahead of the first run of long lines is not menu
+
+MENU = "[Home](/) [Widgets](/widgets) [Contact us](/contact)"
+NOTICE = "\n\n".join(f"We store setting number {i} on your device for a year." for i in range(3))
+
+
+def _stored(markdown: str) -> str:
+    return " ".join(" ".join((*c.heading_path, c.text)) for c in chunk_document(_doc(markdown)))
+
+
+def test_text_before_a_notice_is_kept() -> None:
+    text = (
+        f"{MENU}\n\n# Widget checks\n\nWe check widgets of every size on site.\n\n"
+        f"[Read more](/checks)\n\n{NOTICE}"
+    )
+    joined = _stored(text)
+    assert "Widget checks" in joined and "of every size on site" in joined
+    assert "[Home]" not in joined and "[Read more]" not in joined
+
+
+def test_teasers_with_linked_headings_are_kept() -> None:
+    teasers = "\n\n".join(
+        f"## [Customer {n}](/c/{n})\n\nCustomer {n} uses our widgets daily.\n\n[Read more](/c/{n})"
+        for n in ("Alfa", "Beta")
+    )
+    joined = _stored(f"{MENU}\n\n{teasers}\n\n{NOTICE}")
+    assert "[Customer Alfa]" in joined and "Customer Beta uses our widgets daily." in joined
+    assert "[Read more]" not in joined
+
+
+def test_short_lines_and_headings_go_only_with_the_menu_around_them() -> None:
+    text = f"{MENU}\n\n## Our sites\n\nMenu\n\n{MENU}\n\nCheck: 12 EUR\n\n{NOTICE}"
+    joined = _stored(text)
+    assert "Our sites" not in joined and "Menu" not in joined
+    assert "Check: 12 EUR" in joined
+
+
+def test_sentence_with_a_long_link_target_is_text() -> None:
+    sentence = (
+        "Our tool shows whether a widget must be registered and which plan it needs, see the"
+        f" [guide](https://example.com/{'long-path/' * 12})."
+    )
+    assert compute_line_link_density(sentence) >= 0.4
+    assert sentence in _stored(f"{MENU}\n\n{sentence}\n\n{NOTICE}")
+
+
+def test_list_of_linked_titles_is_kept_and_menu_labels_are_not() -> None:
+    title = "- [How a small widget maker cut its repair times in half](/stories/1)"
+    joined = _stored(f"- [Services](/s)\n- [About us](/a)\n{title}\n\n{NOTICE}")
+    assert title in joined
+    assert "[Services]" not in joined and "[About us]" not in joined

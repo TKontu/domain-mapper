@@ -19,6 +19,10 @@ Conversion:
   ``footer``, ``aside`` and ``form`` are dropped with their content. A dropped
   element left unclosed stops swallowing text at the closing tag of an
   enclosing element or at ``</body>``, so later body text still appears.
+* A ``header`` or ``aside`` inside ``main`` or ``article`` is kept: it introduces or completes the
+  content, and only one outside them belongs to the site (TEXT-721).
+* A ``form`` with at least :data:`MIN_FORM_LINKS` links is kept: a filter form around a result
+  list (TEXT-721).
 * A ``form`` with its own ``h1`` text is kept: there the form is the content of the page (a shop's
   product page, a site built as one form), not a contact or search form (TEXT-717).
 * ``pre`` keeps its newlines and spaces and is emitted as a fenced code block.
@@ -56,11 +60,13 @@ Markdown is proportional to the decoded input.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from html.parser import HTMLParser
 
 from adapters.parser import ParsedDocument, ParseError
 
 DEFAULT_MAX_BYTES = 5_000_000
+MIN_FORM_LINKS = 5  # a contact or search form links a privacy text at most; a result list has more
 
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 _DROPPED_TAGS = frozenset(
@@ -71,6 +77,7 @@ _BLOCK_TAGS = frozenset(
     {
         "address",
         "article",
+        "aside",
         "blockquote",
         "body",
         "dd",
@@ -81,6 +88,7 @@ _BLOCK_TAGS = frozenset(
         "figcaption",
         "figure",
         "form",
+        "header",
         "hr",
         "html",
         "main",
@@ -96,6 +104,8 @@ _BLOCK_TAGS = frozenset(
         "tr",
     }
 )
+# Inside these a ``header`` or ``aside`` belongs to the content, not to the site (HTML standard).
+_CONTENT_TAGS = frozenset({"main", "article"})
 _UNSAFE_SCHEMES = ("javascript:", "vbscript:", "data:")
 _VOID_TAGS = frozenset(
     {
@@ -193,47 +203,107 @@ class _Table:
         self.claimed = start
 
 
+class _OpenTags:
+    """The open elements, each with a count, so that a page of unclosed tags costs no rescans."""
+
+    def __init__(self) -> None:
+        self._tags: list[str] = []
+        self._count: Counter[str] = Counter()
+
+    def __len__(self) -> int:
+        return len(self._tags)
+
+    def open(self, tag: str) -> None:
+        self._tags.append(tag)
+        self._count[tag] += 1
+
+    def close(self, tag: str) -> int | None:
+        """Close the innermost ``tag`` with all inside it; its depth, or ``None`` if not open."""
+        if not self._count[tag]:
+            return None
+        while True:
+            last = self._tags.pop()
+            self._count[last] -= 1
+            if last == tag:
+                return len(self._tags)
+
+    def drops(self, tag: str) -> bool:
+        """Whether a ``tag`` opened here is dropped; forms are judged apart."""
+        if tag in {"header", "aside"}:
+            return not any(self._count[outer] for outer in _CONTENT_TAGS)
+        return tag in _DROPPED_TAGS
+
+
 class _ContentForms(HTMLParser):
-    """Find the forms, numbered in document order, that hold an ``h1`` with text."""
+    """Find the forms, numbered in document order, with an ``h1`` with text or many links."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.kept: set[int] = set()
-        self._count = 0
-        self._open: list[tuple[str, int]] = []  # tag, form number (-1 for other tags)
-        self._around_h1: list[int] = []  # forms around the open h1, until its first text
+        self._open = _OpenTags()
+        # Per open element: the innermost form (-1 for none), and whether it is in a dropped part.
+        self._state: list[tuple[int, bool]] = []
+        self._outer: list[int] = []  # per form: the form around it, or -1
+        self._links: list[int] = []  # per form: its links, those in dropped parts aside
+        self._titled: list[bool] = []  # per form: whether it has an h1 with text
+        self._h1_form = -1  # innermost form around the open h1, until its first text
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _VOID_TAGS:
             return
-        self._open.append((tag, self._count if tag == "form" else -1))
-        self._count += tag == "form"
-        if tag == "h1" and not any(t in _DROPPED_TAGS and t != "form" for t, _ in self._open):
-            self._around_h1 = [number for _, number in self._open if number >= 0]
+        form, dropped = self._state[-1] if self._state else (-1, False)
+        if tag == "form":
+            self._outer.append(form)
+            self._links.append(0)
+            self._titled.append(False)
+            form = len(self._outer) - 1
+        else:
+            dropped = dropped or self._open.drops(tag)
+        self._open.open(tag)
+        self._state.append((form, dropped))
+        if form < 0 or dropped:
+            return
+        if tag == "h1":
+            self._h1_form = form
+        elif tag == "a":
+            self._links[form] += 1
 
     def handle_endtag(self, tag: str) -> None:
         if tag in {"h1", "form"}:
-            self._around_h1 = []
-        for index in range(len(self._open) - 1, -1, -1):
-            if self._open[index][0] == tag:
-                del self._open[index:]
-                return
+            self._h1_form = -1
+        depth = self._open.close(tag)
+        if depth is not None:
+            del self._state[depth:]
 
     def handle_data(self, data: str) -> None:
-        if self._around_h1 and data.strip():
-            self.kept.update(self._around_h1)
-            self._around_h1 = []
+        if self._h1_form >= 0 and data.strip():
+            self._titled[self._h1_form] = True
+            self._h1_form = -1
+
+    def kept(self) -> set[int]:
+        """The forms to keep; what an inner form holds, the forms around it hold too."""
+        links, titled = list(self._links), list(self._titled)
+        for form in range(len(links) - 1, -1, -1):  # an inner form has the higher number
+            outer = self._outer[form]
+            if outer >= 0:
+                links[outer] += links[form]
+                titled[outer] = titled[outer] or titled[form]
+        return {n for n, count in enumerate(links) if titled[n] or count >= MIN_FORM_LINKS}
 
 
 def _content_forms(text: str) -> set[int]:
-    """Numbers of the forms to keep; most pages have none and are not read twice."""
+    """Numbers of the forms to keep; a page that can have none is not read twice."""
     lowered = text.lower()
-    if "<form" not in lowered or "<h1" not in lowered:
+    if "<form" not in lowered:
+        return set()
+    if "<h1" not in lowered and not any(
+        part.partition("</form")[0].count("<a ") >= MIN_FORM_LINKS
+        for part in lowered.split("<form")[1:]
+    ):
         return set()
     scan = _ContentForms()
     scan.feed(text)
     scan.close()
-    return scan.kept
+    return scan.kept()
 
 
 class _MarkdownBuilder(HTMLParser):
@@ -252,7 +322,7 @@ class _MarkdownBuilder(HTMLParser):
         self._title: str | None = None
         self._in_title = False
         self._in_head = False
-        self._open_tags: list[str] = []
+        self._open_tags = _OpenTags()
         self._drop_start: int | None = None
         self._in_pre = False
         self._pre_parts: list[str] = []
@@ -265,24 +335,20 @@ class _MarkdownBuilder(HTMLParser):
 
     def _close_element(self, tag: str) -> None:
         """Pop ``tag`` and anything above it, ending a drop at an ancestor."""
-        for index in range(len(self._open_tags) - 1, -1, -1):
-            if self._open_tags[index] != tag:
-                continue
-            del self._open_tags[index:]
-            if self._drop_start is not None and index <= self._drop_start:
-                self._drop_start = None
-            return
+        depth = self._open_tags.close(tag)
+        if depth is not None and self._drop_start is not None and depth <= self._drop_start:
+            self._drop_start = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
         if tag not in _VOID_TAGS:
-            self._open_tags.append(tag)
+            self._open_tags.open(tag)
         depth = len(self._open_tags) - 1
         kept_form = tag == "form" and self._form_count in self._kept_forms
         self._form_count += tag == "form"
         if self._drop_start is not None:
             return
-        if tag in _DROPPED_TAGS and not kept_form:
+        if self._open_tags.drops(tag) and not kept_form:
             self._drop_start = depth
             return
         if tag == "pre":

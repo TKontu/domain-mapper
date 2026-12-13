@@ -174,6 +174,16 @@ def test_same_text_under_different_heading_paths_not_stripped(engine: Engine) ->
     assert len(texts(engine)) == 8
 
 
+def test_long_text_is_stripped_under_the_title_of_each_page(engine: Engine) -> None:
+    """A menu or notice below the page's own heading is still the same text (TEXT-721)."""
+    notice = " ".join(f"word{n}" for n in range(20))
+    for i in range(4):
+        path = [f"Product {i}"]
+        add_page(engine, 1, f"https://e1.test/p{i}", [f"body {i}", notice], [path, path])
+    assert strip_entity_boilerplate(engine, 1) == 3
+    assert sum(text == notice for _, text in texts(engine)) == 1
+
+
 def test_same_text_under_normalised_same_heading_path_stripped(engine: Engine) -> None:
     paths = [["Footer"], ["  footer ", ""], ["FOOTER"], ["", "Footer"]]
     for i, path in enumerate(paths):

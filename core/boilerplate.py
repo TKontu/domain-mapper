@@ -3,7 +3,9 @@
 After an entity's crawl, chunk rows whose normalised text AND normalised heading path
 (casefolded, whitespace collapsed; empty heading elements dropped) repeat on at least
 ``min_share`` of the entity's pages are deleted, keeping one copy (the lowest
-chunk id), so repeated menus and banners stop competing for retrieval slots. Pages counted are
+chunk id), so repeated menus and banners stop competing for retrieval slots. For a chunk of at
+least :data:`LONG_TEXT_WORDS` words the heading path is not looked at: a menu or cookie notice
+stands under the title of each page, and is the same text all the same (TEXT-721). Pages counted are
 the entity's latest snapshot per URL that has chunks or an HTML media type (so a page emptied by
 an earlier pass still counts). PDF documents are not pages here (SO-01): they carry no site menu,
 so counting them would lower the share of one that is on every page. A chunk referenced by
@@ -47,6 +49,7 @@ DEFAULT_MIN_SHARE: Final = 0.5
 DEFAULT_MIN_PAGES: Final = 3
 DEFAULT_SECTION_FLOOR: Final = 3
 DEFAULT_PATH_DEPTH: Final = 1
+LONG_TEXT_WORDS: Final = 20
 DELETE_BATCH_SIZE: Final = 500
 STREAM_BATCH_SIZE: Final = 1000
 _CHUNKABLE_TYPES: Final = ("text/html", "application/xhtml+xml")  # adapters/html_parser.py
@@ -57,8 +60,12 @@ def _norm(text: str) -> str:
 
 
 def _digest(text: str, heading_path: list[str] | None) -> bytes:
-    """SHA-256 of JSON ``[normalised path, normalised text]``; the encoding cannot collide."""
-    path = [n for n in (_norm(h) for h in heading_path or []) if n]
+    """SHA-256 of JSON ``[normalised path, normalised text]``; the encoding cannot collide.
+
+    The path of a text of :data:`LONG_TEXT_WORDS` words or more is not looked at.
+    """
+    long = len(text.split()) >= LONG_TEXT_WORDS
+    path = None if long else [n for n in (_norm(h) for h in heading_path or []) if n]
     return hashlib.sha256(json.dumps([path, _norm(text)]).encode("utf-8")).digest()
 
 

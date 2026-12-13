@@ -189,8 +189,9 @@ def test_adjacent_short_sections_merge_with_shared_heading_prefix() -> None:
 
     assert len(chunks) == 1
     assert chunks[0].heading_path == ("A",)
-    assert chunks[0].text == "alpha beta\n\n## C\n\ngamma delta"
-    assert chunks[0].char_start == markdown.index("alpha")
+    # The shared path no longer names B, so its line is part of the text (TEXT-721).
+    assert chunks[0].text == "## B\n\nalpha beta\n\n## C\n\ngamma delta"
+    assert chunks[0].char_start == markdown.index("## B")
     assert_offsets(document, chunks)
 
 
@@ -310,3 +311,53 @@ def test_split_removed_fully_covered_token_yields_no_empty_piece() -> None:
     ]
     # Token entirely inside two adjacent removed ranges: nothing kept, cut signalled.
     assert list(_split_removed([(0, 4)], [(0, 2), (2, 4)], [0, 2])) == [([], True)]
+
+
+# TEXT-721: a heading is text when no chunk's heading path carries it
+
+
+def test_headings_without_text_below_them_are_kept() -> None:
+    markdown = "# Checks\n\n## Widgets up to 2 m\n\n## Lifting gear\n\n## Contact\n\nCall us.\n"
+    chunks = list(chunk_document(make_document(markdown)))
+    assert [c.text for c in chunks] == ["## Widgets up to 2 m\n\n## Lifting gear\n\n## Contact\n\nCall us."]
+    assert chunks[0].heading_path == ("Checks",)
+    assert markdown[chunks[0].char_start : chunks[0].char_end] == chunks[0].text
+
+
+def test_heading_at_the_end_is_kept() -> None:
+    markdown = f"# Checks\n\n{_BODY}\n\n## Lifting gear\n"
+    assert "## Lifting gear" in " ".join(c.text for c in chunk_document(make_document(markdown)))
+
+
+def test_heading_path_holds_an_empty_parent_heading_once() -> None:
+    chunks = list(chunk_document(make_document("# Checks\n\n## Widgets\n\nEvery size.\n")))
+    assert [(c.heading_path, c.text) for c in chunks] == [(("Checks", "Widgets"), "Every size.")]
+
+
+def test_paragraph_in_a_heading_style_is_text() -> None:
+    long = "##### " + " ".join(f"word{i}" for i in range(30))
+    chunks = list(chunk_document(make_document(f"# News\n\n{long}\n\nMore.\n")))
+    assert [(c.heading_path, c.text) for c in chunks] == [(("News",), f"{long}\n\nMore.")]
+
+
+def test_text_dropped_before_a_heading_is_never_joined_over() -> None:
+    banner = "We use cookies. Accept all or reject all, see the cookie policy."
+    markdown = f"# A\n\nFirst words.\n\n{banner}\n\n## B\n\n### C\n\nLast words.\n"
+    chunks = list(chunk_document(make_document(markdown)))
+    assert [c.text for c in chunks] == ["First words.", "Last words."]
+
+
+def test_cookie_notice_starts_its_own_chunk() -> None:
+    """So it is the same chunk on every page, and the repeat strip finds it (TEXT-721)."""
+    notice = (
+        "We use cookies to personalise content and ads and to analyse our traffic. You can"
+        " change your settings or withdraw your consent."
+    )
+    tails = []
+    for words in (5, 80):
+        body = " ".join(f"w{i}" for i in range(words))
+        markdown = f"# Page {words}\n\n{body}\n\n{notice}\n\n## Cookie list\n\nOne per visit.\n"
+        chunks = list(chunk_document(make_document(markdown)))
+        assert [c.text for c in chunks][0] == body
+        tails.append([c.text for c in chunks][1:])
+    assert tails[0] == tails[1] == [f"{notice}\n\n## Cookie list\n\nOne per visit."]
