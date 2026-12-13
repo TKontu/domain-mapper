@@ -3,7 +3,7 @@
 Rounds 717 to 720; this reading: round 720 / A3, base 928ba8c. Aggregates only (D-003). Statements, answers and readings are LLM-built, no expert.
 
 **Result: the search has run and is read. 21 empty cells of 14 providers can now say 'not disclosed' (13 price, 8 turnaround). It found no value for any empty cell. All 21 cells were read by hand against the stored text and none is wrong.**
-**The map is rendered on copies without the sites barred by SITE-719. It is not deployed, and the originals are not purged yet.**
+**The map is rendered on copies without the sites barred by SITE-719. The originals were purged afterwards and give the same map. It is not deployed.**
 
 ## The search
 18 of 18 providers finished, 36 records, about 1.3 hours on one leased card, 0.8425 USD. The run store agrees: 1.415 USD for the whole item, rounds 717 and 718 included. No call was made in round 720.
