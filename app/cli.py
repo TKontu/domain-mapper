@@ -152,6 +152,7 @@ from adapters.fetcher import (
 )
 from adapters.firecrawl import FirecrawlFetcher
 from adapters.firecrawl import Transport as PostTransport
+from adapters.html_parser import DEFAULT_MAX_BYTES as HTML_MAX_BYTES
 from adapters.html_parser import HtmlParser
 from adapters.http_transport import get_capped, get_robots, make_post_transport
 from adapters.llm import (
@@ -10070,6 +10071,89 @@ def _mark_repeat_pages(
             page["read"] = page["repeats"] = True
 
 
+def _check_own_pages(
+    con: sqlite3.Connection,
+    entity_id: int,
+    pages: Sequence[dict[str, object]],
+    blobs: FilesystemBlobStore,
+) -> None:
+    """GRID-720: compare the stored text of ``pages`` with their raw files, one file at a time."""
+
+    def raw_html(url: str, sha: str) -> tuple[str, str]:
+        row = con.execute(
+            "SELECT content_type FROM snapshot WHERE sha256 = ?"
+            " AND COALESCE(final_url, url) = ? LIMIT 1",
+            (sha, url),
+        ).fetchone()
+        kind, _, rest = str(row[0] if row else "").lower().partition(";")
+        if kind.strip() not in ("text/html", "application/xhtml+xml"):
+            return "", site_columns_mod.NOT_CHECKABLE
+        try:
+            body = blobs.get(sha)
+        except BlobStoreError:
+            return "", site_columns_mod.RAW_MISSING
+        if len(body) > HTML_MAX_BYTES or body.startswith(b"%PDF"):
+            return "", site_columns_mod.NOT_CHECKABLE
+        charset = re.search(r"charset\s*=\s*[\"']?([^\s;\"']+)", rest)  # as HtmlParser reads it
+        try:
+            return body.decode(charset[1] if charset else "utf-8", "replace"), ""
+        except LookupError:
+            return "", site_columns_mod.NOT_CHECKABLE
+
+    text = _page_passages(con, entity_id, Counter())
+    site_columns_mod.check_pages(pages, text, raw_html)
+
+
+def _check_search_file(path: Path, store: Path, out: Path) -> None:
+    """GRID-720: ``out``/search.jsonl is ``path`` with the page check of every record done again.
+
+    No model is asked. A record of other pages or another text than the store has now is left
+    without a check, so that it gives no state. Nothing else of a record is changed.
+    """
+    target = out / "search.jsonl"
+    try:
+        records = site_columns_mod.load_searches(path.read_text(encoding="utf-8").splitlines())
+        blobs = FilesystemBlobStore(raw_store_root(os.environ))
+        if target.exists():
+            raise ValueError(f"{target} exists; use a new --out")
+        by_entity: dict[int, list[dict[str, Any]]] = {}
+        for (eid, _), record in records.items():
+            by_entity.setdefault(eid, []).append(record)
+        with contextlib.closing(
+            sqlite3.connect(f"file:{str(store).removeprefix('sqlite:///')}?mode=ro", uri=True)
+        ) as con:
+            for eid, of_one in sorted(by_entity.items()):
+                pages = _own_pages(con, eid)
+                _check_own_pages(con, eid, pages, blobs)
+                found = {(p["url"], p["sha256"]): p for p in pages}
+                text = _page_passages(con, eid, Counter())
+                now = site_columns_mod.text_digest(text)
+                for record in of_one:
+                    asked = record.get("pages") or []
+                    stale = record.get("text_sha256") != now or (
+                        {(p.get("url"), p.get("sha256")) for p in asked} != found.keys()
+                    )
+                    for page in asked:
+                        checked = {} if stale else found[page["url"], page["sha256"]]
+                        for key in ("text_check", "own_chars", "lost_chars"):
+                            page.pop(key, None)
+                            if key in checked:
+                                page[key] = checked[key]
+                    record["page_checks"] = site_columns_mod.count_checks(asked)
+                    typer.echo(
+                        f"entity={eid} {record['kind']}: "
+                        + ("not checked, the store has changed since the search" if stale
+                           else json.dumps(record["page_checks"]))
+                    )  # fmt: skip
+    except (OSError, ValueError, BlobStoreError, sqlite3.Error) as exc:
+        typer.echo(f"error: --check-pages: {exc}", err=True)
+        raise typer.Exit(2) from None
+    out.mkdir(parents=True, exist_ok=True)
+    _write_lines_atomic(
+        target, (json.dumps(r, ensure_ascii=False) + "\n" for r in records.values())
+    )
+
+
 def _units_of_search(
     declared: Path, store: Path, con: sqlite3.Connection, known: Collection[int]
 ) -> dict[int, tuple[str, int]]:
@@ -10170,6 +10254,15 @@ def site_columns_cmd(
             " that the site did not answer other addresses with its start page.",
         ),
     ] = None,
+    check_pages: Annotated[
+        Path | None,
+        typer.Option(
+            "--check-pages",
+            help="GRID-720: only compare the stored text of the pages of this search.jsonl with"
+            " their raw files (RAW_STORE_DIR) and write it with the outcomes to a new --out. No"
+            " model is asked. A record without this check gives no 'not disclosed'.",
+        ),
+    ] = None,
 ) -> None:
     """Write ``statements.jsonl``, ``outcomes.jsonl`` and ``report.json`` under ``--out``.
 
@@ -10183,8 +10276,17 @@ def site_columns_cmd(
         typer.echo(f"error: {why}", err=True)
         raise typer.Exit(2)
 
+    if check_pages is not None:
+        if live or search or resume or entity or unit_rows or repeat_pages:
+            refuse("--check-pages takes only --scope, --store and --out")
+        _private_entity_names(store, [out])
+        return _check_search_file(check_pages, store, out)
     _load_pack_or_exit(scope)
     settings = _load(scope)
+    try:
+        blobs = FilesystemBlobStore(raw_store_root(os.environ)) if search and live else None
+    except BlobStoreError as exc:
+        refuse(exc)
     try:
         judge = model_routing.check_independence(settings, model_routing.JUDGE)[0]
         extractor = model_routing.resolve(settings, model_routing.EXTRACTOR)
@@ -10374,6 +10476,8 @@ def site_columns_cmd(
                     pages = _own_pages(con, eid)
                     if eid in (repeat_pages or ()):
                         _mark_repeat_pages(pages, text, con)
+                    if blobs is not None:
+                        _check_own_pages(con, eid, pages, blobs)
                     for column in site_columns_mod.COLUMNS:
                         # before the outcome, so that a provider kept by --resume has its records
                         record = site_columns_mod.search_record(
