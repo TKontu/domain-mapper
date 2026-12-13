@@ -67,6 +67,7 @@ GROUP_LABELS: Final = {
 # GRID-708: columns of the "facts" group read from own sites; they use the 2-provider rule
 TURNAROUND_KEY: Final = "facts:site_turnaround"
 PRICE_KEY: Final = "facts:site_price"
+NOT_DISCLOSED: Final = "not_disclosed"  # cell state (GRID-716): searched, nothing found; a blank
 SITE_COLUMN_KEYS: Final = frozenset({TURNAROUND_KEY, PRICE_KEY})
 CHECKABLE_CONFIDENCE: Final = frozenset({"high", "medium"})
 PROFILE_MARKER: Final = "<!-- capability-profile -->"
@@ -670,7 +671,8 @@ def accreditation_columns(
 def keep_by_count(column: Column, providers: Sequence[Provider]) -> bool:
     """True when at least :data:`MIN_PROVIDERS` of ``providers`` have a value in ``column``."""
     ids = {p.entity_id for p in providers}
-    return sum(1 for e in column.cells if e in ids) >= MIN_PROVIDERS
+    valued = (e for e, c in column.cells.items() if c.state != NOT_DISCLOSED)
+    return sum(1 for e in valued if e in ids) >= MIN_PROVIDERS
 
 
 def _keep(column: Column, providers: Sequence[Provider]) -> bool:
@@ -805,9 +807,12 @@ def assign_families(
 
 
 def fill_counts(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, int]:
-    """The three counts of the map's cells: value or listed; checked, not listed; blank."""
+    """The three counts of the map's cells: value or listed; checked, not listed; blank.
+
+    'Not disclosed' is a part of blank: see :func:`not_disclosed_count`.
+    """
     cells = [c.cells.get(p.entity_id) for c in columns for p in providers]
-    blank = sum(1 for c in cells if c is None)
+    blank = sum(1 for c in cells if c is None or c.state == NOT_DISCLOSED)
     absent = sum(1 for c in cells if c is not None and c.state == "not_listed")
     return {
         "value_or_listed": len(cells) - blank - absent,
@@ -816,18 +821,34 @@ def fill_counts(columns: Sequence[Column], providers: Sequence[Provider]) -> dic
     }
 
 
+def not_disclosed_count(columns: Sequence[Column], providers: Sequence[Provider]) -> int:
+    """How many of the blank cells say 'not disclosed'."""
+    cells = (c.cells.get(p.entity_id) for c in columns for p in providers)
+    return sum(1 for c in cells if c is not None and c.state == NOT_DISCLOSED)
+
+
 def fill(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, object]:
     """Cells per state, overall and per column group (GRID-708): see :func:`fill_counts`.
 
     ``filled`` and ``pct`` are the figure of earlier rounds, kept to compare with them: every
-    non-blank cell, so "checked, not listed" is in it.
+    non-blank cell, so "checked, not listed" is in it. ``not_disclosed`` is there only when such a
+    cell is, and is a part of ``blank``.
     """
 
     def rate(cols: Sequence[Column]) -> dict[str, object]:
         counts = fill_counts(cols, providers)
         total, filled = sum(counts.values()), sum(counts.values()) - counts["blank"]
         pct = round(100.0 * filled / total, 1) if total else 0.0
-        return {"columns": len(cols), "cells": total, **counts, "filled": filled, "pct": pct}
+        out: dict[str, object] = {
+            "columns": len(cols),
+            "cells": total,
+            **counts,
+            "filled": filled,
+            "pct": pct,
+        }
+        if named := not_disclosed_count(cols, providers):
+            out["not_disclosed"] = named
+        return out
 
     out: dict[str, object] = {"providers": len(providers), "overall": rate(columns)}
     out["groups"] = {g: rate([c for c in columns if c.group == g]) for g in GROUPS}
@@ -966,6 +987,7 @@ def square_state(cell: Cell | None) -> str:
         "value": "offers",
         "listed": "offers",
         "not_listed": "not_stated",
+        NOT_DISCLOSED: "not_stated",
         "inferred": "inferred",
         "na": "na",
         "unverified": "unverified",
@@ -1085,8 +1107,9 @@ def render_map(
                     text = html.escape(cell.text)
                     if safe_url(cell.href):
                         text = f'<a href="{html.escape(cell.href, quote=True)}">{text}</a>'
+                    css = "blank" if cell.state == NOT_DISCLOSED else cell.state
                     out.append(
-                        f'<td class="{_e(cell.state)} k"{mark}{k} data-s="{square_state(cell)}"'
+                        f'<td class="{_e(css)} k"{mark}{k} data-s="{square_state(cell)}"'
                         f' title="{html.escape(cell.title, quote=True)}">{text}</td>'
                     )
                 if fid:
