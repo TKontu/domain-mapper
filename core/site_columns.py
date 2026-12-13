@@ -9,8 +9,8 @@ as columns'). The steps, per provider:
 * an extractor model names the value, what it applies to and a verbatim quote per statement
   (:func:`extract_prompt`). :func:`parse_statements` refuses malformed entries, and
   :func:`check_statements` those whose quote is not in the passage (the grounding of
-  :mod:`core.grounding`), whose quote states no time or amount, or whose value has a number that
-  its quote has not;
+  :mod:`core.grounding`), whose quote states no time or amount, whose value has a number that its
+  quote has not, or whose value is a time but not in hours, days or weeks (:func:`states_time`);
 * a judge of another model family accepts or rejects each one, with the text around the quote.
 
 The result is stored as dossier items (:class:`Statement`), one JSON line each, so ``capability-map
@@ -236,11 +236,20 @@ def figures(text: str) -> set[str]:
     return {re.sub(r"\D", "", m) for m in _FIGURE.findall(text)}
 
 
-def check_statements(found: Sequence[tuple[Statement, BundlePage]]) -> None:
-    """Mark a statement grounded, with the text around it, when three mechanical checks hold.
+def states_time(kind: object, value: str) -> bool:
+    """Whether a turnaround ``value`` itself states hours, days or weeks; True for other kinds.
 
-    Its quote is in the passage at tier 1 or 2, the quote states a time or an amount, and every
-    number of the value is in the quote. ``grounding_method`` names the check that failed.
+    A quote can name weeks beside the shown value, as in "minutes instead of weeks" (GRID-715).
+    """
+    return kind != TURNAROUND or bool(TIME_RE.search(value))
+
+
+def check_statements(found: Sequence[tuple[Statement, BundlePage]]) -> None:
+    """Mark a statement grounded, with the text around it, when four mechanical checks hold.
+
+    Its quote is in the passage at tier 1 or 2, the quote states a time or an amount, every number
+    of the value is in the quote, and a turnaround value has a unit of hours, days or weeks.
+    ``grounding_method`` names the check that failed.
     """
     for s, passage in found:
         # one character for one, so the offsets hold for the stored text
@@ -252,6 +261,8 @@ def check_statements(found: Sequence[tuple[Statement, BundlePage]]) -> None:
             s.grounding_method = "failed: no time or amount in the quote"
         elif not figures(s.value) <= figures(s.quote):
             s.grounding_method = "failed: a number of the value is not in the quote"
+        elif not states_time(s.kind, s.value):
+            s.grounding_method = "failed: the value states no time in hours, days or weeks"
         else:
             s.grounded, s.grounding_method = True, method
             start, end = place.source_offset or 0, place.source_end or 0
@@ -374,7 +385,8 @@ def run_provider(
 def load_statements(lines: Iterable[str]) -> tuple[list[Item], dict[str, str]]:
     """The accepted, grounded statements of a ``site-columns`` file as items, and their values.
 
-    Raises ``ValueError`` for a line that is not such a statement.
+    A turnaround value without hours, days or weeks is left out here too, since a file can be older
+    than that check. Raises ``ValueError`` for a line that is not such a statement.
     """
     rows = []
     for n, line in enumerate(lines, start=1):
@@ -383,7 +395,7 @@ def load_statements(lines: Iterable[str]) -> tuple[list[Item], dict[str, str]]:
         row = json.loads(line)
         if not isinstance(row, dict) or row.get("kind") not in COLUMNS or not row.get("value"):
             raise ValueError(f"line {n}: not a site-columns statement")
-        if is_verified(row):
+        if is_verified(row) and states_time(row["kind"], str(row["value"])):
             rows.append(row)
     return load_items(map(json.dumps, rows)), {item_id(r): str(r["value"]) for r in rows}
 
