@@ -3,7 +3,7 @@
 Base 11d6337. Aggregates only (D-003). Population: every turnaround and price cell shown on the 23-provider map, 9 cells. Readings, verdicts and controls are LLM-built, no expert.
 
 **Result: by the rule fixed beforehand both columns are accepted: turnaround 5 of 5 clear in the second reading, price 3 of 4 (75%), bar 70%.**
-**The turnaround figure is weak evidence.** The second reader also passed all three wrong times from real pages that it was given: two controls and the cell removed below. It refused the other four false times. The reading was valid at the limit: 2 of 12 false controls passed, and more than 2 would have made it invalid. Counting the removed cell as a control would give 3 of 13.
+**The turnaround figure is weak evidence.** Of seven false times the second reader refused four and passed three: two controls and the cell removed below. Those three are the very ones the judge had accepted in GRID-708, so it adds little against that kind of error. The reading was valid at the limit: 2 of 12 false controls passed, and more than 2 would have made it invalid. Counting the removed cell as a control would give 3 of 13.
 
 | Column | First reading (Claude) | Same, without the removed cell | Second reading (kimi-k2.6) |
 | --- | ---: | ---: | ---: |
@@ -36,7 +36,7 @@ The cell showed minutes, the time in which a product answers instead of weeks. I
 That is nine cells more than without the two columns. All 1,495 earlier cells, the 469 non-blank ones included, are unchanged, and without the option the output is byte-identical. Nothing was deployed.
 
 ## Method and cost
-- **Reader:** one blind call per entry, 32 entries in mixed order: 9 cells, the removed cell, 12 false and 10 true controls. All 10 true controls were read as clear. No call failed or was repeated. Reasoning was off for cost.
+- **Reader:** one blind call per entry, 32 entries in mixed order: 9 cells, the removed cell, 12 false and 10 true controls. All 10 true controls were read as clear. No call failed or was repeated. Reasoning was off for cost; in that mode the model had failed as a judge of another task (SCOPE-715).
 - **Order:** the decision rule was hashed before the code and before any paid answer, the controls before the first call.
 - **Cost:** 0.088 USD of 0.30 (reading 0.078, judge check 0.010), in the spend ledger.
 
