@@ -392,3 +392,125 @@ def test_reference_store_names_bytes_but_is_not_changed(case: Case) -> None:
     case.run("--go")
     assert not case.blob(1).exists() and not case.blob(2).exists() and case.blob(3).exists()
     assert older.read_bytes() == before
+
+
+# --- entity names taken from an excluded page (SITE-710) ------------------------------------------
+
+TAKEN, TITLE = "Humming Halls Ltd", "Home | Halls"
+
+
+def origins(case: Case, *rows: tuple[int, str, str | None, int | None], **names: str) -> None:
+    """Origin rows ``(entity, old, new, snapshot)`` in id order; ``e1="x"`` names an entity."""
+    db = sqlite3.connect(case.store)
+    for i, (entity, old, new, snapshot) in enumerate(rows, start=1):
+        insert(db, "entity_name_origin", id=i, entity_id=entity, old_name=old, new_name=new,
+               origin="schema.org" if new else "flagged:x", snapshot_id=snapshot, run_id=1)  # fmt: skip
+    for key, name in names.items():
+        db.execute("UPDATE entity SET name = ? WHERE id = ?", (name, key[1:]))
+    db.commit()
+    db.close()
+
+
+def names_after(case: Case) -> tuple[dict[str, object], dict[int, str], list[tuple[object, ...]]]:
+    """Purge; return the listed names, the entity names and the origin rows that are left."""
+    (store,) = case.purge()["stores"]  # type: ignore[misc]
+    left = case.rows("SELECT entity_id, old_name, new_name FROM entity_name_origin ORDER BY id")
+    names = dict(case.rows("SELECT id, name FROM entity ORDER BY id"))
+    return store.get("names", {}), names, left  # type: ignore[return-value]
+
+
+def test_name_taken_from_an_excluded_page_is_put_back(case: Case) -> None:
+    origins(case, (1, TITLE, TAKEN, 1), (3, "A | B", "List Ltd", 4), e1=TAKEN, e3="List Ltd")
+    listed, names, left = names_after(case)
+    assert names == {1: TITLE, 2: "E2", 3: "List Ltd"}
+    assert left == [(3, "A | B", "List Ltd")]
+    assert listed == {"put_back": [1]}
+    assert TAKEN.encode() not in case.store.read_bytes()
+    text = case.list.read_text(encoding="utf-8")
+    assert TAKEN not in text and TITLE not in text  # ids and counts only
+    assert case.purge()["stores"][0].get("names") is None  # type: ignore[index]
+
+
+def test_put_back_is_shown_before_it_is_applied(case: Case) -> None:
+    origins(case, (1, TITLE, TAKEN, 1), e1=TAKEN)
+    before = case.store.read_bytes()
+    out = case.run("--store", case.store).stdout
+    assert "names: 1 put back" in out and TAKEN not in out
+    assert case.store.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("rows", "now", "then", "left"),
+    [
+        # both names of the chain are from excluded pages
+        ([(1, TITLE, TAKEN, 1), (1, TAKEN, "Other", 2)], "Other", TITLE, []),
+        # the current one is from a page that stays; the older row keeps no taken name
+        ([(1, TITLE, TAKEN, 1), (1, TAKEN, "Fine", 3)], "Fine", "Fine", [(1, TITLE, "Fine")]),
+        # the old name of the excluded one is from a page that stays
+        ([(1, TITLE, "Fine", 3), (1, "Fine", TAKEN, 1)], TAKEN, "Fine", [(1, TITLE, "Fine")]),
+        # renamed by hand between the two: that name is put back
+        ([(1, TITLE, TAKEN, 1), (1, "By | hand", "Other", 2)], "Other", "By | hand", []),
+        # a flag row has no page
+        ([(1, TITLE, None, None), (1, TITLE, TAKEN, 1)], TAKEN, TITLE, [(1, TITLE, None)]),
+        # the same name was stated by a page that stays, later
+        ([(1, TITLE, TAKEN, 1), (1, TITLE, TAKEN, 3)], TAKEN, TAKEN, [(1, TITLE, TAKEN)]),
+    ],
+)
+def test_chain_of_renames(
+    case: Case,
+    rows: list[tuple[int, str, str | None, int | None]],
+    now: str,
+    then: str,
+    left: list[tuple[object, ...]],
+) -> None:
+    origins(case, *rows, e1=now)
+    _, names, kept = names_after(case)
+    assert names[1] == then and kept == left
+
+
+def test_name_changed_since_is_left_and_counted(case: Case) -> None:
+    origins(case, (1, TITLE, TAKEN, 1), e1="By hand")
+    listed, names, left = names_after(case)
+    assert names[1] == "By hand" and left == []
+    assert listed == {"changed_since": [1]}
+    assert TAKEN.encode() not in case.store.read_bytes()
+
+
+def test_name_of_a_merged_entity_is_put_back(case: Case) -> None:
+    """``merge`` moves the snapshots to the target; the origin row stays with the source."""
+    origins(case, (2, TITLE, TAKEN, 1), e2=TAKEN)
+    listed, names, left = names_after(case)
+    assert names == {1: "E1", 2: TITLE, 3: "E3"} and left == [] and listed == {"put_back": [2]}
+
+
+def test_name_from_a_snapshot_that_is_gone(case: Case) -> None:
+    """Unknown page: not trusted for an entity with excluded pages, left and listed otherwise."""
+    origins(case, (1, TITLE, TAKEN, 99), (3, "A | B", "List Ltd", 98), e1=TAKEN, e3="List Ltd")
+    listed, names, left = names_after(case)
+    assert names == {1: TITLE, 2: "E2", 3: "List Ltd"} and left == [(3, "A | B", "List Ltd")]
+    assert listed == {"put_back": [1], "unknown_page": [3]}
+
+
+def test_list_of_the_previous_version(case: Case) -> None:
+    """It has no names: refused where a name would be put back, still right where none would."""
+    for taken in (False, True):
+        if taken:
+            origins(case, (1, TITLE, TAKEN, 1), e1=TAKEN)
+        case.run("--store", case.store)
+        listed = json.loads(case.list.read_text(encoding="utf-8"))
+        assert ("names" in listed["stores"][0]) is taken
+    del listed["stores"][0]["names"]
+    case.list.write_text(json.dumps(listed), encoding="utf-8")
+    before = case.store.read_bytes()
+    assert "differs from the list" in case.run("--go", code=2).stderr
+    assert case.store.read_bytes() == before
+
+
+def test_store_without_the_origin_table(case: Case) -> None:
+    db = sqlite3.connect(case.store)
+    db.execute("DROP TABLE entity_name_origin")
+    db.commit()
+    db.close()
+    (store,) = case.purge()["stores"]  # type: ignore[misc]
+    assert "names" not in store
+    assert case.rows("SELECT name FROM entity ORDER BY id") == [("E1",), ("E2",), ("E3",)]

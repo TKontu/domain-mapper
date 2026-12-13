@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -92,3 +93,27 @@ def test_make_normalizer_folds_inflection_when_installed(
     assert forms(base) & forms(inflected)
     assert pr.lemma_match(base, f"x {inflected} y", forms)
     assert not pr.exact_match(base, f"x {inflected} y")
+
+
+def test_text_of_an_excluded_domain_is_not_read(tmp_path: Path) -> None:
+    """SITE-710: neither mode reads, and so embeds, a chunk of an excluded page."""
+    con = sqlite3.connect(tmp_path / "s.sqlite")
+    con.executescript(
+        """
+        create table snapshot (id integer primary key, entity_id, url, final_url);
+        create table chunk (id integer primary key, snapshot_id, text);
+        create table assessment (id integer primary key, entity_id, criterion_id);
+        create table assessment_retrieval (assessment_id, chunk_id, rank);
+        insert into snapshot values (1, 1, 'https://own.test/', 'https://own.test/'),
+          (2, 1, 'https://www.barred.test/', 'https://www.barred.test/'),
+          (3, 1, 'https://own.test/r', 'https://barred.test/r');
+        insert into chunk values (1, 1, 'own'), (2, 2, 'barred'), (3, 3, 'redirected');
+        insert into assessment values (1, 1, 'c');
+        insert into assessment_retrieval values (1, 3, 1), (1, 1, 2), (1, 2, 3);
+        """
+    )
+    pr.exclude(con, ["barred.test"])
+    assert pr._entity_chunks(con, 1) == ["own"] == pr._retrieved_chunks(con, 1, "c")
+    pr.exclude(con, [])
+    assert pr._entity_chunks(con, 1) == ["own", "barred", "redirected"]
+    assert pr._retrieved_chunks(con, 1, "c") == ["redirected", "own", "barred"]

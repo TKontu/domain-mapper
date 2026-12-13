@@ -19,10 +19,15 @@ What goes from a store, in one transaction:
 * work units of such an entity except ``crawl``: later runs then work from the pages that are left.
   ``crawl`` units stay done, so that a pack without the exclusion does not fetch the pages again.
 
-Kept: the entity with its names and domain, candidates, identifiers, register facts and checks, and
-``run`` and ``llm_call`` rows, which hold no page text. A table unknown to this module that refers
-to one of these rows is an error. Foreign keys are checked before the commit; ``VACUUM`` then
-rewrites the file, so deleted text is not left in free pages.
+A current entity name that ``entity-names`` took from such a page is replaced by the old name its
+``entity_name_origin`` row records, and the row goes; what becomes of chains of renames and of
+names changed since is in :meth:`_Planner._names`. Text that a model wrote from other pages and the
+run files are not searched for the name.
+
+Kept: the entity with its other names and domain, candidates, identifiers, register facts and
+checks, and ``run`` and ``llm_call`` rows, which hold no page text. A table unknown to this module
+that refers to one of these rows is an error. Foreign keys are checked before the commit; ``VACUUM``
+then rewrites the file, so deleted text is not left in free pages.
 
 Run files are JSON or JSON Lines. Rows, list entries and label ids of items read from an excluded
 page are removed; an ``export`` row follows the rules for assessments above. Files without such
@@ -38,6 +43,7 @@ one JSON document. Production caller: :func:`app.cli.site_purge_cmd`.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -133,6 +139,9 @@ class _Plan:
     snapshots: list[int]
     digests: set[str]
     entities: set[int]
+    names: dict[str, Any] = field(
+        default_factory=dict
+    )  # ids and counts; empty if none is concerned
     touched: set[AssessmentKey] = field(default_factory=set)
     untouched: set[AssessmentKey] = field(default_factory=set)
 
@@ -149,6 +158,17 @@ def _open(path: Path, *, write: bool = False) -> sqlite3.Connection:
     mode = "rw" if write else "ro"
     uri = f"{path.resolve().as_uri()}?mode={mode}"
     return sqlite3.connect(uri, uri=True, isolation_level=None)
+
+
+def _name_before(name: str, rows: Sequence[tuple[Any, ...]]) -> str:
+    """``name`` without the renames that came from removed pages. ``rows``: the renames before it,
+    oldest first, as :meth:`_Planner._names` reads them."""
+    for _, _, _, old, new, removed, _ in reversed(rows):
+        if new == name:
+            if not removed:
+                break
+            name = old
+    return name
 
 
 class _Planner:
@@ -175,6 +195,8 @@ class _Planner:
         db.execute("CREATE TEMP TABLE gone (t TEXT, id INTEGER, PRIMARY KEY (t, id))")
         db.execute("CREATE TEMP TABLE redo (id INTEGER PRIMARY KEY, action TEXT)")
         db.execute("CREATE TEMP TABLE own (id INTEGER PRIMARY KEY)")
+        self.put_back: list[tuple[str, int]] = []  # (name, entity)
+        self.old_names: list[tuple[str, int]] = []  # (old name, entity_name_origin row)
 
     def has(self, table: str, *columns: str) -> bool:
         return table in self.columns and set(columns) <= self.columns[table]
@@ -308,6 +330,53 @@ class _Planner:
             f" AND NOT {self._premises('attribute_value')}"
         )
 
+    def _names(self, plan: _Plan) -> None:
+        """Undo the renames that ``entity-names`` made from removed pages (SITE-710).
+
+        Such a row goes. If its new name is the entity's current one, the old name is put back; a
+        name changed since stays. An old name, put back or in a row that stays, may itself come
+        from a removed page: then the one before it is used. A snapshot that is no longer stored
+        counts as removed for an entity with excluded pages, whose page it may have been; for any
+        other entity the name stays and the entity is listed under ``unknown_page``.
+        """
+        if not (
+            self.has("entity_name_origin", "entity_id", "old_name", "new_name", "snapshot_id")
+            and self.has("entity", "name")
+        ):
+            return
+        lost = "o.snapshot_id NOT IN (SELECT id FROM snapshot)"
+        own = "o.entity_id IN (SELECT id FROM temp.own)"
+        cursor = self.db.execute(
+            "SELECT o.entity_id, e.name, o.id, o.old_name, o.new_name,"
+            f" o.snapshot_id IN {self.gone('snapshot')} OR ({lost} AND {own}), {lost}"
+            " FROM entity_name_origin o LEFT JOIN entity e ON e.id = o.entity_id"
+            " WHERE o.entity_id IN (SELECT o.entity_id FROM entity_name_origin o WHERE"
+            f" o.snapshot_id IN {self.gone('snapshot')} OR {lost}) ORDER BY o.entity_id, o.id"
+        )
+        removed: list[tuple[int]] = []
+        found: dict[str, list[int]] = {"put_back": [], "changed_since": [], "unknown_page": []}
+        for entity, group in itertools.groupby(cursor, key=lambda row: row[0]):
+            rows = list(group)
+            current = rows[0][1]
+            if not any(bad for *_, bad, _ in rows):
+                found["unknown_page"].append(int(entity))
+                continue
+            removed += [(int(i),) for _, _, i, _, _, bad, _ in rows if bad]
+            if current is not None:
+                name = _name_before(current, rows)
+                found["changed_since" if name == current else "put_back"].append(int(entity))
+                if name != current:
+                    self.put_back.append((name, int(entity)))
+            for n, (_, _, i, old, _, bad, _) in enumerate(rows):
+                if not bad and (name := _name_before(old, rows[:n])) != old:
+                    self.old_names.append((name, int(i)))
+        self.db.executemany(
+            "INSERT OR IGNORE INTO temp.gone VALUES ('entity_name_origin', ?)", removed
+        )
+        plan.names = {k: ids for k, ids in found.items() if ids}
+        if self.old_names:
+            plan.names["old_names"] = len(self.old_names)
+
     def run(self) -> _Plan:
         db, gone = self.db, self.gone
         self.mark("snapshot", "is_excluded(url) OR is_excluded(final_url)")
@@ -363,6 +432,7 @@ class _Planner:
         )
         self.mark("inference_premise", f"inference_id IN {gone('inference')}")
         self.mark("entity_name_origin", f"snapshot_id IN {gone('snapshot')}")
+        self._names(plan)
         self.mark(
             "work_unit",
             "stage != 'crawl' AND (unit_key IN (SELECT CAST(id AS TEXT) FROM temp.own) OR"
@@ -393,6 +463,10 @@ class _Planner:
         for table in DELETE_ORDER:
             if self.has(table):
                 self.db.execute(f"DELETE FROM {table} WHERE rowid IN {self.gone(table)}")
+        for name, entity in self.put_back:
+            self.db.execute("UPDATE entity SET name = ? WHERE id = ?", (name, entity))
+        for name, row in self.old_names:
+            self.db.execute("UPDATE entity_name_origin SET old_name = ? WHERE id = ?", (name, row))
         if not self.has("assessment"):
             return
         brief = ", entity_brief_id = NULL" if self.has("assessment", "entity_brief_id") else ""
@@ -675,6 +749,8 @@ def _build(
                 "blobs": sorted(plan.digests),
                 "delete": plan.delete,
                 "rewrite": plan.rewrite,
+                # absent if no name is concerned, so that an older list of such a store still holds
+                **({"names": plan.names} if plan.names else {}),
             }
             for path, plan in zip(stores, plans, strict=True)
         ],
@@ -707,7 +783,11 @@ def _purge_store(path: Path, excluded: ExcludedDomains, listed: Mapping[str, Any
         try:
             planner = _Planner(db, excluded)
             plan = planner.run()
-            if (plan.delete, plan.rewrite) != (listed["delete"], listed["rewrite"]):
+            if (plan.delete, plan.rewrite, plan.names) != (
+                listed["delete"],
+                listed["rewrite"],
+                listed.get("names", {}),
+            ):
                 raise PurgeError(f"{path} differs from the list")
             before = set(db.execute("PRAGMA main.foreign_key_check").fetchall())
             planner.apply()

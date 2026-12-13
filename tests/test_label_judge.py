@@ -966,3 +966,16 @@ def test_out_is_never_one_of_the_new_inputs(add: _Add) -> None:
     add.jc.out = add.base
     before = add.base.read_bytes()
     assert add.run().exit_code == 2 and add.base.read_bytes() == before
+
+
+def test_items_of_an_excluded_domain_are_refused(jc: _Cli) -> None:
+    """SITE-710: nothing is asked; the pack excludes ``barred.example``."""
+    _many(jc, 2)
+    rows = [json.loads(x) for x in jc.items.read_text().splitlines()]
+    rows.append({**rows[0], "url": "https://www.barred.example/x"})
+    jc.items.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    for extra in ((), ("--dry-run",)):
+        res = jc.run(*extra)
+        assert res.exit_code == 2 and "1 item(s)" in res.stderr and "site-purge" in res.stderr
+        assert "barred" not in res.stderr
+    assert jc.prompts == [] and not jc.out.exists() and jc.statuses() == []
