@@ -21,6 +21,7 @@ from app.mosaic import (
     _ratio,
     _release_mark,
     _state,
+    _Why,
     _why,
 )
 from core.scope_pack import ScopePack
@@ -130,8 +131,11 @@ def render_compare(
                 if entity in reason_lines:
                     why = _why(reason_lines[entity], topic, c, cell)
                     out.append(_cell(cell, scale, why, _state(why, cell)))
-                else:
-                    out.append(_NOT_ASSESSED if cell is None else _cell(cell, scale))
+                elif cell is None:
+                    out.append(_NOT_ASSESSED)
+                else:  # ASSESS-724: an export may carry a reservation of its own
+                    doubt = cell.get("unit_reason")
+                    out.append(_cell(cell, scale, _Why("assessed", doubt) if doubt else None))
             out.append("</tr>")
     out.append("</tbody></table></body></html>\n")
     return "\n".join(out)

@@ -265,7 +265,8 @@ def _origin_block(origin: Mapping[str, Any], missing: str = "") -> str:
 def _origin_html(row: Mapping[str, Any]) -> str:
     """The withheld reason and full origin of a gated cell (RD-00 / D-017 auditable)."""
     origin = row.get("origin")
-    head = f"<p>withheld: {_e(row.get('withheld_reason') or 'reason not recorded')}</p>"
+    reason = row.get("withheld_reason") or "reason not recorded"
+    head = f"<p>withheld: {_e(UNIT_REASON_WORDS.get(str(reason), reason))}</p>"
     if not isinstance(origin, Mapping):
         return head + "<p>origin: none</p>"
     return head + _origin_block(origin)

@@ -233,6 +233,7 @@ from core.assessment_store import (
     PIPELINE_STAGED,
     AssessmentVoteRow,
     CurrentAssessment,
+    CurrentEvidence,
     current_assessments,
     iter_current_assessments,
     record_assessment,
@@ -5131,6 +5132,11 @@ EXPORT_ORIGIN_HEADER = (
 )
 
 
+def _status_evidence(row: CurrentAssessment) -> list[CurrentEvidence]:
+    """The evidence a cell's status rests on: the grounded quotes, all of them when none is."""
+    return [ev for ev in row.evidence if ev.grounded] or list(row.evidence)
+
+
 def _export_origin(row: CurrentAssessment) -> dict[str, object] | None:
     """The origin behind a non-silent cell's status (D-017 auditable); ``None`` when there is none.
 
@@ -5145,8 +5151,7 @@ def _export_origin(row: CurrentAssessment) -> dict[str, object] | None:
     """
     if row.status in (SILENT, "na", PRESENCE_NOT_STATED):  # PA-01: no claim
         return None
-    evidence = [ev for ev in row.evidence if ev.grounded] or list(row.evidence)
-    traced = [ev for ev in evidence if ev.url and ev.snapshot_id is not None]
+    traced = [ev for ev in _status_evidence(row) if ev.url and ev.snapshot_id is not None]
     if not traced:
         return None
     return {
@@ -5246,6 +5251,65 @@ def _vote_statuses(conn: Connection) -> dict[int, list[str]]:
     return out
 
 
+def _unit_publish_reasons(
+    declared: Path,
+    settings: Settings,
+    entity_id: int | None,
+    criterion_id: str | None,
+    rubric_version: str | None,
+) -> tuple[set[int], dict[int, str | None]]:
+    """ASSESS-724: the declared entity ids, and what the unit rule says about their answers.
+
+    Assessment id -> reason or ``None`` (:func:`core.unit_rows.publish_reasons`), over the current
+    answers of the declared entities that state something; only their pages are read, from the
+    exported store itself, which must be a sqlite file. Any error exits 2.
+    """
+    engine = _open_engine(settings)
+    store = engine.url.database
+    if engine.url.get_backend_name() != "sqlite" or store in (None, "", ":memory:"):
+        engine.dispose()
+        typer.echo("error: --unit-rows reads page text from a sqlite file", err=True)
+        raise typer.Exit(2)
+
+    def decide(
+        units: Mapping[int, unit_rows_mod.UnitRow],
+        page_text: Callable[[str, str | None, int | None], str | None],
+    ) -> tuple[set[int], dict[int, str | None]]:
+        current = iter_current_assessments(
+            engine,
+            entity_id=entity_id,
+            entity_ids=sorted(units),
+            criterion_id=criterion_id,
+            rubric_version=rubric_version,
+        )
+        rows = (
+            {
+                "id": row.id,
+                "entity_id": row.entity_id,
+                "criterion_id": row.criterion_id,
+                "status": row.status,
+                "evidence": [
+                    {"url": ev.url, "snapshot_id": ev.snapshot_id, "source_tier": ev.source_tier}
+                    for ev in _status_evidence(row)
+                ],
+            }
+            for row in current
+            if row.status not in (SILENT, "na", PRESENCE_NOT_STATED)
+        )
+        return set(units), unit_rows_mod.publish_reasons(
+            rows, units, lambda url, snapshot: page_text(url, None, snapshot)
+        )
+
+    try:
+        with engine.connect() as conn:
+            known = set(conn.execute(select(Entity.id)).scalars())
+        return _with_unit_rows(declared, Path(str(store)), known, decide)
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
+
+
 def run_export(
     scope: Path,
     format: str,
@@ -5255,6 +5319,7 @@ def run_export(
     rubric_version: str | None,
     gate_report_path: Path | None = None,
     publish_gate: bool = False,
+    unit_rows: Path | None = None,
 ) -> None:
     """Write the current view (AS-11) to ``out``; read-only, exit 2 on bad setup.
 
@@ -5286,6 +5351,13 @@ def run_export(
     final ``{"publish_summary": ...}`` line. Without it the output is unchanged. A row the gate
     would publish but that has no origin is withheld as ``no_origin`` (D-017 auditable).
 
+    ASSESS-724 ``unit_rows``, only with ``publish_gate``: the private declaration of
+    ``capability-map --unit-rows``. An answer of a declared unit that the gate would publish is
+    withheld with a reason of :data:`core.unit_rows.PUBLISH_REASONS` when none of the quotes its
+    status rests on is on a page of the unit, whatever the judges said; its evidence stays in the
+    row. One that rests partly on such pages stays published with ``unit_reason`` (CSV: a column
+    after ``withheld_reason``), the reservation that ``mosaic`` gives. Without it: unchanged.
+
     RD-00 origin (D-017 auditable): every JSON object ends with ``origin`` and every CSV row with
     the ``EXPORT_ORIGIN_HEADER`` columns (:func:`_export_origin`), derived from the evidence
     already read with the row; null/empty for silent/na cells and cells without traceable quotes.
@@ -5315,6 +5387,9 @@ def run_export(
         known = ", ".join(EXPORT_FORMATS)
         typer.echo(f"error: unsupported format {format} (known: {known})", err=True)
         raise typer.Exit(2)
+    if unit_rows is not None and not publish_gate:
+        typer.echo("error: --unit-rows needs --publish-gate", err=True)
+        raise typer.Exit(2)
     releases: Mapping[str, str] | None = None
     if gate_report_path is not None:
         try:
@@ -5336,6 +5411,13 @@ def run_export(
     sections = {c.id: c.section for t in rubric.topics for c in t.criteria}
     sectioned = any(v is not None for v in sections.values())
     criterion_hashes = {c.id: c.canonical_sha256() for t in rubric.topics for c in t.criteria}
+    units: set[int] = set()
+    unit_reasons: dict[int, str | None] = {}
+    if unit_rows is not None:
+        units, unit_reasons = _unit_publish_reasons(
+            unit_rows, settings, entity_id, criterion_id, rubric_version
+        )
+    partly = 0
     tmp = Path(f"{out}.tmp")
     count = 0
     try:
@@ -5352,6 +5434,8 @@ def run_export(
                     header.append("release")
                 if publish_gate:
                     header += ["publish", "withheld_reason"]
+                if unit_rows is not None:
+                    header.append("unit_reason")
                 header += EXPORT_ORIGIN_HEADER
                 if sectioned:
                     header.append("section")
@@ -5360,6 +5444,8 @@ def run_export(
                 writer.writerow(header)
             status_col = EXPORT_CSV_HEADER.index("status")
             summary = support_check_mod.PublishSummary() if publish_gate else None
+            if summary is not None and unit_rows is not None:
+                summary.withheld |= dict.fromkeys(unit_rows_mod.PUBLISH_REASONS, 0)
             engine = _open_engine(settings)
             conn: Connection | None = None
             rows: Iterator[CurrentAssessment] | None = None
@@ -5394,6 +5480,7 @@ def run_export(
                         origin = _export_origin(row)
                         stale = bool(_stale_criteria([row], criterion_hashes))
                         gate: tuple[str, str | None] | None = None
+                        reservation: str | None = None
                         if summary is not None:
                             verdict, _, judges = support or (support_check_mod.UNCHECKED, "", ())
                             grounded = (
@@ -5409,6 +5496,14 @@ def run_export(
                             )
                             if gate[0] == support_check_mod.PUBLISHED and origin is None:
                                 gate = (support_check_mod.UNVERIFIED, support_check_mod.NO_ORIGIN)
+                            if gate[0] == support_check_mod.PUBLISHED and row.entity_id in units:
+                                # an answer stored since the pages were read is not judged yet
+                                reason = unit_reasons.get(row.id, unit_rows_mod.NO_EVIDENCE)
+                                if reason == unit_rows_mod.PARTLY_GROUP_EVIDENCE:
+                                    reservation = reason
+                                    partly += 1
+                                elif reason is not None:
+                                    gate = (support_check_mod.UNVERIFIED, reason)
                             summary.add(*gate, verdict, judges)
                         label = (
                             None if releases is None else releases.get(row.criterion_id, UNGATED)
@@ -5421,6 +5516,8 @@ def run_export(
                                 if gate[0] == support_check_mod.UNVERIFIED:
                                     cells[status_col] = ""
                                 cells += [_csv_cell(gate[0]), _csv_cell(gate[1])]
+                            if unit_rows is not None:
+                                cells.append(_csv_cell(reservation))
                             cells += _origin_csv_cells(origin)
                             if sectioned:
                                 cells.append(_csv_cell(sections.get(row.criterion_id)))
@@ -5436,6 +5533,8 @@ def run_export(
                                 if gate[0] == support_check_mod.UNVERIFIED:
                                     obj["status"] = None
                                 obj["publish"], obj["withheld_reason"] = gate
+                            if reservation is not None:
+                                obj["unit_reason"] = reservation
                             obj["origin"] = origin
                             if row.id in checks:  # SO-10: the cell's newest register check
                                 obj["register"] = checks[row.id]
@@ -5471,6 +5570,9 @@ def run_export(
         raise
     if summary is not None:
         typer.echo(summary.line(), err=True)
+    if unit_rows is not None:
+        answers = "answer rests" if partly == 1 else "answers rest"
+        typer.echo(f"unit rows: {partly} published {answers} partly on group pages", err=True)
     typer.echo(f"exported {count} assessments to {out}")
 
 
@@ -10855,6 +10957,7 @@ def capability_map_cmd(
         typer.echo(f"error: taxonomy does not match items: {exc}", err=True)
         raise typer.Exit(2) from None
     rows = [json.loads(x) for x in export.read_text(encoding="utf-8").splitlines() if x.strip()]
+    rows = [r for r in rows if "publish_summary" not in r]  # last line of a gated export
     ids = sorted({int(r["entity_id"]) for r in rows} | {i.entity_id for i in verified})
     names = _private_entity_names(entity_names_db, [out]) if entity_names_db is not None else {}
     if screen_db is not None:  # SCREENMAP-684: drop providers not in_scope in the screen store
@@ -12089,10 +12192,26 @@ def export(
             help="RD-00: publish only grounded cells confirmed by another-family judge.",
         ),
     ] = False,
+    unit_rows: Annotated[
+        Path | None,
+        typer.Option(
+            "--unit-rows",
+            help="With --publish-gate: private JSON of rows named after a legal unit, as for"
+            " capability-map; an answer that rests only on pages of the group is withheld.",
+        ),
+    ] = None,
 ) -> None:
     """Write one JSON Lines object or CSV row per current assessment to ``--out``."""
     run_export(
-        scope, format, out, entity_id, criterion, rubric_version, gate_report_file, publish_gate
+        scope,
+        format,
+        out,
+        entity_id,
+        criterion,
+        rubric_version,
+        gate_report_file,
+        publish_gate,
+        unit_rows,
     )
 
 

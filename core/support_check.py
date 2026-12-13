@@ -890,7 +890,10 @@ def publish_decision(
 
 @dataclass
 class PublishSummary:
-    """Counts of one gated export; precision is model-judged over checked cells."""
+    """Counts of one gated export; precision is model-judged over checked cells.
+
+    ``withheld`` is keyed by :data:`WITHHELD_REASONS`; a caller with further reasons adds them.
+    """
 
     published: int = 0
     withheld: dict[str, int] = field(default_factory=lambda: dict.fromkeys(WITHHELD_REASONS, 0))
