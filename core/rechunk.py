@@ -14,6 +14,8 @@ Semantics:
   written and :attr:`RechunkResult.refused` carries the referenced count.
 * ``read_raw`` returns ``None`` for a missing blob; ``chunk`` returns ``None`` for a body the parser
   rejects. Both are injected so this module imports nothing from ``adapters`` (GV-01 ratchet).
+* Snapshots hidden by :func:`core.snapshot_store.hide_snapshots` (SITE-709) are not read, counted
+  or re-chunked; their references still refuse the entity, because the strip reads all its chunks.
 * A snapshot whose blob is missing is listed in :attr:`RechunkResult.missing` and keeps its chunks;
   later snapshots are still processed.
 * A body the parser rejects (e.g. a non-HTML type) keeps its
@@ -39,7 +41,7 @@ from core.assessment_store import AssessmentRetrievalRow, EvidenceRow
 from core.boilerplate import strip_entity_boilerplate
 from core.chunk_store import ChunkRow, store_chunks
 from core.chunking import Chunk
-from core.snapshot_store import SnapshotRow
+from core.snapshot_store import SnapshotRow, not_hidden
 
 STREAM_BATCH_SIZE: Final = 500
 
@@ -83,7 +85,8 @@ def referenced_chunk_count(engine: Engine, entity_id: int) -> int:
 
 
 def _chunk_count(engine: Engine, entity_id: int) -> int:
-    stmt = sa.select(sa.func.count()).select_from(_entity_chunk_ids(entity_id).subquery())
+    ids = _entity_chunk_ids(entity_id).where(*not_hidden(SnapshotRow.id, entity_id))
+    stmt = sa.select(sa.func.count()).select_from(ids.subquery())
     with engine.connect() as conn:
         return int(conn.execute(stmt).scalar_one())
 
@@ -96,7 +99,11 @@ def _snapshots(engine: Engine, entity_id: int) -> Iterator[tuple[int, str, str, 
             sa.select(
                 SnapshotRow.id, SnapshotRow.sha256, SnapshotRow.content_type, SnapshotRow.final_url
             )
-            .where(SnapshotRow.entity_id == entity_id, SnapshotRow.id > last)
+            .where(
+                SnapshotRow.entity_id == entity_id,
+                SnapshotRow.id > last,
+                *not_hidden(SnapshotRow.id, entity_id),
+            )
             .order_by(SnapshotRow.id)
             .limit(STREAM_BATCH_SIZE)
         )

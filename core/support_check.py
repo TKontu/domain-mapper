@@ -18,7 +18,9 @@ The judge is a structural :class:`LLM` (core does not import adapters, D-006); t
 caller ``landscape support-check`` (:func:`app.cli.run_support_check`) builds the local verifier
 model (another family than the extractor, ARCHITECTURE.md §6). Work is read and written in
 bounded batches; a quote already answered for the same judge model and prompt version is skipped,
-so a rerun resumes.
+so a rerun resumes. A cell with a grounded quote from a snapshot hidden by
+:func:`core.snapshot_store.hide_snapshots` (SITE-709) is neither judged nor in the summary's
+verdicts; ``Summary.withheld`` counts it.
 """
 
 from __future__ import annotations
@@ -34,11 +36,19 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, format_evidence
-from core.assessment_store import AssessmentRow, EvidenceRow, UtcDateTime, iter_current_assessments
+from core.assessment_store import (
+    AssessmentRow,
+    CurrentAssessment,
+    EvidenceRow,
+    UtcDateTime,
+    Withheld,
+    iter_current_assessments,
+)
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
 from core.runs import Base
 from core.scope_pack import PRESENCE_NOT_STATED, Criterion, Rubric
+from core.snapshot_store import hidden_snapshots
 
 PURPOSE: Final = "support_check"
 STAGE: Final = "support_check"
@@ -190,17 +200,24 @@ class Counts:
         return " ".join(parts)
 
 
+def _judged_cells(
+    engine: Engine, rubric_version: str | None, batch_size: int, withheld: Withheld
+) -> Iterator[CurrentAssessment]:
+    """Current cells with a grounded quote, without those that quote a hidden snapshot."""
+    hidden = hidden_snapshots()
+    for cell in iter_current_assessments(
+        engine, rubric_version=rubric_version, batch_size=batch_size
+    ):
+        grounded = [e for e in cell.evidence if e.grounded]
+        if grounded and not withheld.add(grounded, hidden):
+            yield cell
+
+
 def iter_items(
     engine: Engine, *, rubric_version: str | None = None, batch_size: int = BATCH
 ) -> Iterator[Item]:
     """Yield grounded quotes of current evidenced cells, ``batch_size`` cells at a time."""
-    cells = (
-        c
-        for c in iter_current_assessments(
-            engine, rubric_version=rubric_version, batch_size=batch_size
-        )
-        if any(e.grounded for e in c.evidence)
-    )
+    cells = _judged_cells(engine, rubric_version, batch_size, Withheld())
     for batch in batched(cells, batch_size):
         by_id = {c.id: c for c in batch}
         stmt = (
@@ -495,6 +512,7 @@ class Summary:
         default_factory=lambda: dict.fromkeys((CONFIRMED, REFUTED, UNSURE, UNCHECKED), 0)
     )
     refuted: list[tuple[int, str]] = field(default_factory=list)
+    withheld: Withheld = field(default_factory=Withheld)
 
     def line(self) -> str:
         return f"cells {self.cells} " + " ".join(f"{k} {v}" for k, v in self.verdicts.items())
@@ -521,13 +539,7 @@ def summarise(
 ) -> Summary:
     """Verdicts of every current evidenced cell for one judge model at this prompt version."""
     out = Summary()
-    cells = (
-        c
-        for c in iter_current_assessments(
-            engine, rubric_version=rubric_version, batch_size=batch_size
-        )
-        if any(e.grounded for e in c.evidence)
-    )
+    cells = _judged_cells(engine, rubric_version, batch_size, out.withheld)
     for batch in batched(cells, batch_size):
         ids = [c.id for c in batch]
         stmt = (
