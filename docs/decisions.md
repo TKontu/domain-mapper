@@ -335,6 +335,7 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   and stays under 6 USD; local compute only under a `gq` lease.
 - **Precision bar:** every new column needs at least 70% of its cells read as clearly supported.
 - **Known limits, for planning:** in SCOPE-708 (verdicts LLM-built, limit 5%) one rule was clearly wrong and most other refusals
-  were split passes that a second judge accepted, so (1) also needs a less noisy judge. An earlier award-notice run over four
-  countries matched 0 of 200 awards (TEDM1-585), so (2) starts with the matching of winners to providers.
+  were split passes that a second judge accepted, so (1) also needs a less noisy judge. The EU-wide award channel already exists: its
+  last live run matched 33 of 938 awards to providers, by identifier (TEDM1-592), so (2) builds on it. For (3), the scope's source notes
+  say that the terms of the main international certificate database bar automated lookups; such a source stays manual or is left out.
 - **Carried in:** `todo.md` rows added when round 712 is reconciled.
