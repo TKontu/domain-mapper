@@ -339,3 +339,19 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
   last live run matched 33 of 938 awards to providers, by identifier (TEDM1-592), so (2) builds on it. For (3), the scope's source notes
   say that the terms of the main international certificate database bar automated lookups; such a source stays manual or is left out.
 - **Carried in:** `todo.md` rows added when round 712 is reconciled.
+
+## Op 2026-12-13 Automated queries of public sources: allowed unless explicitly forbidden (operator, relayed by the loop manager; drafted by planner, operator-owned per D-002)
+
+- **Context:** CERT-713 read the terms of 15 public certificate sources: 7 bar automated use, 8 are silent, unclear or could not be
+  read, none clearly allows it. Its rule treated unclear as not allowed. The loop manager first relayed that certificate
+  databases are left out for now (`cert-sources-r713`); this ruling replaces that relay.
+- **Ruling:** a public source may be queried automatically unless its terms or robots.txt explicitly forbid it. Silence or
+  unclear terms are not a bar. Explicit bans still hold, for example the main international certificate database, which bars
+  automated lookups, and the barred provider site.
+- **Conditions:** robots.txt and rate limits are respected; the client identifies itself honestly; no login or paywall is
+  circumvented; public data only; one receipt is kept per lookup.
+- **Consequence:** certificate databases are reopened. Of the 15 sources, those whose terms do not explicitly forbid automated
+  use are used, and the reason why each qualifies is recorded. New columns keep the 70% precision bar.
+- **Unchanged:** national award notices wait for the lost-bid fix (TENDER-714); no API key and no licence consent before that
+  (loop manager, 2026-12-13, under Op r471).
+- **Carried in:** `todo.md` rows CERT-715, TENDER-714 and TENDER-715.
