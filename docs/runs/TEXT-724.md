@@ -22,14 +22,14 @@ On the map: 13 'not disclosed' cells before and 13 now (one gained, one lost), a
 - `crawl --url` stores a page without a provider; a private script gave the 24 new snapshots of the copy theirs.
 
 ## The search
-- 5 providers, 250 pages, 1,007 passages, two models and a judge of a third family. 269 calls were needed; 123 of them were reused from TEXT-722. The local model ran under a lease and was unloaded.
+- 5 providers, 250 pages, 1,007 passages, two models and a judge of a third family. 269 calls were needed; 123 of them were reused from the stored answers of earlier searches. The local model ran under a lease and was unloaded.
 - Expected 0.60 USD by the code's basis, above the cap; the real cost of TEXT-722 was about half of its basis. So the providers ran one after another, each against the money really left, with a stop at 0.45.
 - Page checks and link checks were made again: no missing own page names the subject any more.
 
 ## What this shows about the rule
 - **The rule looks at links to the provider's own site only.** A shop or booking site on another domain is not seen, although the page says in words that prices are there.
 - **A catalogue that is stored counts as read,** although its entries, where a price would stand, are not.
-- In both cases the state would be wrong or not supported. The other 7 price cells with the state were not checked for this.
+- In both cases the state would be wrong or not supported. The other 7 price cells with the state were not checked for this (for one of them a new page was read, no price).
 
 **Control:** the old inputs give the current map again, file for file. Not deployed.
 
