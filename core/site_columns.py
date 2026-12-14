@@ -1410,7 +1410,7 @@ def with_blank_reasons(
             )
             if not placed:
                 lost.add(key)
-        cell = {"s": "not_stated", "v": "", "t": why, "h": "", "d": {"why": why}}
+        cell = {"s": "not_stated", "c": "blank", "v": "", "t": why, "h": "", "d": {"why": why}}
         # "<" as a JSON escape, so that neither an end tag nor a comment starts in the script
         added.append(json.dumps({key: cell})[1:-1].replace("<", r"\u003c"))
     if data and added:

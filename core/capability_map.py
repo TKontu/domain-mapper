@@ -32,9 +32,10 @@ import hashlib
 import html
 import json
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final
+from urllib.parse import urlsplit
 
 VIEWPORT: Final = '<meta name="viewport" content="width=device-width,initial-scale=1">'
 """The ``<head>`` line by which a phone shows a page at a readable size; once per page."""
@@ -426,6 +427,7 @@ class Provider:
     entity_id: int
     name: str
     page: str = ""
+    domain: str = ""  # M1-LAYOUT-731: the provider's own web address, to tell its pages apart
 
 
 def keep_column(column: Column, providers: Sequence[Provider], share: float = MIN_SHARE) -> bool:
@@ -953,7 +955,12 @@ _CSS = (
     "td.famsum{background:#e8f4e8;text-align:center}.famhidden{display:none}"
 )
 # only on a map with operator statements
-_OPERATOR_CSS = "td.operator{background:#e4dcf3}td.not_offered{background:#f3dcdc}"
+_OPERATOR_CSS = (
+    "td.operator{background:#e4dcf3}td.not_offered{background:#f3dcdc}td.k{position:relative}"
+    ".op{position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;"
+    "background:#c2337f}"
+)
+OPERATOR_MARK: Final = '<i class="op" role="img" aria-label="operator statement"></i>'
 _JS = """
 function capFilter(){
   var q=document.getElementById('rs-q'),term=(q&&q.value||'').toLowerCase().trim();
@@ -1010,6 +1017,83 @@ def square_state(cell: Cell | None) -> str:
         OPERATOR: OPERATOR,
         NOT_OFFERED: NOT_OFFERED,
     }.get(cell.state, "offers")
+
+
+def _host(url: object) -> str:
+    """The host of ``url`` in lower case, without ``www.``."""
+    try:
+        host = urlsplit(url if isinstance(url, str) else "").hostname or ""
+    except ValueError:
+        host = ""
+    return host.removeprefix("www.")
+
+
+def register_hosts(columns: Iterable[Column]) -> frozenset[str]:
+    """The hosts of the registers whose listings the map shows: a page there is a register's."""
+    found: set[str] = set()
+    for column in columns:
+        for cell in column.cells.values():
+            matches = cell.detail.get("matches")
+            if isinstance(matches, list):
+                found |= {_host(m.get("source_url")) for m in matches if isinstance(m, Mapping)}
+    return frozenset(found - {""})
+
+
+def cell_kind(column: Column, entity_id: int, domain: str, registers: Collection[str]) -> str:
+    """M1-LAYOUT-731: what a cell rests on, its colour on the map.
+
+    A cell with several sources takes the strongest: ``register`` (a listing, a register document,
+    a page on the address of one of ``registers``, a business register or an identifier), then
+    ``other`` (a page on another address than ``domain``), then ``own``. ``value`` is a value whose
+    source is not known, for example a quoted page when ``domain`` is empty.
+    """
+    cell = column.cells.get(entity_id)
+    if cell is None or cell.state == "na":
+        return "blank"
+    if cell.state in ("not_listed", NOT_DISCLOSED, OPERATOR, NOT_OFFERED):
+        return cell.state
+    detail = cell.detail
+    if (
+        cell.state == "listed"
+        or column.key == "facts:country"  # only identifiers fill it
+        or any(detail.get(k) for k in ("matches", "sha256", "source"))
+    ):
+        return "register"
+    raw = detail.get("quotes")
+    own = domain.casefold().removeprefix("www.")
+    found: set[str] = set()
+    for quote in raw if isinstance(raw, list) else []:
+        if not isinstance(quote, Mapping):
+            continue
+        host = _host(quote.get("url"))
+        if str(quote.get("tier") or "").startswith("register document") or host in registers:
+            return "register"
+        if host and own:
+            found.add("own" if host == own or host.endswith(f".{own}") else "other")
+    return next((k for k in ("other", "own") if k in found), "value")
+
+
+def cell_kinds(
+    columns: Sequence[Column], providers: Sequence[Provider]
+) -> dict[tuple[int, int], str]:
+    """:func:`cell_kind` of every cell of the map, blanks too, by provider and column number."""
+    registers = register_hosts(columns)
+    return {
+        (p.entity_id, i): cell_kind(c, p.entity_id, p.domain, registers)
+        for p in providers
+        for i, c in enumerate(columns)
+    }
+
+
+# the end of the text that core.operator_statements gives a cell
+_SAID_RE: Final = re.compile(r"\s*\(?operator statement \d{4}-\d\d-\d\d\)?$")
+
+
+def short_text(cell: Cell) -> str:
+    """The text of a cell in the table: the source of an operator's word is only marked there."""
+    if cell.state not in (OPERATOR, NOT_OFFERED):
+        return cell.text
+    return _SAID_RE.sub("", cell.text) or "yes"
 
 
 def operator_note(cell: Cell) -> str:
@@ -1072,6 +1156,7 @@ def render_map(
     by_group = [(g, cs) for g, cs in by_group if cs]
     facets = provider_facets(columns)
     index = {id(c): i for i, c in enumerate(columns)}
+    kinds = cell_kinds(columns, providers)
     css = _CSS + NARROW_TABLE_CSS + (_OPERATOR_CSS if has_operator(columns) else "")
     out = [
         f"<!doctype html><html><head><meta charset='utf-8'>{VIEWPORT}",
@@ -1108,11 +1193,12 @@ def render_map(
                 out.append(f'<th colspan="{len(cs)}" rowspan="1"></th>')
                 continue
             fid = fam_ids.setdefault((g, fam), f"f{len(fam_ids) + 1}")
+            name = "All" if len(ss) == 1 and fam == OTHER_FAMILY else fam  # "other" than what?
             out.append(
                 f'<th class="family" data-fam="{fid}" data-g="{g}" data-n="{len(cs)}"'
                 f' colspan="{len(cs)}"'
                 f' onclick="capToggle(this)" title="click to collapse or expand">'
-                f"<span>▾ </span>{html.escape(fam)} ({len(cs)})</th>"
+                f"<span>▾ </span>{html.escape(name)} ({len(cs)})</th>"
             )
     out.append("</tr><tr>")
     for g, ss in segs:
@@ -1141,15 +1227,17 @@ def render_map(
                         out.append(f'<td class="blank k"{mark}{k} data-s="not_stated"></td>')
                         continue
                     cell = got
-                    text = html.escape(cell.text)
+                    text, told = html.escape(short_text(cell)), cell.title
                     if safe_url(cell.href):
                         text = f'<a href="{html.escape(cell.href, quote=True)}">{text}</a>'
-                    if note := operator_note(cell):
-                        text += f" · {html.escape(note)}"
+                    if OPERATOR_DETAIL in cell.detail:
+                        text += OPERATOR_MARK
+                        told = " · ".join(x for x in (told, operator_note(cell)) if x)
                     state = "blank" if cell.state == NOT_DISCLOSED else cell.state
                     out.append(
                         f'<td class="{_e(state)} k"{mark}{k} data-s="{square_state(cell)}"'
-                        f' title="{html.escape(cell.title, quote=True)}">{text}</td>'
+                        f' title="{html.escape(told, quote=True)}"'
+                        f' data-c="{kinds[p.entity_id, index[id(c)]]}">{text}</td>'
                     )
                 if fid:
                     states = [c.cells[p.entity_id].state for c in cs if p.entity_id in c.cells]
