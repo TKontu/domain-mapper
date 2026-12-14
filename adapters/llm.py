@@ -911,8 +911,8 @@ def build_llm(
     without ``budget_usd`` raises ``ValueError``: nothing would count it.
     A cloud backend, and a local one with a ``settings.local_cost_per_mtok_*`` rate > 0
     (SCREEN-717), first passes the CS-01 cumulative guard (:class:`CloudSpendRefused`, before any
-    call) and records its spend for one ledger line per process. A local backend with both rates 0
-    needs no ledger.
+    call) and appends each paid call to the ledger when it ends (SPEND-734). A local backend with
+    both rates 0 needs no ledger.
     """
     if spend is not None and budget_usd is None:
         raise ValueError("spend needs budget_usd")
@@ -965,8 +965,8 @@ def build_named_llm(
 
     Billed at the model's own ``DM_MODEL_RATES``; every call is one ``llm_call`` row with this
     model and its cost. A paid model (any rate > 0) first passes the CS-01 cumulative guard
-    (:class:`CloudSpendRefused`, before any call) and adds its spend to the ledger line of this
-    process. Always wrapped in :class:`BudgetedLLM` with ``budget_usd`` (the per-run cap).
+    (:class:`CloudSpendRefused`, before any call) and appends each paid call to the ledger when it
+    ends. Always wrapped in :class:`BudgetedLLM` with ``budget_usd`` (the per-run cap).
     ``max_tokens`` defaults to ``settings.cloud_max_tokens``. ``reasoning`` (TAX-699) is sent only
     when set; a provider without a known field raises ``ValueError`` (:func:`reasoning_fields`).
     """
@@ -1006,8 +1006,8 @@ def _ledgered(
 ) -> LLM:
     """CS-01 for an OpenAI-compatible route: any rate > 0 is paid, else ``inner`` is unchanged.
 
-    A paid route passes the cumulative guard here, before any call, and its calls are added to the
-    ledger line of this process. Only the rates decide: a paid endpoint with rate 0 is not seen.
+    A paid route passes the cumulative guard here, before any call, and each paid call is appended
+    to the ledger when it ends. Only the rates decide: a paid endpoint with rate 0 is not seen.
     """
     if rate_in <= 0 and rate_out <= 0:
         return inner
@@ -1098,11 +1098,18 @@ def read_ledger_total(path: str | os.PathLike[str]) -> LedgerSummary:
     return LedgerSummary(total, entries)
 
 
-def append_ledger_entry(path: str | os.PathLike[str], entry: Mapping[str, object]) -> None:
+def append_ledger_entry(
+    path: str | os.PathLike[str],
+    entry: Mapping[str, object],
+    *,
+    on_written: Callable[[], None] | None = None,
+) -> None:
     """Append ``entry`` as one JSON line: ``O_APPEND``, a single ``write``, then ``fsync``.
 
     ``ts`` (UTC ISO-8601) and ``kind`` (``run``) are added when missing. Safe for concurrent
     appenders on a local filesystem: each line is one ``write`` on an append-mode descriptor.
+    ``on_written`` runs between the two: from there the line is in the file, so a caller that
+    tries again after an ``OSError`` must not repeat it, also when the ``fsync`` is what failed.
     """
     record = dict(entry)
     record.setdefault("ts", datetime.now(UTC).isoformat())
@@ -1113,6 +1120,8 @@ def append_ledger_entry(path: str | os.PathLike[str], entry: Mapping[str, object
         written = os.write(fd, data)
         if written != len(data):
             raise OSError(f"short ledger write ({written} of {len(data)} bytes)")
+        if on_written is not None:
+            on_written()
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -1135,21 +1144,43 @@ def _db_url_of(db: DbTarget) -> str:
     return "?"
 
 
+@dataclass(frozen=True)
+class _PaidCall:
+    model: str
+    db: str
+    run_id: int
+    cost: float
+
+
 @dataclass
-class _PendingSpend:
+class _LedgerSpend:
+    """One ledger's state in this process: adapters opened, and calls not yet in the file."""
+
     models: list[str] = field(default_factory=list)
-    run_ids: list[int] = field(default_factory=list)
     dbs: list[str] = field(default_factory=list)
-    calls: int = 0
-    cost: float = 0.0
+    pending: list[_PaidCall] = field(default_factory=list)
+    has_line: bool = False
+
+    def cost(self) -> float:
+        return sum(call.cost for call in self.pending)
 
 
 class _CloudSpendRecorder:
-    """Process-wide accumulator: one ledger line per process and ledger path (CS-01)."""
+    """Process-wide spend recorder (CS-01): a ledger line after each paid call (SPEND-734).
+
+    A line covers the calls since the last line, so a process that is killed has lost no call that
+    it reported. Calls of cost 0 wait for the next paid call or for the exit hook; a process
+    without a paid call writes one line, at exit.
+
+    ``_write_lock`` is held over an append, and over the guard's reading of file plus pending
+    spend, so no call is seen twice or missed. ``_lock`` guards the counters and is never held
+    during file access. Order: ``_write_lock``, then ``_lock``; never the other way round.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._pending: dict[str, _PendingSpend] = {}
+        self._write_lock = threading.Lock()
+        self._ledgers: dict[str, _LedgerSpend] = {}
         self._registered = False
 
     def open(self, ledger: str, model: str, db: str) -> Callable[[float, int], None]:
@@ -1161,47 +1192,89 @@ class _CloudSpendRecorder:
 
         def on_cost(cost: float, run_id: int) -> None:
             with self._lock:
-                entry = self._note(ledger, model, db)
-                entry.calls += 1
-                entry.cost += cost
-                if run_id not in entry.run_ids:
-                    entry.run_ids.append(run_id)
+                spend = self._note(ledger, model, db)
+                spend.pending.append(_PaidCall(model, db, run_id, cost))
+            try:
+                self._append(ledger, paid_only=True)
+            except OSError:
+                # The answer is paid for: return it. What is not in the file stays pending, for
+                # the next call and for the exit hook, which reports a failure.
+                pass
 
         return on_cost
 
-    def _note(self, ledger: str, model: str, db: str) -> _PendingSpend:
-        pending = self._pending.setdefault(ledger, _PendingSpend())
-        if model not in pending.models:
-            pending.models.append(model)
-        if db not in pending.dbs:
-            pending.dbs.append(db)
-        return pending
+    def _note(self, ledger: str, model: str, db: str) -> _LedgerSpend:
+        spend = self._ledgers.setdefault(ledger, _LedgerSpend())
+        if model not in spend.models:
+            spend.models.append(model)
+        if db not in spend.dbs:
+            spend.dbs.append(db)
+        return spend
 
     def in_process_cost(self, ledger: str) -> float:
+        """Spend of this process that is not in the ledger file yet."""
         with self._lock:
-            pending = self._pending.get(ledger)
-            return 0.0 if pending is None else pending.cost
+            spend = self._ledgers.get(ledger)
+            return 0.0 if spend is None else spend.cost()
 
-    def flush(self) -> None:
-        with self._lock:
-            pending, self._pending = self._pending, {}
-        for ledger, spend in pending.items():
+    def total(self, ledger: str) -> float:
+        """Spend in the ledger file plus this process's pending spend, each call once."""
+        with self._write_lock:
+            return read_ledger_total(ledger).total_usd + self.in_process_cost(ledger)
+
+    def _append(self, ledger: str, *, paid_only: bool) -> None:
+        """Write the pending calls of ``ledger`` as one line, if there is anything to write."""
+        with self._write_lock:
+            with self._lock:
+                spend = self._ledgers.get(ledger)
+                if spend is None:
+                    return
+                calls = list(spend.pending)
+                cost = spend.cost()
+                if cost <= 0 and (paid_only or (spend.has_line and not calls)):
+                    return
+                if cost <= 0 and not spend.has_line:  # nothing paid: name every opened adapter
+                    models, dbs = list(spend.models), list(spend.dbs)
+                else:
+                    models = list(dict.fromkeys(call.model for call in calls))
+                    dbs = list(dict.fromkeys(call.db for call in calls))
+            run_ids = list(dict.fromkeys(call.run_id for call in calls))
+
+            def settle() -> None:
+                with self._lock:  # calls that arrived during the write stay pending
+                    del spend.pending[: len(calls)]
+                    spend.has_line = True
+
             append_ledger_entry(
                 ledger,
                 {
                     "kind": "run",
-                    "run_id": spend.run_ids[0] if len(spend.run_ids) == 1 else None,
-                    "run_ids": spend.run_ids,
-                    "model": ",".join(spend.models),
-                    "calls": spend.calls,
-                    "cost_usd": spend.cost,
-                    "db": ",".join(spend.dbs),
+                    "run_id": run_ids[0] if len(run_ids) == 1 else None,
+                    "run_ids": run_ids,
+                    "model": ",".join(models),
+                    "calls": len(calls),
+                    "cost_usd": cost,
+                    "db": ",".join(dbs),
                 },
+                on_written=settle,
             )
+
+    def flush(self) -> None:
+        """Write what is pending for every ledger; raise the first failure after trying all."""
+        with self._lock:
+            ledgers = list(self._ledgers)
+        failure: OSError | None = None
+        for ledger in ledgers:
+            try:
+                self._append(ledger, paid_only=False)
+            except OSError as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise failure
 
     def discard(self) -> None:
         with self._lock:
-            self._pending = {}
+            self._ledgers = {}
 
     def _flush_at_exit(self) -> None:
         try:
@@ -1216,7 +1289,9 @@ _RECORDER: Final = _CloudSpendRecorder()
 def _flush_cloud_spend() -> None:
     """Append this process's pending cloud spend to its ledger(s) now; idempotent.
 
-    Also runs at interpreter exit (``atexit``), so a CLI run writes exactly one line.
+    The same flush runs at interpreter exit (``atexit``) for what no paid call has written: calls
+    of cost 0 and earlier failed appends. A killed process skips it, so paid calls do not wait
+    for it.
     """
     _RECORDER.flush()
 
@@ -1231,7 +1306,7 @@ def _guard_cloud_spend(settings: Settings, budget_usd: float | None) -> str:
     estimate = settings.cloud_run_estimate_usd
     if estimate is None:
         estimate = budget_usd or 0.0
-    total = read_ledger_total(ledger).total_usd + _RECORDER.in_process_cost(ledger)
+    total = _RECORDER.total(ledger)
     cap = settings.cloud_cumulative_cap_usd
     if total + estimate > cap:
         raise CloudSpendRefused(
