@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -295,6 +297,62 @@ def test_cli_reads_the_newest_text_and_resumes_unpaid(
     assert first["quote"] == "report in 5 days" and first["url"] == "https://acme.example/p/"
     assert first["retrieved_utc"] == "2026-01-01" and first["sha256"] == "new"
     assert (first["model"], first["judge_model"]) == ("deepseek-v4-flash", "kimi-k2")
+
+
+def _out(tmp_path: Path) -> tuple[list[int], dict[str, Any]]:
+    """Provider of each statement, and the report."""
+    rows = [json.loads(x) for x in (tmp_path / "o" / "statements.jsonl").read_text().splitlines()]
+    return [r["entity_id"] for r in rows], json.loads((tmp_path / "o" / "report.json").read_text())
+
+
+def test_cli_resume_of_one_provider_keeps_the_statements_of_the_others(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _cli_setup(monkeypatch, engine)
+    one = _fakes([ANSWER], [_verdicts("accept", "accept")])
+    res = _run(tmp_path, monkeypatch, one, "--live", "--entity", "1")
+    assert res.exit_code == 0 and "resume" not in _out(tmp_path)[1], res.output
+    two = _fakes([ANSWER], [_verdicts("accept", "reject")])
+    res = _run(tmp_path, monkeypatch, two, "--live", "--resume", "--entity", "2")
+    assert res.exit_code == 0, res.output
+    found, report = _out(tmp_path)
+    assert found == [1, 1, 1, 2, 2, 2]
+    assert (report["providers"], report["proposed"], report["accepted"]) == (2, 6, 3)
+    told = {"selected": 1, "ran": 1, "kept": 1, "kept_text_changed": [], "kept_in_error": []}
+    assert report["resume"] == told and '"kept": 1' in res.output
+    # nothing left to ask: both files are rebuilt, no model is made
+    (tmp_path / "o" / "statements.jsonl").unlink()
+    res = _run(tmp_path, monkeypatch, {}, "--live", "--resume", "--entity", "2")
+    assert res.exit_code == 0, res.output
+    found, report = _out(tmp_path)
+    assert found == [1, 1, 1, 2, 2, 2] and report["spend_usd"] == 0
+    assert report["resume"] == told | {"ran": 0, "kept": 2}
+
+
+def test_cli_resume_tells_which_kept_provider_has_other_text_or_an_error(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _cli_setup(monkeypatch, engine)
+    fakes = _fakes([ANSWER, ANSWER], [_verdicts("accept", "accept"), _verdicts("accept")])
+    assert _run(tmp_path, monkeypatch, fakes, "--live").exit_code == 1  # 2 lacks a verdict
+    res = _run(tmp_path, monkeypatch, {}, "--live", "--resume", "--entity", "1")
+    assert res.exit_code == 0, res.output
+    found, report = _out(tmp_path)
+    assert found == [1, 1, 1, 2, 2, 2] and report["not_done"] == []
+    assert report["resume"]["kept_text_changed"] == []
+    assert report["resume"]["kept_in_error"] == [2]
+    assert "kept with an error: entity 2" in res.output
+    with contextlib.closing(sqlite3.connect(tmp_path / "s.db")) as con:
+        con.execute("UPDATE chunk SET text = 'The test costs 95 €.' WHERE snapshot_id = 2")
+        con.commit()
+    fakes = _fakes([ANSWER], [_verdicts("accept", "accept")])
+    res = _run(tmp_path, monkeypatch, fakes, "--live", "--resume", "--entity", "2")
+    assert res.exit_code == 0, res.output
+    found, report = _out(tmp_path)
+    assert found == [1, 1, 1, 2, 2, 2]
+    assert report["resume"]["kept_text_changed"] == [1]
+    assert report["resume"]["kept_in_error"] == []
+    assert "stored text has changed since: entity 1" in res.output
 
 
 def test_cli_refuses_a_cost_above_the_cap(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811

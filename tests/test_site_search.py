@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import html
 import json
@@ -996,6 +997,40 @@ def test_cli_search_keeps_every_paid_answer_after_a_stop(
     res = _run(tmp_path, monkeypatch, {}, "--live", "--entity", "1", "--resume")
     assert res.exit_code == 0, res.output  # nothing left to ask, the record stays
     assert len((tmp_path / "o" / "search.jsonl").read_text().splitlines()) == 2
+
+
+def test_cli_search_files_agree_after_a_resume_of_one_provider(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _cli_setup(monkeypatch, engine)
+    out = tmp_path / "o"
+
+    def lines(name: str) -> list[dict[str, Any]]:
+        return [json.loads(x) for x in (out / name).read_text().splitlines()]
+
+    with contextlib.closing(sqlite3.connect(_store(tmp_path / "s.db"))) as con:
+        con.execute("UPDATE chunk SET text = ? WHERE snapshot_id = 3", (TEXT,))
+        con.commit()
+    for eid, more in (("1", ()), ("2", ("--resume",))):
+        fakes = _fakes([PRICE], [EMPTY], [_verdicts("accept")])
+        res = _run(tmp_path, monkeypatch, fakes, "--live", "--entity", eid, *more)
+        assert res.exit_code == 0, res.output
+    assert {r["entity_id"] for r in lines("statements.jsonl")} == {1, 2}
+    assert [r["entity_id"] for r in lines("search.jsonl")] == [1, 1, 2, 2]
+    assert len(lines("answers.jsonl")) == 6  # three models, two providers
+    # a stop between the records and the outcome of provider 1: no record without statements
+    log = out / "outcomes.jsonl"
+    log.write_bytes(log.read_bytes().splitlines(keepends=True)[1])
+    res = _run(tmp_path, monkeypatch, {}, "--live", "--entity", "2", "--resume")
+    assert res.exit_code == 0, res.output
+    assert {r["entity_id"] for r in lines("statements.jsonl")} == {2}
+    assert [r["entity_id"] for r in lines("search.jsonl")] == [2, 2]
+    fakes = _fakes([], [], [])  # its paid answers are still there
+    res = _run(tmp_path, monkeypatch, fakes, "--live", "--entity", "1", "--resume")
+    assert res.exit_code == 0, res.output
+    assert {r["entity_id"] for r in lines("statements.jsonl")} == {1, 2}
+    assert [r["entity_id"] for r in lines("search.jsonl")] == [2, 2, 1, 1]
+    assert len(lines("answers.jsonl")) == 6
 
 
 def test_cli_search_refuses_a_confirmer_of_the_judge_family(

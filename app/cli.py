@@ -10378,7 +10378,12 @@ def site_columns_cmd(
     ],
     out: Annotated[Path, typer.Option("--out", help="Output directory (gitignored).")],
     entity: Annotated[
-        list[int] | None, typer.Option("--entity", help="Only these entity ids.")
+        list[int] | None,
+        typer.Option(
+            "--entity",
+            help="Ask only these entity ids. With --resume the others stored in --out stay in its"
+            " files.",
+        ),
     ] = None,
     live: Annotated[
         bool, typer.Option("--live", help="Call the models; else print calls and cost only.")
@@ -10404,7 +10409,8 @@ def site_columns_cmd(
         bool,
         typer.Option(
             "--resume",
-            help="Continue the run in --out: the answers of error-free providers are kept unpaid.",
+            help="Continue the run in --out: the answers of error-free providers are kept unpaid,"
+            " and the files hold every provider stored there, whatever --entity selects.",
         ),
     ] = False,
     search: Annotated[
@@ -10450,6 +10456,11 @@ def site_columns_cmd(
     per provider and column (:func:`core.site_columns.search_record`). One provider's passages are
     in memory at a time. Exit 2 on bad setup or cost, 1 when the spend cap or a failed call left a
     provider undone; ``--resume`` then asks only those.
+
+    With ``--resume`` the files hold the latest outcome of every provider in ``outcomes.jsonl``,
+    whatever ``--entity`` selects. ``resume`` in the report counts those selected, ran and kept, and
+    names the kept ones whose stored text is no longer what was read, or whose outcome has an error:
+    their statements stay. ``spend_usd`` and ``not_done`` are of this invocation.
     """
 
     def refuse(why: object) -> NoReturn:
@@ -10549,6 +10560,7 @@ def site_columns_cmd(
         tokens: list[int] = []
         calls: list[int] = []
         digests: dict[int, str] = {}  # providers still to ask
+        changed: set[int] = set()  # stored providers whose text is not what was read
         second: list[int] = []
         full_calls = 0
         for eid in ids:
@@ -10557,7 +10569,9 @@ def site_columns_cmd(
             full_calls += -(-(seen["chars"] - before) // chars_per_call)
             digest = dossier_extract_mod.bundle_digest([p for g in groups for p in g])
             old = stored.get(eid)
-            if old is not None and old.summary.error is None and old.bundle == digest:
+            if old is not None and old.bundle != digest:
+                changed.add(eid)
+            elif old is not None and old.summary.error is None:
                 continue
             digests[eid] = digest
             seen["asked"] += sum(map(len, groups))
@@ -10608,8 +10622,13 @@ def site_columns_cmd(
             return
         if expected > max_usd:
             refuse(f"expected cost {expected:.4f} USD exceeds --max-usd {max_usd:.4f}")
+        for eid in stored.keys() - set(ids):  # kept as well; one provider's text at a time
+            text = [p for g in calls_of(eid, Counter()) for p in g]
+            if dossier_extract_mod.bundle_digest(text) != stored[eid].bundle:
+                changed.add(eid)
         spend = RunSpend()
         out.mkdir(parents=True, exist_ok=True)
+        ran: set[int] = set()
         left: list[int] = []
         if digests:
             engine = _open_engine(settings)
@@ -10695,6 +10714,7 @@ def site_columns_cmd(
                             dossier_extract_mod.append_outcome(
                                 log, outcome, params=params, bundle=digest
                             )
+                            ran.add(eid)
                             typer.echo(
                                 f"entity={eid} proposed={outcome.proposed}"
                                 f" grounded={outcome.grounded} accepted={outcome.accepted}"
@@ -10716,7 +10736,6 @@ def site_columns_cmd(
     finally:
         con.close()
     final, _ = dossier_extract_mod.read_outcomes(log_path)
-    final = {e: s for e, s in final.items() if e in ids}
     _write_lines_atomic(
         out / "statements.jsonl",
         (
@@ -10735,9 +10754,10 @@ def site_columns_cmd(
         )
         _write_lines_atomic(
             search_path,
-            (json.dumps(r, ensure_ascii=False) + "\n" for r in asked.values()),
+            # a stop can leave records without an outcome: that provider is asked again
+            (json.dumps(r, ensure_ascii=False) + "\n" for k, r in asked.items() if k[0] in final),
         )
-    report = {
+    report: dict[str, object] = {
         **params,
         "providers": len(done),
         "proposed": sum(o.proposed for o in done),
@@ -10750,8 +10770,28 @@ def site_columns_cmd(
         **answers_usd,
         "not_done": left,
     }
+    kept = [e for e in final if e not in ran]
+    other_text = [e for e in kept if e in changed]
+    in_error = [e for e in kept if final[e].summary.error is not None]
+    if stored:
+        report["resume"] = {
+            "selected": len(ids),
+            "ran": len(ran),
+            "kept": len(kept),
+            "kept_text_changed": other_text,
+            "kept_in_error": in_error,
+        }
     _write_atomic(out / "report.json", json.dumps(report, indent=2) + "\n")
     typer.echo(json.dumps(report, indent=2))
+    for why, some in (
+        ("kept, but the stored text has changed since", other_text),
+        ("kept with an error", in_error),
+    ):
+        if some:
+            typer.echo(
+                f"warning: {why}: entity {_comma(some)}; --resume with these ids asks them",
+                err=True,
+            )
     if left:
         typer.echo(f"error: not done: entity {_comma(left)}; --resume asks them again", err=True)
         raise typer.Exit(1)
