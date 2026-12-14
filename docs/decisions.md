@@ -419,3 +419,22 @@ projects; the number is kept so `scripts/merge_guard.py` and the round prompt ci
 - **How:** one shared helper, used by every run and lane with an `llm=` claim, tested with a fake server; the rule goes into the agent or
   lane documents. Until it lands, such a run unloads its model by hand before it reports done.
 - **Carried in:** `todo.md` LLMUNLOAD-721 row.
+
+## Op 2026-12-14 M1 is closed out: one fresh crawl, freeze, delivery, then stop (operator, relayed by the loop manager; drafted by planner, operator-owned per D-002)
+
+- **Replaces** the open-ended improvement of the M1 map.
+- **Ruling, in this order:**
+  1. **One fresh crawl** of the 23 providers on the map, with the improved page reader (PR #1398) and the honest crawler identity,
+     including the linked pages that are not held yet and the web shop that holds prices. `excluded_domains` and `no_crawl_domains` stay in
+     force. Local models run under `gq` leases and are unloaded after each run. Every paid step is estimated first and stays under 6 USD.
+     Then the stored pages are read again and the answers refreshed. Fill is reported before and after: comparable map, whole map,
+     publishable answers.
+  2. **Freeze and delivery.** The final map and its stores are tagged. The capability map is served on the shared review hub under one
+     stable name, `domain-mapper-m1`; it replaces the dead lane serve484c, whose tabs are closed. A short method and coverage note goes with
+     it, made from the hub's report template: what the map covers, the sources and their tiers, what is known, what public sources cannot
+     tell, and the open gaps.
+  3. **Stop.** M1 is not polished further. The operator is asked to choose: M2 with a wider scope (Sweden once the register key exists, or
+     neighbouring segments), or a pause of the loop.
+- **Until that is answered** only maintenance runs: fixes, the supervisor's weekly-limit pattern, and operator inputs such as the manual
+  certificate list.
+- **Carried in:** `todo.md` rows M1-CLOSE-1 to M1-CLOSE-3 (added when round 726 is reconciled).
