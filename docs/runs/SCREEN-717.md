@@ -32,3 +32,6 @@ Base df42360. Aggregates only (D-003). 0 USD, no model call. The ledger was read
 - Run ids repeat between store copies; a store that was deleted cannot be counted, so the sum is a lower bound.
 - A paid endpoint with rate 0 is neither capped nor recorded. All zero-cost rows in these stores are from models of the local gateway.
 - Not this route, seen on the way: three runs through named models have no line (29 calls, 0.7127 USD: two in round 509, one in round 697). The cause was not looked for; a process killed before its exit writes no line.
+
+## Cause of the three runs without a line (round 734)
+They belong to two processes that were stopped: one run row is still `running`, the other was closed by hand later (its end time has no fraction of a second, unlike the rows the program closes). The spend was written only when a process ended by itself. That they were killed is read from these rows; no log of the stop was looked for. Fixed by PR #1440 (SPEND-734): each paid call is written at once. The planner added the 0.7127 USD to the ledger as a `baseline` line: 122.90 becomes 123.61 USD.
