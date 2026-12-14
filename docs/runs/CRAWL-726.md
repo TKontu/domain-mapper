@@ -2,7 +2,7 @@
 
 Round 726 / A4, base 604bfba. 0 USD, no model call. Aggregates only (D-003). Terms were read by one LLM, not an expert. The next round adds the results.
 
-**State (2026-12-14, round 727): fetching has ended; lane `crawl726b` goes on with the PDFs without a text layer, the citation check and the dry run. It works on a private store copy. 17 of the 23 providers are asked; 6 are not and keep their held pages.**
+**State (2026-12-14, round 728): done, lane `crawl726b` ended with exit code 0. 17 of the 23 providers were asked; 6 were not and keep their held pages. The refresh is docs/runs/M1-CLOSE-1.md.**
 
 ## Population
 The 23 ids are the provider choices of the round 725 map; all are in the store. Not asked: 3 in `excluded_domains`, 1 in `no_crawl_domains`, and 2 by decision of this crawl:
@@ -57,9 +57,19 @@ The worktree must stay until the lane has ended. The lane then parses PDFs witho
 - **Stopped once:** before its second pass the lane `crawl726` refused to go on, because the private pack had changed since the plan. The one change was the ban that this crawl already kept, so the check was updated and the crawl went on as `crawl726b`.
 - **Terms rule:** it stopped 2 providers, both wrongly: a privacy text ("no solely automated decision-making") and a cookie text ("cookies do not store" personal data). One LLM read every match on both pages and released them.
 
-## Next round
-1. Read `summary.txt`, `terms-hits.jsonl` (a provider stopped by its terms) and `dryrun.txt`, all private. Add the figures here.
-2. Refresh under 6 USD in all. If the upper cost is above that: first profiles and answers, then the price and time search, then the answer judge, each against the money left. The items and labels of the map come last, only for providers with changed text, or are left out.
-3. Pages that are gone or moved keep their old text; `citations-stale.tsv` lists the quotes that a fresh version no longer has.
+## After the crawl (round 728)
+| Check | Result |
+| --- | ---: |
+| Documents without a text layer | 13, the PDF step ended without an error |
+| Citations checked | 1,728, none lost |
+| Quote in the fresh version of its page | 1,444 |
+| Page not fetched again | 205 |
+| Quote stale already before this crawl | 42 |
+| Quote newly stale: the fresh version does not have it | 37 |
+| Providers with other text | 17 |
+| Stale profiles, of 21 | 16 |
+
+- **One provider's text halved** (340,472 to 162,932 characters). Compared by sentence: what went is cookie banner and map widget text, no content seen lost.
+- Pages that are gone or moved keep their old text; `citations-stale.tsv` lists the quotes that a fresh version no longer has.
 
 Private: `.agent-runs/726/live/crawl/` (`store.sqlite`, `state.sqlite`, `plan.tsv`, `left-out.tsv`, `requests.jsonl`, `robots.jsonl`).
