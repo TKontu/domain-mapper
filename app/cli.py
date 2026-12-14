@@ -2989,8 +2989,9 @@ def run_tender_match(
     ``winner-identifier`` values, TMID-587), then the name with its legal form, against the stored
     name and the legal names of those identifiers (TENDER-717); an ambiguous name
     (also one whose legal form only one side states, TENDER-716, or that only equals a legal name
-    without a form) is counted, reported on stderr and not stored. That field also lists losing bidders, so :func:`_judge_awards` reads each
-    unresolved matched notice's file (in a dry run too) and counts the matches ``won``, ``lost`` or
+    without a form) is counted, reported on stderr and not stored. That field also lists losing
+    bidders, so :func:`_judge_awards` reads each unresolved matched notice's file (in a dry
+    run too) and counts the matches ``won``, ``lost`` or
     ``not_known`` (TENDER-714). With ``--apply`` each matched award is stored once per ``(entity,
     notice)`` as a ``third_party`` row with the notice URL and fetch UTC under one run row, so a
     rerun stores nothing new; a stored row without an outcome is checked again and ``updated`` once
