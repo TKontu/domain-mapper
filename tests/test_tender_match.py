@@ -179,6 +179,56 @@ def test_sister_company_winning_the_notice_is_no_win_by_name() -> None:
     assert award_outcome(notice("Gadget Aktiebolag"), entity, "name") == "won"
 
 
+# TENDER-717: the legal names stored with the identifiers are compared too.
+
+
+def test_legal_name_matches_where_the_page_title_does_not() -> None:
+    entity = MatchEntity(1, "Testing - Gadget.example", legal_names=("Gadget Oy",))
+    assert match_award("Gadget osakeyhtiö", [], [entity]) == Match("name", (1,))
+
+
+@pytest.mark.parametrize("names", [("Gadget Oy", "Other Oy"), ("Other Oy", "Gadget Oy")])
+def test_exact_legal_name_beats_an_unclear_page_title(names: tuple[str, ...]) -> None:
+    entity = MatchEntity(1, "Gadget", legal_names=names)
+    assert match_award("Gadget Oy", [], [entity]) == Match("name", (1,))
+
+
+def test_entities_that_agree_on_any_name_stay_ambiguous() -> None:
+    titled = MatchEntity(1, "Gadget Oy")
+    for other in (
+        MatchEntity(2, "Home page", legal_names=("Gadget Oy",)),  # both exact
+        MatchEntity(2, "Home page", legal_names=("Gadget",)),  # no form stated
+        MatchEntity(2, "Gadget", legal_names=("Gadget AB",)),  # the title alone is unclear
+    ):
+        assert match_award("Gadget Oy", [], [titled, other]) == Match("ambiguous", (1, 2))
+
+
+def test_legal_name_with_another_form_never_credits_a_sister_company() -> None:
+    home = MatchEntity(1, "Home page", legal_names=("Gadget AB",))
+    assert match_award("Gadget Oy", [], [home]) == Match("unmatched")
+    short = MatchEntity(1, "Gadget", legal_names=("Gadget AB",))
+    assert match_award("Gadget Oy", [], [short]) == Match("ambiguous", (1,))
+
+
+def test_identifier_decides_before_the_legal_name() -> None:
+    named = MatchEntity(5, "Home page", legal_names=("Gizmo Oy",))
+    assert match_award("Gizmo Oy", ["1234567-8"], [*ENTITIES, named]) == Match("id", (1,))
+
+
+def test_won_or_lost_by_name_is_judged_with_the_legal_names() -> None:
+    def tender(name: str, signed: bool) -> NoticeTender:
+        return NoticeTender(("LOT-1",), (TenderBidder((name,), ()),), signed)
+
+    entity = MatchEntity(2, "Home page", legal_names=("Gadget AB",))
+    for mine, other, outcome in (
+        ("Gadget Aktiebolag", "Rival Oy", "won"),
+        ("Rival Oy", "Gadget AB", "lost"),
+        ("Gadget Oy", "Rival Oy", "not_known"),  # the sister company won
+    ):
+        notice = TenderNotice((tender(mine, True), tender(other, False)), True)
+        assert award_outcome(notice, entity, "name") == outcome
+
+
 def test_ambiguous_name_is_not_matched() -> None:
     m = match_award("Twin Co", [], ENTITIES)
     assert (m.outcome, m.entity_ids) == ("ambiguous", (3, 4))

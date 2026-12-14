@@ -3,8 +3,9 @@
 Loop-manager ruling r581: an award winner is matched to an entity by a checkable business id
 first, then by normalized name; only awards dated within the window (default five years) count;
 the source tier is ``third_party``. :func:`match_award` is pure (no I/O): an exact identifier
-match wins; otherwise the supplier name without its legal form must equal exactly one entity's,
-and the legal forms must agree (TENDER-716, :func:`same_company`): two different forms are two
+match wins; otherwise the supplier name without its legal form must equal exactly one entity's
+stored name or a legal name stored with its checkable identifiers (TENDER-717), and the legal forms
+must agree (TENDER-716, :func:`same_company`): two different forms are two
 companies, and a form only one side states is ``ambiguous``, as is a name of several entities. An
 ambiguous name is never guessed.
 
@@ -23,6 +24,7 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import cached_property
 from typing import Any, Final, Literal, Protocol
 
 import sqlalchemy as sa
@@ -57,11 +59,24 @@ AwardOutcome = Literal["won", "lost", "not_known"]
 
 @dataclass(frozen=True)
 class MatchEntity:
-    """One entity as the matcher sees it: name and checkable identifier values."""
+    """One entity as the matcher sees it: its names and checkable identifier values.
+
+    ``name`` is the stored name, often a page title; ``legal_names`` come with the identifiers.
+    """
 
     id: int
     name: str
     identifiers: tuple[str, ...] = ()
+    legal_names: tuple[str, ...] = ()
+
+    @cached_property
+    def _split_names(self) -> tuple[tuple[str, frozenset[str]], ...]:
+        return tuple(split_legal_form(n) for n in (self.name, *self.legal_names))
+
+    def agreement(self, name: tuple[str, frozenset[str]]) -> NameAgreement:
+        """The best :func:`same_company` answer for a split name over all names of the entity."""
+        found = {same_company(name, own) for own in self._split_names}
+        return "same" if "same" in found else "unclear" if "unclear" in found else "different"
 
 
 @dataclass(frozen=True)
@@ -149,7 +164,10 @@ def normalise_identifier(value: str) -> str:
 def match_award(
     supplier: str | None, winner_ids: Sequence[str], entities: Sequence[MatchEntity]
 ) -> Match:
-    """Match one award winner to entities: identifier first, then name and legal form."""
+    """Match one award winner to entities: identifier first, then name and legal form.
+
+    The supplier name is compared with every name of an entity (:meth:`MatchEntity.agreement`).
+    """
     wanted = {normalise_identifier(v) for v in winner_ids if v.strip()}
     if wanted:
         by_id = sorted(
@@ -160,7 +178,7 @@ def match_award(
         if len(by_id) > 1:
             return Match("ambiguous", tuple(by_id))
     name = split_legal_form(supplier or "")
-    compared = [(e.id, same_company(name, split_legal_form(e.name))) for e in entities]
+    compared = [(e.id, e.agreement(name)) for e in entities]
     by_name = sorted({i for i, agreement in compared if agreement != "different"})
     if not by_name:
         return Match("unmatched")
@@ -206,18 +224,18 @@ def award_outcome(
 ) -> AwardOutcome:
     """Say whether ``entity`` won: its tender, alone or in a consortium, is in a signed contract.
 
-    Bidders are compared by identifier, or by name and legal form when the match itself was by name.
+    Bidders are compared by identifier, or, when the match itself was by name, by the same names and
+    legal forms as in :func:`match_award`.
     ``lost`` needs proof: every signed contract resolves to its parties and one covers a lot the
     entity tendered for. Anything else is ``not_known``.
     """
     if notice is None:
         return "not_known"
     ids = {normalise_identifier(i) for i in entity.identifiers} - {""}
-    name = split_legal_form(entity.name)
 
     def same(bidder: Bidder) -> bool:
         if matched_by == "name":
-            return any(same_company(name, split_legal_form(n)) == "same" for n in bidder.names)
+            return any(entity.agreement(split_legal_form(n)) == "same" for n in bidder.names)
         return any(normalise_identifier(i) in ids for i in bidder.identifiers)
 
     mine = [t for t in notice.tenders if any(same(b) for b in t.bidders)]
