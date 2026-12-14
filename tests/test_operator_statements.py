@@ -138,12 +138,13 @@ def test_every_page_names_the_source(tmp_path: Path) -> None:
         assert f"operator statement {DAY}" in text, name
         assert "operator-receipt.md" in text and "Gamma translates legal texts" in text, name
     matrix = (pages / "capability-matrix.html").read_text()
-    assert f"offers</a> · confirmed by operator statement {DAY}" in matrix
+    assert "offers</a>" + cm.OPERATOR_MARK in matrix  # the words are in its tip and drawer
+    assert f"confirmed by operator statement {DAY}" in matrix.partition('id="cap-data"')[2]
     assert "methods: certified translation" in (pages / "3-x.html").read_text()
     method = (pages / "method.html").read_text()
     assert "not evidence found by a model" in method
     assert "2 rest only on an operator statement and 1 says" in method
-    assert "op[*" not in matrix and "WORDS.operator" in matrix
+    assert "op[*" not in matrix and '"operator": "Operator statement"' in matrix
     # a provider without a service does not come up when a buyer filters on it
     row = re.search(r'<tr class="provider" ([^>]*)data-search="entity 3"', matrix)
     assert row and "Legal translation" in row[1] and "Subtitling" not in row[1]

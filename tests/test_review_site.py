@@ -82,26 +82,24 @@ def _data(page: str) -> dict[str, object]:
     return json.loads(m.group(1))
 
 
-def test_cards_page_shell_cards_legend_and_groups() -> None:
+def test_overview_shell_legend_and_groups() -> None:
     cols = _columns()
     page = rs.render_cards(cols, PROVIDERS)
     for _pid, label in rs.TABS:  # top bar: every tab, search, theme toggle
         assert f">{label}</a>" in page
     assert 'class="tab on" href="capability-map"' in page
     assert 'id="rs-q"' in page and "rsTheme()" in page
-    assert page.count('<article class="card"') == 3 * 3  # three groupings of three providers
-    assert 'href="1-ab" title="open entity page">+</a>' in page
-    # one square per column per card, fixed order, with state and topic row
-    first = page.split('<article class="card"')[1]
-    assert first.count('class="sq st-') == len(cols)
+    assert page.count('<tr class="prov"') == 3 and '<a href="1-ab">Alpha' in page
+    # one box per column in a fixed order
+    first = page.split('<tr class="prov"')[1]
+    assert first.count('class="sq"') == len(cols)
     assert re.findall(r'data-k="(\d+):(\d+)"', first)[0][1] == "0"
     # legend counts sum to providers x columns
     counts = [int(n) for n in re.findall(r'data-kind="state".*?<span class="n">(\d+)</span>', page)]
-    assert len(counts) == len(rs.STATE_WORDS) and sum(counts) == len(cols) * len(PROVIDERS)
-    assert 'data-val="inferred"' in page and "Topic key" in page
-    # grouped by country with a count per group
-    assert re.search(r"<h2>XA</h2><span class=\"n\">1</span>", page)
-    assert re.search(r"<h2>not stated</h2><span class=\"n\">2</span>", page)
+    assert sum(counts) == len(cols) * len(PROVIDERS)
+    assert re.findall(r'data-kind="topic" data-val="(\w+)"', page) == ["r0", "r1", "r2"]
+    # what the rows can be grouped by
+    assert re.findall(r'data-by-country="([^"]*)"', page) == ["XA", "not stated", "not stated"]
     assert 'id="rs-filter"' in page and 'value="filled"' in page
 
 
@@ -222,7 +220,7 @@ def test_matrix_cells_carry_state() -> None:
     page = rs.matrix_page(cm.render_map(cols, PROVIDERS, title="Matrix"), cols, PROVIDERS)
     table = page.split('<table class="mx">', 1)[1].split("</table>", 1)[0]
     tds = re.findall(r'<td class="[^"]*\bk\b[^"]*"[^>]*>', table)
-    assert tds and all(re.search(r'data-s="(%s)"' % "|".join(rs.STATE_WORDS), td) for td in tds)
+    assert tds and all(re.search(r'data-s="(%s)"' % "offers|inferred|not_stated", td) for td in tds)
     assert any('data-s="offers"' in td for td in tds)
 
 
@@ -357,10 +355,12 @@ def test_statement_count_on_entity_matrix_and_method_pages() -> None:
     section = rs.capabilities_section(cols, 1)
     assert "</span> offers · showing 5 of 8 statements<blockquote>" in section
     assert section.count("statements") == 1  # facts and accreditation carry no count
-    matrix = rs.matrix_page(cm.render_map(cols, PROVIDERS), cols, PROVIDERS)
-    table = matrix.split('<table class="mx">', 1)[1].split("</table>", 1)[0]
-    assert table.count(" statements · ") == 1 and "<script>" not in table
-    assert ">offers</a></td>" in table  # the visible text is unchanged
+    plain = cm.render_map(cols, PROVIDERS)
+    matrix = rs.matrix_page(plain, cols, PROVIDERS)
+    for page, mark, n in ((plain, "<table>", 1), (matrix, '<table class="mx">', 0)):
+        table = page.split(mark, 1)[1].split("</table>", 1)[0]
+        assert table.count(" statements · ") == n and "<script>" not in table  # else in its tip
+        assert ">offers</a></td>" in table  # the visible text is unchanged
     method = rs.render_method(cols, PROVIDERS, {"rule": "r1"})
     assert method.count(rs._e(rs.STATEMENTS_NOTE)) == 1
 
@@ -612,8 +612,8 @@ def test_drawer_and_tooltip_show_the_count(tmp_path):
     many, one, fact = (json.loads(r.stdout)[k] for k in keys)
     assert "<h3>Quotes: showing 5 of 8 statements</h3>" in many["drawer"]
     assert many["drawer"].count("<blockquote>") == 5
-    assert "Offers / listed: offers · 8 statements<q>" in many["tip"]
+    assert "offers · 8 statements<q>" in many["tip"]
     assert "<h3>Quotes: 1 statement</h3>" in one["drawer"]
     assert "serves · 1 statement<q>" in one["tip"]
-    assert "<h3>Quotes (1)</h3>" in fact["drawer"] and "Inferred: 12<q>" in fact["tip"]
+    assert "<h3>Quotes (1)</h3>" in fact["drawer"] and "12 · inferred<q>" in fact["tip"]
     assert "statement" not in fact["drawer"] + fact["tip"]
