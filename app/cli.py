@@ -11070,7 +11070,10 @@ def capability_map_cmd(
             page_of[e] = f"pages/{minimal[e]}"
     providers = [
         capability_map_mod.Provider(
-            e, names.get(str(e), (f"entity {e}", ""))[0], page_of.get(e, "")
+            e,
+            (named := names.get(str(e), (f"entity {e}", "")))[0],
+            page_of.get(e, ""),
+            named[1],
         )
         for e in ids
     ]
@@ -11163,13 +11166,16 @@ def capability_map_cmd(
             text = dossier_extract_mod.insert_section(
                 text, dossier_extract_mod.render_section(section_items[eid])
             )  # UNIT-698: `dossier-render` wrote every accepted item, group pages included
-        text = review_site.entity_page(capability_map_mod.insert_map_link(text), kept, eid)
+        text = review_site.entity_page(
+            capability_map_mod.insert_map_link(text), kept, eid,
+            domain=names.get(str(eid), ("", ""))[1],
+        )  # fmt: skip
         (pages_out / page.name).write_text(text, encoding="utf-8")
     for p in providers:
         if p.entity_id in minimal:
             text = capability_map_mod.minimal_entity_page(p.name, verified, p.entity_id)
             text = review_site.entity_page(
-                capability_map_mod.insert_map_link(text), kept, p.entity_id
+                capability_map_mod.insert_map_link(text), kept, p.entity_id, domain=p.domain
             )
             (pages_out / minimal[p.entity_id]).write_text(text, encoding="utf-8")
     mosaics = [p for p in (entity_pages, pages_out) if p is not None]
