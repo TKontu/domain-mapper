@@ -566,6 +566,120 @@ class LimitReportTests(unittest.TestCase):
         self.assertEqual(len(self.notified), 2)
 
 
+RULE = "─" * 80
+IDLE_BOX = f"\n✻ Worked for 1s\n\n{RULE}\n❯\xa0\n{RULE}\n  ⏵⏵ auto mode on · 1 shell\n  ⏺ main\n"
+LIMIT_DIALOG = (
+    "▔" * 80 + "\n  What do you want to do?\n\n  ❯ 1. Stop and wait for limit to reset\n"
+    "    2. Wait here, then continue automatically at Dec 18, 2pm\n"
+    "    3. Switch to usage credits\n\n  enter to confirm · esc to cancel\n"
+)
+WEEKLY = "You've hit your weekly limit · resets 2pm (UTC)"
+WEEKLY_DATED = "You've hit your weekly limit · resets Dec 18, 2pm (UTC)"
+PROMPT = "❯ Supervisor: this session has been silent for 45 minutes.\n  Re-check every PR.\n"
+
+
+class LimitScreenTests(unittest.TestCase):
+    """Which visible screens `observe` takes for a usage limit (LR-06)."""
+
+    def observe(self, screen, status="idle", quiet=3600):
+        herdr = FakeHerdr([{"name": rs.AGENT, "agent_status": status}])
+        herdr.screen = lambda: screen
+        sup = rs.Supervisor(CFG, (), herdr)
+        sup.t = tracker()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(rs, "STATE", Path(tmp)),
+            mock.patch.object(rs, "newest_activity", lambda _s, _t: T0),
+        ):
+            return sup, sup.observe(T0 + quiet)
+
+    def assert_limited(self, screen, expected=True, status="idle"):
+        _, o = self.observe(screen, status)
+        self.assertEqual(o.limited, expected, screen)
+
+    def test_the_weekly_limit_is_waited_for_in_every_status(self):
+        for text in (WEEKLY, WEEKLY_DATED):
+            for said in (text, text.replace("'", "’")):
+                for tail in (IDLE_BOX, LIMIT_DIALOG):
+                    for status in ("idle", "done", "blocked"):
+                        with self.subTest(said=said, status=status, dialog=tail is LIMIT_DIALOG):
+                            screen = f"{PROMPT}  ⎿  {said}\n{tail}"
+                            sup, o = self.observe(screen, status)
+                            self.assertTrue(o.limited)
+                            action = rs.decide(CFG, sup.t, o)
+                            self.assertEqual((action.kind, action.reason), ("wait", "usage limit"))
+
+    def test_other_wordings_of_a_real_notice_count(self):
+        for said in (
+            "You've hit your 5-hour limit · resets 3pm (UTC)",
+            "You've hit your limit · resets 3pm (UTC)",
+            "You've hit your limit",
+            "You've hit your org's monthly usage limit",
+            "Claude usage limit reached. Your limit will reset at 2pm (UTC).",
+            "5-hour limit reached ∙ resets 3pm",
+            "You're out of extra usage · resets 3pm (UTC)",
+            "You're out of usage credits. Run /usage-credits to keep using Claude Code",
+            "API Error: Request rejected (429) · Rate limited",
+        ):
+            for glyph in ("  ⎿  ", "● ", "⏺ "):
+                with self.subTest(said=said, glyph=glyph):
+                    self.assert_limited(f"{PROMPT}{glyph}{said}\n{IDLE_BOX}")
+
+    def test_the_automatic_continue_lines_keep_the_limit(self):
+        for line in (
+            "Usage limit reached · set to continue automatically at 2pm",
+            "Usage limit reached again · set to continue automatically at 2pm",
+            "Automatic continue cancelled · /rate-limit-options to wait again",
+        ):
+            for lead in ("  ", "● ", "✻ "):
+                with self.subTest(line=line, lead=lead):
+                    self.assert_limited(f"{PROMPT}  ⎿  {WEEKLY}\n\n{lead}{line}\n{IDLE_BOX}")
+        reset = "Usage limit reset · Continuing automatically"
+        for lead in ("  ", "● ", "✻ "):
+            self.assert_limited(f"{PROMPT}  ⎿  {WEEKLY}\n\n{lead}{reset}\n{IDLE_BOX}", False)
+
+    def test_a_notice_after_tool_output_counts(self):
+        self.assert_limited(f"● Bash(ls)\n  ⎿  a.txt\n     b.txt\n  ⎿  {WEEKLY}\n{IDLE_BOX}")
+
+    def test_the_words_in_ordinary_output_do_not_hold_a_round(self):
+        source = (ROOT / "scripts" / "round_supervisor.py").read_text().splitlines()
+        source = [x for x in source if "limit" in x.lower()]
+        for name, body in {
+            "todo row": f"""● Read(todo.md)
+  ⎿  587 - [ ] **LR-06** `LIMIT_RE` does not match "{WEEKLY}", so
+     add `weekly limit` and `hit your .*limit`; a usage limit, rate limited""",
+            "plain row": f"● The row:\n\n  - {WEEKLY}\n  - weekly limit\n  - usage limit",
+            "diff": f"""● Update(scripts/round_supervisor.py)
+  ⎿  Added 1 line, removed 1 line
+      86 -LIMIT_RE = re.compile(r"usage limit|limit reached|rate.limited", re.I)
+      86 +LIMIT_RE = re.compile(r"weekly limit|hit your .*limit", re.I)
+      87 +WEEKLY = "{WEEKLY}" """,
+            "source": "● Here it is:\n" + "\n".join(f"  {x}" for x in source),
+            "source output": "● Bash(grep limit x)\n  ⎿  " + "\n     ".join(source),
+            "report": "● You've hit your weekly limit is the message the supervisor missed.\n"
+            "  A usage limit was shown, the host was rate limited and\n"
+            f"  {WEEKLY}\n  was on the screen.",
+            "report wording": "● Usage limit handling is merged; rate limited hosts are retried.",
+            "printed log": f"● Bash(tail -1 runner.log)\n  ⎿  {WEEKLY}",
+            "mcp output": f"● logs - tail (MCP)(n: 1)\n  ⎿  {WEEKLY}",
+            "other limits": "● Agent(x)\n  ⎿  Concurrent subagent limit reached.",
+            "context": "  ⎿  Context limit reached · /compact or /clear to continue",
+        }.items():
+            for status in ("idle", "working", "blocked"):
+                with self.subTest(name=name, status=status):
+                    self.assert_limited(f"{PROMPT}\n{body}\n{IDLE_BOX}", False, status)
+
+    def test_a_notice_the_session_has_moved_past_does_not_hold_it(self):
+        for later in ("● The limit has cleared.", "● Bash(uv run pytest)\n  ⎿  Running…", PROMPT):
+            with self.subTest(later=later):
+                self.assert_limited(f"  ⎿  {WEEKLY}\n\n{later}\n{IDLE_BOX}", False)
+
+    def test_a_recently_active_session_is_not_limited(self):
+        screen = f"{PROMPT}  ⎿  {WEEKLY}\n{IDLE_BOX}"
+        self.assertFalse(self.observe(screen, quiet=CFG.poll_s * 5 - 1)[1].limited)
+        self.assertTrue(self.observe(screen, quiet=CFG.poll_s * 5)[1].limited)
+
+
 class DryRunPipeTest(unittest.TestCase):
     """`run --dry-run` returns promptly with no stdin and piped output (SV-04)."""
 

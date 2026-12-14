@@ -83,7 +83,32 @@ PERMISSION_ARGS = (
     "--permission-mode", CONFIG.get("supervisor", {}).get("permission_mode", "auto"),
 )  # fmt: skip
 PROJECT_LOGS = Path.home() / ".claude" / "projects" / re.sub(r"[/.]", "-", str(ROOT))
-LIMIT_RE = re.compile(r"usage limit|limit reached|out of (extra )?usage|rate.limited", re.I)
+# A limited round is waited for without end, so the words alone never count: todo rows, diffs,
+# sources and reports carry them too. `limit_on_screen` takes a line for Claude's own notice only by
+# - shape: the line begins with the notice after a tool-result or bullet glyph, and the notice ends
+#   there or goes on with a separator or its known next sentence, never with running text;
+# - place: it is the last item of the transcript (no later message, tool call or prompt above the
+#   input box or dialog) and not the first output line of a tool call.
+# Undecidable from the text: a message that is exactly the notice (held until the next item), and a
+# wording not listed here (not held: nudged and recycled as any silent session).
+_LIMIT_END = r"\s*(?:$|[·∙]|\.\s*(?:$|Your limit|Run /|See Usage|Switch ))"
+_LIMIT_REACHED = r"(?:usage|weekly|session|5-hour|opus|sonnet|fable) limit reached(?: again)?"
+LIMIT_RE = re.compile(
+    r"^\s{0,4}(?:[●⏺⎿✻]\s+(?:"
+    r"You['’]ve (?:hit|reached) your (?:[\w'’-]+ ){0,4}limit"
+    rf"|(?:Claude (?:AI |Code )?)?{_LIMIT_REACHED}"
+    r"|(?:You['’]re |Your org(?:anization)? is )?out of (?:extra )?usage(?: credits)?"
+    r"|(?:API Error\b.*\b)?rate.limited"
+    rf"){_LIMIT_END}"
+    # Claude's status line may stand without a glyph; its second half is as telling as one.
+    rf"|{_LIMIT_REACHED}\s*[·∙]\s*(?:resets|set to continue)\b)",
+    re.I,
+)
+LIMIT_KEPT_RE = re.compile(r"^\s{0,4}(?:[●⏺⎿✻]\s+)?Automatic continue cancelled\b")
+LIMIT_OVER_RE = re.compile(r"^\s{0,4}(?:[●⏺⎿✻]\s+)?(?:Your )?usage limit (?:has )?reset\b", re.I)
+ITEM_RE = re.compile(r"^(?:\s{0,4}[●⏺⎿]|❯\s+\S)")  # a message, tool call, tool result or prompt
+TOOL_CALL_RE = re.compile(r"^\s{0,2}[●⏺]\s+(?:[A-Z]\w*|\S.* \(MCP\))\(")
+BOX_RE = re.compile(r"^\s*[─▔━]{3}")  # top edge of the input box or of a dialog
 SELF = Path(__file__).resolve()
 LANES = SELF.with_name("lanes.py")
 
@@ -197,6 +222,23 @@ class Action:
     reason: str = ""
     delay_s: int = 0  # backoff only
     report: bool = False  # usage limit: emit one issue note and notify
+
+
+def limit_on_screen(screen: str) -> bool:
+    """Whether the visible screen ends in Claude's own usage-limit notice (rule at `LIMIT_RE`)."""
+    limited = boxed = tool_call = False
+    for line in screen.splitlines():
+        is_output = tool_call and line.lstrip().startswith("⎿")
+        if LIMIT_RE.match(line) and not is_output:
+            limited, boxed, tool_call = True, False, False
+        elif LIMIT_OVER_RE.match(line):
+            limited = False
+        elif BOX_RE.match(line):
+            boxed = True  # what follows a notice from here on is input box, dialog or footer
+        elif ITEM_RE.match(line) and not LIMIT_KEPT_RE.match(line):
+            limited = limited and boxed
+            tool_call = bool(TOOL_CALL_RE.match(line))
+    return limited
 
 
 def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
@@ -496,7 +538,7 @@ class Supervisor:
         limited = (
             status is not None
             and now - activity >= self.cfg.poll_s * 5
-            and bool(LIMIT_RE.search(self.herdr.screen()))
+            and limit_on_screen(self.herdr.screen())
         )
         return Observation(
             now=now,
