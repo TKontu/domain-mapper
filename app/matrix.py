@@ -15,6 +15,7 @@ from typing import Any, Final
 
 from app.mosaic import _STYLE, _e, _link
 from core.brief_store import RELATIONS
+from core.capability_map import VIEWPORT
 from core.scope_pack import ScopePack
 
 RELATION_COLORS: Final[Mapping[str, str]] = {
@@ -102,7 +103,7 @@ def render_matrix(pack: ScopePack, lines: Iterable[Mapping[str, Any]]) -> str:
     )
     out = [
         "<!DOCTYPE html>",
-        '<html><head><meta charset="utf-8">',
+        f'<html><head><meta charset="utf-8">{VIEWPORT}',
         f"<title>Capability matrix {_e(pack.scope.id)}</title>",
         f"<style>{_STYLE}</style></head><body>",
         f"<h1>{_e(pack.scope.id)} {_e(pack.scope.version)}: capability matrix</h1>",
