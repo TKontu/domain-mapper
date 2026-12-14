@@ -164,6 +164,7 @@ from adapters.llm import (
     DbTarget,
     LlmBudgetExceeded,
     LlmError,
+    LlmTruncated,
     Reasoning,
     ReasoningEffort,
     RunSpend,
@@ -13706,7 +13707,8 @@ def _make_support_check_named_llm(
 
 PREFLIGHT_PROMPT = "Reply with the single word OK."
 PREFLIGHT_STAGE = "preflight"
-PREFLIGHT_MAX_TOKENS = 16
+# Room for a thinking model to finish its reasoning before the one-word reply (PREFLIGHT-733).
+PREFLIGHT_MAX_TOKENS = 256
 
 
 def _preflight_named(
@@ -13720,24 +13722,31 @@ def _preflight_named(
     """One tiny call per configured judge endpoint under one ``preflight`` run; exit 2 on failure.
 
     Calls are logged to ``llm_call`` with their model and cost and count against ``spend``.
+    A reply cut at the output limit before any text (:class:`LlmTruncated`) is a pass: the
+    endpoint answered and billed. Its ``llm_call`` row still has status ``error``.
     Error text names the setting, provider and error type only (never a key or URL).
     """
     run_id = _open_run(engine, PREFLIGHT_STAGE)
     failed: list[str] = []
     for named in judges:
+        note = ""
         try:
             llm = _make_support_check_named_llm(
                 settings, engine, named, budget_usd=budget_usd, spend=spend,
                 max_tokens=PREFLIGHT_MAX_TOKENS,
             )  # fmt: skip
             llm.complete(PREFLIGHT_PROMPT, purpose=PREFLIGHT_STAGE, run_id=run_id)
+        except LlmTruncated:
+            note = " (reachable; reply cut at the output limit before any text)"
         except (ValueError, LlmError) as exc:
             failed.append(
                 f"{named.setting} ({named.model} on provider {named.provider}):"
                 f" {type(exc).__name__}"
             )
             continue
-        typer.echo(f"preflight ok: {named.setting} {named.model} on provider {named.provider}")
+        typer.echo(
+            f"preflight ok: {named.setting} {named.model} on provider {named.provider}{note}"
+        )
     _close_run(engine, run_id, FAILED if failed else FINISHED)
     if failed:
         for line in failed:

@@ -11,7 +11,17 @@ import pytest
 import sqlalchemy as sa
 from typer.testing import CliRunner
 
-from adapters.llm import BudgetedLLM, HttpResponse, LlmError, build_named_llm
+from adapters import llm as llm_module
+from adapters.llm import (
+    BudgetedLLM,
+    HttpResponse,
+    LlmError,
+    LlmSchemaError,
+    LlmTimeout,
+    LlmTruncated,
+    RunSpend,
+    build_named_llm,
+)
 from app import cli
 from core import model_routing as mr
 from core import support_check as sc
@@ -174,6 +184,78 @@ def test_cli_named_judge_preflight_failure_refuses(monkeypatch, tmp_path: Path, 
     assert res.exit_code == 2
     assert "preflight failed for DM_JUDGE_MODEL" in res.output
     assert make.call_count == 1 and _answers(engine) == []
+
+
+def test_cli_preflight_cut_reply_counts_as_reachable(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    _named_env(monkeypatch, tmp_path, engine)
+    pre, judge = _judge_pair([YES])
+    pre.replies = [LlmTruncated("cut")]
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[pre, judge]) as make:
+        res = _invoke()
+    assert res.exit_code == 0, res.output
+    [line] = [x for x in res.output.splitlines() if x.startswith("preflight ok")]
+    assert "DM_JUDGE_MODEL deepseek-v4-flash" in line and "output limit" in line
+    assert make.call_args_list[0].kwargs["max_tokens"] == 256
+    assert len(_answers(engine)) > 0
+
+
+@pytest.mark.parametrize("exc", [LlmError("x"), LlmTimeout("x"), LlmSchemaError("x")])
+def test_cli_preflight_other_errors_still_refuse(
+    monkeypatch, tmp_path: Path, engine, exc  # noqa: F811
+) -> None:  # fmt: skip
+    _fixture(engine, cells=1)
+    _named_env(monkeypatch, tmp_path, engine)
+    pre, _ = _judge_pair([])
+    pre.replies = [exc]
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[pre]):
+        res = _invoke()
+    assert res.exit_code == 2 and _answers(engine) == []
+
+
+@pytest.mark.parametrize(("finish", "reachable"), [("length", True), ("stop", False)])
+def test_preflight_null_http_reply_is_logged_and_billed(
+    monkeypatch, tmp_path: Path, engine, capsys, finish, reachable  # noqa: F811
+) -> None:  # fmt: skip
+    # A fake HTTP reply through the real client, budget wrapper, call log and spend ledger.
+    ledger = tmp_path / "ledger.jsonl"
+    _env(monkeypatch, DM_CLOUD_SPEND_LEDGER=str(ledger))
+    s = load_settings(tmp_path / "none.env")
+    sent: list[dict[str, Any]] = []
+
+    def transport(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        sent.append(json.loads(body))
+        reply = {
+            "choices": [{"message": {"content": None}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 256},
+        }
+        return HttpResponse(status=200, body=json.dumps(reply).encode())
+
+    def make(settings: Any, db: Any, named: Any, **kw: Any) -> BudgetedLLM:
+        return build_named_llm(settings, named, db=db, transport=transport, **kw)
+
+    monkeypatch.setattr(cli, "_make_support_check_named_llm", make)
+    spend = RunSpend()
+    judges = [mr.resolve(s, mr.JUDGE)]
+    if reachable:
+        cli._preflight_named(s, engine, judges, budget_usd=5, spend=spend)
+        assert "preflight ok" in capsys.readouterr().out
+    else:
+        with pytest.raises(cli.typer.Exit) as info:
+            cli._preflight_named(s, engine, judges, budget_usd=5, spend=spend)
+        assert info.value.exit_code == 2
+    assert [b["max_tokens"] for b in sent] == [256]
+    cost = (1000 * 0.3 + 256 * 1.2) / 1e6
+    assert spend.total == pytest.approx(cost)
+    assert llm_module._RECORDER.in_process_cost(str(ledger)) == pytest.approx(cost)
+    with engine.connect() as conn:
+        row = conn.execute(
+            sa.text("SELECT purpose, status, tokens_in, tokens_out, cost FROM llm_call")
+        ).one()
+        status = conn.execute(sa.text("SELECT status FROM run WHERE stage = 'preflight'")).scalar()
+    assert tuple(row[:4]) == ("preflight", "error", 1000, 256)
+    assert row[4] == pytest.approx(cost, abs=1e-6)
+    assert status == (cli.FINISHED if reachable else cli.FAILED)
 
 
 def test_cli_named_judge_refuses_same_family(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811

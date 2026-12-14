@@ -31,6 +31,7 @@ from adapters.llm import (
     HTTP_RETRIES,
     SCHEMA_RETRIES,
     LlmSchemaError,
+    LlmTruncated,
     OpenAICompatibleLLM,
     build_llm,
     urllib_transport,
@@ -212,6 +213,47 @@ class OpenAITests(LlmAdapterTestCase):
             PROMPT, purpose="profile", run_id=self.run_id
         )
         self.assertEqual(result.text, "partial")
+
+    def test_null_content_cut_at_the_limit_raises_truncated(self) -> None:
+        body = openai_payload("", tokens_in=9, tokens_out=16)
+        body["choices"][0] = {
+            "message": {"content": None, "reasoning_content": RESPONSE_BODY},
+            "finish_reason": "length",
+        }
+        llm = self.openai(FakeTransport(json_response(body)), max_tokens=16)
+        with self.assertRaises(LlmTruncated) as ctx:
+            llm.complete(PROMPT, purpose="preflight", run_id=self.run_id)
+        self.assertIn("length", str(ctx.exception))
+        self.assertNotIn(PROMPT, str(ctx.exception))
+        self.assertNotIn(RESPONSE_BODY, str(ctx.exception))
+        [row] = self.rows()
+        self.assertEqual((row.status, row.tokens_in, row.tokens_out), (ERROR, 9, 16))
+
+    def test_other_missing_text_stays_a_plain_error(self) -> None:
+        null = {"message": {"content": None}}
+        cases: list[tuple[str, list[Any]]] = [
+            ("no text content", [{**null, "finish_reason": "stop"}]),
+            ("no text content", [null]),
+            ("no message", [{"finish_reason": "length"}]),
+            ("no choices", []),
+            ("malformed", ["bad"]),
+        ]
+        for message, choices in cases:
+            with self.subTest(message=message, choices=choices):
+                body = {**openai_payload(""), "choices": choices}
+                with self.assertRaisesRegex(LlmError, message) as ctx:
+                    self.openai(FakeTransport(json_response(body))).complete(
+                        PROMPT, purpose="profile", run_id=self.run_id
+                    )
+                self.assertIs(type(ctx.exception), LlmError)
+
+    def test_null_content_cut_with_schema_stays_a_schema_error(self) -> None:
+        body = openai_payload("")
+        body["choices"][0] = {"message": {"content": None}, "finish_reason": "length"}
+        with self.assertRaises(LlmSchemaError):
+            self.openai(FakeTransport(json_response(body))).complete(
+                PROMPT, purpose="classify", run_id=self.run_id, json_schema=SCHEMA
+            )
 
     def test_build_llm_passes_max_tokens_to_local_backend(self) -> None:
         transport = FakeTransport(json_response(openai_payload("hi")))
