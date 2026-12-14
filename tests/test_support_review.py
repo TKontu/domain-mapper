@@ -111,3 +111,18 @@ def test_independence_and_publish_gate_share_family_rule() -> None:
     assert sc.independence(["beta.v2-1"], ["alpha-1"]) == sc.DIFFERENT
     assert sc.publish_decision("moderate", None, True, "confirmed", ("beta-1",), "") == (
         sc.UNVERIFIED, sc.JUDGE_UNKNOWN)  # fmt: skip
+
+
+def test_old_verdicts_of_a_defined_cell_are_not_listed(monkeypatch, tmp_path, engine) -> None:  # noqa: F811
+    """ASSESS-725: verdicts given without the definition are not the cell's verdict any more."""
+    ids = _judged(engine, [NO, NO])
+    defined = next(c.id for t in RUBRIC.topics for c in t.criteria if c.requires)
+    with Session(engine) as s, s.begin():
+        s.execute(
+            sa.update(AssessmentRow)
+            .where(AssessmentRow.id == ids[0])
+            .values(criterion_id=defined)
+        )
+    res, text = _invoke(monkeypatch, tmp_path, engine)
+    assert "cells 1 verdict refuted" in res.output
+    assert f"Assessment {ids[0]}:" not in text and f"Assessment {ids[1]}:" in text

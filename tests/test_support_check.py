@@ -456,3 +456,150 @@ def test_cli_record_lists_prompt_versions(monkeypatch, tmp_path: Path, engine) -
     record = json.loads(out.read_text())
     assert record["prompt_version"] == sc.PROMPT_VERSION
     assert record["prompt_versions"] == [sc.PROMPT_VERSION]
+
+
+# --- ASSESS-725: the judge is shown the definition of a required offering -----------------------
+
+DEFINED = next(c for t in RUBRIC.topics for c in t.criteria if c.requires)
+OFFERING = next(o for o in RUBRIC.offerings if o.id == DEFINED.requires[0])
+NO = {sc.SUPPORTS: "no", sc.ABOUT: "yes"}
+UNSURE = {sc.SUPPORTS: "unsure", sc.ABOUT: "yes"}
+KNOWN = sc.defined_criteria(RUBRIC)
+
+
+def _defined(engine, *aids: int) -> None:
+    """Make the cells answers to the criterion with ``requires``."""
+    with Session(engine) as s, s.begin():
+        s.execute(
+            sa.update(AssessmentRow)
+            .where(AssessmentRow.id.in_(aids))
+            .values(criterion_id=DEFINED.id)
+        )
+
+
+def _old(engine, aid: int, answers: dict[str, str], version: str, model: str = "judge-model"):
+    """Verdicts stored before the definition was shown, on every quote of the cell."""
+    with Session(engine) as s, s.begin():
+        for eid in s.scalars(sa.select(EvidenceRow.id).where(EvidenceRow.assessment_id == aid)):
+            s.add_all(
+                sc.SupportCheckRow(
+                    value_table=sc.VALUE_TABLE, value_id=aid, evidence_id=eid, question=q,
+                    answer=a, judge_model=model, prompt_version=version,
+                )
+                for q, a in answers.items()
+            )  # fmt: skip
+
+
+def _supports(engine, aid: int, defined=KNOWN):
+    with engine.connect() as conn:
+        return sc.cell_supports(conn, [aid], defined)
+
+
+def _item(**kw: Any) -> sc.Item:
+    return sc.Item(1, 1, "c", "strong", 1, 7, "QUOTE", "CHUNK", **kw)
+
+
+def test_defined_criteria_are_those_with_requires() -> None:
+    assert DEFINED.id in KNOWN and CRIT.id not in KNOWN
+
+
+def test_prompt_without_requires_is_unchanged_byte_for_byte() -> None:
+    prompt = sc.build_prompt(CRIT, "strong", "E", _item(), RUBRIC.offerings)
+    assert prompt == sc.build_prompt(CRIT, "strong", "E", _item())
+    # sha256 of the prompt at the base commit (604bfba).
+    assert hashlib.sha256(prompt.encode()).hexdigest() == "91e807010ff416d19995ece62e7a50cbb58526d31cb8ba958a3016feb686d669"
+
+
+def test_prompt_shows_definition_and_exclusions() -> None:
+    prompt = sc.build_prompt(DEFINED, "strong", "E", _item(), RUBRIC.offerings)
+    head, _, evidence = prompt.partition(sc.EVIDENCE_BEGIN)
+    assert f"What the service is: {OFFERING.definition}\nNot this: {OFFERING.not_this}\n" in head
+    assert "every part of" in head and "one is enough" in head and "answer unsure" in head
+    assert OFFERING.definition not in evidence
+    plain = OFFERING.model_copy(update={"not_this": None})
+    assert "Not this" not in sc.build_prompt(DEFINED, "strong", "E", _item(), [plain])
+
+
+def test_prompt_lists_each_required_offering_and_refuses_an_unknown_one() -> None:
+    other = OFFERING.model_copy(update={"id": "o2", "definition": "Second.", "not_this": "Third."})
+    both = DEFINED.model_copy(update={"requires": [OFFERING.id, "o2"]})
+    prompt = sc.build_prompt(both, "strong", "E", _item(), [OFFERING, other])
+    assert OFFERING.definition in prompt and "Second.\nNot this: Third." in prompt
+    assert "one of these services" in prompt
+    with pytest.raises(KeyError):
+        sc.build_prompt(both, "strong", "E", _item(), [OFFERING])
+
+
+def test_new_versions_for_defined_cells_only(engine) -> None:  # noqa: F811
+    plain, plain_cap, new, new_cap = _fixture(engine, cells=4)
+    _defined(engine, new, new_cap)
+    _capped(engine, plain_cap)
+    _capped(engine, new_cap)
+    llm = SeqLLM([YES] * 4)
+    sc.check(engine, llm, RUBRIC, run_id=_run(engine, sc.STAGE))
+    assert {(r[1], r[5]) for r in _answers(engine)} == {
+        (plain, sc.PROMPT_VERSION),
+        (plain_cap, sc.PRECAP_PROMPT_VERSION),
+        (new, sc.DEFINED_PROMPT_VERSION),
+        (new_cap, sc.PRECAP_DEFINED_PROMPT_VERSION),
+    }
+    assert [OFFERING.definition in p for p in llm.prompts] == [False, False, True, True]
+    assert sc.summarise(engine, "judge-model", defined=KNOWN).verdicts[sc.CONFIRMED] == 4
+    assert sc.check(engine, SeqLLM([]), RUBRIC, run_id=_run(engine, sc.STAGE)).skipped == 4
+
+
+@pytest.mark.parametrize("capped", [False, True])
+def test_old_verdicts_of_a_defined_cell_count_as_unchecked(engine, capped) -> None:  # noqa: F811
+    old_id, plain = _fixture(engine, cells=2)
+    _defined(engine, old_id)
+    version = sc.PROMPT_VERSION
+    if capped:
+        _capped(engine, old_id)
+        version = sc.PRECAP_PROMPT_VERSION
+    _old(engine, old_id, YES, version)
+    _old(engine, plain, YES, sc.PROMPT_VERSION)
+    assert _supports(engine, old_id) == {}
+    assert _supports(engine, plain)[plain][0] == sc.CONFIRMED
+    summary = sc.summarise(engine, "judge-model", defined=KNOWN)
+    assert (summary.verdicts[sc.CONFIRMED], summary.verdicts[sc.UNCHECKED]) == (1, 1)
+    review = sc.iter_review(engine, sc.CONFIRMED, defined=KNOWN)
+    assert [c.assessment_id for c in review] == [plain]
+    # asked again, and then only the new answers are read
+    counts = sc.check(engine, SeqLLM([UNSURE]), RUBRIC, run_id=_run(engine, sc.STAGE))
+    assert (counts.quotes, counts.skipped) == (1, 1)
+    assert _supports(engine, old_id)[old_id][0] == sc.UNSURE
+
+
+def test_old_and_new_verdicts_of_one_cell_are_never_mixed(engine) -> None:  # noqa: F811
+    """Two quotes, the new run stopped after the first; an old second judge refuted."""
+    (aid,) = _fixture(engine, cells=1)
+    _defined(engine, aid)
+    with Session(engine) as s, s.begin():
+        cid = s.scalar(sa.select(EvidenceRow.chunk_id).where(EvidenceRow.assessment_id == aid))
+        s.add(EvidenceRow(assessment_id=aid, chunk_id=cid, quote="second", grounded=True))
+    _old(engine, aid, YES, sc.PROMPT_VERSION)
+    _old(engine, aid, NO, sc.PROMPT_VERSION, model="other-judge")
+    sc.check(engine, SeqLLM([UNSURE]), RUBRIC, run_id=_run(engine, sc.STAGE), limit=1)
+    for defined in (KNOWN, None):  # None: a reader without the pack (entity-merge)
+        verdict, judge, confirming = _supports(engine, aid, defined)[aid]
+        assert (verdict, judge, confirming) == (sc.UNSURE, "judge-model", ())
+        assert not list(sc.iter_review(engine, sc.CONFIRMED, defined=defined))
+        assert sc.summarise(engine, "judge-model", defined=defined).verdicts[sc.UNSURE] == 1
+        assert sc.summarise(engine, "other-judge", defined=defined).verdicts[sc.UNCHECKED] == 1
+
+
+def test_cli_summary_counts_old_verdicts_as_unchecked(monkeypatch, tmp_path, engine) -> None:  # noqa: F811
+    old_id, plain = _fixture(engine, cells=2)
+    _defined(engine, old_id)
+    _old(engine, old_id, YES, sc.PROMPT_VERSION)
+    _cli_env(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    with mock.patch.object(cli, "_make_support_check_llm", return_value=SeqLLM([YES])):
+        res = CliRunner().invoke(
+            cli.app,
+            ["support-check", "--scope", str(EXAMPLE_SCOPE), "--cell", str(plain),
+             "--out", str(out)],
+        )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    assert "cells 2 confirmed 1 refuted 0 unsure 0 unchecked 1" in res.output
+    assert json.loads(out.read_text())["prompt_versions"] == [sc.PROMPT_VERSION]

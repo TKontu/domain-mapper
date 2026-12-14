@@ -5411,6 +5411,7 @@ def run_export(
     sections = {c.id: c.section for t in rubric.topics for c in t.criteria}
     sectioned = any(v is not None for v in sections.values())
     criterion_hashes = {c.id: c.canonical_sha256() for t in rubric.topics for c in t.criteria}
+    defined = support_check_mod.defined_criteria(rubric)  # ASSESS-725: which verdicts count
     units: set[int] = set()
     unit_reasons: dict[int, str | None] = {}
     if unit_rows is not None:
@@ -5464,7 +5465,7 @@ def run_export(
                     receipts: dict[int, Receipt] = {}
                     if silent:
                         receipts = search_receipts(conn, silent, hints)
-                    supports = support_check_mod.cell_supports(conn, [r.id for r in batch])
+                    supports = support_check_mod.cell_supports(conn, [r.id for r in batch], defined)
                     checks = latest_checks(conn, [r.id for r in batch])
                     facts: dict[int, dict[str, Any]] = {}
                     with Session(bind=conn) as track_session:  # TENDER-MATCH (r581)
@@ -13896,7 +13897,10 @@ def run_support_check(
         _close_run(engine, run_id, FAILED if counts.not_done else FINISHED)
         run_cap = cap if (cloud or named is not None) else settings.llm_budget_usd
         spent = _run_spend(llm, engine, run_id) if counts.not_done else 0.0
-        summary = support_check_mod.summarise(engine, llm.model, rubric_version=rubric_version)
+        summary = support_check_mod.summarise(
+            engine, llm.model, rubric_version=rubric_version,
+            defined=support_check_mod.defined_criteria(pack.rubric),
+        )  # fmt: skip
         prompt_versions = support_check_mod.run_prompt_versions(engine, run_id)
         if cloud or named is not None:
             cost = cost_estimate.run_cost(engine, run_id)
@@ -14022,13 +14026,18 @@ def run_support_review(
     whose support verdict is ``verdict`` (:func:`core.support_check.iter_review`) with an
     independence header (judge vs extractor family). Opens no write transaction; runs no model."""
     settings = _load(scope)
+    defined = support_check_mod.defined_criteria(_load_pack_or_exit(scope).rubric)
     allowed = (support_check_mod.REFUTED, support_check_mod.UNSURE, support_check_mod.CONFIRMED)
     if verdict not in allowed:
         typer.echo("error: --verdict must be one of " + ", ".join(allowed), err=True)
         raise typer.Exit(2)
     engine = _open_engine(settings)
     try:
-        cells = list(support_check_mod.iter_review(engine, verdict, rubric_version=rubric_version))
+        cells = list(
+            support_check_mod.iter_review(
+                engine, verdict, rubric_version=rubric_version, defined=defined
+            )
+        )
     except SQLAlchemyError as exc:
         _exit_database_unavailable(engine, None, exc)
     finally:
