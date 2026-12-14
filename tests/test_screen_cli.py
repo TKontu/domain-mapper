@@ -1070,3 +1070,21 @@ def test_cloud_ledger_refusal_exits_2_before_any_run(engine, monkeypatch) -> Non
     with Session(engine) as session:
         assert session.scalars(sa.select(Run)).all() == []
     assert entity_status(engine, eid) == STATUS_UNSCREENED
+
+
+def test_paid_local_route_over_the_cap_exits_2_before_any_run(
+    engine, monkeypatch, tmp_path
+) -> None:
+    """SCREEN-717: ``screen`` without ``--cloud`` on a local route with a rate is guarded too."""
+    ledger = tmp_path / "spend.jsonl"
+    ledger.write_text('{"kind": "baseline", "cost_usd": 99}\n')
+    monkeypatch.setenv("DM_CLOUD_SPEND_LEDGER", str(ledger))
+    monkeypatch.setenv("DM_CLOUD_TOTAL_BUDGET_USD", "25")
+    monkeypatch.setenv("DM_LOCAL_COST_PER_MTOK_IN", "1")
+    eid = seed_entity(engine, "Acme")  # no text: never a call, even without the guard
+    result = invoke()
+    assert result.exit_code == 2, result.output
+    assert "error: cumulative cloud spend 99.0000 USD" in result.output
+    with Session(engine) as session:
+        assert session.scalars(sa.select(Run)).all() == []
+    assert entity_status(engine, eid) == STATUS_UNSCREENED
