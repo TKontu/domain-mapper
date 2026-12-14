@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,8 @@ from adapters import llm as llm_mod
 from adapters.llm import (
     CloudSpendRefused,
     HttpResponse,
+    LlmError,
+    RunSpend,
     append_ledger_entry,
     build_llm,
     _flush_cloud_spend,
@@ -264,3 +267,124 @@ def test_cloud_spend_unset_and_malformed_exit_2(
     result = _cli([], monkeypatch, tmp_path)
     assert result.exit_code == 2  # type: ignore[attr-defined]
     assert "line 1" in result.output  # type: ignore[attr-defined]
+
+
+# --- SCREEN-717: a local route with a rate is a paid route -----------------------------------
+
+
+class LocalTransport(FakeTransport):
+    """A gateway reply of ``tokens_in``/``tokens_out``; ``content`` is the message text."""
+
+    def __init__(self, tokens_in: int, tokens_out: int, content: str = "{}") -> None:
+        super().__init__(tokens_in, tokens_out)
+        self.body = json.dumps(
+            {
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": tokens_in, "completion_tokens": tokens_out},
+            }
+        ).encode()
+
+
+def local_settings(ledger: Path | None, rate_in: float, rate_out: float, **kw: object) -> Settings:
+    return Settings(
+        local_model="small-model",
+        local_cost_per_mtok_in=rate_in,
+        local_cost_per_mtok_out=rate_out,
+        cloud_spend_ledger=None if ledger is None else str(ledger),
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize("rates", [(1.0, 0.0), (0.0, 1.0)], ids=["in", "out"])
+def test_paid_local_route_is_refused_before_any_call(
+    engine: Engine, tmp_path: Path, rates: tuple[float, float]
+) -> None:
+    transport = LocalTransport(1, 1)
+    with pytest.raises(CloudSpendRefused, match="DM_CLOUD_SPEND_LEDGER"):
+        build_llm(local_settings(None, *rates), "local", db=engine, transport=transport)
+    ledger = tmp_path / "ledger.jsonl"
+    append_ledger_entry(ledger, {"kind": "baseline", "cost_usd": 20.0})
+    with pytest.raises(CloudSpendRefused, match="cap.*DM_CLOUD_TOTAL_BUDGET_USD"):
+        build_llm(
+            local_settings(ledger, *rates), "local", db=engine, transport=transport, budget_usd=6.0
+        )
+    assert transport.calls == 0
+
+
+@pytest.mark.parametrize("budget", [None, 10.0], ids=["plain", "budgeted"])
+def test_paid_local_route_leaves_one_ledger_line(
+    engine: Engine, tmp_path: Path, budget: float | None
+) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    llm = build_llm(
+        local_settings(ledger, 1.0, 2.0),
+        "local",
+        db=engine,
+        transport=LocalTransport(1_000_000, 500_000),
+        budget_usd=budget,
+    )
+    llm.complete(PROMPT, purpose="screen", run_id=7)
+    llm.complete(PROMPT, purpose="screen", run_id=7)
+    _flush_cloud_spend()
+    [entry] = lines(ledger)
+    assert (entry["calls"], entry["run_id"], entry["model"]) == (2, 7, "small-model")
+    assert entry["cost_usd"] == pytest.approx(4.0)
+
+
+def test_free_local_route_writes_no_ledger_line(engine: Engine, tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    append_ledger_entry(ledger, {"kind": "baseline", "cost_usd": 99.0})  # over the cap
+    llm = build_llm(
+        local_settings(ledger, 0.0, 0.0), "local", db=engine, transport=LocalTransport(9, 9)
+    )
+    llm.complete(PROMPT, purpose="screen", run_id=1)
+    _flush_cloud_spend()
+    assert len(lines(ledger)) == 1
+
+
+def test_paid_local_calls_count_once_with_a_shared_counter(engine: Engine, tmp_path: Path) -> None:
+    """Two wrappers on one counter, one of them raising a billed error: every call counts once."""
+    ledger = tmp_path / "ledger.jsonl"
+    s = local_settings(ledger, 1.0, 0.0)
+    spend = RunSpend()
+    good, bad = (
+        build_llm(
+            s,
+            "local",
+            db=engine,
+            transport=LocalTransport(1_000_000, 0, content),
+            budget_usd=10.0,
+            spend=spend,
+        )
+        for content in ("{}", "not json")
+    )
+    schema: dict[str, object] = {"type": "object"}
+    good.complete(PROMPT, purpose="assess", run_id=1, json_schema=schema)
+    with pytest.raises(LlmError):
+        bad.complete(PROMPT, purpose="verify", run_id=1, json_schema=schema)
+    _flush_cloud_spend()
+    [entry] = lines(ledger)
+    assert entry["calls"] == 2
+    assert entry["cost_usd"] == pytest.approx(2.0)
+    assert spend.total == pytest.approx(2.0)
+
+
+LOCAL_SEAMS: list[Callable[..., object]] = [
+    cli._make_screen_llm,
+    cli._make_assess_llm,
+    cli._make_verify_llm,
+    cli._make_recall_llm,
+    cli._make_support_check_llm,
+]
+
+
+@pytest.mark.parametrize("seam", LOCAL_SEAMS, ids=lambda f: f.__name__)
+def test_every_local_cli_seam_passes_its_run_budget_to_the_guard(
+    engine: Engine, tmp_path: Path, seam: Callable[..., object]
+) -> None:
+    s = local_settings(
+        tmp_path / "ledger.jsonl", 1.0, 1.0, cloud_cumulative_cap_usd=5.0, llm_budget_usd=5.0
+    )
+    seam(s, engine)
+    with pytest.raises(CloudSpendRefused, match="6.0000 USD exceeds cap"):
+        seam(dataclasses.replace(s, llm_budget_usd=6.0), engine)

@@ -161,7 +161,9 @@ def call_rows(engine: Engine) -> list[LlmCall]:
 
 def test_local_rates_reach_the_result_and_the_llm_call_row(engine: Engine) -> None:
     transport = FakeTransport(openai_response(1_000_000, 500_000))
-    settings = Settings(local_cost_per_mtok_in=2.0, local_cost_per_mtok_out=4.0)
+    settings = Settings(
+        cloud_spend_ledger=os.devnull, local_cost_per_mtok_in=2.0, local_cost_per_mtok_out=4.0
+    )
 
     llm = build_llm(settings, "local", db=engine, transport=transport)
     result = llm.complete(PROMPT, purpose="screen", run_id=1)
@@ -197,7 +199,9 @@ def test_budget_refuses_the_second_call_now_that_cost_is_known(engine: Engine) -
     # 2M in / 1M out at 2.0/4.0 USD per million tokens is 8.0 USD for one call,
     # so a 5.0 USD budget is already spent when the second call is attempted.
     transport = FakeTransport(openai_response(2_000_000, 1_000_000))
-    settings = Settings(local_cost_per_mtok_in=2.0, local_cost_per_mtok_out=4.0)
+    settings = Settings(
+        cloud_spend_ledger=os.devnull, local_cost_per_mtok_in=2.0, local_cost_per_mtok_out=4.0
+    )
 
     llm = build_llm(settings, "local", db=engine, transport=transport, budget_usd=5.0)
     assert isinstance(llm, BudgetedLLM)

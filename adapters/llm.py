@@ -129,7 +129,7 @@ class LlmBudgetExceeded(LlmError):
 
 
 class CloudSpendRefused(LlmError, ValueError):
-    """A cloud LLM was refused before any call by the cumulative spend guard (CS-01).
+    """A paid LLM route was refused before any call by the cumulative spend guard (CS-01).
 
     Also a ``ValueError`` so every CLI "unbuildable backend" path maps it to exit 2.
     """
@@ -900,8 +900,10 @@ def build_llm(
     With ``budget_usd`` the adapter is wrapped in :class:`BudgetedLLM`; wrappers built with the
     same ``spend`` count against one total (LB-03), otherwise each has its own counter. ``spend``
     without ``budget_usd`` raises ``ValueError``: nothing would count it.
-    A cloud backend first passes the CS-01 cumulative guard (:class:`CloudSpendRefused`, before
-    any call) and records its spend for one ledger line per process.
+    A cloud backend, and a local one with a ``settings.local_cost_per_mtok_*`` rate > 0
+    (SCREEN-717), first passes the CS-01 cumulative guard (:class:`CloudSpendRefused`, before any
+    call) and records its spend for one ledger line per process. A local backend with both rates 0
+    needs no ledger.
     """
     if spend is not None and budget_usd is None:
         raise ValueError("spend needs budget_usd")
@@ -959,11 +961,7 @@ def build_named_llm(
     ``max_tokens`` defaults to ``settings.cloud_max_tokens``. ``reasoning`` (TAX-699) is sent only
     when set; a provider without a known field raises ``ValueError`` (:func:`reasoning_fields`).
     """
-    on_cost: Callable[[float, int], None] | None = None
-    if named.rate_in > 0 or named.rate_out > 0:
-        ledger = _guard_cloud_spend(settings, budget_usd)
-        on_cost = _RECORDER.open(ledger, named.model, _db_url_of(db))
-    inner = OpenAICompatibleLLM(
+    client = OpenAICompatibleLLM(
         named.base_url,
         named.model,
         db=db,
@@ -977,13 +975,41 @@ def build_named_llm(
         provider=named.provider,
         reasoning=reasoning,
     )
-    return BudgetedLLM(_CostReporting(inner, on_cost), budget_usd, spend=spend)
+    inner = _ledgered(
+        client,
+        settings,
+        rate_in=named.rate_in,
+        rate_out=named.rate_out,
+        budget_usd=budget_usd,
+        db=db,
+    )
+    return BudgetedLLM(inner, budget_usd, spend=spend)
+
+
+def _ledgered(
+    inner: LLM,
+    settings: Settings,
+    *,
+    rate_in: float,
+    rate_out: float,
+    budget_usd: float | None,
+    db: DbTarget,
+) -> LLM:
+    """CS-01 for an OpenAI-compatible route: any rate > 0 is paid, else ``inner`` is unchanged.
+
+    A paid route passes the cumulative guard here, before any call, and its calls are added to the
+    ledger line of this process. Only the rates decide: a paid endpoint with rate 0 is not seen.
+    """
+    if rate_in <= 0 and rate_out <= 0:
+        return inner
+    ledger = _guard_cloud_spend(settings, budget_usd)
+    return _CostReporting(inner, _RECORDER.open(ledger, inner.model, _db_url_of(db)))
 
 
 class _CostReporting:
     """Pass-through that reports each call's cost (returned or raised) to ``on_cost``."""
 
-    def __init__(self, inner: LLM, on_cost: Callable[[float, int], None] | None) -> None:
+    def __init__(self, inner: LLM, on_cost: Callable[[float, int], None]) -> None:
         self.inner = inner
         self.model: str = inner.model
         self._on_cost = on_cost
@@ -1001,11 +1027,10 @@ class _CostReporting:
                 prompt, purpose=purpose, run_id=run_id, json_schema=json_schema
             )
         except LlmError as exc:
-            if self._on_cost is not None and exc.cost:
+            if exc.cost:
                 self._on_cost(exc.cost, run_id)
             raise
-        if self._on_cost is not None:
-            self._on_cost(result.cost, run_id)
+        self._on_cost(result.cost, run_id)
         return result
 
 
@@ -1027,7 +1052,8 @@ def read_ledger_total(path: str | os.PathLike[str]) -> LedgerSummary:
 
     Fails closed: a line that is not a JSON object with a finite ``cost_usd`` >= 0 and a known
     ``kind`` (``run`` when absent, or ``baseline``) raises :class:`CloudSpendRefused` naming
-    its line number. Production callers: :func:`build_llm` (cloud) and ``landscape cloud-spend``.
+    its line number. Production callers: the guard of every paid route (:func:`build_llm`,
+    :func:`build_named_llm`) and ``landscape cloud-spend``.
     """
     total = 0.0
     entries = 0
@@ -1187,7 +1213,7 @@ def _flush_cloud_spend() -> None:
 
 
 def _guard_cloud_spend(settings: Settings, budget_usd: float | None) -> str:
-    """Refuse a cloud build unless ledger total + estimate <= cap; return the ledger path."""
+    """Refuse a paid build unless ledger total + estimate <= cap; return the ledger path."""
     ledger = settings.cloud_spend_ledger
     if ledger is None or not ledger.strip():
         raise CloudSpendRefused(
@@ -1220,7 +1246,7 @@ def _build_inner(
 ) -> LLM:
     name = backend.strip().lower()
     if name in _LOCAL_BACKENDS:
-        return OpenAICompatibleLLM(
+        local = OpenAICompatibleLLM(
             settings.llm_gateway_url,
             settings.local_model,
             db=db,
@@ -1231,6 +1257,14 @@ def _build_inner(
             cost_per_mtok_out=settings.local_cost_per_mtok_out,
             max_tokens=max_tokens,
             temperature=temperature,
+        )
+        return _ledgered(
+            local,
+            settings,
+            rate_in=settings.local_cost_per_mtok_in,
+            rate_out=settings.local_cost_per_mtok_out,
+            budget_usd=budget_usd,
+            db=db,
         )
     if name in _CLOUD_BACKENDS:
         if temperature is not None:  # CV-10-DT r322: cloud model returns HTTP 400
