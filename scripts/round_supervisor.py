@@ -39,8 +39,10 @@ import time
 import tomllib
 import tty
 import uuid
+import zoneinfo
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +111,19 @@ LIMIT_OVER_RE = re.compile(r"^\s{0,4}(?:[●⏺⎿✻]\s+)?(?:Your )?usage limit
 ITEM_RE = re.compile(r"^(?:\s{0,4}[●⏺⎿]|❯\s+\S)")  # a message, tool call, tool result or prompt
 TOOL_CALL_RE = re.compile(r"^\s{0,2}[●⏺]\s+(?:[A-Z]\w*|\S.* \(MCP\))\(")
 BOX_RE = re.compile(r"^\s*[─▔━]{3}")  # top edge of the input box or of a dialog
+OPTION_RE = re.compile(r"^\s*❯\s*\d+\.\s")  # the highlighted choice of an open dialog
+# A transient server error, not a used-up allowance: it never names a reset time.
+RATE_LIMITED_RE = re.compile(r"^\s{0,4}[●⏺⎿✻]\s+(?:API Error\b.*\b)?rate.limited", re.I)
+# `resets 2pm (UTC)`, `resets Dec 18, 2:30pm (Europe/Helsinki)`, `will reset at 2pm (UTC)`.
+RESET_RE = re.compile(
+    r"\bresets?\s+(?:at\s+)?(?:(?P<month>[A-Z][a-z]{2})[a-z]*\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?"
+    r"(?P<hour>1[0-2]|[1-9])(?::(?P<minute>[0-5]\d))?\s*(?P<half>[ap])m\s*\((?P<zone>[^)]+)\)",
+    re.I,
+)
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+DATE_PAST_DAYS = 14  # a notice read late still names the reset that has just passed
+WRAP_SLACK = 8  # columns Claude may leave free at the right edge when it wraps a line
+NOTICE_TAIL_BYTES = 1 << 20  # the notice is among a limited transcript's last few rows
 SELF = Path(__file__).resolve()
 LANES = SELF.with_name("lanes.py")
 
@@ -164,6 +179,10 @@ DENIED_NUDGE = (
     "Supervisor: the approval dialog went unanswered, so that action was refused. Do it another "
     "way, or park it in HANDOFF.md as owed to the operator, and continue the round."
 )
+LIMIT_RESET_PROMPT = (
+    "Supervisor: the usage limit has reset. Continue round {round} from where it stopped: re-check "
+    "every subagent, PR and lane directly, restart what the limit cut off, and re-arm your wake-up."
+)
 
 
 @dataclass(frozen=True)
@@ -177,6 +196,8 @@ class Config:
     settle_s: int = 10 * 60
     round_cap_s: int = 12 * 3600
     limit_max_s: int = 6 * 3600
+    limit_margin_s: int = 5 * 60  # after the named reset time; Claude's own continue goes first
+    limit_transient_s: int = 30 * 60  # silence after which a rate-limit error stops holding
     max_nudges: int = 3
     max_recycles: int = 2
     max_no_advance: int = 3
@@ -200,6 +221,9 @@ class Tracker:
     done_since: float | None = None
     limited_since: float | None = None
     limit_reported: float | None = None  # last usage-limit report in this episode
+    limit_prompted: float | None = None  # newest reset time whose one prompt was delivered
+    limit_tried: float = 0.0  # last attempt at that prompt; a refused one is tried again
+    resumed: float = 0.0  # when that prompt was sent: silence, progress and cap count from here
     recycles: int = 0
     no_advance: int = 0
     main_at_start: str = ""
@@ -212,33 +236,96 @@ class Observation:
     sentinel: dict[str, Any] | None  # already matched to this round
     activity: float  # newest transcript write, subagents included
     limited: bool = False
+    limit_reset: float | None = None  # reset time named in the notice, if readable
+    limit_transient: bool = False  # a rate-limit error, not a used-up allowance
     stop_now: bool = False
     stop_after_round: bool = False
 
 
 @dataclass(frozen=True)
 class Action:
-    kind: str  # wait|nudge_silent|nudge_progress|deny|next|recycle|halt|backoff
+    kind: str  # wait|nudge_silent|nudge_progress|deny|resume|next|recycle|halt|backoff
     reason: str = ""
     delay_s: int = 0  # backoff only
     report: bool = False  # usage limit: emit one issue note and notify
 
 
-def limit_on_screen(screen: str) -> bool:
-    """Whether the visible screen ends in Claude's own usage-limit notice (rule at `LIMIT_RE`)."""
-    limited = boxed = tool_call = False
-    for line in screen.splitlines():
+def _unwrapped(lines: Sequence[str], i: int, width: int) -> str:
+    """Line i with the lines the terminal wrapped off it; a hard line break is not joined."""
+    text = last = lines[i].rstrip()
+    for line in lines[i + 1 :]:
+        words = line.split()
+        wrapped = words and len(last) + 1 + len(words[0]) > width - WRAP_SLACK
+        if not wrapped or BOX_RE.match(line) or re.match(r"\s*[●⏺⎿✻❯]", line):
+            break
+        text, last = f"{text} {' '.join(words)}", line.rstrip()
+    return text
+
+
+def limit_on_screen(screen: str) -> str:
+    """Claude's own usage-limit notice if the visible screen ends in it (rule at `LIMIT_RE`).
+
+    The rule is applied to each line and, so that a narrow pane shows the same notice as a wide
+    one, to a line that begins an item joined with what was wrapped off it. Rate-limit errors are
+    left out of the second: they may hold any text, so a long sentence could pass for one.
+    """
+    lines = screen.splitlines()
+    width = max((len(x.rstrip()) for x in lines if BOX_RE.match(x)), default=0)
+    notice, boxed, tool_call = "", False, False
+    for i, line in enumerate(lines):
         is_output = tool_call and line.lstrip().startswith("⎿")
-        if LIMIT_RE.match(line) and not is_output:
-            limited, boxed, tool_call = True, False, False
+        text = _unwrapped(lines, i, width) if width else line
+        is_notice = LIMIT_RE.match(line) or (
+            re.match(r"\s{0,4}[●⏺⎿✻]", line)
+            and LIMIT_RE.match(text)
+            and not RATE_LIMITED_RE.match(text)
+        )
+        if is_notice and not is_output:
+            notice, boxed, tool_call = text, False, False
         elif LIMIT_OVER_RE.match(line):
-            limited = False
+            notice = ""
         elif BOX_RE.match(line):
             boxed = True  # what follows a notice from here on is input box, dialog or footer
         elif ITEM_RE.match(line) and not LIMIT_KEPT_RE.match(line):
-            limited = limited and boxed
+            notice = notice if boxed else ""
             tool_call = bool(TOOL_CALL_RE.match(line))
-    return limited
+    return notice
+
+
+def dialog_open(screen: str) -> bool:
+    """Whether a choice is highlighted below the last box edge; typed text could answer it."""
+    lines = screen.splitlines()
+    edge = max((i for i, line in enumerate(lines) if BOX_RE.match(line)), default=0)
+    return any(OPTION_RE.match(line) for line in lines[edge:])
+
+
+def limit_reset(notice: str, seen: float) -> float | None:
+    """The reset time a notice names, given when it was said; None when it cannot be read.
+
+    A clock time alone is the first such time after `seen`; a date takes the first year
+    that does not put it more than DATE_PAST_DAYS before `seen`.
+    """
+    match = RESET_RE.search(notice)
+    if not match:
+        return None
+    try:
+        said = datetime.fromtimestamp(seen, zoneinfo.ZoneInfo(re.sub(r"\s", "", match["zone"])))
+    except (KeyError, ValueError, OSError):  # unknown, malformed or a directory of zones
+        return None
+    hour = int(match["hour"]) % 12 + (12 if match["half"].lower() == "p" else 0)
+    clock = said.replace(hour=hour, minute=int(match["minute"] or 0), second=0, microsecond=0)
+    if not match["month"]:
+        at = clock.timestamp()
+        return at if at > seen else (clock + timedelta(days=1)).timestamp()
+    if match["month"].lower() not in MONTHS:
+        return None
+    month = MONTHS.index(match["month"].lower()) + 1
+    for year in (said.year - 1, said.year, said.year + 1):
+        with contextlib.suppress(ValueError):  # 29 February, or no such day at all
+            date = clock.replace(year=year, month=month, day=int(match["day"]), fold=0)
+            if date >= said - timedelta(days=DATE_PAST_DAYS):
+                return date.timestamp()
+    return None
 
 
 def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
@@ -261,9 +348,18 @@ def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
     # A usage limit wins over everything below: the session cannot act until it clears, so
     # nudges, dialog refusals and recycles only waste the reset. It is reported once per episode,
     # and again at most once per limit_max_s while it lasts; clearing re-arms the report.
-    if o.limited:
+    # The notice stays on the screen after the reset, so that time passing earns one prompt. A
+    # transient rate-limit error names no time and holds only while the silence is short.
+    if o.limited and not (o.limit_transient and o.now - o.activity >= cfg.limit_transient_s):
         t.blocked_since = None
         t.limited_since = t.limited_since or o.now
+        if (
+            o.limit_reset is not None
+            and o.now >= o.limit_reset + cfg.limit_margin_s
+            and (t.limit_prompted is None or o.limit_reset > t.limit_prompted)
+            and o.now - t.limit_tried >= cfg.settle_s
+        ):
+            return Action("resume", "usage limit has reset")
         report = t.limit_reported is None or o.now - t.limit_reported >= cfg.limit_max_s
         if report:
             t.limit_reported = o.now
@@ -278,11 +374,11 @@ def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
         return Action("wait", "blocked on a dialog")
     t.blocked_since = None
 
-    if o.now - t.started >= cfg.round_cap_s:
+    if o.now - max(t.started, t.resumed) >= cfg.round_cap_s:
         return Action("recycle", "round exceeded its time cap")
 
-    silent = o.now - max(o.activity, t.last_nudge, t.started) >= cfg.silence_s
-    stuck = o.now - t.last_progress >= cfg.no_progress_s
+    silent = o.now - max(o.activity, t.last_nudge, t.started, t.resumed) >= cfg.silence_s
+    stuck = o.now - max(t.last_progress, t.resumed) >= cfg.no_progress_s
     if not (silent or stuck):
         return Action("wait")
     if o.now - t.last_nudge < cfg.nudge_gap_s:
@@ -434,6 +530,28 @@ def newest_activity(session: str, floor: float) -> float:
     return max([floor, *(p.stat().st_mtime for p in paths if p.exists())])
 
 
+def notice_time(session: str, notice: str) -> float | None:
+    """When the transcript last recorded a notice naming the same reset; None if it cannot tell."""
+    shown = RESET_RE.search(notice)
+    try:
+        with (PROJECT_LOGS / f"{session}.jsonl").open("rb") as fh:
+            fh.seek(max(fh.seek(0, os.SEEK_END) - NOTICE_TAIL_BYTES, 0))
+            rows = fh.read().splitlines()
+    except OSError:
+        return None
+    for raw in reversed(rows if shown else []):
+        if b"<synthetic>" not in raw:
+            continue
+        with contextlib.suppress(ValueError, KeyError, TypeError, AttributeError):
+            row = json.loads(raw)
+            if row["type"] != "assistant" or row["message"]["model"] != "<synthetic>":
+                continue
+            said = RESET_RE.search(" ".join(c.get("text", "") for c in row["message"]["content"]))
+            if said and shown and said.groups() == shown.groups():
+                return datetime.fromisoformat(row["timestamp"]).timestamp()
+    return None
+
+
 def read_sentinel(round_no: int) -> dict[str, Any] | None:
     data = _load(STATE / "complete.json")
     return data if data and data.get("round") == round_no else None
@@ -490,6 +608,7 @@ class Supervisor:
         keep.update(
             round=round_no, started=now, last_progress=now, last_nudge=0.0, nudges=0,
             blocked_since=None, done_since=None, limited_since=None, limit_reported=None,
+            limit_prompted=None, limit_tried=0.0, resumed=0.0,
             main_at_start=sha,
         )  # fmt: skip
         self.t = Tracker(**keep)
@@ -515,7 +634,9 @@ class Supervisor:
         self.session, self.tab = cur["session"], cur["tab"]
         now = time.time()
         self.t = Tracker(round=cur["round"], started=cur["started"], last_progress=now,
-                         main_at_start=cur.get("main_at_start", ""))  # fmt: skip
+                         main_at_start=cur.get("main_at_start", ""),
+                         limit_prompted=cur.get("limit_prompted"),
+                         resumed=cur.get("resumed", 0.0))  # fmt: skip
         log(f"adopted round {cur['round']} session={self.session}")
         return True
 
@@ -535,17 +656,25 @@ class Supervisor:
         agent = self.herdr.agent()
         status = agent.get("agent_status") if agent else None
         activity = newest_activity(self.session, self.t.started)
-        limited = (
-            status is not None
-            and now - activity >= self.cfg.poll_s * 5
-            and limit_on_screen(self.herdr.screen())
-        )
+        notice = reset = None
+        if status is not None and now - activity >= self.cfg.poll_s * 5:
+            notice = limit_on_screen(self.herdr.screen())
+        if notice:
+            # A clock time counts from when the notice was said. The transcript knows, also after a
+            # restart; its last write is never earlier; without one, when this process first saw it.
+            seen = notice_time(self.session, notice)
+            if seen is None:
+                first_seen = self.t.limited_since or now
+                seen = activity if activity > self.t.started else first_seen
+            reset = limit_reset(notice, seen)
         return Observation(
             now=now,
             status=status,
             sentinel=read_sentinel(self.t.round),
             activity=activity,
-            limited=limited,
+            limited=bool(notice),
+            limit_reset=reset,
+            limit_transient=bool(notice and RATE_LIMITED_RE.match(notice) and reset is None),
             stop_now=(STATE / "STOP").exists(),
             stop_after_round=stop_requested(),
         )
@@ -568,11 +697,35 @@ class Supervisor:
         news("halt", reason)
         self.herdr.notify(f"Round loop {NAMES['slug']} halted", reason[:200])
 
+    def resume(self, now: float, observed: Observation) -> None:
+        """Tell the limited session that its limit has reset; the round gets fresh timers.
+
+        An open dialog is closed with Esc, which chooses nothing. While one stays open no text is
+        sent, because it could pick an option; this and a refused prompt are tried again later.
+        """
+        self.t.limit_tried = self.t.resumed = now
+        if observed.status == "blocked" or dialog_open(self.herdr.screen()):
+            self.herdr.keys("esc")
+            time.sleep(2)
+        if dialog_open(self.herdr.screen()):
+            log("usage limit has reset, but a dialog stays open; not prompted")
+            return
+        rc, out = self.herdr.prompt(LIMIT_RESET_PROMPT.format(round=self.t.round))
+        if rc:
+            log(f"prompt after the usage limit refused: {out[:300]}")
+            return
+        self.t.limit_prompted = observed.limit_reset
+        if cur := _load(STATE / "current.json"):  # for `adopt`
+            _dump(STATE / "current.json",
+                  {**cur, "limit_prompted": observed.limit_reset, "resumed": now})  # fmt: skip
+        news("watchdog", "The usage limit has reset; told the planner to continue")
+
     def step(self) -> bool:
         """One poll; False ends the supervisor."""
         now = time.time()
         self.refresh_progress(now)
-        action = decide(self.cfg, self.t, self.observe(now))
+        observed = self.observe(now)
+        action = decide(self.cfg, self.t, observed)
         if action.kind != "wait" or action.reason != self.print_last:
             log(f"round {self.t.round}: {action.kind} {action.reason}")
             self.print_last = action.reason
@@ -590,6 +743,8 @@ class Supervisor:
             self.t.nudges += 1
             news("watchdog", f"Nudged the planner: {action.kind.removeprefix('nudge_')}")
             self.t.last_nudge = now
+        elif action.kind == "resume":
+            self.resume(now, observed)
         elif action.kind == "deny":
             self.herdr.notify(
                 f"Round loop {NAMES['slug']}: dialog timed out", f"round {self.t.round}"
