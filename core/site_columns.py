@@ -912,6 +912,7 @@ _MARKS: Final = str.maketrans("\x01\x02\x03", "   ")
 _LINK_START: Final = re.compile("\x01(\\d+)\x02")
 _LINK_SPAN: Final = re.compile("\x01\\d+\x02[^\x03]*(?:\x03|$)")
 _SENTENCE_END: Final = re.compile(r"(?<=[.!?])\s+(?![a-z\s])")
+_MAX_WORDS: Final = 300  # characters kept of a sentence about a link
 _MAX_HEADING: Final = 300  # characters; a heading that is never closed is not the whole page
 
 
@@ -1010,8 +1011,10 @@ def _pointed_links(sentences: Sequence[str], subject: re.Pattern[str]) -> Iterat
             links = [] if _plain(_LINK_SPAN.sub("", after)) else _LINK_START.findall(after)
         elif not _POINTS_RE.search(plain):
             continue
+        # once per sentence: a sentence can be the whole page and have all its links
+        words = " ".join(said.replace("\x03", "").split())[:_MAX_WORDS]
         for link in links:
-            yield int(link), " ".join(said.replace("\x03", "").split())
+            yield int(link), words
 
 
 class MissingLinks:
@@ -1113,7 +1116,7 @@ class MissingLinks:
         url, key = target
         if len(self._said[column]) < MAX_NAMING_LINKS:
             self._said[column].setdefault(
-                key, {"url": url, "text": text[:200], "page": page_url, "words": words[:300]}
+                key, {"url": url, "text": text[:200], "page": page_url, "words": words[:_MAX_WORDS]}
             )
 
     def record(self, column: str) -> dict[str, object]:
@@ -1147,7 +1150,12 @@ def _links_gap(record: Mapping[str, Any]) -> str:
     if not isinstance(links, Mapping) or type(links.get("pages")) is not int:
         links = {}
     naming, said, entries = (links.get(k) for k in ("naming", "said", "entries"))
-    if not (isinstance(naming, list) and isinstance(said, list) and isinstance(entries, list)):
+    if not (
+        isinstance(naming, list)
+        and isinstance(said, list)
+        and isinstance(entries, list)
+        and all(isinstance(e, Mapping) and type(e.get("missing")) is int for e in entries)
+    ):
         return "linked pages that are not stored were not looked for (site-columns --check-pages)"
     subject = _SUBJECT_NAME[record["kind"]]
     why = []
@@ -1379,28 +1387,40 @@ def blank_reasons(columns: Sequence[Column], left_blank: Mapping[str, str]) -> d
     return found
 
 
-def with_blank_reasons(page_html: str, reasons: Mapping[str, str]) -> str:
-    """A rendered map page whose blank cells tell the ``reasons`` of :func:`blank_reasons`.
+def with_blank_reasons(
+    page_html: str, reasons: Mapping[str, str], *, grid: bool, data: bool
+) -> tuple[str, int]:
+    """A rendered map page whose blank cells tell the ``reasons`` of :func:`blank_reasons`, and
+    how many of them found no place on it.
 
-    The reason goes where the map keeps the note of any cell: the title of a grid cell and the
-    data of the drill-down. It is added to the page and not to the columns, because a cell of a
-    column is counted: as a value, or as 'not disclosed'. These stay blank in every count.
+    The reason goes where the map keeps the note of any cell: the title of a cell of the ``grid``
+    and the ``data`` of the drill-down; the caller says which of them the page has. It is added to
+    the page and not to the columns, because a cell of a column is counted: as a value, or as 'not
+    disclosed'. These stay blank in every count.
     """
-    data = []
+    added, lost = [], set()
     for key, gap in reasons.items():
         why = f"left blank after the search: {gap}"
-        end, title = ' data-s="not_stated"', html.escape(why).replace("\\", r"\\")
-        page_html = re.sub(
-            rf'( data-k="{re.escape(key)}" data-r="[^"]*"{end})></td>',
-            rf'\g<1> title="{title}"></td>',
-            page_html,
-        )
+        if grid:
+            end, title = ' data-s="not_stated"', html.escape(why).replace("\\", r"\\")
+            page_html, placed = re.subn(
+                rf'( data-k="{re.escape(key)}" data-r="[^"]*"{end})></td>',
+                rf'\g<1> title="{title}"></td>',
+                page_html,
+            )
+            if not placed:
+                lost.add(key)
         cell = {"s": "not_stated", "v": "", "t": why, "h": "", "d": {"why": why}}
-        data.append(json.dumps({key: cell})[1:-1].replace("</", r"<\/"))
-    head, mark, rest = page_html.partition('"cells":{')  # the first: quotes inside data are escaped
-    if not data or not mark or 'id="cap-data"' not in head:
-        return page_html
-    return head + mark + ",".join(data) + ("" if rest.startswith("}") else ",") + rest
+        # "<" as a JSON escape, so that neither an end tag nor a comment starts in the script
+        added.append(json.dumps({key: cell})[1:-1].replace("<", r"\u003c"))
+    if data and added:
+        # the first such mark is the data's own: quotes inside its texts are escaped
+        head, mark, rest = page_html.partition('"cells":{')
+        if not mark or 'id="cap-data"' not in head:
+            return page_html, len(reasons)
+        more = "" if rest.startswith("}") else ","
+        page_html = head + mark + ",".join(added) + more + rest
+    return page_html, len(lost)
 
 
 # --- map --------------------------------------------------------------------------------------

@@ -407,7 +407,8 @@ def test_a_missing_linked_page_that_names_the_subject_refuses_the_state() -> Non
     "block",
     [None, {}, {"pages": 3}, _missing(naming="x"), {**_missing(), "pages": None},
      {"pages": 1, "more": False, "naming": []},  # TEXT-725: of before the words and the listings
-     {"pages": 1, "more": False, "naming": [], "said": []}],
+     {"pages": 1, "more": False, "naming": [], "said": []},
+     _missing(entries=[{}]), _missing(entries=["x"]), _missing(entries=[{"missing": "3"}])],
 )  # fmt: skip
 def test_a_record_without_the_link_check_gives_no_state(block: object) -> None:
     record = _record(missing_links=block)
@@ -434,7 +435,8 @@ SHOP = "https://shop.example/order"
 
 
 def _said(page: str, column: str = "price", **kw: Any) -> list[str]:
-    return [x["url"] for x in _links(page, **kw).record(column)["said"]]  # type: ignore[attr-defined]
+    said: Any = _links(page, **kw).record(column)["said"]
+    return [x["url"] for x in said]
 
 
 @pytest.mark.parametrize(
@@ -447,8 +449,8 @@ def _said(page: str, column: str = "price", **kw: Any) -> list[str]:
         f"<li>Katso hinnat <a href='{SHOP}'>verkkokaupasta</a></li>",
         f"<p>Prices excl.  tax are <a href='{SHOP}'>here</a></p>",
         # the next thing on the page is the link, with or without elements between
-        f"<div><p>With the button below you find prices and terms.</p></div><section><a href='{SHOP}'>"
-        "<button><span>Order</span></button></a></section>",
+        "<div><p>With the button below you find prices and terms.</p></div><section>"
+        f"<a href='{SHOP}'><button><span>Order</span></button></a></section>",
         f"<p>Via knappen nedan finns priser.</p><a href='{SHOP}'>Best\u00e4ll</a>",
         f"<p>Prices are behind this link. <a href='{SHOP}'>Order</a></p>",
         f"<p>Prices: see below</p><p> </p><iframe src='{SHOP}'></iframe>",
@@ -564,6 +566,14 @@ def test_a_large_page_with_unclosed_tags_is_read_in_linear_time() -> None:
         _links(page)
         return time.process_time() - start
 
+    def seconds_of_one_sentence(n: int) -> float:  # every link of it is behind the same words
+        links = "".join(f"<a href='/q{i}'>x</a> " for i in range(n))
+        start = time.process_time()
+        assert len(_said("<p>Prices see " + links)) == sc.MAX_NAMING_LINKS
+        return time.process_time() - start
+
+    small = min(seconds_of_one_sentence(2_500) for _ in range(3))
+    assert seconds_of_one_sentence(20_000) < 24 * small
     seconds(500)
     small, large = min(seconds(4_000) for _ in range(3)), seconds(32_000)
     assert large < 24 * small  # 8 times the size; 64 times the work if quadratic
@@ -582,6 +592,22 @@ def test_the_new_links_refuse_the_state_with_their_reason() -> None:
     assert "26 entries of a stored price list or catalogue are not stored" in gap(entries=entries)
     both = gap(said=said, entries=entries * 2)
     assert "behind a link" in both and "26 entries of a stored" in both
+
+
+def test_a_reason_that_has_no_place_on_a_page_is_counted() -> None:
+    cell = '<td class="blank k" data-k="3:1" data-r="facts" data-s="not_stated"></td>'
+    data = '<script type="application/json" id="cap-data">{"cells":{}}</script>'
+    why = {"3:1": "x <!-- </script>"}
+    page, lost = sc.with_blank_reasons(cell + data, why, grid=True, data=True)
+    assert lost == 0 and "&lt;!--" in page.split("<script")[0]
+    raw = page.split('id="cap-data">')[1]
+    assert "<!--" not in raw and raw.count("</script>") == 1
+    told = json.loads(raw.removesuffix("</script>"))["cells"]["3:1"]["t"]
+    assert told.endswith(why["3:1"])
+    assert sc.with_blank_reasons(cell, why, grid=True, data=True)[1] == 1  # no data to add to
+    assert sc.with_blank_reasons(data, why, grid=True, data=True)[1] == 1  # no such grid cell
+    assert sc.with_blank_reasons(cell, why, grid=True, data=False)[1] == 0
+    assert sc.with_blank_reasons("", {}, grid=True, data=True) == ("", 0)
 
 
 # --- counts and pages -------------------------------------------------------------------------
@@ -644,6 +670,7 @@ def test_cli_map_shows_the_state_only_for_a_searched_empty_cell(
     rows = [_row(1, "price", "10 €", LISTED, "a3"), _row(2, "price", "20 €", OTHER, "b1")]
     (tmp_path / "st.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
     (tmp_path / "units.json").write_text(json.dumps({"3": {"names": ["Cee Oy"]}}))
+    said: list[str] = []  # on stderr, per map
 
     def render(name: str, *extra: str, records: list[dict[str, Any]] | None = None) -> Path:
         out = tmp_path / name
@@ -655,6 +682,7 @@ def test_cli_map_shows_the_state_only_for_a_searched_empty_cell(
                       *extra],
         )  # fmt: skip
         assert res.exit_code == 0, res.output
+        said.append(res.stderr)
         return out
 
     def fill(out: Path) -> dict[str, Any]:
@@ -681,6 +709,13 @@ def test_cli_map_shows_the_state_only_for_a_searched_empty_cell(
     # TEXT-725: a refused cell tells why, and is blank and not 'not disclosed' in every count
     named = _missing(1, naming=[{"url": "https://cee.example/fees", "text": "Fees"}])
     why = render("why", records=[_cee(missing_links=named)])
+    assert "could not be shown" not in said[-1]
+    with monkeypatch.context() as patch:  # a page that is drawn in another way
+        patch.setattr(review_site, "render_compare", lambda *a, **k: "<html></html>")
+        render("other", records=[_cee(missing_links=named)])
+    told = "warning: 1 of 1 reasons for blank cells could not be shown on pages/compare.html"
+    assert told in said[-1]
+    assert "on capability-map.html" not in said[-1]
     assert fill(why)["after"] == fill(plain)["after"]
     told = "1 linked page or document that is not stored names a price"
     grid = (why / "capability-map.html").read_text()

@@ -11139,12 +11139,24 @@ def capability_map_cmd(
             text = review_site.wrap(text, _MOSAIC_PAGE)
             (pages_out / mosaic.name).write_text(text, encoding="utf-8")
             break
+
+    def with_reasons(name: str, text: str, *, grid: bool, data: bool) -> str:
+        text, lost = site_columns_mod.with_blank_reasons(text, reasons, grid=grid, data=data)
+        if lost:
+            typer.echo(
+                f"warning: {lost} of {len(reasons)} reasons for blank cells could not be shown"
+                f" on {name}",
+                err=True,
+            )
+        return text
+
     (out / "capability-map.html").write_text(
-        site_columns_mod.with_blank_reasons(
-            capability_map_mod.render_map(kept, providers), reasons
+        with_reasons(
+            "capability-map.html", capability_map_mod.render_map(kept, providers),
+            grid=True, data=False,
         ),
         encoding="utf-8",
-    )
+    )  # fmt: skip
     # CAPMAP-PAGE-594 / STYLE-597: the served site (/p/<id>, sibling ids): small-multiples map,
     # matrix, compare and method pages
     served = [dataclasses.replace(p, page=Path(p.page).stem if p.page else "") for p in providers]
@@ -11172,7 +11184,9 @@ def capability_map_cmd(
         review_site.METHOD_ID: review_site.render_method(kept, served, method_report),
     }
     for page_id, text in site_pages.items():
-        text = site_columns_mod.with_blank_reasons(text, reasons)
+        if page_id != review_site.METHOD_ID:  # it has no cells
+            grid = page_id == review_site.MATRIX_ID
+            text = with_reasons(f"pages/{page_id}.html", text, grid=grid, data=True)
         (pages_out / f"{page_id}.html").write_text(text, encoding="utf-8")
     index_path = out / "pages.json"
     try:

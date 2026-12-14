@@ -22,7 +22,7 @@ So 3 refusals, none wrong; of the 13 that stay 1 is wrong and 1 doubtful. **The 
 - **Same records otherwise:** the counts and naming links of TEXT-723 are unchanged in all 34 records. A record made before this change gives no state, with that reason.
 
 ## The map
-The map did not show a reason before; it stood only in `fill.json`. Now each cell that the search left blank (16 here: the 3 above and 13 that were blank already) tells it in the title of the grid cell and in the drill-down. All counts of value, listed and blank are the same; 'not disclosed' goes from 16 to 13. The reason is added to the finished page, since a cell of the map's model can only be a value or 'not disclosed'.
+The map did not show a reason before; it stood only in `fill.json`. Now each cell that the search left blank (16 here: the 3 above and 13 that were blank already) tells it in the title of the grid cell and in the drill-down. All counts of value, listed and blank are the same; 'not disclosed' goes from 16 to 13. If a page has no place for a reason, the command says so on stderr. The reason is added to the finished page, since a cell of the map's model can only be a value or 'not disclosed'.
 
 ## Pages not used to set the rules
 **The rules were chosen after the cases had been seen.** They were also run on the 22 providers without the state that have raw pages (415 pages). Words about a link: 3 firings at 3 providers, all 3 right by reading (a price link to another domain and two brochures); one of them was refused by its name already. Listings: no firing, with 4 pages named as price pages. So the listing rule has no test on unseen cases that it should catch.
@@ -32,6 +32,8 @@ The base code with the inputs of round 725 gives the code-only map again, file f
 
 ## Left open
 - `search-merged-code-only.jsonl` must be checked again before the next render, and the uncaught cell left out. Not deployed.
+- **A heading "Prices" followed only by a button to another domain is not seen:** the heading has no pointing word. This is the dangerous direction, since the state stays.
+- A sentence about a social, partner or cookie link that has a subject word and a pointing word can refuse the state. That only leaves a cell blank.
 - Links in PDFs, documents only named in a text, and words in the sentence before the link's sentence are not seen.
 - An entry that also stands in a menu without `nav`, or on another page, is not counted. If a listing is the only stored page in its language, its menu can look like entries; that can only leave a cell blank.
 - The entity pages do not show the reason yet (they say "Not stated").
