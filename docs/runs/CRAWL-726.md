@@ -22,7 +22,7 @@ The 23 ids are the provider choices of the round 725 map; all are in the store. 
 - **Order sites on other domains (2):** robots.txt allows them, but they are script applications without text, with prices only behind an order form, one with a captcha. Stopped there.
 
 ## Limits and rules
-- 4,000 requests in all, probes, robots.txt and redirects included; small sites first, the rest shared equally. One request at a time, at least 1 s between two to a host.
+- 4,000 requests in all, probes, robots.txt and redirects included; small sites first, the rest shared equally. One request at a time, at least 1.1 s between two to a host, more if robots.txt says so.
 - A host ends at its first 403, 429 or challenge, also after a restart. New terms that look like a ban stop the provider until someone has read them.
 - **Defect of the base, worked around in the private script:** a blank line inside a robots.txt group makes the code lose the `Crawl-delay` after it. The trial site asks for 10 s and got its 12 requests about 1 s apart before this was seen. The lane removes blank lines first. The code needs the fix.
 - A held address that now answers with or without `www.` keeps its stored spelling, so that the fresh version replaces the old one; the true address is in the private state file.
@@ -30,10 +30,13 @@ The 23 ids are the provider choices of the round 725 map; all are in the store. 
 ## Trial
 One provider: 12 requests, 5 of 5 pages stored, none refused. A second one: 2 requests, then stopped and resumed by the lane without asking its first page again. Citation check on that store: 1,728 citations, none lost.
 
+The lane was stopped once after 90 s: two requests had gone out 0.81 and 0.99 s after the one before. Since then the smallest distance is 1.16 s. The restart went on where it was; only the page in flight was asked twice.
+
 ## Check and resume
 ```sh
 python3 scripts/lanes.py status | grep crawl726
-# start again after a stop, when the state is dead or blocked; fetched addresses are not asked again
+# start again after a stop; fetched addresses are not asked again. `start` takes a dead lane as it is.
+# A blocked one (exit code not 0) first needs its reason read, `lanes.py recorded crawl726 --note REASON`, and its old tab closed.
 python3 scripts/lanes.py start crawl726 --cwd WORKTREE --cmd /work/domain-mapper/.agent-runs/726/live/crawl/lane.sh
 ```
 The worktree must stay until the lane has ended. The lane then parses PDFs without a text layer under a `mineru` lease, checks every citation (exit 4 if one is lost) and makes the dry run.
