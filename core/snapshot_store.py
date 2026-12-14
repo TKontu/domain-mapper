@@ -42,9 +42,6 @@ from sqlalchemy.types import TypeDecorator
 from adapters.fetcher import FetchResult
 from core.runs import Base
 
-# The chunk table by name: core.chunk_store imports this module, so ChunkRow cannot be imported.
-_CHUNK = sa.table("chunk", sa.column("snapshot_id", sa.Integer))
-
 
 class UtcDateTime(TypeDecorator[datetime]):
     """Store an aware datetime as UTC; read it back as aware UTC.
@@ -146,7 +143,12 @@ def _fetched_by(row: type[SnapshotRow], as_of: datetime | None) -> sa.ColumnElem
 
 
 def _page_has_text(of: type[SnapshotRow], as_of: datetime | None) -> sa.ColumnElement[bool]:
-    """Whether a snapshot of ``of``'s page is not known to be empty and still has a chunk."""
+    """Whether a snapshot of ``of``'s page still has a chunk of its last parse.
+
+    A chunk that a later parse only kept for a citation is no text: readers do not see it.
+    """
+    from core.chunk_store import ChunkRow, present_chunk  # local: chunk_store imports this module
+
     other = aliased(SnapshotRow)
     return (
         sa.exists()
@@ -155,7 +157,7 @@ def _page_has_text(of: type[SnapshotRow], as_of: datetime | None) -> sa.ColumnEl
             other.entity_id.is_not_distinct_from(of.entity_id),
             _not_known_empty(other),
             _fetched_by(other, as_of),
-            sa.exists().where(_CHUNK.c.snapshot_id == other.id).correlate(other),
+            sa.exists().where(ChunkRow.snapshot_id == other.id, present_chunk()).correlate(other),
         )
         .correlate(of)
     )
@@ -168,11 +170,12 @@ def latest_snapshot_ids(
 
     A page is ``(entity_id, final_url)``, NULL entity_id its own group; current is the
     greatest ``fetched_at``, ties broken by the greatest id. A snapshot that parsed to no
-    chunks (``parsed_chunks`` 0) is passed over when another snapshot of the page has text. One
-    whose chunks the boilerplate strip deleted is not, and NULL (unknown) is not. With
-    ``entity_id`` given, only that entity's snapshots are selected. With ``as_of`` (SD-04)
-    snapshots fetched later are ignored: what was current at that time. One portable SQL
-    statement (NOT EXISTS), one id per page.
+    chunks (``parsed_chunks`` 0) is passed over when another snapshot of the page has text: a
+    chunk that readers see (:func:`core.chunk_store.present_chunk`, REPARSE-723). One whose
+    chunks the boilerplate strip deleted is not, and NULL (unknown) is not. With ``entity_id``
+    given, only that entity's snapshots are selected. With ``as_of`` (SD-04) snapshots fetched
+    later are ignored: what was current at that time. One portable SQL statement (NOT EXISTS),
+    one id per page.
     """
     newer = aliased(SnapshotRow)
     beaten = sa.exists().where(

@@ -33,7 +33,8 @@ With ``crawl.max_documents`` above 0 (SO-01) each entity's same-site PDF links a
 PDFs go to the parser service when ``MINERU_URL`` is set) with the current chunker via
 :func:`~core.rechunk.rechunk_entity`, then strips boilerplate, printing
 ``entity <id> snapshots S chunks_before B chunks_after A stripped K`` per entity and a total line;
-an entity with referenced chunks is refused and a missing blob is reported (exit 1 for either).
+an entity with chunks that an answer, profile or presence row cites is refused and a missing blob
+is reported (exit 1 for either).
 With ``--keep-answers`` (REPARSE-722) none is refused: unchanged chunks keep id and vector, and
 citations move to the new chunk with their quote (:func:`~core.rechunk.rechunk_keeping_answers`).
 
@@ -3534,8 +3535,9 @@ def run_rechunk(
 ) -> None:
     """Re-chunk stored snapshots of the scope's entities (or ``--entity`` ids) from raw blobs.
 
-    Per entity: ``entity <id> refused: N referenced chunks``, or ``entity <id> snapshot <sid>
-    missing raw`` / ``... parse error`` lines then the counts line; finally ``total entities E
+    Per entity: ``entity <id> refused: N referenced chunks (...)``, which names
+    ``--keep-answers``, or ``entity <id> snapshot <sid> missing raw`` / ``... parse error`` lines
+    then the counts line; finally ``total entities E
     snapshots S chunks_before B chunks_after A stripped K``. ``--dry-run`` prints ``dry-run: no
     writes`` first and writes nothing (``stripped`` is 0). Exit 1 if any entity was refused or any
     blob was missing. With ``MINERU_URL`` set, stored PDFs are parsed by that service (SO-01), also
@@ -3591,7 +3593,10 @@ def run_rechunk(
             r = rechunk_one(engine, entity_id, read_raw=read_raw, chunk=chunk, dry_run=dry_run)
             totals[0] += 1
             if r.refused:
-                typer.echo(f"entity {entity_id} refused: {r.refused} referenced chunks")
+                typer.echo(
+                    f"entity {entity_id} refused: {r.refused} referenced chunks "
+                    "(--keep-answers re-chunks it and keeps its citations)"
+                )
                 failed = True
                 continue
             for sid in r.missing:

@@ -9,10 +9,10 @@ with the parser of the snapshot's content type) and replaces the snapshot's chun
 
 Semantics:
 
-* An entity with any chunk referenced by ``evidence.chunk_id`` or ``assessment_retrieval.chunk_id``
-  is refused: nothing is read or written and :attr:`RechunkResult.refused` carries the referenced
-  count. These are not the only places that hold chunk ids (:mod:`core.boilerplate` lists all): an
-  entity cited only by a profile or a presence row is not refused, and those ids are then lost.
+* An entity with any chunk that something stored refers to is refused: nothing is parsed or written
+  and :attr:`RechunkResult.refused` carries the count of those chunks. The places are those that
+  the boilerplate strip spares (:func:`core.boilerplate.cited_chunk_ids`): answers, retrieval
+  rows, profiles and presence rows (REPARSE-723).
 * ``read_raw`` returns ``None`` for a missing blob; ``chunk`` returns ``None`` for a body the parser
   rejects. Both are injected so this module imports nothing from ``adapters`` (GV-01 ratchet).
 * A snapshot whose blob is missing is listed in :attr:`RechunkResult.missing` and keeps its chunks;
@@ -47,9 +47,9 @@ Not for use beside a running ``assess``, ``understand`` or ``crawl`` of the same
 written meanwhile is not seen.
 
 Memory bound of that path: the references of one entity, and the chunk texts of one snapshot twice
-(old and new). Of the path above: snapshot metadata is streamed in id order; one raw body and one
-parsed document at a time. Production caller of both: ``landscape rechunk``
-(:func:`app.cli.run_rechunk`).
+(old and new). Of the path above: first the entity's chunk ids and the rows of one JSON column of
+its profiles; then snapshot metadata is streamed in id order, one raw body and one parsed document
+at a time. Production caller of both: ``landscape rechunk`` (:func:`app.cli.run_rechunk`).
 """
 
 from __future__ import annotations
@@ -66,6 +66,7 @@ from sqlalchemy.orm import Session
 
 from core.assessment_store import AssessmentRetrievalRow, EvidenceRow
 from core.boilerplate import (
+    cited_chunk_ids,
     json_citation_rows,
     json_citations,
     strip_entity_boilerplate,
@@ -120,14 +121,9 @@ def _entity_chunk_ids(entity_id: int) -> sa.Select[int]:
 
 
 def referenced_chunk_count(engine: Engine, entity_id: int) -> int:
-    """Distinct chunk ids of ``entity_id`` referenced by evidence or assessment retrievals."""
-    ids = _entity_chunk_ids(entity_id).scalar_subquery()
-    refs = sa.union(
-        sa.select(EvidenceRow.chunk_id).where(EvidenceRow.chunk_id.in_(ids)),
-        sa.select(AssessmentRetrievalRow.chunk_id).where(AssessmentRetrievalRow.chunk_id.in_(ids)),
-    ).subquery()
-    with engine.connect() as conn:
-        return int(conn.execute(sa.select(sa.func.count()).select_from(refs)).scalar_one())
+    """Distinct chunk ids of ``entity_id`` that something stored refers to."""
+    with Session(engine) as session:
+        return len(cited_chunk_ids(session, entity_id, _entity_chunk_ids(entity_id)))
 
 
 def _chunk_count(engine: Engine, entity_id: int) -> int:
