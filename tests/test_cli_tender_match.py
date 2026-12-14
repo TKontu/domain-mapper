@@ -23,7 +23,7 @@ from typer.testing import CliRunner
 from app import cli
 from core.tender_match import TenderAwardMatchRow
 from tests.ted_notice_files import notice_xml
-from tests.test_cli_verify_claims import EXAMPLE, engine  # noqa: F401
+from tests.test_cli_verify_claims import EXAMPLE, add_identifier, engine  # noqa: F401
 
 TODAY = date(2026, 12, 9)
 
@@ -162,6 +162,24 @@ def test_name_without_the_same_legal_form_is_counted_not_credited(engine, monkey
     assert "ambiguous 100010-2026: entities 2\n" in result.stderr
     assert "matched_by_name 0 ambiguous 1 unmatched 1 " in result.stdout
     assert stored(engine) == []
+
+
+@pytest.mark.parametrize(
+    ("confidence", "by_name"),
+    [("high", 1), ("medium", 1), ("low", 0), ("name_matched_unconfirmed", 0), ("ambiguous", 0)],
+)
+def test_checkable_legal_name_matches_and_is_judged(  # noqa: F811
+    engine, monkeypatch, files, confidence, by_name
+):
+    """TENDER-717: entity 2 "Beta Words (fictional)" won under its legal name."""
+    add_identifier(engine, 2, legal_name="Gizmo Holding Oy", confidence=confidence)
+    _fake_with(monkeypatch, [_notice("100012-2026", "GIZMO HOLDING OY", "2026-03-04")])
+    files["100012-2026"] = _file("Gizmo Holding Osakeyhtiö", "Beta Words")
+    result = run("--apply")
+    assert result.exit_code == 0, result.output
+    assert f"matched_by_name {by_name} ambiguous 0 unmatched {1 - by_name} " in result.stdout
+    assert f"won {by_name} lost 0 not_known 0 " in result.stdout
+    assert stored(engine) == [(2, "100012-2026", "name", "third_party")] * by_name
 
 
 def test_limit_is_passed_to_ted(engine, calls):  # noqa: F811
