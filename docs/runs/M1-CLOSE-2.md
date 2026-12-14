@@ -19,6 +19,8 @@
 - **Where:** private, in `.agent-runs/731/live/`: `final/` (served), `frozen/` (inputs), `tool/` (builder as used), `render.sh`, `deliver.sh`. Both folders are read-only; the hub serves `final/` directly, so do not move or delete it.
 - **Seen and left as it is:** on the map page the key calls the group of service columns "Other", and one cell shows a degree programme as its first quote although better statements lie behind it. Maintenance at most.
 
+**Later the same day:** after operator feedback the hub serves the same data in a new layout (docs/runs/M1-LAYOUT-731.md), from `.agent-runs/731/live/m11/final`. The version described here stays frozen under its tag.
+
 The rest of this note is the state before the final build.
 
 ## Prepared in round 728
