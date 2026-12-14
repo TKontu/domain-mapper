@@ -6,11 +6,11 @@ Round 732 / A2, base 9e042e6. 0 USD: no paid or local model call. Aggregates onl
 
 | Known cells, equal basis | Present map | Proposed set |
 | --- | ---: | ---: |
-| All 23 entities | 347 of 1,541 (23%) | 100 of 437 (23%) |
+| All 23 entities | 347 of 1,541 (23%) | 99 of 437 (23%) |
 | The 8 entities in the core | 172 of 536 (32%) | 61 of 152 (40%) |
 
 - **The core is defined by two of the new topics;** without those two its figure is 45 of 136 (33%).
-- **Of 437 proposed cells:** 100 known (4 on the operator's word, 22 from pages of a parent group), 41 mentioned but unclear, 296 nothing found. 6 entities have no known cell.
+- **Of 437 proposed cells:** 99 known (4 on the operator's word, 22 from pages of a parent group), 42 mentioned but unclear, 296 nothing found. 6 entities have no known cell.
 - **Benchmark:** 10 leading organisations, chosen by a rule written before the first request; 12 were wanted. Per topic 2 to 10 of 10 say yes on their own pages. 8 were left out by site terms or a refused first request, others by the crawl exclusion lists. A few pages of 4 of them had been fetched before their terms were read; they are not used.
 - **Present columns:** 12 merge, 38 move to the entity page, 17 drop, 0 stay as they are.
 - **Operator's research:** 27 claims checked: 14 confirmed, 3 not confirmed, 10 not reachable, 0 contradicted.
