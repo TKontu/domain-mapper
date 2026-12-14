@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -678,6 +679,292 @@ class LimitScreenTests(unittest.TestCase):
         screen = f"{PROMPT}  ⎿  {WEEKLY}\n{IDLE_BOX}"
         self.assertFalse(self.observe(screen, quiet=CFG.poll_s * 5 - 1)[1].limited)
         self.assertTrue(self.observe(screen, quiet=CFG.poll_s * 5)[1].limited)
+
+
+def at(text):
+    return datetime.fromisoformat(text).timestamp()
+
+
+class LimitResetTimeTests(unittest.TestCase):
+    """The reset time a notice names (LR-09)."""
+
+    def check(self, said, seen, expected):
+        with self.subTest(said=said, seen=seen):
+            got = rs.limit_reset(said, at(seen))
+            self.assertEqual(got, expected and at(expected))
+
+    def test_a_clock_time_is_the_first_one_after_the_notice(self):
+        for said, seen, expected in (
+            (WEEKLY, "2026-12-18T09:00Z", "2026-12-18T14:00Z"),
+            (WEEKLY, "2026-12-17T14:00Z", "2026-12-18T14:00Z"),
+            (WEEKLY, "2026-12-31T20:00Z", "2027-01-01T14:00Z"),
+            ("You've hit your limit · resets 2:30pm (UTC)", "2026-12-18T14:10Z",
+             "2026-12-18T14:30Z"),
+            ("You've hit your limit · resets 12am (UTC)", "2026-12-18T14:10Z",
+             "2026-12-19T00:00Z"),
+            ("You've hit your limit · resets 12pm (UTC)", "2026-12-18T11:10Z",
+             "2026-12-18T12:00Z"),
+            ("You've hit your limit · resets 1am (Europe/Helsinki)", "2026-12-18T22:30Z",
+             "2026-12-18T23:00Z"),
+            ("Claude usage limit reached. Your limit will reset at 2pm (UTC).",
+             "2026-12-18T09:00Z", "2026-12-18T14:00Z"),
+        ):  # fmt: skip
+            self.check(said, seen, expected)
+
+    def test_a_date_takes_the_year_that_fits_the_notice(self):
+        new_year = "You've hit your weekly limit · resets Jan 1, 2pm (UTC)"
+        self.check(WEEKLY_DATED, "2026-12-14T09:00Z", "2026-12-18T14:00Z")
+        self.check(WEEKLY_DATED, "2026-12-18T15:00Z", "2026-12-18T14:00Z")
+        self.check(new_year, "2026-12-31T09:00Z", "2027-01-01T14:00Z")
+        self.check(new_year, "2027-01-01T15:00Z", "2027-01-01T14:00Z")
+        self.check("limit · resets Dec 31, 2pm (UTC)", "2027-01-01T01:00Z", "2026-12-31T14:00Z")
+        summer = "limit · resets Jul 1, 2:30pm (Europe/Helsinki)"
+        self.check(summer, "2026-06-28T09:00Z", "2026-07-01T11:30Z")
+
+    def test_an_unreadable_time_or_zone_gives_none(self):
+        for said in (
+            "You've hit your limit",
+            "5-hour limit reached ∙ resets 3pm",
+            "You've hit your limit · resets 2pm (Nowhere/Town)",
+            "You've hit your limit · resets 2pm (Europe)",
+            "You've hit your limit · resets 2pm (../etc)",
+            "You've hit your limit · resets 14pm (UTC)",
+            "You've hit your limit · resets 2:75pm (UTC)",
+            "You've hit your limit · resets Foo 18, 2pm (UTC)",
+            "You've hit your limit · resets Feb 30, 2pm (UTC)",
+            "You've hit your limit · resets soon (UTC)",
+        ):
+            self.check(said, "2026-12-14T09:00Z", None)
+
+
+class LimitResumeTests(unittest.TestCase):
+    """The whole poll around a reset, with a scripted screen, transcript and clock (LR-09)."""
+
+    NOTICE = f"{PROMPT}  ⎿  {WEEKLY}\n"
+    RESET = at("2026-12-18T14:00Z")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.now = self.activity = at("2026-12-18T09:00Z")
+        self.started = self.now - 1800
+        self.screen = self.NOTICE + IDLE_BOX
+        self.status, self.sent, self.keys, self.finished = "idle", [], [], []
+        self.prompt_rc = 0
+        for target, name, value in (
+            (rs, "STATE", self.tmp),
+            (rs, "PROJECT_LOGS", self.tmp),
+            (rs, "newest_activity", lambda _s, floor: max(floor, self.activity)),
+            (rs.time, "time", lambda: self.now),
+            (rs.time, "sleep", lambda _s: None),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.state = {"round": 4, "session": "s", "tab": "", "started": self.started}
+        (self.tmp / "current.json").write_text(json.dumps(self.state))
+        self.sup = self.supervisor()
+
+    def supervisor(self):
+        herdr = FakeHerdr([{"name": rs.AGENT}])
+        herdr.agents = lambda: [{"name": rs.AGENT, "agent_status": self.status}]
+        herdr.screen = lambda: self.screen
+        herdr.notify = lambda *_: None
+        herdr.prompt = self.on_prompt
+        herdr.keys = self.on_keys
+        sup = rs.Supervisor(CFG, (), herdr)
+        self.assertTrue(sup.adopt())
+        sup.refresh_progress = lambda _now: None
+        sup.finish_round = lambda *, recycled: self.finished.append(self.now) or True
+        return sup
+
+    def on_prompt(self, text):
+        if self.prompt_rc == 0:
+            self.sent.append((self.now, text))
+        return self.prompt_rc, ""
+
+    def on_keys(self, *keys):
+        self.keys.append((self.now, keys))
+
+    def run_to(self, end):
+        while self.now < end:
+            self.assertTrue(self.sup.step())
+            self.now += CFG.poll_s
+
+    def reset_prompts(self):
+        return [when for when, text in self.sent if "limit has reset" in text]
+
+    def write_notice(self, when, text=WEEKLY):
+        row = {
+            "type": "assistant",
+            "timestamp": when,
+            "message": {"model": "<synthetic>", "content": [{"type": "text", "text": text}]},
+        }
+        with (self.tmp / "s.jsonl").open("a") as fh:
+            fh.write(json.dumps(row) + "\n" + json.dumps({"type": "last-prompt"}) + "\n")
+
+    def test_one_prompt_after_the_reset_and_none_before(self):
+        self.run_to(self.RESET + CFG.limit_margin_s)
+        self.assertEqual(self.sent, [])
+        self.run_to(self.RESET + 3 * 86400)
+        self.assertEqual(len(self.sent), 1)
+        self.assertLess(self.sent[0][0], self.RESET + CFG.limit_margin_s + 2 * CFG.poll_s)
+        self.assertIn("limit has reset", self.sent[0][1])
+        self.assertEqual((self.sup.t.nudges, self.finished, self.keys), (0, [], []))
+
+    def test_a_later_reset_time_gets_its_own_prompt(self):
+        self.run_to(self.RESET + 3600)
+        self.activity = self.now
+        self.screen = self.NOTICE.replace("2pm", "7pm") + IDLE_BOX
+        self.run_to(at("2026-12-18T19:00Z") + CFG.limit_margin_s)
+        self.assertEqual(len(self.sent), 1)
+        self.run_to(at("2026-12-19T12:00Z"))
+        self.assertEqual(len(self.sent), 2)
+
+    def test_the_same_clock_time_said_again_after_the_reset_means_the_next_day(self):
+        self.now = self.activity = self.RESET + 60
+        self.write_notice("2026-12-18T14:01:00Z")
+        self.run_to(self.RESET + 86400)
+        self.assertEqual(self.reset_prompts(), [])
+        self.run_to(self.RESET + 86400 + 3600)
+        self.assertEqual(len(self.reset_prompts()), 1)
+
+    def test_a_write_after_the_notice_does_not_move_its_reset_time(self):
+        self.write_notice("2026-12-18T09:00:00Z")
+        self.run_to(self.RESET)
+        self.activity = self.now
+        self.run_to(self.RESET + 3600)
+        self.assertEqual(len(self.reset_prompts()), 1)
+
+    def test_an_unreadable_screen_in_between_does_not_repeat_the_prompt(self):
+        self.run_to(self.RESET + 1200)
+        shown, self.screen = self.screen, ""
+        self.run_to(self.now + CFG.poll_s)
+        self.screen = shown
+        self.run_to(self.now + 6 * 3600)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_session_that_waited_for_days_gets_normal_time_after_the_prompt(self):
+        self.screen = f"  ⎿  {WEEKLY_DATED}\n{IDLE_BOX}"
+        self.now = self.activity = at("2026-12-14T09:00Z")
+        self.state["started"] = self.started = self.now - 1800
+        (self.tmp / "current.json").write_text(json.dumps(self.state))
+        self.sup = self.supervisor()
+        self.run_to(self.RESET + 3600)
+        self.assertEqual(len(self.sent), 1)
+        resumed = self.sent[0][0]
+        self.screen = f"{PROMPT}{IDLE_BOX}"  # it took the prompt, but writes nothing
+        self.now = resumed + CFG.poll_s
+        self.run_to(resumed + CFG.silence_s)
+        self.assertEqual((len(self.sent), self.finished), (1, []))
+        self.run_to(resumed + CFG.silence_s + 2 * CFG.poll_s)
+        self.assertEqual((len(self.sent), self.sup.t.nudges), (2, 1))
+        self.now = self.activity = self.sup.t.last_progress = resumed + CFG.round_cap_s - 60
+        self.run_to(self.now + 60)
+        self.assertEqual(self.finished, [])
+        self.sup.step()
+        self.assertEqual(len(self.finished), 1)  # a full new cap, not an endless one
+
+    def test_a_restart_in_the_wait_still_prompts_once(self):
+        self.run_to(self.RESET - 3600)
+        self.now = self.RESET + 7200
+        self.sup = self.supervisor()
+        self.run_to(self.now + 3600)
+        self.assertEqual(len(self.sent), 1)
+        self.sup = self.supervisor()
+        self.assertEqual(self.sup.t.resumed, self.sent[0][0])
+        self.run_to(self.now + 3600)
+        self.assertEqual((len(self.sent), self.finished), (1, []))
+
+    def test_without_a_transcript_the_clock_starts_when_the_notice_is_first_seen(self):
+        self.activity = 0.0
+        self.now = self.RESET + 3600
+        self.run_to(self.RESET + 86400)
+        self.assertEqual(self.sent, [])
+        self.run_to(self.RESET + 86400 + 3600)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_an_open_dialog_is_closed_before_the_prompt_and_never_answered(self):
+        for status in ("blocked", "idle"):
+            with self.subTest(status=status):
+                self.setUp()
+                self.status, self.screen = status, self.NOTICE + LIMIT_DIALOG
+
+                def close(*keys):
+                    self.keys.append((self.now, keys))
+                    self.screen, self.status = self.NOTICE + IDLE_BOX, "idle"
+
+                self.sup.herdr.keys = close
+                self.run_to(self.RESET + CFG.limit_margin_s)
+                self.assertEqual((self.sent, self.keys), ([], []))
+                self.run_to(self.RESET + 7200)
+                self.assertEqual([k for _, k in self.keys], [("esc",)])
+                self.assertEqual(len(self.sent), 1)
+
+    def test_a_dialog_that_stays_open_gets_no_text(self):
+        self.status, self.screen = "blocked", self.NOTICE + LIMIT_DIALOG
+        self.run_to(self.RESET + 7200)
+        self.assertEqual((self.sent, self.finished), ([], []))
+        self.assertEqual({k for _, k in self.keys}, {("esc",)})
+        self.assertLessEqual(len(self.keys), 7200 // CFG.settle_s)
+
+    def test_a_refused_prompt_is_tried_again(self):
+        self.prompt_rc = 1
+        self.run_to(self.RESET + 3600)
+        self.prompt_rc = 0
+        self.run_to(self.RESET + 7200)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_no_reset_time_waits_as_before(self):
+        self.screen = f"  ⎿  You've hit your weekly limit\n{IDLE_BOX}"
+        self.run_to(self.now + 5 * 86400)
+        self.assertEqual((self.sent, self.keys, self.finished), ([], [], []))
+
+    def test_a_transient_rate_limit_error_holds_for_a_bounded_time(self):
+        self.screen = f"● API Error: Request rejected (429) · Rate limited\n{IDLE_BOX}"
+        start = self.now
+        self.run_to(start + CFG.silence_s)
+        self.assertEqual(self.sent, [])
+        self.run_to(start + CFG.silence_s + 2 * CFG.poll_s)
+        self.assertEqual((len(self.sent), self.sup.t.nudges), (1, 1))
+        self.run_to(start + 6 * 3600)
+        self.assertGreaterEqual(len(self.finished), 1)
+
+
+class NarrowPaneTests(unittest.TestCase):
+    """A pane of few columns wraps the notice inside its phrase (LR-09)."""
+
+    def pane(self, text, width, glyph="  ⎿  "):
+        import textwrap
+
+        lines = textwrap.wrap(text, width - 5)
+        rule = "─" * width
+        body = glyph + ("\n" + " " * 5).join(lines)
+        return f"❯ go\n{body}\n\n{rule}\n❯\xa0\n{rule}\n  ⏵⏵ auto mode on\n"
+
+    def test_a_wrapped_notice_is_recognised_with_its_reset_time(self):
+        for width in range(20, 70):
+            for said in (WEEKLY, WEEKLY_DATED):
+                with self.subTest(width=width, said=said):
+                    notice = rs.limit_on_screen(self.pane(said, width))
+                    self.assertEqual(
+                        rs.limit_reset(notice, at("2026-12-18T09:00Z")), at("2026-12-18T14:00Z")
+                    )
+
+    def test_wrapped_prose_is_no_notice(self):
+        for width in range(20, 70):
+            for said in (
+                "You've hit your weekly limit is the message the supervisor missed.",
+                "The host said: You've hit your weekly limit · resets 2pm (UTC)",
+            ):
+                screen = self.pane(said, width, "●    ")
+                if not screen.splitlines()[1].endswith("limit"):  # today's line rule, unchanged
+                    with self.subTest(width=width, said=said):
+                        self.assertFalse(rs.limit_on_screen(screen))
+
+    def test_a_hard_line_break_is_not_joined(self):
+        self.assertFalse(rs.limit_on_screen(f"● You've hit your\n  weekly limit\n{IDLE_BOX}"))
 
 
 class DryRunPipeTest(unittest.TestCase):
