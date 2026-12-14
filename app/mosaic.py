@@ -33,6 +33,7 @@ from core.assess_staged import (
     VERIFIER_DOWNGRADE,
     WEAK_DELIVERY_EVIDENCE,
 )
+from core.capability_map import NARROW_TABLE_CSS, VIEWPORT
 from core.cell_state import (
     CELL_STATE_WORDS,
     CELL_STATES,
@@ -58,7 +59,8 @@ from core.screen_store import STATUS_INSUFFICIENT_TEXT, STATUS_OUT_OF_SCOPE
 from core.support_check import UNVERIFIED
 from core.unit_rows import UNIT_REASON_WORDS, WITHHELD_WORDS, page_marker
 
-_STYLE = """
+_STYLE = (
+    """
 body{font-family:sans-serif;font-size:13px;margin:1em}
 table{border-collapse:collapse}
 th,td{border:1px solid #ccc;padding:2px 4px;vertical-align:top}
@@ -69,6 +71,9 @@ td.cell details summary{cursor:pointer;list-style:none}
 .hatched{background:repeating-linear-gradient(45deg,#ddd 0 4px,#fff 4px 8px)}
 .pop{max-width:30em;white-space:normal}
 """
+    + NARROW_TABLE_CSS
+    + "\n"
+)
 _WHY_STYLE = ".why{font-size:11px;color:#444}\n"
 
 ABSTAIN_WORDS: Final[Mapping[str, str]] = {
@@ -459,7 +464,8 @@ def render_mosaic(
     sectioned = any(name is not None for g in groups.values() for name, _ in g)
     out = [
         "<!DOCTYPE html>",
-        f'<html><head><meta charset="utf-8">{page_marker(unit_digest) if unit_digest else ""}',
+        f'<html><head><meta charset="utf-8">{VIEWPORT}'
+        + (page_marker(unit_digest) if unit_digest else ""),
         f"<title>Mosaic {_e(pack.scope.id)}</title>",
         f"<style>{_STYLE}{_WHY_STYLE}</style></head><body>",
         f"<h1>{_e(pack.scope.id)} {_e(pack.scope.version)}</h1>",
@@ -673,7 +679,7 @@ def render_entity_page(
     label = names[entity][0] if names and entity in names else entity
     out = [
         "<!DOCTYPE html>",
-        f'<html><head><meta charset="utf-8">{GENERATOR_MARKER}'
+        f'<html><head><meta charset="utf-8">{VIEWPORT}{GENERATOR_MARKER}'
         + (page_marker(unit_digest) if unit_digest else ""),
         f"<title>Entity {_e(label)}</title>",
         f"<style>{_STYLE}{_WHY_STYLE}</style></head><body>",

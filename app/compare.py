@@ -24,6 +24,7 @@ from app.mosaic import (
     _Why,
     _why,
 )
+from core.capability_map import VIEWPORT
 from core.scope_pack import ScopePack
 from core.unit_rows import WITHHELD_WORDS
 
@@ -91,7 +92,7 @@ def render_compare(
     scale = {s.id: (s.label, s.color) for s in pack.rubric.status_scale}
     out = [
         "<!DOCTYPE html>",
-        '<html><head><meta charset="utf-8">',
+        f'<html><head><meta charset="utf-8">{VIEWPORT}',
         f"<title>Compare {_e(pack.scope.id)}</title>",
         f"<style>{_STYLE}{_WHY_STYLE if reason_lines else ''}</style></head><body>",
         f"<h1>{_e(pack.scope.id)} {_e(pack.scope.version)}</h1>",

@@ -37,6 +37,7 @@ from core.capability_map import (
     GROUP_LABELS,
     GROUPS,
     MAX_QUOTES,
+    NARROW_TABLE_CSS,
     NOT_DISCLOSED,
     NOT_OFFERED,
     OPERATOR,
@@ -45,6 +46,7 @@ from core.capability_map import (
     PROFILE_MARKER,
     SCOPE_GROUP,
     SITE_COLUMN_KEYS,
+    VIEWPORT,
     Cell,
     Column,
     Provider,
@@ -73,6 +75,7 @@ COMPARE_ID: Final = "compare"
 METHOD_ID: Final = "method"
 SITE_MARK: Final = "<!-- review-site -->"
 CAPS_MARKER: Final = "<!-- capability-evidence -->"
+_VIEWPORT_RE: Final = re.compile(r"<meta\s+name=[\"']?viewport\b", re.I)
 FLAG_ACTION: Final = "/api/flag"
 
 STATE_WORDS: Final[Mapping[str, str]] = {
@@ -155,7 +158,8 @@ def wrap(
     """
     css, js = (OPERATOR_CSS, OPERATOR_JS) if operator else (CSS, JS)
     text = re.sub(re.escape(SITE_MARK) + ".*?" + re.escape(SITE_MARK), "", page_html, flags=re.S)
-    style = f"{SITE_MARK}<style>{css}</style>{SITE_MARK}"
+    viewport = "" if _VIEWPORT_RE.search(text) else VIEWPORT  # a page rendered before it had one
+    style = f"{SITE_MARK}{viewport}<style>{css}{NARROW_TABLE_CSS}</style>{SITE_MARK}"
     bar = f"{SITE_MARK}{topbar(active, title=title, href=href)}{SITE_MARK}"
     script = f"{SITE_MARK}<script>{js}</script>{SITE_MARK}"
     if "class='site-main'" not in text:  # legacy pages (mosaic, entity): one padded column
@@ -172,8 +176,7 @@ def _page(
     title: str, body: str, active: str, *, href: Href, product: str, operator: bool = False
 ) -> str:
     doc = (
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<!doctype html><html><head><meta charset='utf-8'>{VIEWPORT}"
         f"<title>{_e(title)}</title></head>"
         f"<body><main class='site-main'>{body}</main></body></html>"
     )

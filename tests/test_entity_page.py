@@ -17,7 +17,8 @@ from tests._fact_free_scope import fact_free_example
 
 EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
 # sha256 of render_mosaic(SCORES, EXPORT) without entity links; re-pinned by XP-307 (data-why).
-BASE_MOSAIC_SHA256 = "08dd54da29e32927d9a8ad99cdf47115783697cb3d4e8fb42f3a2248fd9bc19e"  # SO-10 register_listed legend
+# Re-pinned by M1-CLOSE-2: the viewport line and the narrow-screen table rule, nothing else.
+BASE_MOSAIC_SHA256 = "00c7ea88c693a3ca60f65d98fb78ca30fb45e2ef9c084520c04db39df8aedcb1"  # SO-10 register_listed legend
 
 SCORES = [
     {
