@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,10 +20,12 @@ from adapters.blob_store import FilesystemBlobStore
 from adapters.html_parser import HtmlParser
 from app import cli
 from core.assessment_store import AssessmentRetrievalRow
+from core.brief_store import EntityBriefRow, OfferingRow
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
 from core.parse_chunk import parse_and_chunk
-from core.runs import create_all
+from core.presence_store import MarketPresenceRow
+from core.runs import Run, create_all
 from core.snapshot_store import SnapshotRow
 
 SCOPE = Path(__file__).resolve().parents[1] / "scopes" / "_example"
@@ -186,6 +189,92 @@ def test_referenced_chunks_refuse_entity(env) -> None:
     assert "entity 1 refused: 1 referenced chunks" in result.output
     assert chunk_texts(engine, sid) == ["old chunk 0", "old chunk 1", "old chunk 2"]
     assert chunk_texts(engine, other) == expected("/", 2)
+
+
+def cite_in(session: Session, place: str, chunk_ids: list[int], owner: int = 1) -> None:
+    """Refer to ``chunk_ids`` in one ``place`` only, of entity ``owner``."""
+    if place == "market_presence":
+        for country, i in zip(("SE", "FI", "NO", "DK"), chunk_ids, strict=True):
+            session.add(
+                MarketPresenceRow(
+                    entity_id=owner, country=country, presence_type="offers_in", evidence_id=i
+                )
+            )
+        return
+    text = {place: json.dumps([{"chunk_id": i, "quote": "old"} for i in chunk_ids])}
+    session.add(Run(id=1, stage="understand", status="finished"))
+    session.flush()
+    brief = EntityBriefRow(
+        entity_id=owner,
+        digest_sha256="d",
+        summary="s",
+        roles_json=text.get("roles_json", "[]"),
+        coverage_json="{}",
+        path="long",
+        model="m",
+        prompt_version="1",
+        run_id=1,
+    )
+    session.add(brief)
+    session.flush()
+    session.add(
+        OfferingRow(
+            entity_brief_id=brief.id,
+            entity_id=owner,
+            offering_id="o",
+            label="l",
+            relation="unclear",
+            confidence="low",
+            markers_json=text.get("markers_json", "[]"),
+            verifier_json=text.get("verifier_json", "[]"),
+        )
+    )
+
+
+PLACES = ["roles_json", "markers_json", "verifier_json", "market_presence"]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("place", PLACES)
+def test_chunks_cited_only_by_profile_or_presence_refuse_entity(
+    env, place: str, dry_run: bool
+) -> None:
+    """REPARSE-723: the same places as the boilerplate removal, each chunk counted once."""
+    engine, store = env["engine"], env["store"]
+    add_entity(engine, 1)
+    sid = add_snapshot(engine, 1, HTML, store, "/")
+    with Session(engine) as session, session.begin():
+        a, b, _ = session.scalars(sa.select(ChunkRow.id).order_by(ChunkRow.id))
+        cite_in(session, place, [a, b, b, 999])  # 999: a chunk that is gone already
+    result = run(*(["--dry-run"] if dry_run else []))
+    assert result.exit_code == 1, result.output
+    assert "entity 1 refused: 2 referenced chunks" in result.output
+    assert "--keep-answers" in result.output
+    assert chunk_texts(engine, sid) == ["old chunk 0", "old chunk 1", "old chunk 2"]
+
+
+def test_profile_left_on_a_merged_entity_refuses_the_one_with_its_pages(env) -> None:
+    engine, store = env["engine"], env["store"]
+    add_entity(engine, 1)
+    add_entity(engine, 2)
+    sid = add_snapshot(engine, 1, HTML, store, "/")
+    with Session(engine) as session, session.begin():
+        session.get_one(Entity, 2).merged_into = 1
+        cite_in(session, "roles_json", [session.scalars(sa.select(ChunkRow.id)).first()], owner=2)
+    result = run("--entity", "1")
+    assert "entity 1 refused: 1 referenced chunks" in result.output
+    assert chunk_texts(engine, sid) == ["old chunk 0", "old chunk 1", "old chunk 2"]
+
+
+def test_profile_citing_only_gone_chunks_does_not_refuse(env) -> None:
+    engine, store = env["engine"], env["store"]
+    add_entity(engine, 1)
+    sid = add_snapshot(engine, 1, HTML, store, "/")
+    with Session(engine) as session, session.begin():
+        cite_in(session, "roles_json", [999])
+    result = run()
+    assert result.exit_code == 0, result.output
+    assert chunk_texts(engine, sid) == expected("/")
 
 
 def test_dry_run_writes_nothing(env) -> None:

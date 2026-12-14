@@ -107,16 +107,22 @@ def json_citation_rows(
                 continue
 
 
-def cited_chunk_ids(session: Session, entity_id: int, ids: Iterable[int]) -> set[int]:
-    """Those of the entity's chunk ``ids`` that something stored refers to (module docstring)."""
-    wanted = set(ids)
+def cited_chunk_ids(
+    session: Session, entity_id: int, ids: Iterable[int] | sa.Select[int]
+) -> set[int]:
+    """Those of the entity's chunk ``ids`` that something stored refers to (module docstring).
+
+    ``ids`` may be a query, for more ids than one statement takes as parameters.
+    """
+    wanted = set(session.scalars(ids) if isinstance(ids, sa.Select) else ids)
+    within = ids if isinstance(ids, sa.Select) else wanted
     found: set[int] = set()
     for column in (
         EvidenceRow.chunk_id,
         AssessmentRetrievalRow.chunk_id,
         MarketPresenceRow.evidence_id,
     ):
-        found.update(i for i in session.scalars(sa.select(column).where(column.in_(wanted))) if i)
+        found.update(i for i in session.scalars(sa.select(column).where(column.in_(within))) if i)
     for _, _, value in json_citation_rows(session, entity_id):
         found.update(c["chunk_id"] for c in json_citations(value) if c["chunk_id"] in wanted)
     return found

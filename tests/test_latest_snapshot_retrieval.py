@@ -152,14 +152,33 @@ EMPTY = "empty"  # parsed to no chunks
 STRIPPED = "stripped"  # parsed to a chunk that was deleted afterwards
 NULL_TEXT = "null-text"  # count unknown, chunk stored
 NULL_EMPTY = "null-empty"  # count unknown, no chunk stored
+# REPARSE-723: an old chunk kept for a citation (``seq >= parsed_chunks``), not seen by readers.
+KEPT = "kept"  # parsed to a chunk that was deleted afterwards, a kept chunk behind it
+KEPT_EMPTY = "kept-empty"  # parsed to no chunks, a kept chunk stored
+KEPT_TEXT = "kept-text"  # a present and a kept chunk
 
 
 def add_kind(
     engine: Engine, kind: str, day: int, *, url: str = A, entity_id: int | None = 1
 ) -> int:
-    texts = [] if kind in (EMPTY, NULL_EMPTY) else [f"widget day {day}"]
+    texts = [] if kind in (EMPTY, NULL_EMPTY, KEPT_EMPTY) else [f"widget day {day}"]
     snap = add_page(engine, url=url, final_url=url, day=day, texts=texts, entity_id=entity_id)
     with engine.begin() as conn:
+        if kind in (KEPT, KEPT_EMPTY, KEPT_TEXT):
+            conn.execute(
+                sa.insert(ChunkRow).values(
+                    snapshot_id=snap,
+                    seq=0 if kind == KEPT_EMPTY else 1,
+                    text="widget kept",
+                    heading_path=[],
+                    char_start=0,
+                    char_end=11,
+                )
+            )
+        if kind == KEPT:
+            conn.execute(
+                sa.delete(ChunkRow).where(ChunkRow.snapshot_id == snap, ChunkRow.seq == 0)
+            )
         if kind == STRIPPED:
             conn.execute(sa.delete(ChunkRow).where(ChunkRow.snapshot_id == snap))
         if kind in (NULL_TEXT, NULL_EMPTY):
@@ -196,6 +215,14 @@ def latest(engine: Engine, entity_id: int | None = None) -> list[int]:
         ((TEXT, NULL_EMPTY), 1),
         ((NULL_TEXT, NULL_TEXT), 1),
         ((NULL_TEXT, EMPTY), 0),
+        # Only a present chunk is text: a kept one changes nothing against the same page without it.
+        ((KEPT, EMPTY), 1),
+        ((KEPT, KEPT_EMPTY), 1),
+        ((KEPT_EMPTY, EMPTY), 1),
+        ((KEPT_TEXT, EMPTY), 0),
+        ((TEXT, KEPT_EMPTY), 0),
+        ((TEXT, KEPT), 1),
+        ((TEXT, KEPT, EMPTY), 1),
     ],
 )
 def test_current_snapshot_of_page(
@@ -248,6 +275,9 @@ def test_query_plan_probes_per_page_by_index(tmp_path: Path) -> None:
         assert inner and all(d.startswith("SEARCH") for d in inner), plan
         by_page = [d for d in inner if "ix_snapshot_page_latest" in d]
         assert all("entity_id=? AND final_url=?" in d for d in by_page), plan
-        # Every inner probe is the page index or the chunk table's snapshot_id index.
+        # Every inner probe is the page index, the chunk table's snapshot_id index or, for whether
+        # a chunk is present, its snapshot by primary key.
         rest = [d for d in inner if d not in by_page]
-        assert by_page and rest and all("(snapshot_id=?" in d for d in rest), plan
+        by_key = [d for d in rest if "INTEGER PRIMARY KEY (rowid=?)" in d]
+        by_chunk = [d for d in rest if d not in by_key]
+        assert by_page and by_chunk and all("(snapshot_id=?" in d for d in by_chunk), plan
