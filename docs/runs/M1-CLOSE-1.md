@@ -1,4 +1,22 @@
-# M1-CLOSE-1: the refresh after the crawl, prepared and rehearsed
+# M1-CLOSE-1: the refresh after the crawl, prepared, rehearsed and run
+
+## Result of the paid run (round 730, 2026-12-14)
+Lane refresh728 ended with exit code 0 after 2 h 10 min. **5.1035 of 5.80 USD**: profiles 1.26, answers 1.30, limited search 0.94, judge 1.61. Figures are LLM-built, no expert.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Comparable map, cells filled of 1,150 | 320 (27.8%) | 321 (27.9%) |
+| Whole map, cells filled of 1,541 | 480 (31.1%) | 481 (31.2%) |
+| 'Not disclosed' (never counted as filled) | 12 | 0 |
+| Publishable answers of the same 324 pairs | 60 | 61 |
+
+- **Cells:** none lost, 1 new, 7 show another quote of the same provider. The 12 'not disclosed' went blank or got a value, as foreseen for the limited search.
+- **A fault was found and repaired, 0 USD.** The first final map lacked 8 cells and the whole price column. The search runs one provider at a time, and each run rewrote the statements file with its own provider only, so 16 of 17 were missing. All paid results were in the outcomes file; the map was rebuilt from it. The rehearsal did not show this. Engine follow-up: SITE-730.
+- **Three new cells were left blank by reading:** their quotes are true, but they are not the mapped unit's service (room hire and tuition; training of the wider group in another country).
+- **Answers:** 11 gained, 10 lost. Of the lost, 5 wait for a judge whose call failed twice, and 5 turned silent in the new reading. At least one of those facts is still on the provider's pages, so silence here is a miss, not proof (ANSWER-730).
+- **Still old:** the profile and 17 answers of one provider (its profile failed three times), and the items behind services and sectors of 17 providers, which this run never renews.
+
+The rest of this note is the state before the run.
 
 Round 728 / A3, base 8c99a6c1. 0 USD: no paid call, no local model, no page fetch. Aggregates only (D-003). The answers are LLM-built, no expert.
 
