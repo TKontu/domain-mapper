@@ -374,7 +374,13 @@ from core.recall import RecallError, recall_candidates, validate_request
 from core.recapture import iter_candidate_observations, recapture_estimates
 from core.rechunk import RechunkResult, rechunk_entity, rechunk_keeping_answers
 from core.resolve import ApplySummary, apply_resolution, group_candidates, normalize_domain
-from core.retrieve import _with_texts, chunk_labels, chunk_neighbours, retrieve_evidence
+from core.retrieve import (
+    _with_texts,
+    carried_evidence,
+    chunk_labels,
+    chunk_neighbours,
+    retrieve_evidence,
+)
 from core.runs import (
     DONE,
     FAILED,
@@ -6005,6 +6011,7 @@ def _run_assess_unit(
     temperature: float | None = None,
     partial_support: bool = False,
     entity_identity: bool = False,
+    carry_evidence: bool = False,
     default_models: tuple[str, str] | None = None,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
@@ -6043,12 +6050,8 @@ def _run_assess_unit(
         )  # fmt: skip
         if gated is not None and gated.deferred:
             return
-        relabelled = functools.partial(
-            _assessment_labels_changed, engine, pack, entity_id, criterion.id
-        )
-        _reopen_reverted_unit(engine, "assess", key, digest, entity_id, pack, relabelled=relabelled)
-        digest = _done_before_sd04(
-            engine, key, digest, entity_id,
+        digest = _owed_assess_hash(
+            engine, pack, key, digest, entity_id, criterion.id, gated,
             lambda at: _assess_unit_hash(
                 engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
                 neighbours=neighbours, staged=staged, brief=brief, batch=batch,
@@ -6061,7 +6064,7 @@ def _run_assess_unit(
                 extractor_model=llm.model, verifier_model=verify_llm.model,
                 default_models=default_models,
             )[0],
-            relabelled=relabelled, formal_terms=pack.scope.formal_documents,
+            carry_evidence=carry_evidence,
         )  # fmt: skip
         yield key, digest
 
@@ -6082,7 +6085,7 @@ def _run_assess_unit(
             result = batched
             chunks = list(result.chunks)
         else:
-            first = _with_texts_present(engine, assess_staged.item_chunk_ids(gated.items))
+            first = _first_evidence(engine, gated, entity_id, criterion.id, carry_evidence)
             chunks = assess_staged.order_evidence(first, retrieve())
             result = assess_staged.assess_staged(
                 llm,
@@ -6249,6 +6252,82 @@ def _with_texts_present(engine: Engine, ids: list[int]) -> list[tuple[int, str]]
     return [(cid, texts[cid]) for cid in ids if cid in texts]
 
 
+def _first_evidence(
+    engine: Engine, gated: Any, entity_id: int, criterion_id: str, carry_evidence: bool
+) -> list[tuple[int, str]]:
+    """The chunks shown before the retrieved ones: those of the gated items, then with
+    ``--carry-evidence`` those of the last quoted answer (RETR-735)."""
+    first = _with_texts_present(engine, assess_staged.item_chunk_ids(gated.items))
+    return first + carried_evidence(engine, entity_id, criterion_id) if carry_evidence else first
+
+
+def _owed_assess_hash(
+    engine: Engine,
+    pack: ScopePack,
+    key: str,
+    input_hash: str,
+    entity_id: int,
+    criterion_id: str,
+    gated: Any,
+    hash_at: Callable[[datetime], str],
+    *,
+    carry_evidence: bool = False,
+) -> str:
+    """The hash under which the assess unit ``key`` runs or is skipped, from today's ``input_hash``.
+
+    Applies :func:`_reopen_reverted_unit` (SD-04) and :func:`_done_before_sd04` (SD-07).
+
+    With ``carry_evidence`` (RETR-735) a pair that would be skipped, but is silent without having
+    been shown a carried passage (:func:`core.assess_staged.lost_passage`), gets another hash, so
+    it is asked once more. While that run is the pair's last one it stands for ``input_hash``,
+    whatever it answered: the pair is not asked again. A pair that is owed anyway keeps its hash;
+    it is shown the passage in that run.
+    """
+    relabelled = functools.partial(
+        _assessment_labels_changed, engine, pack, entity_id, criterion_id
+    )
+    payload = json.dumps([input_hash, "carry_evidence", assess_staged.CARRY_EVIDENCE_VERSION])
+    again = hashlib.sha256(payload.encode()).hexdigest()
+    if carry_evidence and _last_done_hash(engine, key) == again and not relabelled():
+        return again
+    _reopen_reverted_unit(engine, "assess", key, input_hash, entity_id, pack, relabelled=relabelled)
+    digest = _done_before_sd04(
+        engine, key, input_hash, entity_id, hash_at,
+        relabelled=relabelled, formal_terms=pack.scope.formal_documents,
+    )  # fmt: skip
+    if not carry_evidence or gated is None or gated.reason is not None:
+        return digest
+    if not _unit_done(engine, "assess", key, digest):
+        return digest
+    items = _with_texts_present(engine, assess_staged.item_chunk_ids(gated.items))
+    if not assess_staged.lost_passage(engine, entity_id, criterion_id, items):
+        return digest
+    # Done before, but a later run without the flag lost the passage again.
+    with Session(engine) as session, session.begin():
+        session.execute(
+            update(WorkUnit)
+            .where(
+                WorkUnit.stage == "assess",
+                WorkUnit.unit_key == key,
+                WorkUnit.input_hash == again,
+                WorkUnit.status == DONE,
+            )
+            .values(status=PENDING)
+        )
+    return again
+
+
+def _last_done_hash(engine: Engine, key: str) -> str | None:
+    """The input hash of the assess unit last done for ``key`` (RETR-735)."""
+    with Session(engine) as session:
+        return session.scalar(
+            select(WorkUnit.input_hash)
+            .where(WorkUnit.stage == "assess", WorkUnit.unit_key == key, WorkUnit.status == DONE)
+            .order_by(WorkUnit.updated_at.desc(), WorkUnit.id.desc())
+            .limit(1)
+        )
+
+
 def _assess_batch_owed(
     engine: Engine,
     pack: ScopePack,
@@ -6257,6 +6336,8 @@ def _assess_batch_owed(
     k: int,
     embedding_model: str | None,
     rerank_model: str | None,
+    *,
+    carry_evidence: bool = False,
     **hash_kw: Any,
 ) -> list[tuple[Any, Any]]:
     """``(criterion, gate result)`` of each criterion of the entity whose batch unit is not done.
@@ -6273,12 +6354,8 @@ def _assess_batch_owed(
         if gated.deferred:
             continue
         key = f"{entity_id}:{criterion.id}"
-        relabelled = functools.partial(
-            _assessment_labels_changed, engine, pack, entity_id, criterion.id
-        )
-        _reopen_reverted_unit(engine, "assess", key, digest, entity_id, pack, relabelled=relabelled)
-        digest = _done_before_sd04(
-            engine, key, digest, entity_id,
+        digest = _owed_assess_hash(
+            engine, pack, key, digest, entity_id, criterion.id, gated,
             functools.partial(
                 lambda c, at: _assess_unit_hash(
                     engine, pack, c, entity_id, n, k, embedding_model, rerank_model,
@@ -6286,7 +6363,7 @@ def _assess_batch_owed(
                 )[0],
                 criterion,
             ),
-            relabelled=relabelled, formal_terms=pack.scope.formal_documents,
+            carry_evidence=carry_evidence,
         )  # fmt: skip
         if not _unit_done(engine, "assess", key, digest):
             owed.append((criterion, gated))
@@ -6319,6 +6396,7 @@ def _run_assess_batch(
     temperature: float | None = None,
     partial_support: bool = False,
     entity_identity: bool = False,
+    carry_evidence: bool = False,
     default_models: tuple[str, str] | None = None,
 ) -> tuple[int, int, int, list[str]]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
@@ -6345,7 +6423,7 @@ def _run_assess_batch(
     )  # fmt: skip
     criteria = [c for t in pack.rubric.topics for c in t.criteria]
     owed = _assess_batch_owed(
-        engine, pack, entity_id, n, k, embedding_model, rerank_model,
+        engine, pack, entity_id, n, k, embedding_model, rerank_model, carry_evidence=carry_evidence,
         extractor_model=llm.model, verifier_model=verify_llm.model, **hash_kw,
     )  # fmt: skip
     todo = [(criterion, gated) for criterion, gated in owed if gated.reason is None]
@@ -6355,7 +6433,7 @@ def _run_assess_batch(
     try:
         units: list[assess_staged.BatchUnit] = []
         for criterion, gated in todo:
-            first = _with_texts_present(engine, assess_staged.item_chunk_ids(gated.items))
+            first = _first_evidence(engine, gated, entity_id, criterion.id, carry_evidence)
             retrieved = _assess_retrieve(
                 engine, criterion, entity_id, n, k, embedder, embedding_model, reranker
             )
@@ -6394,7 +6472,7 @@ def _run_assess_batch(
             gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
                 quote_vote=quote_vote, temperature=temperature,
                 partial_support=partial_support, entity_identity=entity_identity,
-                default_models=default_models,
+                carry_evidence=carry_evidence, default_models=default_models,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -6565,6 +6643,7 @@ def run_assess(
     temperature: float | None = None,
     partial_support: bool = False,
     entity_identity: bool = False,
+    carry_evidence: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -6630,6 +6709,11 @@ def run_assess(
     ``finished``). ``limit`` (>= 1) needs ``--all`` and caps the entities processed.
     ``temperature`` (CV-10-DT, 0.0..1.0, opt-in) is sent by the extractor and verifier LLMs
     (local and ``--cloud``); unset sends none. It joins the unit hash only when set.
+    ``carry_evidence`` (RETR-735, opt-in) needs ``--staged`` (exit 2 otherwise): the current chunks
+    with the quotes of the pair's last quoted answer (:func:`core.retrieve.carried_evidence`) are
+    shown after the gated items' chunks, in addition to ``n``, and a silent pair that was not shown
+    them is asked once more (:func:`_owed_assess_hash`). It becomes the default after a paid run
+    shows regained answers that the judge confirms, else it is removed.
     The extractor and the verifier share one spend counter on every path (LB-04): once their
     billed calls, failed ones included, reach ``DM_LLM_BUDGET_USD``, neither makes another call.
     With ``batch`` the run then stops, says on one stderr line what is not done and exits 1 (run
@@ -6656,6 +6740,9 @@ def run_assess(
         raise typer.Exit(2)
     if entity_identity and not staged:  # ES-01
         typer.echo("error: --entity-identity needs --staged", err=True)
+        raise typer.Exit(2)
+    if carry_evidence and not staged:  # RETR-735
+        typer.echo("error: --carry-evidence needs --staged", err=True)
         raise typer.Exit(2)
     if calibrate_weak_skip and not calibrate_weak:
         typer.echo("error: --calibrate-weak-skip needs --calibrate-weak", err=True)
@@ -6766,7 +6853,7 @@ def run_assess(
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
                     quote_vote=quote_vote, temperature=temperature,
                     partial_support=partial_support, entity_identity=entity_identity,
-                    default_models=default_models,
+                    carry_evidence=carry_evidence, default_models=default_models,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -6796,7 +6883,7 @@ def run_assess(
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
                     quote_vote=quote_vote, temperature=temperature,
                     partial_support=partial_support, entity_identity=entity_identity,
-                    default_models=default_models,
+                    carry_evidence=carry_evidence, default_models=default_models,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -6844,6 +6931,7 @@ def run_assess(
                 temperature=temperature,
                 partial_support=partial_support,
                 entity_identity=entity_identity,
+                carry_evidence=carry_evidence,
                 default_models=default_models,
             )
         except _AssessUnitFailed:
@@ -11536,6 +11624,15 @@ def assess(
             "(ES-01).",
         ),
     ] = False,
+    carry_evidence: Annotated[
+        bool,
+        typer.Option(
+            "--carry-evidence",
+            help="With --staged: also show the passage of the last quoted answer if its text is "
+            "still on a current page, and ask a silent pair that was not shown it once more "
+            "(RETR-735; the default once a paid run confirms regained answers, else removed).",
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion.
 
@@ -11584,6 +11681,7 @@ def assess(
         temperature,
         partial_support=partial_support,
         entity_identity=entity_identity,
+        carry_evidence=carry_evidence,
     )
 
 

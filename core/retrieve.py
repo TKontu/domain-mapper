@@ -65,24 +65,28 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from adapters.embedding import Embedder, Reranker
-from core.assess import ChunkLabel, ChunkNeighbours
+from core.assess import SILENT, ChunkLabel, ChunkNeighbours
+from core.assessment_store import AssessmentRow, EvidenceRow
 from core.chunk_store import ChunkRow, present_chunk
 from core.keyword_search import KeywordHit, search_chunks
 from core.links import names_deferred_subject
-from core.scope_pack import Criterion
-from core.snapshot_store import SnapshotRow
+from core.scope_pack import PRESENCE_NOT_STATED, Criterion
+from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 from core.vector_search import VectorHit, search_chunks_by_vector
 
 RRF_K: Final = 60
 # IX-09: how far each leg looks for distinct texts, as a multiple of ``k`` (480 hits for k=24).
 DEPTH_FACTOR: Final = 20
+# RETR-735: how many chunks of the last quoted answer are carried into a new assessment.
+CARRIED_MAX: Final = 2
 
 
 def normalise_text(text: str) -> str:
     """The form in which two chunk texts count as the same (IX-09): Unicode NFKC, case folded,
     white space collapsed. Nothing fuzzy: another number, word or punctuation mark is another text.
 
-    Callers: :func:`retrieve_evidence` and :func:`core.assess_staged.order_evidence`."""
+    Callers: :func:`retrieve_evidence`, :func:`carried_evidence`,
+    :func:`core.assess_staged.order_evidence` and :func:`core.assess_staged.lost_passage`."""
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
@@ -225,6 +229,67 @@ def _with_texts(engine: Engine, ids: Sequence[int]) -> list[tuple[int, str]]:
         rows = session.execute(sa.select(ChunkRow.id, ChunkRow.text).where(ChunkRow.id.in_(ids)))
         texts = {row.id: row.text for row in rows}
     return [(chunk_id, texts[chunk_id]) for chunk_id in ids]
+
+
+def carried_evidence(engine: Engine, entity_id: int, criterion_id: str) -> list[tuple[int, str]]:
+    """The current chunks with the quotes of the pair's last quoted answer (RETR-735).
+
+    The last quoted answer is the latest assessment that is not silent and has a grounded quote.
+    A chunk has a quote when its :func:`normalise_text` contains the quote's. Only chunks that
+    :func:`core.keyword_search.search_chunks` can return count: current pages, last parse. In
+    quote order, each quote not yet in a chosen chunk adds one: the chunk it was cited from if
+    that is still current, else the lowest id. At most :data:`CARRIED_MAX`.
+
+    Scale: one answer's quotes; the entity's chunk texts stream in pages of 500.
+    Production callers: ``landscape assess --staged --carry-evidence`` (``app/cli.py``) and
+    :func:`core.assess_staged.lost_passage`.
+    """
+    a = AssessmentRow
+    grounded = sa.exists().where(EvidenceRow.assessment_id == a.id, EvidenceRow.grounded)
+    last = (
+        sa.select(a.id)
+        .where(
+            a.entity_id == entity_id,
+            a.criterion_id == criterion_id,
+            a.route_kind != "silent",
+            a.status.not_in([SILENT, PRESENCE_NOT_STATED]),
+            grounded,
+        )
+        .order_by(a.created_at.desc(), a.id.desc())
+        .limit(1)
+    )
+    with Session(engine) as session:
+        rows = session.execute(
+            sa.select(EvidenceRow.chunk_id, EvidenceRow.quote)
+            .where(EvidenceRow.assessment_id == last.scalar_subquery(), EvidenceRow.grounded)
+            .order_by(EvidenceRow.id)
+        ).all()
+        quotes = [(row.chunk_id, normalise_text(row.quote)) for row in rows]
+        quotes = [(cited, quote) for cited, quote in quotes if quote]
+        if not quotes:
+            return []
+        found: dict[int, int] = {}  # place in ``quotes`` -> chunk id
+        stmt = (
+            sa.select(ChunkRow.id, ChunkRow.text)
+            .where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)), present_chunk())
+            .order_by(ChunkRow.id)
+            .execution_options(yield_per=500)
+        )
+        for chunk_id, text in session.execute(stmt):
+            key = normalise_text(text)
+            for place, (cited, quote) in enumerate(quotes):
+                if (place not in found or chunk_id == cited) and quote in key:
+                    found[place] = chunk_id
+    out: list[tuple[int, str]] = []
+    keys: list[str] = []
+    for place, (_, quote) in enumerate(quotes):
+        if place not in found or any(quote in key for key in keys):
+            continue
+        out += _with_texts(engine, [found[place]])
+        keys.append(normalise_text(out[-1][1]))
+        if len(out) == CARRIED_MAX:
+            break
+    return out
 
 
 def chunk_labels(engine: Engine, ids: Sequence[int]) -> dict[int, ChunkLabel]:

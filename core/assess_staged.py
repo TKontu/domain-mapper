@@ -28,6 +28,10 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from typing import Final, Literal
 
+import sqlalchemy as sa
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
+
 from adapters.llm import LLM, LlmBudgetExceeded, LlmError
 from core.assess import (
     EVIDENCE_BEGIN,
@@ -42,9 +46,12 @@ from core.assess import (
     _validate,
     extraction_schema,
     format_evidence,
+    pack_chunks,
 )
+from core.assessment_store import AssessmentRetrievalRow, AssessmentRow
 from core.brief_store import CurrentBrief, CurrentOffering
-from core.retrieve import normalise_text
+from core.chunk_store import ChunkRow
+from core.retrieve import carried_evidence, chunk_labels, normalise_text
 from core.scope_pack import PRESENCE, PRESENCE_NOT_STATED, PRESENCE_STATED, Criterion, Rubric
 from core.verify import CriterionVerdict, Route, verify_criterion
 
@@ -61,6 +68,10 @@ WEAK_DELIVERY_EVIDENCE: Final = "weak_delivery_evidence"
 NOT_ADDRESSED: Final = "not_addressed"
 VERIFIER_DOWNGRADE: Final = "verifier_downgrade"
 SUBJECT_NOT_DIRECT: Final = "subject_not_direct"
+GATE_REASONS: Final = frozenset(
+    {NO_PAGES, NOT_A_PROVIDER, NOT_IN_INVENTORY, NOT_SELF_DELIVERED, WEAK_DELIVERY_EVIDENCE}
+)
+"""Abstain reasons of a pair that the gate kept from the extractor."""
 
 _ACCEPTED_CONFIDENCE: Final = ("medium", "high")
 # CV-14 (§8.7): the minimum accepted inventory confidence; ``medium`` is today's gate.
@@ -68,6 +79,10 @@ GATE_CONFIDENCE_DEFAULT: Final = "medium"
 # ``low`` was removed after the §8.7 relaxed-gate rerun (round 270: rule 2 failed).
 _GATE_ACCEPTED: Final = {"medium": _ACCEPTED_CONFIDENCE}
 MAX_CONTEXT_SUMMARY: Final = 1500
+MAX_EVIDENCE_CHARS: Final = 12000
+"""Characters of packed evidence per criterion (chunk headers and texts)."""
+CARRY_EVIDENCE_VERSION: Final = "r735-v1"
+"""Joins the unit hash of a pair that ``--carry-evidence`` asks once more (RETR-735)."""
 
 
 @dataclass(frozen=True)
@@ -331,6 +346,54 @@ def order_evidence(
             seen.add(key)
             out.append((cid, text))
     return out
+
+
+def lost_passage(
+    engine: Engine, entity_id: int, criterion_id: str, item_chunks: Sequence[tuple[int, str]]
+) -> bool:
+    """RETR-735: whether the pair is silent now without having been shown a carried passage.
+
+    True when the latest assessment is silent, the gate let it through, and a chunk of
+    :func:`core.retrieve.carried_evidence` has a text that is not among the chunks shown then.
+    Shown are the stored chunks that fit in the prompt: a single-criterion run stores all it
+    retrieved, also those that :func:`core.assess.pack_chunks` left out.
+    A carried chunk that does not fit in the prompt after ``item_chunks`` (the gated items') does
+    not count: asking again would not show it. Caller: ``app.cli``, for ``--carry-evidence``.
+    """
+    a = AssessmentRow
+    with Session(engine) as session:
+        now = session.execute(
+            sa.select(a.id, a.status, a.abstain_reason, a.own_abstain_reason)
+            .where(a.entity_id == entity_id, a.criterion_id == criterion_id)
+            .order_by(a.created_at.desc(), a.id.desc())
+            .limit(1)
+        ).first()
+        if now is None or now.status not in (SILENT, PRESENCE_NOT_STATED):
+            return False
+        shown = session.execute(
+            sa.select(AssessmentRetrievalRow.chunk_id, ChunkRow.text)
+            .outerjoin(ChunkRow, ChunkRow.id == AssessmentRetrievalRow.chunk_id)
+            .where(AssessmentRetrievalRow.assessment_id == now.id)
+            .order_by(AssessmentRetrievalRow.rank)
+        ).all()
+    # With a gate ceiling the gate's reason stands on an asked pair too, next to its own reason.
+    if not shown and now.abstain_reason in GATE_REASONS and now.own_abstain_reason is None:
+        return False
+    carried = carried_evidence(engine, entity_id, criterion_id)
+    if not carried:
+        return False
+    seen = _texts_that_fit(
+        engine, [(row.chunk_id, row.text) for row in shown if row.text is not None]
+    )
+    offered = _texts_that_fit(engine, order_evidence(item_chunks, carried))
+    return any(normalise_text(text) in offered - seen for _, text in carried)
+
+
+def _texts_that_fit(engine: Engine, chunks: Sequence[tuple[int, str]]) -> set[str]:
+    """The :func:`normalise_text` of the chunks that one criterion's prompt has room for."""
+    headings = chunk_labels(engine, [cid for cid, _ in chunks])
+    fit = {cid for cid, _ in pack_chunks(chunks, MAX_EVIDENCE_CHARS, headings)[0]}
+    return {normalise_text(text) for cid, text in chunks if cid in fit}
 
 
 def _roles(brief: CurrentBrief) -> list[str]:
@@ -735,7 +798,7 @@ def assess_staged(
     items: Sequence[CurrentOffering],
     *,
     run_id: int,
-    max_chars: int = 12000,
+    max_chars: int = MAX_EVIDENCE_CHARS,
     headings: Headings | None = None,
     calibrate_weak: bool = False,
     calibrate_weak_skip: Collection[str] = (),
@@ -852,7 +915,7 @@ def assess_presence(
     chunks: Sequence[tuple[int, str]],
     *,
     run_id: int,
-    max_chars: int = 12000,
+    max_chars: int = MAX_EVIDENCE_CHARS,
     headings: Headings | None = None,
     identity: EntityIdentity | None = None,
 ) -> StagedOutcome:
@@ -1115,7 +1178,7 @@ def assess_staged_batch(
     brief: CurrentBrief,
     *,
     run_id: int,
-    max_chars: int = 12000,
+    max_chars: int = MAX_EVIDENCE_CHARS,
     max_batch_chars: int = MAX_BATCH_EVIDENCE_CHARS,
     headings: Headings | None = None,
     calibrate_weak: bool = False,
