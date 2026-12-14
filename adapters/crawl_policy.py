@@ -32,9 +32,13 @@ follows RFC 9309 §2.3.1 (CR-19):
 ``Crawl-delay`` is parsed from the same capped body as the rules, because
 :class:`urllib.robotparser.RobotFileParser` accepts integer seconds only.
 Integer and decimal seconds are accepted (``1`` and ``1.5``); invalid,
-negative and non-finite values read as ``None``. Groups follow the stdlib
-parser's matching: a specific group named for the agent wins over the ``*``
-group, and a matching specific group without a delay does not fall back.
+negative and non-finite values read as ``None``. As in RFC 9309 a group ends at
+the ``User-agent`` line that follows a rule; a blank line ends nothing, for the
+rules and the delay alike (CRAWL-727: :func:`_robots_lines` drops blank lines
+before either parser). A group named for the agent wins over the ``*`` group, and
+does not fall back to it when it has no delay. The longest delay of all the groups
+for the same agent counts. ``Allow``/``Disallow`` of repeated groups are the stdlib
+parser's: newer Pythons combine them, 3.12 reads the first group only (residual).
 
 :class:`HostRateLimiter` spaces requests by host. It keeps only the last
 request time per host: two calls for the same host are at least
@@ -389,39 +393,37 @@ def _parse_delay(value: str) -> float | None:
 
 @dataclass(frozen=True)
 class _DelayEntry:
-    """One robots.txt group's user agents and optional ``Crawl-delay``."""
+    """One robots.txt group's user agents (lower case) and optional ``Crawl-delay``."""
 
     user_agents: tuple[str, ...]
     delay: float | None = None
-    is_default: bool = False
-
-    def applies_to(self, user_agent: str) -> bool:
-        name = user_agent.split("/")[0].lower()
-        return any(agent == "*" or agent.lower() in name for agent in self.user_agents)
 
 
 @dataclass(frozen=True)
 class _DelayRules:
-    """``Crawl-delay`` values by group, matched like the stdlib parser."""
+    """``Crawl-delay`` values by group.
+
+    An agent is matched like in the stdlib parser: the first group naming it decides under which
+    name, else ``*``. All groups with that name count, and the longest delay is taken.
+    """
 
     entries: tuple[_DelayEntry, ...] = ()
 
     def crawl_delay(self, user_agent: str) -> float | None:
-        for entry in self.entries:
-            if not entry.is_default and entry.applies_to(user_agent):
-                return entry.delay
-        for entry in self.entries:
-            if entry.is_default:
-                return entry.delay
-        return None
+        ours = user_agent.split("/")[0].lower()
+        names = (agent for entry in self.entries for agent in entry.user_agents)
+        name = next((agent for agent in names if agent != "*" and agent in ours), "*")
+        delays = [e.delay for e in self.entries if name in e.user_agents and e.delay is not None]
+        return max(delays, default=None)
 
 
 def _parse_crawl_delays(lines: Iterable[str]) -> _DelayRules:
-    """Collect ``Crawl-delay`` per group, mirroring the stdlib grouping.
+    """Collect ``Crawl-delay`` per group from the lines of :func:`_robots_lines`.
 
-    The state machine is the one in :class:`urllib.robotparser.RobotFileParser`
-    (start, user-agent seen, rule seen), so a group means the same thing to
-    the policy's delay as it does to the parser's allow/deny rules.
+    A group is one or more ``User-agent`` lines and the rules up to the next ``User-agent`` line,
+    the same as for :class:`urllib.robotparser.RobotFileParser` given the same lines, so a group
+    means the same thing to the policy's delay as it does to its allow/deny rules. The longest
+    valid delay in a group counts.
     """
     entries: list[_DelayEntry] = []
     user_agents: list[str] = []
@@ -430,18 +432,10 @@ def _parse_crawl_delays(lines: Iterable[str]) -> _DelayRules:
 
     def add_entry() -> None:
         nonlocal user_agents, delay
-        entries.append(_DelayEntry(tuple(user_agents), delay, "*" in user_agents))
+        entries.append(_DelayEntry(tuple(user_agents), delay))
         user_agents, delay = [], None
 
     for line in lines:
-        if not line:
-            if state == 1:
-                user_agents, delay = [], None
-                state = 0
-            elif state == 2:
-                add_entry()
-                state = 0
-            continue
         comment = line.find("#")
         if comment >= 0:
             line = line[:comment]
@@ -455,7 +449,7 @@ def _parse_crawl_delays(lines: Iterable[str]) -> _DelayRules:
         if field == "user-agent":
             if state == 2:
                 add_entry()
-            user_agents.append(unquote(value.strip()))
+            user_agents.append(unquote(value.strip()).lower())
             state = 1
         elif field in ("allow", "disallow", "crawl-delay", "request-rate"):
             if state == 0:
@@ -463,7 +457,7 @@ def _parse_crawl_delays(lines: Iterable[str]) -> _DelayRules:
             if field == "crawl-delay":
                 parsed = _parse_delay(value)
                 if parsed is not None:
-                    delay = parsed
+                    delay = parsed if delay is None else max(delay, parsed)
             state = 2
     if state == 2:
         add_entry()
@@ -508,6 +502,15 @@ def _robots_text(body: object) -> str:
     if not isinstance(body, (bytes, bytearray, memoryview)):
         raise TypeError(f"robots.txt body must be bytes, not {type(body).__name__}")
     return bytes(body[:MAX_ROBOTS_BYTES]).decode("utf-8", errors="replace")
+
+
+def _robots_lines(body: object) -> list[str]:
+    """The lines of a robots.txt body without the blank ones, for both parsers.
+
+    A blank line has no meaning in RFC 9309, but the stdlib parser of Python 3.12 ends the group
+    there and drops the rules that follow.
+    """
+    return [line for line in _robots_text(body).splitlines() if line.strip()]
 
 
 class RobotsPolicy:
@@ -609,7 +612,7 @@ class RobotsPolicy:
         if not 200 <= status < 300:
             return _disallow_all()
         try:
-            lines = _robots_text(body).splitlines()
+            lines = _robots_lines(body)
             parser = RobotFileParser()
             parser.parse(lines)
             delays = _parse_crawl_delays(lines)
