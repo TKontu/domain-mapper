@@ -74,34 +74,48 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for details and [todo.md](todo.md) for th
 
 ---
 
-## 6. Quick start (target CLI)
+## 6. Quick start
 
 ```bash
-# 1. pick a scope pack
-landscape init --scope scopes/_example
+# 1. check the scope pack
+landscape validate --scope scopes/_example
 
-# 2. run stages (each is idempotent and resumable)
-landscape discover      --scope scopes/_example --layer home
-landscape resolve       --scope scopes/_example
-landscape screen        --scope scopes/_example
-landscape crawl         --scope scopes/_example --layer home
-landscape parse         --scope scopes/_example
-landscape index         --scope scopes/_example --model BAAI/bge-m3
-landscape assess        --scope scopes/_example --batch --all
-landscape verify-claims --scope scopes/_example
-landscape aggregate     --scope scopes/_example
-landscape review               # open human review queue
-landscape publish       --scope scopes/_example --export export.jsonl --gate-report gate.json --out bundle.json
+# 2. run the stages in this order (understand calls a paid model: set DM_LLM_BUDGET_USD)
+landscape candidates-load --scope scopes/_example --list candidates.txt --apply
+landscape resolve         --scope scopes/_example --apply
+landscape crawl           --scope scopes/_example
+landscape screen          --scope scopes/_example
+landscape index           --scope scopes/_example --model BAAI/bge-m3
+landscape understand      --scope scopes/_example --all
+landscape assess          --scope scopes/_example --batch --all
+landscape verify-claims   --scope scopes/_example
+landscape scores-export   --scope scopes/_example --out scores.jsonl
 
-# or everything for a layer
-landscape run --layer home
+# 3. publish what passes the gate (needs a gold set in the pack; _example has none)
+landscape eval    --scope scopes/_example --gate --gate-out gate.json
+landscape export  --scope scopes/_example --format json --gate-report gate.json --out export.jsonl
+landscape publish --scope scopes/_example --export export.jsonl --gate-report gate.json --out bundle.json
+
+# cells that were flagged as wrong and are still open
+landscape flag list --scope scopes/_example --open
 ```
 
-**Today (skeleton, PF-04):** `uv sync` installs the `landscape` command. Every stage
-(`discover resolve screen crawl parse index assess attributes verify aggregate synthesize publish`)
-accepts `--scope PATH --layer TEXT --limit N --dry-run`. With `--dry-run` it prints the resolved
-plan and settings (never the API key) and exits 0; without it, a stage exits 1 with "not
-implemented yet". A missing scope directory or an invalid `DM_*` setting exits 2.
+**Today:** `uv sync` installs the `landscape` command; add `--help` to a command for its options.
+There is no single command that runs all stages. `resolve`, `crawl`, `screen`, `index`, `assess` and
+`publish` work, and `attributes` lists the stored values of one entity. Five stage names only print
+their plan with `--dry-run`; without it they exit 1 with "not implemented yet":
+
+| Stage name | What does the job today |
+| --- | --- |
+| `discover` | `landscape web-search --save`, `landscape recall --save`, `landscape candidates-load --apply` |
+| `parse` | `landscape crawl` parses what it fetches; `landscape rechunk` does it again from stored pages |
+| `verify` | `landscape assess` checks its own answers; `landscape verify-claims` checks registers |
+| `aggregate` | `landscape scores-export`, `landscape market` |
+| `synthesize` | no command writes the market summary yet |
+
+`crawl`, `screen` and `assess` also take `--dry-run`: it prints the plan and settings (never the API
+key) and exits 0. `--layer` is only shown in that plan; `crawl` and `screen` do not filter by it yet.
+A missing scope directory or an invalid `DM_*` setting exits 2.
 
 **How web pages are fetched:** `landscape crawl` (entities, `--url` and documents) and
 `landscape dossier-sources` send a plain GET that names this client as `research-crawler/1.0`, the
@@ -152,7 +166,7 @@ run them in-process on CPU instead, install the optional extra with `uv sync --e
 set `DM_EMBED_BACKEND=local` (EQ-03 rank 3). The default install and the gate do not need it.
 
 ```bash
-uv run landscape discover --scope scopes/_example --layer home --limit 5 --dry-run
+uv run landscape crawl --scope scopes/_example --limit 5 --dry-run
 ```
 
 ---
