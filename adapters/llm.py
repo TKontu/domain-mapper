@@ -124,6 +124,13 @@ class LlmSchemaError(LlmError):
     """The model's structured output was missing or not a JSON object."""
 
 
+class LlmTruncated(LlmError):
+    """A reply without a schema was cut at the output limit before any text (PREFLIGHT-733).
+
+    The endpoint answered and billed the call; only the text is missing.
+    """
+
+
 class LlmBudgetExceeded(LlmError):
     """The run's accumulated LLM cost reached its budget; no further call was made."""
 
@@ -599,6 +606,8 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         if not isinstance(message, Mapping):
             raise LlmError("response has no message")
         content = message.get("content")
+        if content is None and first.get("finish_reason") == "length":
+            raise LlmTruncated("response cut before any text (finish_reason length)")
         if not isinstance(content, str):
             raise LlmError("response has no text content")
         return content
