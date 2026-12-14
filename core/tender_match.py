@@ -6,8 +6,8 @@ the source tier is ``third_party``. :func:`match_award` is pure (no I/O): an exa
 match wins; otherwise the supplier name without its legal form must equal exactly one entity's
 stored name or a legal name stored with its checkable identifiers (TENDER-717), and the legal forms
 must agree (TENDER-716, :func:`same_company`): two different forms are two
-companies, and a form only one side states is ``ambiguous``, as is a name of several entities. An
-ambiguous name is never guessed.
+companies, and a form only one side states is ``ambiguous``, as is a name of several entities, or
+one that only equals a legal name without a legal form. An ambiguous name is never guessed.
 
 :class:`TenderAwardMatchRow` is an additive table (``core.runs.create_all`` adds it, no
 destructive migration): one row per ``(entity_id, notice_id)``, so a rerun stores nothing new.
@@ -74,8 +74,15 @@ class MatchEntity:
         return tuple(split_legal_form(n) for n in (self.name, *self.legal_names))
 
     def agreement(self, name: tuple[str, frozenset[str]]) -> NameAgreement:
-        """The best :func:`same_company` answer for a split name over all names of the entity."""
-        found = {same_company(name, own) for own in self._split_names}
+        """The best :func:`same_company` answer for a split name over all names of the entity.
+
+        A legal name that states no legal form is at most ``unclear``: it can be a group's name.
+        """
+        stored, *legal = self._split_names
+        found = {same_company(name, stored)}
+        for own in legal:
+            answer = same_company(name, own)
+            found.add("unclear" if answer == "same" and not own[1] else answer)
         return "same" if "same" in found else "unclear" if "unclear" in found else "different"
 
 

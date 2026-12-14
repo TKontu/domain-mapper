@@ -210,6 +210,17 @@ def test_legal_name_with_another_form_never_credits_a_sister_company() -> None:
     assert match_award("Gadget Oy", [], [short]) == Match("ambiguous", (1,))
 
 
+def test_legal_name_without_a_legal_form_never_credits() -> None:
+    """A group name with a country in brackets folds to the bare name any sister may use."""
+    entity = MatchEntity(1, "Home page", legal_names=("Gadget (Xland)",))
+    assert match_award("Gadget", [], [entity]) == Match("ambiguous", (1,))
+    notice = TenderNotice((NoticeTender(("LOT-1",), (TenderBidder(("Gadget",), ()),), True),), True)
+    assert award_outcome(notice, entity, "name") == "not_known"
+    # The stored name keeps its behaviour, also beside such a legal name.
+    stored = MatchEntity(1, "Gadget", legal_names=("Gadget (Xland)",))
+    assert match_award("Gadget", [], [stored]) == Match("name", (1,))
+
+
 def test_identifier_decides_before_the_legal_name() -> None:
     named = MatchEntity(5, "Home page", legal_names=("Gizmo Oy",))
     assert match_award("Gizmo Oy", ["1234567-8"], [*ENTITIES, named]) == Match("id", (1,))
