@@ -228,8 +228,8 @@ def test_specific_agent_delay_wins_over_the_star_fallback() -> None:
 
 
 def test_matching_specific_group_without_delay_does_not_fall_back_to_star() -> None:
-    # The stdlib stops at the first matching specific group even when that group
-    # carries no Crawl-delay; the ``*`` group is only a fallback.
+    # A group for our agent shadows the ``*`` group even when it carries no
+    # Crawl-delay; the ``*`` group is only a fallback.
     body = b"User-agent: PoliteBot\nDisallow: /bot\n\nUser-agent: *\nCrawl-delay: 3\n"
     policy, _ = make_policy(body)
     assert policy.crawl_delay("https://example.com/page") is None
@@ -241,10 +241,103 @@ def test_crawl_delay_applies_to_every_agent_in_a_group() -> None:
     assert policy.crawl_delay("https://example.com/page") == 2.5
 
 
-def test_first_matching_specific_group_wins() -> None:
-    body = b"User-agent: PoliteBot\nCrawl-delay: 2.5\n\nUser-agent: PoliteBot\nCrawl-delay: 9\n"
+def test_the_longest_delay_of_the_groups_for_our_agent_counts() -> None:
+    # RFC 9309 combines the groups of one user agent.
+    for first, second in ((b"2.5", b"9"), (b"9", b"2.5")):
+        body = (
+            b"User-agent: PoliteBot\nCrawl-delay: " + first + b"\n\n"
+            b"User-agent: politebot\nCrawl-delay: " + second + b"\n"
+        )
+        policy, _ = make_policy(body)
+        assert policy.crawl_delay("https://example.com/page") == 9
+
+
+@pytest.mark.parametrize("agent", [b"PoliteBot", b"*"])
+def test_a_delay_in_a_later_group_for_the_same_agent_is_not_lost(agent: bytes) -> None:
+    body = (
+        b"User-agent: " + agent + b"\nDisallow: /a\n"
+        b"User-agent: OtherBot\nCrawl-delay: 30\n"
+        b"User-agent: " + agent + b"\nCrawl-delay: 9\n"
+    )
     policy, _ = make_policy(body)
-    assert policy.crawl_delay("https://example.com/page") == 2.5
+    assert policy.crawl_delay("https://example.com/page") == 9
+
+
+def test_a_group_shared_with_the_star_counts_for_our_agent() -> None:
+    body = (
+        b"User-agent: *\nUser-agent: PoliteBot\nCrawl-delay: 9\n\n"
+        b"User-agent: PoliteBot\nDisallow: /a\n\nUser-agent: *\nCrawl-delay: 30\n"
+    )
+    policy, _ = make_policy(body)
+    assert policy.crawl_delay("https://example.com/page") == 9
+
+
+def test_the_longest_delay_inside_one_group_counts() -> None:
+    policy, _ = make_policy(b"User-agent: *\nCrawl-delay: 9\nCrawl-delay: 2\n")
+    assert policy.crawl_delay("https://example.com/page") == 9
+
+
+#: Lines that end no group (CRAWL-727).
+GAPS = {
+    "blank": b"\n",
+    "several": b"\n\n\n",
+    "crlf": b"\r\n\r\n",
+    "spaces": b"  \t \n",
+    "comment": b"# note\n",
+    "comment-between-blanks": b"\n  # note\n\n",
+    "sitemap": b"\nSitemap: https://example.com/sitemap.xml\n\n",
+}
+
+
+#: File with ``GAP`` in it, our agent, the barred paths, the allowed paths and the delay.
+GAP_FILES = {
+    "after-a-rule": (
+        b"User-agent: *\nAllow: /a\nGAPDisallow: /b\nGAPCrawl-delay: 10\n",
+        (USER_AGENT, ["/b"], ["/a"], 10),
+    ),
+    "before-the-first-rule": (
+        b"User-agent: *\nGAPDisallow: /b\nCrawl-delay: 10\n",
+        (USER_AGENT, ["/b"], ["/a"], 10),
+    ),
+    "between-agents-first": (
+        b"User-agent: PoliteBot\nGAPUser-agent: OtherBot\nDisallow: /b\nCrawl-delay: 10\n",
+        (USER_AGENT, ["/b"], ["/a"], 10),
+    ),
+    "between-agents-second": (
+        b"User-agent: PoliteBot\nGAPUser-agent: OtherBot\nDisallow: /b\nCrawl-delay: 10\n",
+        ("OtherBot/1.0", ["/b"], ["/a"], 10),
+    ),
+    "two-groups-own": (
+        b"User-agent: *\nDisallow: /a\nCrawl-delay: 30\nGAP"
+        b"User-agent: PoliteBot\nDisallow: /b\nGAPCrawl-delay: 2\n",
+        (USER_AGENT, ["/b"], ["/a"], 2),
+    ),
+    "two-groups-star": (
+        b"User-agent: *\nDisallow: /a\nCrawl-delay: 30\nGAP"
+        b"User-agent: PoliteBot\nDisallow: /b\nGAPCrawl-delay: 2\n",
+        ("OtherBot/1.0", ["/a"], ["/b"], 30),
+    ),
+}
+
+
+@pytest.mark.parametrize("gap", GAPS.values(), ids=GAPS.keys())
+@pytest.mark.parametrize(("body", "expected"), GAP_FILES.values(), ids=GAP_FILES.keys())
+def test_a_gap_changes_no_rule(
+    body: bytes, expected: tuple[str, list[str], list[str], float], gap: bytes
+) -> None:
+    agent, barred, allowed, _ = expected
+    policy, _ = make_policy(body.replace(b"GAP", gap), user_agent=agent)
+    assert [p for p in barred if policy.allowed(f"https://example.com{p}")] == []
+    assert [p for p in allowed if not policy.allowed(f"https://example.com{p}")] == []
+
+
+@pytest.mark.parametrize("gap", GAPS.values(), ids=GAPS.keys())
+@pytest.mark.parametrize(("body", "expected"), GAP_FILES.values(), ids=GAP_FILES.keys())
+def test_a_gap_changes_no_delay(
+    body: bytes, expected: tuple[str, list[str], list[str], float], gap: bytes
+) -> None:
+    policy, _ = make_policy(body.replace(b"GAP", gap), user_agent=expected[0])
+    assert policy.crawl_delay("https://example.com/a") == expected[3]
 
 
 def test_request_rate_alone_still_defines_a_specific_group() -> None:
