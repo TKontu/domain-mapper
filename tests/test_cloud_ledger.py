@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import signal
+import subprocess
+import sys
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -73,6 +77,12 @@ def lines(path: Path) -> list[dict[str, object]]:
     return [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
 
 
+def totals(path: Path) -> tuple[int, float]:
+    """Summed ``calls`` and ``cost_usd`` of every ``run`` line: each call must be in exactly one."""
+    runs = [entry for entry in lines(path) if entry["kind"] == "run"]
+    return sum(int(str(e["calls"])) for e in runs), sum(float(str(e["cost_usd"])) for e in runs)
+
+
 def test_refuses_when_ledger_unset(engine: Engine) -> None:
     transport = FakeTransport(1, 1)
     with pytest.raises(CloudSpendRefused, match="DM_CLOUD_SPEND_LEDGER"):
@@ -111,7 +121,7 @@ def test_run_estimate_overrides_budget(engine: Engine, tmp_path: Path) -> None:
         build_llm(s, "cloud", db=engine, transport=FakeTransport(1, 1), budget_usd=0.0)
 
 
-def test_allowed_run_appends_one_line_with_summed_cost(engine: Engine, tmp_path: Path) -> None:
+def test_allowed_run_appends_one_line_per_paid_call(engine: Engine, tmp_path: Path) -> None:
     ledger = tmp_path / "ledger.jsonl"
     llm = build_llm(
         settings(ledger), "cloud", db=engine, transport=FakeTransport(1_000_000, 500_000)
@@ -121,15 +131,16 @@ def test_allowed_run_appends_one_line_with_summed_cost(engine: Engine, tmp_path:
     _flush_cloud_spend()
     _flush_cloud_spend()  # idempotent: nothing pending
     entries = lines(ledger)
-    assert len(entries) == 1
-    entry = entries[0]
-    assert entry["kind"] == "run"
-    assert entry["calls"] == 2
-    assert entry["cost_usd"] == pytest.approx(3.0)
-    assert entry["run_id"] == 7
-    assert entry["model"] == "cloud-model"
-    assert entry["db"] == "sqlite://"
-    assert str(entry["ts"]).endswith("+00:00")
+    assert len(entries) == 2
+    for entry in entries:
+        assert entry["kind"] == "run"
+        assert entry["calls"] == 1
+        assert entry["cost_usd"] == pytest.approx(1.5)
+        assert (entry["run_id"], entry["run_ids"]) == (7, [7])
+        assert entry["model"] == "cloud-model"
+        assert entry["db"] == "sqlite://"
+        assert str(entry["ts"]).endswith("+00:00")
+    assert totals(ledger) == (2, pytest.approx(3.0))
     assert read_ledger_total(ledger).total_usd == pytest.approx(3.0)
 
 
@@ -312,7 +323,7 @@ def test_paid_local_route_is_refused_before_any_call(
 
 
 @pytest.mark.parametrize("budget", [None, 10.0], ids=["plain", "budgeted"])
-def test_paid_local_route_leaves_one_ledger_line(
+def test_paid_local_route_is_in_the_ledger(
     engine: Engine, tmp_path: Path, budget: float | None
 ) -> None:
     ledger = tmp_path / "ledger.jsonl"
@@ -326,9 +337,8 @@ def test_paid_local_route_leaves_one_ledger_line(
     llm.complete(PROMPT, purpose="screen", run_id=7)
     llm.complete(PROMPT, purpose="screen", run_id=7)
     _flush_cloud_spend()
-    [entry] = lines(ledger)
-    assert (entry["calls"], entry["run_id"], entry["model"]) == (2, 7, "small-model")
-    assert entry["cost_usd"] == pytest.approx(4.0)
+    assert {(e["run_id"], e["model"]) for e in lines(ledger)} == {(7, "small-model")}
+    assert totals(ledger) == (2, pytest.approx(4.0))
 
 
 def test_free_local_route_writes_no_ledger_line(engine: Engine, tmp_path: Path) -> None:
@@ -363,9 +373,7 @@ def test_paid_local_calls_count_once_with_a_shared_counter(engine: Engine, tmp_p
     with pytest.raises(LlmError):
         bad.complete(PROMPT, purpose="verify", run_id=1, json_schema=schema)
     _flush_cloud_spend()
-    [entry] = lines(ledger)
-    assert entry["calls"] == 2
-    assert entry["cost_usd"] == pytest.approx(2.0)
+    assert totals(ledger) == (2, pytest.approx(2.0))
     assert spend.total == pytest.approx(2.0)
 
 
@@ -388,3 +396,229 @@ def test_every_local_cli_seam_passes_its_run_budget_to_the_guard(
     seam(s, engine)
     with pytest.raises(CloudSpendRefused, match="6.0000 USD exceeds cap"):
         seam(dataclasses.replace(s, llm_budget_usd=6.0), engine)
+
+
+# --- SPEND-734: a paid call is in the ledger as soon as its answer has arrived ----------------
+
+CHILD = """
+import json, sys
+from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
+from adapters.llm import HttpResponse, build_llm
+from core.config import Settings
+from core.runs import create_all
+
+ledger, calls, then = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+engine = create_engine(
+    "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+)
+create_all(engine)
+reply = {
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 1000000, "output_tokens": 500000},
+}
+llm = build_llm(
+    Settings(
+        cloud_api_key="test-key",
+        cloud_cost_per_mtok_in=1.0,
+        cloud_cost_per_mtok_out=1.0,
+        cloud_spend_ledger=ledger,
+    ),
+    "cloud",
+    db=engine,
+    transport=lambda url, **kw: HttpResponse(200, json.dumps(reply).encode()),
+)
+for _ in range(calls):
+    llm.complete("neutral widget page", purpose="screen", run_id=7)
+print("answered", flush=True)
+if then == "wait":
+    sys.stdin.read()
+"""
+
+
+def _child(ledger: Path, calls: int, then: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, "-c", CHILD, str(ledger), str(calls), then],
+        cwd=Path(__file__).resolve().parents[1],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGTERM], ids=["kill", "term"])
+def test_killed_process_leaves_its_paid_call_in_the_ledger(
+    tmp_path: Path, sig: signal.Signals
+) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    with _child(ledger, 1, "wait") as child:
+        try:
+            assert child.stdout is not None
+            assert child.stdout.readline() == "answered\n"  # the child now waits on stdin
+            child.send_signal(sig)
+            assert child.wait(timeout=30) == -sig
+        finally:
+            child.kill()
+    assert ledger.exists(), "the paid call of the killed process is not in the ledger"
+    assert totals(ledger) == (1, pytest.approx(1.5))
+
+
+@pytest.mark.parametrize("calls", [0, 2])
+def test_process_that_ends_by_itself_counts_each_call_once(tmp_path: Path, calls: int) -> None:
+    """Line plus exit hook: no call twice; without a paid call still one line of 0 at exit."""
+    ledger = tmp_path / "ledger.jsonl"
+    with _child(ledger, calls, "exit") as child:
+        child.communicate(timeout=60)
+    assert child.returncode == 0
+    assert totals(ledger) == (calls, pytest.approx(1.5 * calls))
+    assert len(lines(ledger)) == max(calls, 1)
+    assert {e["model"] for e in lines(ledger)} == {"cloud-model"}
+
+
+def test_raised_paid_call_is_in_the_ledger_at_once(engine: Engine, tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    llm = build_llm(
+        local_settings(ledger, 1.0, 0.0),
+        "local",
+        db=engine,
+        transport=LocalTransport(1_000_000, 0, "not json"),
+    )
+    with pytest.raises(LlmError):
+        llm.complete(PROMPT, purpose="verify", run_id=3, json_schema={"type": "object"})
+    assert totals(ledger) == (1, pytest.approx(1.0))
+
+
+def test_calls_of_cost_0_wait_for_one_line_at_exit(tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    recorder = llm_mod._CloudSpendRecorder()
+    first = recorder.open(str(ledger), "model-a", "db")
+    recorder.open(str(ledger), "model-b", "db")
+    first(0.0, 1)
+    first(0.0, 2)
+    assert not ledger.exists()
+    recorder.flush()
+    recorder.flush()
+    [entry] = lines(ledger)
+    assert (entry["calls"], entry["cost_usd"], entry["run_id"]) == (2, 0.0, None)
+    assert (entry["run_ids"], entry["model"]) == ([1, 2], "model-a,model-b")
+
+
+def test_line_names_the_model_that_was_called_and_covers_calls_since_the_last(
+    tmp_path: Path,
+) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    recorder = llm_mod._CloudSpendRecorder()
+    first = recorder.open(str(ledger), "model-a", "db")
+    second = recorder.open(str(ledger), "model-b", "db")
+    first(1.0, 1)
+    first(0.0, 1)
+    second(2.0, 2)
+    recorder.open(str(ledger), "model-c", "db")  # opened, never called: no line of its own
+    recorder.flush()
+    assert [(e["model"], e["run_ids"], e["calls"], e["cost_usd"]) for e in lines(ledger)] == [
+        ("model-a", [1], 1, 1.0),
+        ("model-a,model-b", [1, 2], 2, 2.0),
+    ]
+
+
+def test_threads_count_each_call_once(tmp_path: Path) -> None:
+    """Appends, the guard's total and a concurrent flush: the total never falls or overshoots."""
+    ledger = tmp_path / "ledger.jsonl"
+    recorder = llm_mod._CloudSpendRecorder()
+    on_cost = recorder.open(str(ledger), "model-a", "db")
+    done = threading.Event()
+    seen: list[float] = []
+
+    def pay() -> None:
+        for _ in range(25):
+            on_cost(1.0, 1)
+
+    def watch() -> None:
+        last = False
+        while not last:
+            last = done.is_set()  # one more look after the last payment
+            seen.append(recorder.total(str(ledger)))
+            recorder.flush()
+
+    payers = [threading.Thread(target=pay) for _ in range(8)]
+    watcher = threading.Thread(target=watch)
+    for t in [watcher, *payers]:
+        t.start()
+    for t in payers:
+        t.join()
+    done.set()
+    watcher.join()
+    recorder.flush()
+    assert totals(ledger) == (200, 200.0)
+    assert seen == sorted(seen) and seen[-1:] == [200.0]
+    assert recorder.in_process_cost(str(ledger)) == 0.0
+
+
+def test_failed_append_keeps_the_answer_and_the_spend(engine: Engine, tmp_path: Path) -> None:
+    ledger = tmp_path / "late" / "ledger.jsonl"  # its directory is missing: every append fails
+    s = settings(ledger, cloud_cumulative_cap_usd=5.0)
+    llm = build_llm(s, "cloud", db=engine, transport=FakeTransport(1_000_000, 0))
+    assert llm.complete(PROMPT, purpose="screen", run_id=7).text == "ok"
+    assert llm.complete(PROMPT, purpose="screen", run_id=7).text == "ok"
+    with pytest.raises(CloudSpendRefused, match="spend 2.0000 USD"):  # the guard still sees it
+        build_llm(s, "cloud", db=engine, transport=FakeTransport(1, 1), budget_usd=4.0)
+    with pytest.raises(OSError):
+        _flush_cloud_spend()
+    ledger.parent.mkdir()
+    llm.complete(PROMPT, purpose="screen", run_id=7)  # the next call writes all three
+    assert [e["calls"] for e in lines(ledger)] == [3]
+    _flush_cloud_spend()
+    assert totals(ledger) == (3, pytest.approx(3.0))
+
+
+def test_failed_append_is_tried_again_at_exit_with_the_same_message(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ledger = tmp_path / "late" / "ledger.jsonl"
+    recorder = llm_mod._CloudSpendRecorder()
+    recorder.open(str(ledger), "model-a", "db")(1.0, 1)
+    assert capsys.readouterr().err == ""
+    recorder._flush_at_exit()
+    message = "error: cloud spend ledger append failed: No such file or directory\n"
+    assert capsys.readouterr().err == message
+    ledger.parent.mkdir()
+    recorder._flush_at_exit()
+    assert capsys.readouterr().err == ""
+    assert totals(ledger) == (1, 1.0)
+
+
+def test_failure_on_one_ledger_does_not_touch_another(tmp_path: Path) -> None:
+    bad, good = tmp_path / "late" / "ledger.jsonl", tmp_path / "ledger.jsonl"
+    recorder = llm_mod._CloudSpendRecorder()
+    recorder.open(str(bad), "model-a", "db")(1.0, 1)
+    on_good = recorder.open(str(good), "model-b", "db")
+    on_good(2.0, 2)
+    on_good(0.0, 2)  # pending until the flush, behind the failing ledger
+    for _ in range(2):
+        with pytest.raises(OSError):
+            recorder.flush()
+    assert totals(good) == (2, 2.0)
+    assert len(lines(good)) == 2
+    bad.parent.mkdir()
+    recorder.flush()
+    assert totals(bad) == (1, 1.0)
+    assert totals(good) == (2, 2.0)
+
+
+def test_failed_fsync_does_not_repeat_a_written_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    recorder = llm_mod._CloudSpendRecorder()
+    on_cost = recorder.open(str(ledger), "model-a", "db")
+
+    def broken(fd: int) -> None:
+        raise OSError(5, "Input/output error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "fsync", broken)
+        on_cost(1.0, 1)
+    recorder.flush()
+    on_cost(2.0, 1)
+    assert totals(ledger) == (2, 3.0)

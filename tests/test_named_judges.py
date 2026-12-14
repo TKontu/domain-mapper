@@ -247,7 +247,10 @@ def test_preflight_null_http_reply_is_logged_and_billed(
     assert [b["max_tokens"] for b in sent] == [256]
     cost = (1000 * 0.3 + 256 * 1.2) / 1e6
     assert spend.total == pytest.approx(cost)
-    assert llm_module._RECORDER.in_process_cost(str(ledger)) == pytest.approx(cost)
+    # SPEND-734: the billed call is in the ledger at once, so nothing of it is still pending.
+    [entry] = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert (entry["calls"], entry["cost_usd"]) == (1, pytest.approx(cost))
+    assert llm_module._RECORDER.in_process_cost(str(ledger)) == 0.0
     with engine.connect() as conn:
         row = conn.execute(
             sa.text("SELECT purpose, status, tokens_in, tokens_out, cost FROM llm_call")
