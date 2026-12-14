@@ -2,11 +2,11 @@
 
 Round 726 / A4, base 604bfba. 0 USD, no model call. Aggregates only (D-003). Terms were read by one LLM, not an expert. The next round adds the results.
 
-**State: the crawl runs as lane `crawl726` on a private store copy. 17 of the 23 providers are asked; 6 are not and keep their held pages.**
+**State (2026-12-14, round 727): fetching has ended; lane `crawl726b` goes on with the PDFs without a text layer, the citation check and the dry run. It works on a private store copy. 17 of the 23 providers are asked; 6 are not and keep their held pages.**
 
 ## Population
 The 23 ids are the provider choices of the round 725 map; all are in the store. Not asked: 3 in `excluded_domains`, 1 in `no_crawl_domains`, and 2 by decision of this crawl:
-- **New finding, terms:** the held terms of one provider forbid visitors to use a software tool to extract data from the site, and to copy it or the course brochure. TEXT-724 fetched from it and found no clause. Its site, course site and brochure are left out. **The pack should list it in `no_crawl_domains`.**
+- **New finding, terms:** the held terms of one provider forbid visitors to use a software tool to extract data from the site, and to copy it or the course brochure. TEXT-724 fetched from it and found no clause. Its site, course site and brochure are left out. The pack lists it in `no_crawl_domains` since 2026-12-14.
 - **Second host:** the main site of one provider is in `no_crawl_domains`, because it refused every page. Its other host is not barred, but was not tried, as in CRAWL-718.
 
 ## Addresses
@@ -34,12 +34,28 @@ The lane was stopped once after 90 s: two requests had gone out 0.81 and 0.99 s 
 
 ## Check and resume
 ```sh
-python3 scripts/lanes.py status | grep crawl726
+python3 scripts/lanes.py status | grep crawl726b
 # start again after a stop; fetched addresses are not asked again. `start` takes a dead lane as it is.
-# A blocked one (exit code not 0) first needs its reason read, `lanes.py recorded crawl726 --note REASON`, and its old tab closed.
-python3 scripts/lanes.py start crawl726 --cwd WORKTREE --cmd /work/domain-mapper/.agent-runs/726/live/crawl/lane.sh
+# A blocked one (exit code not 0) first needs its reason read, `lanes.py recorded LANE --note REASON`, then a start under a new lane name.
+python3 scripts/lanes.py start crawl726b --cwd WORKTREE --cmd /work/domain-mapper/.agent-runs/726/live/crawl/lane.sh
 ```
 The worktree must stay until the lane has ended. The lane then parses PDFs without a text layer under a `mineru` lease, checks every citation (exit 4 if one is lost) and makes the dry run.
+
+## Fetching (ended 2026-12-14)
+2,621 of at most 4,000 requests, probes included. Of the 17 providers 16 are done and 1 answered 403 and was left alone.
+
+| Addresses | Count |
+| --- | ---: |
+| Stored with text | 2,285 |
+| Stored, no text yet (13 documents, for MinerU) | 13 |
+| Same page as another | 73 |
+| Gone | 76 |
+| Barred by robots.txt | 10 |
+| Not usable | 7 |
+| Refused | 4 |
+
+- **Stopped once:** before its second pass the lane `crawl726` refused to go on, because the private pack had changed since the plan. The one change was the ban that this crawl already kept, so the check was updated and the crawl went on as `crawl726b`.
+- **Terms rule:** it stopped 2 providers, both wrongly: a privacy text ("no solely automated decision-making") and a cookie text ("cookies do not store" personal data). One LLM read every match on both pages and released them.
 
 ## Next round
 1. Read `summary.txt`, `terms-hits.jsonl` (a provider stopped by its terms) and `dryrun.txt`, all private. Add the figures here.
