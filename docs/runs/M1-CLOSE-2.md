@@ -1,4 +1,27 @@
-# M1-CLOSE-2: one command for the frozen delivery (prepared, trial only)
+# M1-CLOSE-2: the frozen delivery of the M1 map
+
+## Result (round 731, 2026-12-14)
+**Delivered:** the capability map and its method note are on the review hub as `domain-mapper-m1` (static files, no server). 0 USD, offline, no model call. Figures are LLM-built, no expert.
+
+| Check | Result |
+| --- | --- |
+| Map rendered anew with engine 1b697196a039 | every cell, the fill figures and the plain table equal the refresh's final map; only the phone layout differs |
+| Frozen inputs (store, export, statements and nine more) | 12, unchanged by the render, digests in the manifest |
+| `build.sh --final` | 12 files and the manifest, 30 inside links alive, no sentence waiting |
+| Figures by other queries | 19 of 19 equal, and the page count of all 23 providers |
+| Browser, files and as served, 1440 and 390 px | no outside request from the files, no script error, no page or card wider than the screen |
+| Served files against the build | same digests (5 of 13 files compared) |
+
+- **Content:** 346 of 1,541 cells known, 134 checked and not listed, 1 on the operator's word, 1,060 blank; 192 of the 346 rest only on the provider's own pages. 61 of 336 answers to the fixed questions can be published, 34 are held back.
+- **The four cells left out by hand** (3 prices, 1 time) are blank on the delivered map.
+- **The four sentences** that needed a judge were written by the planner (an LLM, no expert) from the records of the crawl and the refresh.
+- **Digest of the manifest (SHA-256):** `0ac89ff5d134bb7f3faf78710fac717272b977c80b7d49eedaaa14819d46b090`. It holds the digest of every file and input. Git tag `m1-delivery` names the engine commit and this digest.
+- **Where:** private, in `.agent-runs/731/live/`: `final/` (served), `frozen/` (inputs), `tool/` (builder as used), `render.sh`, `deliver.sh`. Both folders are read-only; the hub serves `final/` directly, so do not move or delete it.
+- **Seen and left as it is:** on the map page the key calls the group of service columns "Other", and one cell shows a degree programme as its first quote although better statements lie behind it. Maintenance at most.
+
+The rest of this note is the state before the final build.
+
+## Prepared in round 728
 
 Round 728 / A4, base 8c99a6c. 0 USD, offline, no model call. Aggregates only (D-003). **Nothing is deployed, tagged or linked on the review hub; the final build waits for M1-CLOSE-1.**
 
