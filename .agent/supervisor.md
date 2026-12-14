@@ -98,7 +98,8 @@ empty or malformed id and a model that someone holds a lease on.
 | Transcript silent (subagents included) | 45 min | Nudge |
 | No change in default branch, PR heads or round ledgers | 3 h | Nudge |
 | Approval dialog unanswered | 30 min | Notify, refuse with Esc, tell the agent. Never approves |
-| Usage limit on screen | none (waits however long) | Wait, no nudge or recycle; one issue note + notify per episode, repeated at most every 6 h |
+| Usage limit on screen | until 5 min after the reset time in the notice; without a readable time, however long | Wait, no nudge or recycle, also in the 5 min after a transcript write unless Herdr reports the session as working; one issue note + notify per episode, repeated at most every 6 h. After the reset: close an open dialog with Esc, send one prompt to continue (not a nudge), and count silence, progress and the round cap from its delivery. A refused prompt is tried again after 10 min and restarts no timer; if the notice is then gone, no nudge or recycle for 45 min after the last attempt |
+| Rate-limit error as last item, no reset time | 30 min of silence | Then treated as any silent session |
 | 3 nudges with no outward progress | | Recycle: new session; takeoff rebuilds from Git |
 | Round older than | 12 h | Recycle |
 | 2 consecutive recycles | | HALT and notify |

@@ -931,6 +931,110 @@ class LimitResumeTests(unittest.TestCase):
         self.run_to(start + 6 * 3600)
         self.assertGreaterEqual(len(self.finished), 1)
 
+    def test_a_damaged_saved_prompt_falls_back_to_the_defaults(self):
+        """`adopt` neither crashes on such a value nor loses a timer or the prompt to it."""
+        for name, default in (("limit_prompted", None), ("resumed", 0.0)):
+            for raw in (
+                '"soon"', '"1.5"', "null", "true", "false", "NaN", "Infinity", "-Infinity", "-5",
+                "[1]", "{}", str(self.now + 86400), "1" + "0" * 400,
+            ):  # fmt: skip
+                with self.subTest(name=name, raw=raw[:20]):
+                    text = json.dumps({**self.state, name: "RAW"}).replace('"RAW"', raw)
+                    (self.tmp / "current.json").write_text(text)
+                    sup = self.supervisor()
+                    self.assertEqual(getattr(sup.t, name), default)
+                    quiet = rs.Observation(
+                        now=self.started + CFG.round_cap_s, status="idle", sentinel=None, activity=0
+                    )
+                    self.assertEqual(rs.decide(CFG, sup.t, quiet).kind, "recycle")
+
+    def test_a_valid_saved_prompt_is_adopted(self):
+        saved = {"limit_prompted": int(self.now) - 400, "resumed": self.now}
+        (self.tmp / "current.json").write_text(json.dumps({**self.state, **saved}))
+        t = self.supervisor().t
+        self.assertEqual({"limit_prompted": t.limit_prompted, "resumed": t.resumed}, saved)
+
+    def wait_for_days(self):
+        """A round that began four days before its limit resets, up to just before its prompt."""
+        self.screen = f"  ⎿  {WEEKLY_DATED}\n{IDLE_BOX}"
+        self.now = self.activity = at("2026-12-14T09:00Z")
+        self.state["started"] = self.started = self.now - 1800
+        (self.tmp / "current.json").write_text(json.dumps(self.state))
+        self.sup = self.supervisor()
+        self.run_to(self.RESET + CFG.limit_margin_s)
+
+    def test_a_refused_prompt_restarts_no_timer_and_is_saved_nowhere(self):
+        self.prompt_rc = 1
+        self.run_to(self.RESET + 3600)
+        self.assertGreater(self.sup.t.limit_tried, self.RESET)
+        self.assertEqual((self.sup.t.resumed, self.sup.t.limit_prompted), (0.0, None))
+        self.assertEqual(json.loads((self.tmp / "current.json").read_text()), self.state)
+
+    def test_after_a_refused_prompt_the_time_rules_hold_for_a_bounded_time(self):
+        self.wait_for_days()
+        self.prompt_rc = 1
+        self.run_to(self.now + CFG.poll_s)
+        tried = self.sup.t.limit_tried
+        self.assertEqual(tried, self.now - CFG.poll_s)
+        self.screen = ""  # the notice cannot be read any more, so no further attempt is made
+        self.run_to(tried + CFG.silence_s)
+        self.assertEqual((self.finished, self.sup.t.nudges), ([], 0))
+        self.sup.step()
+        self.assertEqual(self.finished, [tried + CFG.silence_s])
+
+    def test_a_write_in_a_limited_session_does_not_let_the_cap_recycle_it(self):
+        for status, tail in (("idle", IDLE_BOX), ("done", IDLE_BOX), ("blocked", LIMIT_DIALOG)):
+            with self.subTest(status=status):
+                self.setUp()
+                said = WEEKLY_DATED.replace("Dec 18", "Dec 20")
+                self.status, self.screen = status, f"  ⎿  {said}\n{tail}"
+                self.run_to(self.started + CFG.round_cap_s + 3600)
+                for _ in range(15):  # a subagent that still writes, for longer than a dialog may
+                    self.activity = self.now
+                    self.run_to(self.now + 4 * CFG.poll_s)
+                self.run_to(self.now + 3600)
+                self.assertEqual((self.finished, self.sent, self.keys), ([], [], []))
+
+    def test_the_cap_still_ends_a_round_that_is_not_waiting_on_a_limit(self):
+        """A fresh write keeps the cap for a working session, later items and a server error."""
+        error = "● API Error: Request rejected (429) · Rate limited\n"
+        for name, status, body in (
+            ("working", "working", self.NOTICE),
+            ("moved on", "idle", f"{self.NOTICE}\n● The limit has cleared.\n"),
+            ("server error", "idle", error),
+        ):
+            with self.subTest(name=name):
+                self.setUp()
+                self.now = self.activity = self.started + CFG.round_cap_s
+                self.status, self.screen = status, body + IDLE_BOX
+                self.sup.step()
+                self.assertEqual(self.finished, [self.now])
+
+
+class DialogOpenTests(unittest.TestCase):
+    """Where a highlighted choice counts as a live dialog (LR-10)."""
+
+    NOTICE = f"  ⎿  {WEEKLY}\n"
+    EDGELESS = LIMIT_DIALOG.split("\n", 1)[1]  # its top edge has scrolled off a low pane
+
+    def test_a_live_dialog_is_found_with_and_without_its_edge(self):
+        footer = "  ⏵⏵ auto mode on · 1 shell\n  ⏺ main\n"
+        for dialog in (LIMIT_DIALOG, self.EDGELESS, self.EDGELESS.split("\n\n", 1)[1]):
+            for above in ("", self.NOTICE, f"● Done.\n{self.NOTICE}"):
+                for below in ("", footer):
+                    with self.subTest(dialog=dialog, above=above, below=below):
+                        self.assertTrue(rs.dialog_open(above + dialog + below))
+
+    def test_a_highlight_above_a_later_item_is_old(self):
+        for old in ("❯ 1. Fix the test\n  2. Push\n", "● Bash(cat x)\n  ⎿  a\n     ❯ 1. Yes\n"):
+            for later in (self.NOTICE, "● The rest is done.\n", "⏺ Bash(ls)\n"):
+                with self.subTest(old=old, later=later):
+                    self.assertFalse(rs.dialog_open(f"{old}\n{later}"))
+                    self.assertTrue(rs.dialog_open(f"{old}\n{later}{self.EDGELESS}"))
+
+    def test_a_highlight_above_the_input_box_is_old(self):
+        self.assertFalse(rs.dialog_open(f"❯ 1. Fix the test\n{IDLE_BOX}"))
+
 
 class NarrowPaneTests(unittest.TestCase):
     """A pane of few columns wraps the notice inside its phrase (LR-09)."""
