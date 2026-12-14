@@ -10236,7 +10236,8 @@ def _check_own_pages(
 ) -> site_columns_mod.MissingLinks:
     """GRID-720: compare the stored text of ``pages`` with their raw files, one file at a time.
 
-    TEXT-723: the result has the links of the same files to own pages that are not stored.
+    TEXT-723: the result has the links of the same files to own pages that are not stored, and
+    TEXT-725 those that a page says lead to the answer and the missing entries of its listings.
     """
     row = con.execute("SELECT primary_domain FROM entity WHERE id = ?", (entity_id,)).fetchone()
     stored = con.execute(
@@ -11085,6 +11086,9 @@ def capability_map_cmd(
         except operator_statements_mod.OperatorStatementsError as exc:
             typer.echo(f"error: --operator-statements: {exc}", err=True)
             raise typer.Exit(2) from None
+    searched = site_report.get("search") if site_report is not None else None
+    left_blank = searched.get("left_blank") if isinstance(searched, dict) else None
+    reasons = site_columns_mod.blank_reasons(kept, left_blank or {})  # TEXT-725
     # providers that lost items to the unit rule or the PDF rule
     section_items: dict[int, list[dict[str, object]]] = {e: [] for e in {*unit_counts, *held}}
     if section_items:  # raw rows of the items that count, for a pre-rendered dossier section
@@ -11136,7 +11140,10 @@ def capability_map_cmd(
             (pages_out / mosaic.name).write_text(text, encoding="utf-8")
             break
     (out / "capability-map.html").write_text(
-        capability_map_mod.render_map(kept, providers), encoding="utf-8"
+        site_columns_mod.with_blank_reasons(
+            capability_map_mod.render_map(kept, providers), reasons
+        ),
+        encoding="utf-8",
     )
     # CAPMAP-PAGE-594 / STYLE-597: the served site (/p/<id>, sibling ids): small-multiples map,
     # matrix, compare and method pages
@@ -11165,6 +11172,7 @@ def capability_map_cmd(
         review_site.METHOD_ID: review_site.render_method(kept, served, method_report),
     }
     for page_id, text in site_pages.items():
+        text = site_columns_mod.with_blank_reasons(text, reasons)
         (pages_out / f"{page_id}.html").write_text(text, encoding="utf-8")
     index_path = out / "pages.json"
     try:

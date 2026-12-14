@@ -31,7 +31,9 @@ older records.
 TEXT-723, linked pages that are not stored: :class:`MissingLinks` collects the links of the same raw
 files that lead to a page or document of the provider's own site that is not stored. One whose
 address or link text names the column's subject refuses the state; the others are counted in the
-cell's note.
+cell's note. TEXT-725: so do a link, also to another domain, of which a page says in words that the
+answer is behind it, and a stored price list or catalogue whose entries are not stored. A cell that
+the search left blank tells why on the map (:func:`with_blank_reasons`).
 
 Production callers: ``landscape site-columns`` (extraction) and ``landscape capability-map``.
 """
@@ -39,6 +41,7 @@ Production callers: ``landscape site-columns`` (extraction) and ``landscape capa
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -664,6 +667,7 @@ class _VisibleText(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self._open: list[str] = []
+        self._count: Counter[str] = Counter()  # of the open elements, so that a stray end is cheap
         self._hidden: int | None = None  # depth of the hidden element
 
     def _boundary(self, tag: str) -> None:
@@ -674,6 +678,7 @@ class _VisibleText(HTMLParser):
         self._boundary(tag)
         if tag not in _VOID_TAGS:
             self._open.append(tag)
+            self._count[tag] += 1
             if self._hidden is None and tag in _HIDDEN_TAGS:
                 self._hidden = len(self._open) - 1
 
@@ -681,12 +686,13 @@ class _VisibleText(HTMLParser):
         self._boundary(tag)
 
     def handle_endtag(self, tag: str) -> None:
-        for at in range(len(self._open) - 1, -1, -1):
-            if self._open[at] == tag:  # also ends a hidden element left open inside this one
-                del self._open[at:]
-                if self._hidden is not None and at <= self._hidden:
-                    self._hidden = None
-                break
+        if self._count[tag]:
+            ended = ""
+            while ended != tag:  # also ends a hidden element left open inside this one
+                ended = self._open.pop()
+                self._count[ended] -= 1
+            if self._hidden is not None and len(self._open) <= self._hidden:
+                self._hidden = None
         self._boundary(tag)
 
     def handle_data(self, data: str) -> None:
@@ -832,7 +838,47 @@ _SUBJECT_WORDS: Final[Mapping[str, str]] = {
     ),
 }
 _SUBJECT_RE: Final = {k: re.compile(rf"\b(?:{v})\b") for k, v in _SUBJECT_WORDS.items()}
+# The same words as they are bent inside a sentence, for what a page says about a link.
+_BENT_WORDS: Final[Mapping[str, str]] = {
+    PRICE: (
+        "priset|priserna|prisene|priserne|prislistan|prislisten|avgiften|avgifterna"
+        "|hinnan|hintaa|hintoja|hintojen|hinnoista|hinnasta|hintamme|hintatiedot"
+        "|hinnaston|hinnastoa|hinnastosta|hinnastoon|hinnastomme|preisen"
+    ),
+    TURNAROUND: (
+        "leveranstiden|leveranstiderna|ledtiden|ledtiderna|leveringstiden|toimitusajan"
+        "|toimitusaikaa|toimitusaikoja|toimitusajoista|lapimenoajan|lapimenoaikoja|kasittelyajan"
+    ),
+}
+_SAID_RE: Final = {
+    k: re.compile(rf"\b(?:{v}|{_BENT_WORDS[k]})\b") for k, v in _SUBJECT_WORDS.items()
+}
+# Words that point to a link, lower case and WITH accents ("här" is not "har"). Those of a place
+# point to the next thing on the page too; the others only to a link in their own sentence.
+_PLACE_WORDS: Final = (
+    "below|button|here|links?|alla olev\\w+|alta|tästä|täältä|täällä|linkki|linkistä|painikkeesta"
+    "|nedan|nedanför|här|knappen|länk|länken|her|nedenfor|lenken?|linket"
+    "|hier|unten|schaltfläche|ici|ci dessous|bouton|lien|hieronder|knop"
+)
+_LOOK_WORDS: Final = (
+    "see|find|found|view|check|download|read|visit|browse|listed|available"
+    "|katso|löydät|löytyy|löytyvät|näet|lataa|tutustu|tarkista|hitta|hittar|finns|ladda|läs|visa"
+    "|finn|finner|finder|findes|finnes|hent|læs|les|finden|siehe|ansehen|herunterladen"
+    "|voir|consultez|trouverez|télécharger|téléchargez|vind|vindt|bekijk"
+)
+_PLACE_RE: Final = re.compile(rf"\b(?:{_PLACE_WORDS})\b")
+_POINTS_RE: Final = re.compile(rf"\b(?:{_PLACE_WORDS}|{_LOOK_WORDS})\b")
+# The address or text of a link to a form or person to ask: no price stands there (TEXT-723)
+_ASK_RE: Final = re.compile(
+    r"\b(?:contacts?|quotes?|quotation|enquir(?:y|ies)|inquir(?:y|ies)|request|ota yhteytta"
+    r"|yhteystiedot|yhteydenotto|tarjouspyynto|kontakta?|offert|offertforfragan|tilbud|anfrage"
+    r"|angebot|devis|contactez|offerte|aanvraag)\b"
+)
+MIN_MISSING_ENTRIES: Final = 3  # of one listing: one or two links can be of the page itself
 _SUBJECT_NAME: Final[Mapping[str, str]] = {PRICE: "a price", TURNAROUND: "a turnaround time"}
+_LISTING_NAME: Final[Mapping[str, str]] = {
+    PRICE: "price list or catalogue", TURNAROUND: "list of turnaround times"
+}  # fmt: skip
 _NO_PAGE: Final = re.compile(  # images, film, sound, styles, scripts, feeds, hidden mail addresses
     r"\.(?:jpe?g|png|gif|svg|webp|avif|bmp|ico|tiff?|mp[34]|m4[av]|mov|avi|webm|wav|ogg|css|m?js"
     r"|woff2?|xml|rss|atom)$|/feed/?$|/cdn-cgi/",
@@ -852,36 +898,120 @@ def _link_key(url: str) -> str:
     return url_key(url).partition("://")[2].removeprefix("www.")
 
 
-class _Links(HTMLParser):
-    """Collect the address and text of each link and frame; image texts and titles are text."""
+@dataclass
+class _Link:
+    href: str
+    texts: list[str]  # its titles, image texts and text, in pieces
+    menu: bool  # inside a nav or footer element
+
+    def text(self) -> str:
+        return " ".join("".join(self.texts).split())
+
+
+_MARKS: Final = str.maketrans("\x01\x02\x03", "   ")
+_LINK_START: Final = re.compile("\x01(\\d+)\x02")
+_LINK_SPAN: Final = re.compile("\x01\\d+\x02[^\x03]*(?:\x03|$)")
+_SENTENCE_END: Final = re.compile(r"(?<=[.!?])\s+(?![a-z\s])")
+_MAX_HEADING: Final = 300  # characters; a heading that is never closed is not the whole page
+
+
+class _Links(_VisibleText):
+    """Collect the links and frames of a page, its title and first heading, and its visible text.
+
+    Image texts and titles count as text of a link. In ``parts`` each link stands as
+    ``\\x01number\\x02text\\x03``, so that :meth:`sentences` knows which links a sentence has.
+    """
 
     def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
+        super().__init__()
         self.base = ""
-        self.found: list[tuple[str, list[str]]] = []
-        self._open: list[str] | None = None
+        self.found: list[_Link] = []
+        self._link: list[str] | None = None
+        self._names = {"title": "", "h1": ""}
+        self._name = ""  # the one being read
+
+    def _mark(self, text: str) -> None:
+        if self._hidden is None:
+            self.parts.append(text)
+
+    def _end_link(self) -> None:
+        if self._link is not None:
+            self._mark("\x03")
+        self._link = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        super().handle_starttag(tag, attrs)
+        if tag in self._names and not self._names[tag].strip() and not self._count["svg"]:
+            self._name = tag
         given = {k: v or "" for k, v in attrs}
         told = [f" {given[k]} " for k in ("title", "aria-label", "alt") if given.get(k)]
         if tag == "base":
             self.base = self.base or given.get("href", "")
         elif tag in ("a", "area", "iframe"):
-            self.found.append((given.get("src" if tag == "iframe" else "href", ""), told))
             if tag == "a":
-                self._open = told
-        elif self._open is not None:
-            self._open += told if tag in _INLINE_TAGS else [" ", *told]
+                self._end_link()
+            self._mark(f"\x01{len(self.found)}\x02" + ("" if tag == "a" else "\x03"))
+            menu = bool(self._count["nav"] or self._count["footer"])
+            href = given.get("src" if tag == "iframe" else "href", "")
+            self.found.append(_Link(href, told, menu))
+            if tag == "a":
+                self._link = told
+        elif self._link is not None:
+            self._link += told if tag in _INLINE_TAGS else [" ", *told]
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "a":
-            self._open = None
-        elif self._open is not None and tag not in _INLINE_TAGS:
-            self._open.append(" ")
+            self._end_link()
+        elif self._link is not None and tag not in _INLINE_TAGS:
+            self._link.append(" ")
+        if tag == self._name:
+            self._name = ""
+        super().handle_endtag(tag)
 
     def handle_data(self, data: str) -> None:
-        if self._open is not None:
-            self._open.append(data)
+        super().handle_data(data.translate(_MARKS))
+        if self._link is not None:
+            self._link.append(data)
+        if self._name and len(self._names[self._name]) < _MAX_HEADING:
+            self._names[self._name] += data[:_MAX_HEADING]
+
+    def names(self) -> str:
+        """The title and the first heading that has text."""
+        return " ".join(self._names.values())
+
+    def sentences(self) -> list[str]:
+        """The sentences of the visible text in page order, with their link marks; a block element
+        ends a sentence. Without those that have neither a word nor a link."""
+        blocks = "".join(self.parts).split("\0")
+        found = (s for b in blocks for s in _SENTENCE_END.split(b))
+        return [s for s in found if "\x01" in s or _plain(s)]
+
+
+def _pointed_links(sentences: Sequence[str], subject: re.Pattern[str]) -> Iterator[tuple[int, str]]:
+    """The number of each link behind which a sentence says the ``subject`` is, and the sentence.
+
+    The sentence has a word of the subject and one that points to a link, and the link stands in
+    the same sentence. When it has no link but a word of a place ("below", "here", "the button"),
+    it is the next thing on the page, if that is nothing but links: any other text between them
+    can be what the sentence is about.
+    """
+    for n, marked in enumerate(sentences):
+        said = _LINK_START.sub("", marked)
+        if not subject.search(_unaccented(said)):
+            continue
+        plain = _plain(unicodedata.normalize("NFC", said))
+        links = _LINK_START.findall(marked)
+        if not links and _PLACE_RE.search(plain) and n + 1 < len(sentences):
+            after = sentences[n + 1]
+            links = [] if _plain(_LINK_SPAN.sub("", after)) else _LINK_START.findall(after)
+        elif not _POINTS_RE.search(plain):
+            continue
+        for link in links:
+            yield int(link), " ".join(said.replace("\x03", "").split())
 
 
 class MissingLinks:
@@ -891,8 +1021,18 @@ class MissingLinks:
     was followed to another address is not missing. A link to an address that redirects to a stored
     page without ever having been requested does count as missing.
 
+    TEXT-725. ``said``: links of any domain that are not stored and of which a page says in words
+    that the answer is behind them, by the visible text of the link itself or as
+    :func:`_pointed_links` tells. A link to a form or person to ask is none, and one to another
+    domain without such words is ignored. ``entries``: a page whose address, title or first heading
+    names the subject is a listing; its entries are the links to the own site that stand outside
+    ``nav`` and ``footer`` and on no page that is not a listing. From
+    :data:`MIN_MISSING_ENTRIES` missing ones it counts.
+
     Scale: of each page only such links are kept, at most :data:`MAX_MISSING_LINKS` addresses per
-    provider and :data:`MAX_NAMING_LINKS` per column with their text.
+    provider, as many again per column for the pages that are no listing and for the entries, and
+    :data:`MAX_NAMING_LINKS` per column with their text. An address above the limit counts as an
+    entry, which can only leave a cell blank.
     """
 
     def __init__(self, domain: str, stored: Iterable[str]) -> None:
@@ -901,43 +1041,99 @@ class MissingLinks:
         self._missing: set[str] = set()
         self._more = False
         self._naming: dict[str, dict[str, dict[str, str]]] = {c: {} for c in COLUMNS}
+        self._said: dict[str, dict[str, dict[str, str]]] = {c: {} for c in COLUMNS}
+        self._elsewhere: dict[str, set[str]] = {c: set() for c in COLUMNS}  # on no listing
+        self._listed: dict[str, dict[str, dict[str, dict[str, str]]]] = {c: {} for c in COLUMNS}
+
+    def _target(self, page_url: str, href: str) -> tuple[str, str] | None:
+        """The address and key of a link to a page or document that is not stored."""
+        if not href.strip() or href.strip().startswith("#"):
+            return None
+        try:
+            url = urljoin(page_url, href.strip()).partition("#")[0]
+            parts = urlsplit(url)
+            key = _link_key(url)
+        except ValueError:  # not an address
+            return None
+        if parts.scheme not in ("http", "https") or not parts.hostname or key in self._stored:
+            return None
+        if _NO_PAGE.search(parts.path) or _FEED_QUERY.search(parts.query):
+            return None
+        return url, key
 
     def add(self, page_url: str, raw_html: str) -> None:
         """Take the links of one raw page."""
         reader = _Links()
         reader.feed(raw_html)
         reader.close()
-        for href, texts in reader.found:
-            if not href.strip() or href.strip().startswith("#"):
+        try:
+            base = urljoin(page_url, reader.base)
+        except ValueError:
+            base = page_url
+        targets = [self._target(base, link.href) for link in reader.found]
+        called = _unaccented(f"{_words_of(page_url)} {reader.names()}")
+        listing = {c for c, pattern in _SUBJECT_RE.items() if pattern.search(called)}
+        for link, target in zip(reader.found, targets, strict=True):
+            if target is None:
                 continue
-            try:
-                url = urljoin(urljoin(page_url, reader.base), href.strip()).partition("#")[0]
-                parts = urlsplit(url)
-                if parts.scheme not in ("http", "https") or not on_site(url, self._domain):
-                    continue
-                key = _link_key(url)
-            except ValueError:  # not an address
-                continue
-            if key in self._stored or _NO_PAGE.search(parts.path):
-                continue
-            if _FEED_QUERY.search(parts.query):
+            url, key = target
+            text = link.text()
+            if not on_site(url, self._domain):
+                for column, pattern in _SAID_RE.items():
+                    if pattern.search(_unaccented(text)):
+                        self._say(column, target, text, page_url, text)
                 continue
             if key in self._missing or len(self._missing) < MAX_MISSING_LINKS:
                 self._missing.add(key)
             else:
                 self._more = True
-            text = " ".join("".join(texts).split())
-            said = _unaccented(f"{unquote(parts.path)} {unquote(parts.query)} {text}")
+            said = _unaccented(f"{_words_of(url)} {text}")
             for column, pattern in _SUBJECT_RE.items():
                 naming = self._naming[column]
                 if len(naming) < MAX_NAMING_LINKS and pattern.search(said):
                     naming.setdefault(key, {"url": url, "text": text[:200]})
+                if column not in listing:
+                    if len(self._elsewhere[column]) < MAX_MISSING_LINKS:
+                        self._elsewhere[column].add(key)
+                elif not link.menu:
+                    of_column = self._listed[column]
+                    if sum(map(len, of_column.values())) < MAX_MISSING_LINKS:
+                        entry = {"url": url, "text": text[:200]}
+                        of_column.setdefault(page_url, {}).setdefault(key, entry)
+        sentences = reader.sentences()
+        for column, pattern in _SAID_RE.items():
+            for n, words in _pointed_links(sentences, pattern):
+                target, text = targets[n], reader.found[n].text()
+                if target and not _ASK_RE.search(_unaccented(f"{_words_of(target[0])} {text}")):
+                    self._say(column, target, text, page_url, words)
+
+    def _say(
+        self, column: str, target: tuple[str, str], text: str, page_url: str, words: str
+    ) -> None:
+        url, key = target
+        if len(self._said[column]) < MAX_NAMING_LINKS:
+            self._said[column].setdefault(
+                key, {"url": url, "text": text[:200], "page": page_url, "words": words[:300]}
+            )
 
     def record(self, column: str) -> dict[str, object]:
         """For a search record: how many such ``pages``, whether there are ``more`` than were
-        kept, and those ``naming`` the subject of ``column``."""
+        kept, and those ``naming`` the subject of ``column``; the links that are ``said`` to lead
+        to the answer; and per listing how many ``entries`` are missing, with the first ones."""
+        entries: list[dict[str, object]] = []
+        for page, links in self._listed[column].items():
+            own = [link for key, link in links.items() if key not in self._elsewhere[column]]
+            if len(own) >= MIN_MISSING_ENTRIES and len(entries) < MAX_NAMING_LINKS:
+                entries.append({"page": page, "missing": len(own), "links": own[:MAX_NAMING_LINKS]})
         return {"pages": len(self._missing), "more": self._more,
-                "naming": list(self._naming[column].values())}  # fmt: skip
+                "naming": list(self._naming[column].values()),
+                "said": list(self._said[column].values()), "entries": entries}  # fmt: skip
+
+
+def _words_of(url: str) -> str:
+    """The path and query of an address, for the words in them."""
+    parts = urlsplit(url)
+    return f"{unquote(parts.path)} {unquote(parts.query)}"
 
 
 def _unaccented(text: str) -> str:
@@ -948,17 +1144,23 @@ def _unaccented(text: str) -> str:
 def _links_gap(record: Mapping[str, Any]) -> str:
     """Why the links of :class:`MissingLinks` do not let ``record`` give the state."""
     links = record.get("missing_links")
-    naming = links.get("naming") if isinstance(links, Mapping) else None
     if not isinstance(links, Mapping) or type(links.get("pages")) is not int:
-        naming = None
-    if not isinstance(naming, list):
+        links = {}
+    naming, said, entries = (links.get(k) for k in ("naming", "said", "entries"))
+    if not (isinstance(naming, list) and isinstance(said, list) and isinstance(entries, list)):
         return "linked pages that are not stored were not looked for (site-columns --check-pages)"
-    if not naming:
-        return ""
     subject = _SUBJECT_NAME[record["kind"]]
+    why = []
     if len(naming) == 1:
-        return f"1 linked page or document that is not stored names {subject}"
-    return f"{len(naming)} linked pages or documents that are not stored name {subject}"
+        why.append(f"1 linked page or document that is not stored names {subject}")
+    elif naming:
+        why.append(f"{len(naming)} linked pages or documents that are not stored name {subject}")
+    if said:
+        why.append(f"a stored page says that {subject} is behind a link that is not stored")
+    if entries:
+        most = max(e["missing"] for e in entries)
+        why.append(f"{most} entries of a stored {_LISTING_NAME[record['kind']]} are not stored")
+    return "; ".join(why)
 
 
 # --- search record ----------------------------------------------------------------------------
@@ -1159,6 +1361,46 @@ def mark_not_disclosed(
             shown[column.key] = shown.get(column.key, 0) + 1
     return {"records": len(searches), "value_kept": value_kept, "not_disclosed": shown,
             "left_blank": left}  # fmt: skip
+
+
+def blank_reasons(columns: Sequence[Column], left_blank: Mapping[str, str]) -> dict[str, str]:
+    """Why the search left a cell blank, by the ``entity:column number`` of the map's cells.
+
+    ``left_blank`` is of the report of :func:`mark_not_disclosed`. ``columns`` are those of the
+    finished map: a cell that has something to show, for example an operator's word, is left out.
+    """
+    at = {c.key: n for n, c in enumerate(columns)}
+    found = {}
+    for place, why in left_blank.items():
+        eid, _, kind = place.partition(":")
+        n = at.get(COLUMNS[kind][0])
+        if n is not None and int(eid) not in columns[n].cells:
+            found[f"{eid}:{n}"] = why
+    return found
+
+
+def with_blank_reasons(page_html: str, reasons: Mapping[str, str]) -> str:
+    """A rendered map page whose blank cells tell the ``reasons`` of :func:`blank_reasons`.
+
+    The reason goes where the map keeps the note of any cell: the title of a grid cell and the
+    data of the drill-down. It is added to the page and not to the columns, because a cell of a
+    column is counted: as a value, or as 'not disclosed'. These stay blank in every count.
+    """
+    data = []
+    for key, gap in reasons.items():
+        why = f"left blank after the search: {gap}"
+        end, title = ' data-s="not_stated"', html.escape(why).replace("\\", r"\\")
+        page_html = re.sub(
+            rf'( data-k="{re.escape(key)}" data-r="[^"]*"{end})></td>',
+            rf'\g<1> title="{title}"></td>',
+            page_html,
+        )
+        cell = {"s": "not_stated", "v": "", "t": why, "h": "", "d": {"why": why}}
+        data.append(json.dumps({key: cell})[1:-1].replace("</", r"<\/"))
+    head, mark, rest = page_html.partition('"cells":{')  # the first: quotes inside data are escaped
+    if not data or not mark or 'id="cap-data"' not in head:
+        return page_html
+    return head + mark + ",".join(data) + ("" if rest.startswith("}") else ",") + rest
 
 
 # --- map --------------------------------------------------------------------------------------
