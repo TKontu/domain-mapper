@@ -36,6 +36,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
+VIEWPORT: Final = '<meta name="viewport" content="width=device-width,initial-scale=1">'
+"""The ``<head>`` line by which a phone shows a page at a readable size; once per page."""
+NARROW_TABLE_CSS: Final = "@media (max-width:760px){table{display:block;overflow-x:auto}}"
+"""Goes with :data:`VIEWPORT`: on a phone a wide table scrolls by itself, not the whole page."""
 TAXONOMY_PURPOSE: Final = "capability_taxonomy"
 PROMPT_VERSION: Final = "v1"  # PV-01: bump on any prompt-template change
 MIN_SHARE: Final = 0.30
@@ -919,7 +923,7 @@ def minimal_entity_page(name: str, items: Sequence[Item], entity_id: int) -> str
     """CAPMAP-PAGE-603: a page for a provider with verified items but no rubric entity page."""
     title = html.escape(name)
     return (
-        f'<!doctype html><html><head><meta charset="utf-8"><title>{title}</title></head>'
+        f'<!doctype html><html><head><meta charset="utf-8">{VIEWPORT}<title>{title}</title></head>'
         f"<body>\n<h1>{title}</h1>\n{render_profile(items, entity_id)}\n"
         f"<p>{NO_ASSESSMENT}</p>\n</body></html>\n"
     )
@@ -1068,9 +1072,9 @@ def render_map(
     by_group = [(g, cs) for g, cs in by_group if cs]
     facets = provider_facets(columns)
     index = {id(c): i for i, c in enumerate(columns)}
-    css = _CSS + (_OPERATOR_CSS if has_operator(columns) else "")
+    css = _CSS + NARROW_TABLE_CSS + (_OPERATOR_CSS if has_operator(columns) else "")
     out = [
-        "<!doctype html><html><head><meta charset='utf-8'>",
+        f"<!doctype html><html><head><meta charset='utf-8'>{VIEWPORT}",
         f"<title>{html.escape(title)}</title><style>{css}</style></head><body>",
         f"<h1>{html.escape(title)}</h1>",
         '<div class="filters">',

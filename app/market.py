@@ -21,6 +21,7 @@ from typing import Any, Final
 
 from app.matrix import _inventory
 from app.mosaic import _STYLE, _e
+from core.capability_map import VIEWPORT
 from core.scope_pack import ScopePack
 
 _COVERS: Final = "self_delivered"
@@ -259,7 +260,7 @@ def render_market(
     title = f"{_e(pack.scope.id)} {_e(pack.scope.version)}: market"
     parts = [
         "<!DOCTYPE html>",
-        '<html><head><meta charset="utf-8">',
+        f'<html><head><meta charset="utf-8">{VIEWPORT}',
         f"<title>{title}</title>",
         f"<style>{_STYLE}</style></head><body>",
         f"<h1>{title}</h1>",
