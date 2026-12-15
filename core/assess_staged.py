@@ -1010,10 +1010,11 @@ def _finish(
 
 BATCH_PURPOSE: Final = "assess_extract_staged_batch"
 BATCH_PROMPT_VERSION: Final = "cv07b-v1"
-# Characters per batch call: each criterion's head (question and status lines), its evidence
-# section header and its packed evidence (chunk text plus headers). A batch whose criteria would
-# exceed it is split into several calls; a single criterion above it is sent alone. Never drops a
-# criterion. The shared context block is not counted.
+# Characters per batch call: the shared context block (when brief is given), each criterion's head
+# (question and status lines), its evidence section header and its packed evidence (chunk text plus
+# headers). A batch whose criteria plus context would exceed it is split into several calls; a
+# single criterion above it is sent alone. Never drops a criterion. Fixed instruction text is not
+# counted.
 MAX_BATCH_EVIDENCE_CHARS: Final = 24000
 
 
@@ -1057,26 +1058,49 @@ def _unit_cost(
     return len(_criterion_head(rubric, c)) + len(_evidence_section(c, used, headings))
 
 
+def _batch_union(
+    packed: Sequence[tuple[BatchUnit, Sequence[tuple[int, str]]]],
+) -> list[CurrentOffering]:
+    """Deduped offering items across ``packed`` in first-seen order."""
+    union: list[CurrentOffering] = []
+    seen: set[int] = set()
+    for unit, _ in packed:
+        for it in unit.items:
+            if it.id not in seen:
+                seen.add(it.id)
+                union.append(it)
+    return union
+
+
 def plan_batches(
     packed: Sequence[tuple[BatchUnit, list[tuple[int, str]]]],
     cap: int,
     headings: Headings | None = None,
     *,
     rubric: Rubric | None = None,
+    brief: CurrentBrief | None = None,
 ) -> list[list[tuple[BatchUnit, list[tuple[int, str]]]]]:
     """Greedy split in input order so each batch stays within ``cap`` characters.
 
     With ``rubric`` each criterion costs its head, section header and evidence (the strings
-    ``build_batch_prompt`` emits); without it, its formatted evidence only.
+    ``build_batch_prompt`` emits); without it, its formatted evidence only. With ``brief`` each
+    batch also counts ``context_block(brief, union)`` for its deduped offering union. A single
+    criterion above ``cap`` is still emitted alone.
     """
     batches: list[list[tuple[BatchUnit, list[tuple[int, str]]]]] = []
     current: list[tuple[BatchUnit, list[tuple[int, str]]]] = []
     size = 0
     for entry in packed:
         cost = _unit_cost(entry[0], entry[1], headings, rubric)
-        if current and size + cost > cap:
-            batches.append(current)
-            current, size = [], 0
+        if current:
+            ctx = (
+                len(context_block(brief, _batch_union([*current, entry])))
+                if brief is not None
+                else 0
+            )
+            if size + cost + ctx > cap:
+                batches.append(current)
+                current, size = [], 0
         current.append(entry)
         size += cost
     if current:
@@ -1096,11 +1120,7 @@ def build_batch_prompt(
     identity: EntityIdentity | None = None,
 ) -> str:
     """One prompt for several criteria: one context block, then per criterion its evidence."""
-    union: list[CurrentOffering] = []
-    for unit, _ in packed:
-        for it in unit.items:
-            if all(it.id != seen.id for seen in union):
-                union.append(it)
+    union = _batch_union(packed)
     head: list[str] = []
     sections: list[str] = []
     for unit, used in packed:
@@ -1230,8 +1250,10 @@ def assess_staged_batch(
     kept = [e for e in packed if e[0].criterion.id not in skip]
     skipped = [e for e in packed if e[0].criterion.id in skip]
     cap = max_batch_chars
-    groups = [(g, calibrate_weak) for g in plan_batches(kept, cap, headings, rubric=rubric)]
-    groups += [(g, False) for g in plan_batches(skipped, cap, headings, rubric=rubric)]
+    groups = [
+        (g, calibrate_weak) for g in plan_batches(kept, cap, headings, rubric=rubric, brief=brief)
+    ]
+    groups += [(g, False) for g in plan_batches(skipped, cap, headings, rubric=rubric, brief=brief)]
     for group, group_calibrate in groups:
         ids = [u.criterion.id for u, _ in group]
         sampled: list[dict[str, dict[str, object]]] = []
