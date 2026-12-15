@@ -10,7 +10,10 @@ fetches document links with this stdlib client. One :meth:`DocumentFetcher.fetch
   resolved once and the checked address is the one connected to, so a second DNS answer cannot
   differ. System proxy settings are not used;
 * reads in blocks and stops at ``max_bytes``, or when :data:`_TOTAL_TIMEOUT_S` is over;
-* returns a non-2xx status without its body, for the caller to skip.
+* returns a non-2xx status without its body, for the caller to skip, except that a 5xx response is
+  peeked up to :data:`~adapters.crawl_policy._MAX_CHALLENGE_BYTES` so a protection-service challenge
+  body is kept for :class:`~adapters.crawl_policy.RefusalFetcher`. A 2xx HTML or non-PDF challenge
+  in place of a PDF raises :class:`~adapters.crawl_policy.SiteRefusedError`.
 
 A body counts as a PDF when ``%PDF-`` is in its first 1024 bytes (where readers look for it) and
 its declared type is a PDF type, a generic binary type or absent; the result's ``content_type`` is
@@ -43,6 +46,7 @@ from dataclasses import replace
 from typing import Final
 from urllib.parse import quote, urldefrag, urljoin, urlsplit
 
+from adapters.crawl_policy import _MAX_CHALLENGE_BYTES, SiteRefusedError, challenge_mark
 from adapters.fetcher import (
     DEFAULT_MAX_BYTES,
     Fetcher,
@@ -61,6 +65,7 @@ _MAGIC_WINDOW: Final = 1024
 _META_WINDOW: Final = 4096  # HTML asks for the charset in the first 1024 bytes; sites are later
 _META_CHARSET: Final = re.compile(rb"""<meta[^>]{0,200}?charset\s*=\s*["']?([\w.:-]{1,40})""", re.I)
 _REDIRECT_STATUSES: Final = frozenset({301, 302, 303, 307, 308})
+_HTML_TYPES: Final = frozenset({"text/html", "application/xhtml+xml"})
 _PDF_TYPES: Final = frozenset(
     {"application/pdf", "application/x-pdf", "application/octet-stream", "binary/octet-stream", ""}
 )
@@ -171,11 +176,25 @@ class DocumentFetcher:
             response = connection.getresponse()
             if response.status in _REDIRECT_STATUSES:
                 return self._redirect_target(url, response.getheader("Location"))
+            declared = (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
+            if 500 <= response.status <= 599:
+                body = self._peek_challenge(response, deadline)
+                if challenge_mark(body):
+                    return FetchResult(url, response.status, declared, body)
+                return FetchResult(url, response.status, "", b"")
             if not 200 <= response.status <= 299:
                 return FetchResult(url, response.status, "", b"")
-            declared = (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
-            content_type = self._content_type(declared, response.getheader("Content-Type") or "")
-            return FetchResult(url, response.status, content_type, self._read(response, deadline))
+            try:
+                content_type = self._content_type(
+                    declared, response.getheader("Content-Type") or ""
+                )
+            except DocumentSkippedError:
+                if declared in _HTML_TYPES:
+                    self._raise_if_challenge(url, response, deadline)
+                raise
+            return FetchResult(
+                url, response.status, content_type, self._read(url, response, deadline)
+            )
         finally:
             connection.close()
 
@@ -202,19 +221,70 @@ class DocumentFetcher:
             raise DocumentSkippedError("redirect_refused")
         return target
 
-    def _read(self, response: http.client.HTTPResponse, deadline: float) -> bytes:
+    def _peek_challenge(
+        self,
+        response: http.client.HTTPResponse,
+        deadline: float,
+        prefix: bytearray | None = None,
+    ) -> bytes:
+        """Read up to ``min(self._max_bytes, _MAX_CHALLENGE_BYTES)`` bytes for a challenge check."""
+        cap = min(self._max_bytes, _MAX_CHALLENGE_BYTES)
+        body = bytearray(prefix) if prefix is not None else bytearray()
+        if len(body) > cap:
+            return b""
+        if response.length is not None and len(body) + response.length > cap:
+            return b""
+        try:
+            while len(body) <= cap:
+                if time.monotonic() > deadline:
+                    return b""
+                remaining = cap + 1 - len(body)
+                block = response.read1(min(_BLOCK_BYTES, remaining))
+                if not block:
+                    break
+                body += block
+                if len(body) > cap or time.monotonic() > deadline:
+                    return b""
+        except (OSError, http.client.HTTPException):
+            return b""
+        return bytes(body)
+
+    def _raise_if_challenge(
+        self,
+        url: str,
+        response: http.client.HTTPResponse,
+        deadline: float,
+        prefix: bytearray | None = None,
+    ) -> None:
+        """Raise :class:`SiteRefusedError` if ``response`` carries a recognised challenge page."""
+        body = self._peek_challenge(response, deadline, prefix=prefix)
+        if mark := challenge_mark(body):
+            raise SiteRefusedError(f"challenge={mark}", final_url=url)
+
+    def _read(self, url: str, response: http.client.HTTPResponse, deadline: float) -> bytes:
         if response.length is not None and response.length > self._max_bytes:
             raise DocumentSkippedError("too_large")
         body = bytearray()
+        checked = False
         while block := response.read1(_BLOCK_BYTES):
             body += block
             if len(body) > self._max_bytes:
                 raise DocumentSkippedError("too_large")
             if time.monotonic() > deadline:
                 raise TransientFetchError("document took too long")
-            if len(body) >= _MAGIC_WINDOW:
-                self._check_start(body[:_MAGIC_WINDOW])  # not a PDF: read no more of it
-        self._check_start(body[:_MAGIC_WINDOW])
+            if not checked and len(body) >= _MAGIC_WINDOW:
+                try:
+                    self._check_start(bytes(body[:_MAGIC_WINDOW]))  # not a PDF: read no more of it
+                except DocumentSkippedError:
+                    self._raise_if_challenge(url, response, deadline, prefix=body)
+                    raise
+                checked = True
+        if not checked:
+            try:
+                self._check_start(bytes(body[:_MAGIC_WINDOW]))
+            except DocumentSkippedError:
+                self._raise_if_challenge(url, response, deadline, prefix=body)
+                raise
         if response.length:
             raise TransientFetchError("document ended early")
         return bytes(body)
@@ -226,7 +296,7 @@ class PageFetcher(DocumentFetcher):
     _accept = "text/html,application/xhtml+xml"
 
     def _content_type(self, declared: str, header: str) -> str:
-        if declared not in ("text/html", "application/xhtml+xml"):
+        if declared not in _HTML_TYPES:
             raise DocumentSkippedError("not_html")
         return header.strip()
 
@@ -235,7 +305,11 @@ class PageFetcher(DocumentFetcher):
 
     def _get(self, url: str, deadline: float) -> FetchResult | str:
         result = super()._get(url, deadline)
-        if isinstance(result, str) or "charset" in result.content_type.lower():
+        if (
+            isinstance(result, str)
+            or not 200 <= result.status <= 299
+            or "charset" in result.content_type.lower()
+        ):
             return result
         named = _META_CHARSET.search(result.body_bytes[:_META_WINDOW])
         try:
