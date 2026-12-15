@@ -107,6 +107,10 @@ class SiteExcludedError(FetchError):
 class SiteRefusedError(FetchError):
     """The host refused this client, now or earlier in the run; the message is the reason."""
 
+    def __init__(self, reason: str, *, final_url: str = "") -> None:
+        super().__init__(reason)
+        self.final_url = final_url
+
 
 def _ascii_host(host: str) -> str:
     """``host`` in lower case without a final dot, in its ASCII (IDNA) spelling if it has one."""
@@ -308,6 +312,12 @@ class RefusalFetcher:
             raise SiteRefusedError(earlier)
         try:
             result = self._inner.fetch(url, render_js=render_js)
+        except SiteRefusedError as exc:
+            why = str(exc)
+            self._refused.end(exc.final_url or url, why)
+            if self._follows_redirects:
+                self._refused.end(url, why)
+            raise
         except SiteExcludedError:
             if self._follows_redirects:
                 self._refused.end(url, "redirect to a barred site")
@@ -321,7 +331,7 @@ class RefusalFetcher:
             self._refused.end(result.final_url, reason)
             if self._follows_redirects:
                 self._refused.end(url, reason)
-            raise SiteRefusedError(reason)
+            raise SiteRefusedError(reason, final_url=result.final_url)
         return result
 
 

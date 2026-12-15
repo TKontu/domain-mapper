@@ -10,12 +10,18 @@ from unittest import mock
 import pytest
 
 from adapters import document_fetcher
+from adapters.crawl_policy import RefusalFetcher, RefusedHosts, SiteRefusedError
 from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError, PageFetcher
 from adapters.fetcher import Fetcher, TransientFetchError
 from adapters.html_parser import HtmlParser
 
 PDF = b"%PDF-1.7\n\x00\xff\xfe binary \x80 body"
 HOST = "http://docs.example.com"
+OTHER_HOST = "http://challenge.example.com"
+CHALLENGE = (
+    b"<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>"
+    b"<script>(function(){window._cf_chl_opt = {cvId: '3'};})();</script></body></html>"
+)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -33,6 +39,7 @@ class _Handler(BaseHTTPRequestHandler):
             "/inside.pdf": f"http://127.0.0.1:{self.server.server_address[1]}/a.pdf",
             "/file.pdf": "file:///etc/hostname",
             "/loop.pdf": "/loop.pdf",
+            "/to-challenge.pdf": f"{OTHER_HOST}/challenge-html.pdf",
         }
         if self.path in redirects:
             self.send_response(302)
@@ -51,6 +58,26 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(PDF, "application/octet-stream")
         elif self.path == "/missing.pdf":
             self.send_error(404)
+        elif self.path == "/503-challenge":
+            self._send(CHALLENGE, "text/html", status=503)
+        elif self.path == "/503-plain":
+            self._send(b"<html><body>Service Unavailable</body></html>", "text/html", status=503)
+        elif self.path == "/503-endless":
+            self.send_response(503)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            try:
+                for _ in range(2000):
+                    self.wfile.write(b"x" * 65536)
+                    _Handler.sent += 65536
+            except OSError:
+                pass
+        elif self.path == "/challenge-html.pdf":
+            self._send(CHALLENGE, "text/html")
+        elif self.path == "/challenge-lying.pdf":
+            self._send(CHALLENGE, "application/pdf")
+        elif self.path == "/challenge-late.pdf":
+            self._send(b"<!-- " + b"x" * 2048 + b" -->" + CHALLENGE, "application/pdf")
         elif self.path == "/short.pdf":
             self._send(PDF, "application/pdf", length=len(PDF) + 10)
         elif self.path == "/endless.pdf":  # no Content-Length: only the read cap can stop it
@@ -67,8 +94,10 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._send(PDF, "application/pdf; charset=binary")
 
-    def _send(self, body: bytes, ctype: str, length: int | None = None) -> None:
-        self.send_response(200)
+    def _send(
+        self, body: bytes, ctype: str, length: int | None = None, *, status: int = 200
+    ) -> None:
+        self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body) if length is None else length))
         self.end_headers()
@@ -84,7 +113,7 @@ def server() -> Iterator[None]:
     real = document_fetcher._public_addresses
 
     def addresses(host: str, port: int) -> list[tuple[str, int]]:
-        if host == "docs.example.com":
+        if host in ("docs.example.com", "challenge.example.com"):
             return [("127.0.0.1", httpd.server_address[1])]
         return real(host, port)
 
@@ -202,5 +231,93 @@ def test_a_page_that_names_its_charset_only_inside_gets_it_in_the_type() -> None
     client = PageFetcher(user_agent="a", accept_redirect=lambda url: True)
     result = client.fetch(f"{HOST}/meta-charset")
     assert result.content_type == "text/html; charset=iso8859-1"
-    page = HtmlParser().parse(result.body_bytes, content_type=result.content_type, url=result.final_url)
+    page = HtmlParser().parse(
+        result.body_bytes, content_type=result.content_type, url=result.final_url
+    )
     assert "k\u00e4ytt\u00f6" in page.markdown
+
+
+@pytest.mark.parametrize("cls", [PageFetcher, DocumentFetcher])
+def test_5xx_challenge_ends_host_through_refusal_fetcher(cls: type[DocumentFetcher]) -> None:
+    refused = RefusedHosts()
+    inner = cls(user_agent="agent/1", accept_redirect=lambda url: True, max_bytes=10_000)
+    client = RefusalFetcher(inner, refused)
+    with pytest.raises(SiteRefusedError, match="^challenge=cloudflare$"):
+        client.fetch(f"{HOST}/503-challenge")
+    assert refused.reason(HOST) == "challenge=cloudflare"
+    with pytest.raises(SiteRefusedError, match="^challenge=cloudflare$"):
+        client.fetch(f"{HOST}/a.pdf")
+    assert len(_Handler.seen) == 1
+
+
+@pytest.mark.parametrize("cls", [PageFetcher, DocumentFetcher])
+def test_5xx_non_challenge_returns_empty_body_and_does_not_end_host(
+    cls: type[DocumentFetcher],
+) -> None:
+    refused = RefusedHosts()
+    inner = cls(user_agent="agent/1", accept_redirect=lambda url: True, max_bytes=10_000)
+    client = RefusalFetcher(inner, refused)
+    result = client.fetch(f"{HOST}/503-plain")
+    assert (result.final_url, result.status, result.content_type, result.body_bytes) == (
+        f"{HOST}/503-plain",
+        503,
+        "",
+        b"",
+    )
+    assert refused.reason(HOST) is None
+
+
+@pytest.mark.parametrize("cls", [PageFetcher, DocumentFetcher])
+def test_5xx_oversized_body_stops_early_and_does_not_end_host(
+    cls: type[DocumentFetcher],
+) -> None:
+    refused = RefusedHosts()
+    inner = cls(user_agent="agent/1", accept_redirect=lambda url: True, max_bytes=1024 * 1024)
+    client = RefusalFetcher(inner, refused)
+    result = client.fetch(f"{HOST}/503-endless")
+    assert (result.final_url, result.status, result.content_type, result.body_bytes) == (
+        f"{HOST}/503-endless",
+        503,
+        "",
+        b"",
+    )
+    assert _Handler.sent < 2000 * 65536
+    assert refused.reason(HOST) is None
+
+
+@pytest.mark.parametrize(
+    "path", ["/challenge-html.pdf", "/challenge-lying.pdf", "/challenge-late.pdf"]
+)
+def test_200_challenge_in_place_of_pdf_raises_site_refused(path: str) -> None:
+    direct = fetcher(max_bytes=10_000)
+    with pytest.raises(SiteRefusedError, match="^challenge=cloudflare$") as caught:
+        direct.fetch(HOST + path)
+    assert caught.value.final_url == HOST + path
+
+    _Handler.seen.clear()
+    refused = RefusedHosts()
+    client = RefusalFetcher(fetcher(max_bytes=10_000), refused)
+    with pytest.raises(SiteRefusedError, match="^challenge=cloudflare$"):
+        client.fetch(HOST + path)
+    assert refused.reason(HOST) == "challenge=cloudflare"
+    with pytest.raises(SiteRefusedError, match="^challenge=cloudflare$"):
+        client.fetch(f"{HOST}/a.pdf")
+    assert len(_Handler.seen) == 1
+
+
+def test_200_challenge_after_redirect_ends_only_answering_host() -> None:
+    refused = RefusedHosts()
+    client = RefusalFetcher(fetcher(max_bytes=10_000), refused)
+    with pytest.raises(SiteRefusedError, match="^challenge=cloudflare$"):
+        client.fetch(f"{HOST}/to-challenge.pdf")
+    assert refused.reason(OTHER_HOST) == "challenge=cloudflare"
+    assert refused.reason(HOST) is None
+
+
+def test_200_non_challenge_html_in_place_of_pdf_still_skips_without_ending_host() -> None:
+    refused = RefusedHosts()
+    client = RefusalFetcher(fetcher(max_bytes=10_000), refused)
+    with pytest.raises(DocumentSkippedError) as caught:
+        client.fetch(f"{HOST}/html.pdf")
+    assert caught.value.reason == "not_pdf"
+    assert refused.reason(HOST) is None

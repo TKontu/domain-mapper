@@ -336,6 +336,23 @@ def test_other_transient_errors_are_still_left_to_the_retry() -> None:
         RefusalFetcher(Inner("never asked"), refused).fetch("https://ok.test/b")
 
 
+@pytest.mark.parametrize("follows_redirects", [False, True])
+def test_refusal_fetcher_records_site_refused_error_from_inner(follows_redirects: bool) -> None:
+    class Inner:
+        def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
+            raise SiteRefusedError("challenge=cloudflare", final_url="https://away.test/doc.pdf")
+
+    refused = RefusedHosts()
+    client = RefusalFetcher(Inner(), refused, follows_redirects=follows_redirects)
+    with pytest.raises(SiteRefusedError, match="^challenge=cloudflare$"):
+        client.fetch("https://ok.test/doc.pdf")
+    assert refused.reason("https://away.test/") == "challenge=cloudflare"
+    if follows_redirects:
+        assert refused.reason("https://ok.test/") == "challenge=cloudflare"
+    else:
+        assert refused.reason("https://ok.test/") is None
+
+
 # --- dossier-sources ------------------------------------------------------------------------------
 
 SITEMAP = b"<urlset>" + b"".join(
