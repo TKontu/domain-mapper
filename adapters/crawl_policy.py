@@ -37,8 +37,10 @@ the ``User-agent`` line that follows a rule; a blank line ends nothing, for the
 rules and the delay alike (CRAWL-727: :func:`_robots_lines` drops blank lines
 before either parser). A group named for the agent wins over the ``*`` group, and
 does not fall back to it when it has no delay. The longest delay of all the groups
-for the same agent counts. ``Allow``/``Disallow`` of repeated groups are the stdlib
-parser's: newer Pythons combine them, 3.12 reads the first group only (residual).
+for the same agent counts. Repeated groups for the same user-agent are merged by
+:func:`_merge_robots_groups` before :class:`urllib.robotparser.RobotFileParser`
+parses them (CRAWL-737), so ``Allow``/``Disallow`` rules across repeated groups
+are enforced consistently on Python 3.12 and newer.
 
 :class:`HostRateLimiter` spaces requests by host. It keeps only the last
 request time per host: two calls for the same host are at least
@@ -513,6 +515,65 @@ def _robots_lines(body: object) -> list[str]:
     return [line for line in _robots_text(body).splitlines() if line.strip()]
 
 
+def _merge_robots_groups(lines: Iterable[str]) -> list[str]:
+    """Merge repeated ``User-agent`` groups into one group per lowercased agent (CRAWL-737).
+
+    RFC 9309 §2.2.1 combines all groups for the same user-agent, whereas Python 3.12's
+    :class:`urllib.robotparser.RobotFileParser` keeps only the first group for each agent
+    (and only the first ``*`` default entry). Emitting one group per distinct lowercased
+    user-agent in first-seen order, with its ``Allow``/``Disallow`` rules in original order,
+    makes repeated groups behave consistently across Python versions.
+    """
+    rules_by_agent: dict[str, list[str]] = {}
+    current_agents: list[str] = []
+    current_rules: list[str] = []
+    state = 0
+
+    def flush() -> None:
+        nonlocal current_agents, current_rules
+        for agent in current_agents:
+            rules_by_agent.setdefault(agent, []).extend(current_rules)
+        current_agents, current_rules = [], []
+
+    for line in lines:
+        comment = line.find("#")
+        if comment >= 0:
+            line = line[:comment]
+        line = line.strip()
+        if not line:
+            continue
+        field, separator, value = line.partition(":")
+        if not separator:
+            continue
+        field = field.strip().lower()
+        if field == "user-agent":
+            if state == 2:
+                flush()
+            agent = unquote(value.strip()).lower()
+            if agent not in current_agents:
+                current_agents.append(agent)
+            state = 1
+        elif field in ("allow", "disallow", "crawl-delay", "request-rate"):
+            if state == 0:
+                continue
+            if field == "allow":
+                current_rules.append(f"Allow: {value.strip()}")
+            elif field == "disallow":
+                current_rules.append(f"Disallow: {value.strip()}")
+            state = 2
+    if state == 2:
+        flush()
+
+    merged: list[str] = []
+    for agent, rules in rules_by_agent.items():
+        merged.append(f"User-agent: {agent}")
+        if rules:
+            merged.extend(rules)
+        else:
+            merged.append("Disallow:")
+    return merged
+
+
 class RobotsPolicy:
     """``robots.txt`` decisions for one user agent, cached per origin.
 
@@ -614,7 +675,7 @@ class RobotsPolicy:
         try:
             lines = _robots_lines(body)
             parser = RobotFileParser()
-            parser.parse(lines)
+            parser.parse(_merge_robots_groups(lines))
             delays = _parse_crawl_delays(lines)
         except Exception:  # noqa: BLE001 - an unparsable body is "disallow"
             return _disallow_all()

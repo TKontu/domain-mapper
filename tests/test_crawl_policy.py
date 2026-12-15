@@ -689,3 +689,153 @@ def test_5xx_or_exception_after_redirect_disallows_all(final: object) -> None:
 def test_non_redirect_3xx_disallows_all() -> None:
     policy = RobotsPolicy(FakeRobots({ROBOTS_URL: (304, b"", "/x")}), USER_AGENT)
     assert policy.allowed("https://example.com/ok") is False
+
+
+# --- CRAWL-737: RFC 9309 §2.2.1 repeated User-agent groups ----------------------------------
+
+
+def _parsed_entries(policy: RobotsPolicy, url: str = "https://example.com/page") -> list[object]:
+    parser = policy._rules_for(url).parser
+    assert parser is not None
+    entries = list(parser.entries)
+    if parser.default_entry is not None and parser.default_entry not in entries:
+        entries.append(parser.default_entry)
+    return entries
+
+
+def test_repeated_star_groups_merge_into_one_entry_and_enforce_all_rules() -> None:
+    body = (
+        b"User-agent: *\nDisallow: /first\n\nUser-agent: *\nAllow: /second/ok\nDisallow: /second\n"
+    )
+    policy, _ = make_policy(body)
+    assert policy.allowed("https://example.com/first/x") is False
+    assert policy.allowed("https://example.com/second/secret") is False
+    assert policy.allowed("https://example.com/second/ok") is True
+    assert policy.allowed("https://example.com/public") is True
+
+    entries = _parsed_entries(policy)
+    agents = [agent.lower() for entry in entries for agent in entry.useragents]  # type: ignore[attr-defined]
+    assert agents == ["*"]
+    assert len(entries) == 1
+
+
+def test_repeated_specific_agent_groups_merge_case_insensitively() -> None:
+    body = (
+        b"User-agent: Research-Crawler\nDisallow: /first\n\n"
+        b"User-agent: *\nDisallow: /star-only\n\n"
+        b"User-agent: research-crawler\nAllow: /second/ok\nDisallow: /second\n"
+    )
+    crawler, _ = make_policy(body, user_agent="Research-Crawler/1.0")
+    other, _ = make_policy(body, user_agent="OtherBot/1.0")
+
+    assert crawler.allowed("https://example.com/first") is False
+    assert crawler.allowed("https://example.com/second/secret") is False
+    assert crawler.allowed("https://example.com/second/ok") is True
+    assert crawler.allowed("https://example.com/star-only") is True
+
+    assert other.allowed("https://example.com/star-only") is False
+    assert other.allowed("https://example.com/first") is True
+    assert other.allowed("https://example.com/second/secret") is True
+
+    entries = _parsed_entries(crawler)
+    agents = [agent.lower() for entry in entries for agent in entry.useragents]  # type: ignore[attr-defined]
+    assert agents == ["research-crawler", "*"]
+    assert len(entries) == 2
+
+
+def test_multi_agent_group_and_later_single_agent_group_merge_independently() -> None:
+    body = (
+        b"User-agent: AgentA\nUser-agent: AgentB\nDisallow: /shared\n\n"
+        b"User-agent: agenta\nDisallow: /a-only\n"
+    )
+    agent_a, _ = make_policy(body, user_agent="AgentA/1.0")
+    agent_b, _ = make_policy(body, user_agent="AgentB/1.0")
+
+    assert agent_a.allowed("https://example.com/shared/x") is False
+    assert agent_a.allowed("https://example.com/a-only/x") is False
+    assert agent_a.allowed("https://example.com/public") is True
+
+    assert agent_b.allowed("https://example.com/shared/x") is False
+    assert agent_b.allowed("https://example.com/a-only/x") is True
+    assert agent_b.allowed("https://example.com/public") is True
+
+    entries = _parsed_entries(agent_a)
+    agents = [agent.lower() for entry in entries for agent in entry.useragents]  # type: ignore[attr-defined]
+    assert agents == ["agenta", "agentb"]
+    assert len(entries) == 2
+
+
+def test_repeated_groups_preserve_agent_and_rule_order_for_parser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.robotparser import RobotFileParser
+
+    captured: list[list[str]] = []
+    real_parse = RobotFileParser.parse
+
+    def spy_parse(self: RobotFileParser, lines: object) -> None:
+        materialized = list(lines)  # type: ignore[call-overload]
+        captured.append(materialized)
+        real_parse(self, materialized)
+
+    monkeypatch.setattr(RobotFileParser, "parse", spy_parse)
+
+    body = (
+        b"User-agent: Research-Crawler\n"
+        b"Disallow: /a # trailing comment\n"
+        b"User-agent: AgentB\n"
+        b"User-agent: research-crawler\n"
+        b"Allow: /b/ok\n"
+        b"Disallow: /b\n"
+        b"User-agent: *\n"
+        b"Disallow: /star1\n"
+        b"User-agent: *\n"
+        b"Disallow: /star2\n"
+    )
+    policy, _ = make_policy(body, user_agent="Research-Crawler/1.0")
+    assert policy.allowed("https://example.com/a") is False
+    assert captured == [
+        [
+            "User-agent: research-crawler",
+            "Disallow: /a",
+            "Allow: /b/ok",
+            "Disallow: /b",
+            "User-agent: agentb",
+            "Allow: /b/ok",
+            "Disallow: /b",
+            "User-agent: *",
+            "Disallow: /star1",
+            "Disallow: /star2",
+        ]
+    ]
+
+
+def test_delay_only_group_still_shadows_star_for_allowed() -> None:
+    body = b"User-agent: PoliteBot\nCrawl-delay: 5\n\nUser-agent: *\nDisallow: /secret\n"
+    polite, _ = make_policy(body, user_agent="PoliteBot/1.0")
+    other, _ = make_policy(body, user_agent="OtherBot/1.0")
+
+    assert polite.allowed("https://example.com/secret") is True
+    assert polite.crawl_delay("https://example.com/secret") == 5.0
+    assert other.allowed("https://example.com/secret") is False
+
+
+def test_duplicate_agent_in_same_group_does_not_duplicate_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.robotparser import RobotFileParser
+
+    captured: list[list[str]] = []
+    real_parse = RobotFileParser.parse
+
+    def spy_parse(self: RobotFileParser, lines: object) -> None:
+        materialized = list(lines)  # type: ignore[call-overload]
+        captured.append(materialized)
+        real_parse(self, materialized)
+
+    monkeypatch.setattr(RobotFileParser, "parse", spy_parse)
+
+    body = b"User-agent: PoliteBot\nUser-agent: politebot\nDisallow: /a\n"
+    policy, _ = make_policy(body)
+    assert policy.allowed("https://example.com/a") is False
+    assert captured == [["User-agent: politebot", "Disallow: /a"]]
