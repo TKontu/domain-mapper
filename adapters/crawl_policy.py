@@ -70,7 +70,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Final
-from urllib.parse import SplitResult, unquote, urljoin, urlsplit
+from urllib.parse import SplitResult, quote, unquote, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
 from adapters.fetcher import Fetcher, FetchError, FetchResult, TransientFetchError
@@ -566,7 +566,7 @@ def _merge_robots_groups(lines: Iterable[str]) -> list[str]:
 
     merged: list[str] = []
     for agent, rules in rules_by_agent.items():
-        merged.append(f"User-agent: {agent}")
+        merged.append(f"User-agent: {quote(agent, safe='*')}")
         if rules:
             merged.extend(rules)
         else:

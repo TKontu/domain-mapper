@@ -839,3 +839,51 @@ def test_duplicate_agent_in_same_group_does_not_duplicate_rules(
     policy, _ = make_policy(body)
     assert policy.allowed("https://example.com/a") is False
     assert captured == [["User-agent: politebot", "Disallow: /a"]]
+
+
+def test_percent_encoded_user_agents_round_trip_without_wildcard_or_double_unquote(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.robotparser import RobotFileParser
+
+    captured: list[list[str]] = []
+    real_parse = RobotFileParser.parse
+
+    def spy_parse(self: RobotFileParser, lines: object) -> None:
+        materialized = list(lines)  # type: ignore[call-overload]
+        captured.append(materialized)
+        real_parse(self, materialized)
+
+    monkeypatch.setattr(RobotFileParser, "parse", spy_parse)
+
+    body = (
+        b"User-agent: %23badbot\nDisallow: /\n\n"
+        b"User-agent: %20\nDisallow: /\n\n"
+        b"User-agent: foo%2520bar\nDisallow: /only-foo\n"
+    )
+    crawler, _ = make_policy(body, user_agent="Research-Crawler/1.0")
+    assert crawler.allowed("https://example.com/a") is True
+    assert captured == [
+        [
+            "User-agent: %23badbot",
+            "Disallow: /",
+            "User-agent: %20",
+            "Disallow: /",
+            "User-agent: foo%2520bar",
+            "Disallow: /only-foo",
+        ]
+    ]
+
+    # Single-group parity with stdlib RobotFileParser: foo%2520bar never double-unquotes
+    # to "foo bar", and matches the same agent spelling as stdlib on both 3.12 and 3.14.
+    foo_body = b"User-agent: foo%2520bar\nDisallow: /only-foo\n"
+    raw_rp = RobotFileParser()
+    real_parse(raw_rp, foo_body.decode().splitlines())
+
+    for ua in ("foo bar/1.0", "foo%20bar/1.0", "foo%2520bar/1.0"):
+        policy, _ = make_policy(foo_body, user_agent=ua)
+        assert policy.allowed("https://example.com/only-foo") is raw_rp.can_fetch(
+            ua, "https://example.com/only-foo"
+        )
+    foo_space, _ = make_policy(foo_body, user_agent="foo bar/1.0")
+    assert foo_space.allowed("https://example.com/only-foo") is True
