@@ -232,7 +232,7 @@ def _with_texts(engine: Engine, ids: Sequence[int]) -> list[tuple[int, str]]:
 
 
 def carried_evidence(engine: Engine, entity_id: int, criterion_id: str) -> list[tuple[int, str]]:
-    """The current chunks with the quotes of the pair's last quoted answer (RETR-735).
+    """The current chunks with the quotes of the pair's last quoted answer (RETR-735, RETR-740).
 
     The last quoted answer is the latest assessment that is not silent and has a grounded quote.
     A chunk has a quote when its :func:`normalise_text` contains the quote's. Only chunks that
@@ -240,7 +240,8 @@ def carried_evidence(engine: Engine, entity_id: int, criterion_id: str) -> list[
     quote order, each quote not yet in a chosen chunk adds one: the chunk it was cited from if
     that is still current, else the lowest id. At most :data:`CARRIED_MAX`.
 
-    Scale: one answer's quotes; the entity's chunk texts stream in pages of 500.
+    Scale: one answer's quotes; an indexed cited-chunk lookup runs first, and the streamed
+    fallback scan (pages of 500) runs only for unresolved quotes and exits once all are matched.
     Production callers: ``landscape assess --staged --carry-evidence`` (``app/cli.py``) and
     :func:`core.assess_staged.lost_passage`.
     """
@@ -268,25 +269,54 @@ def carried_evidence(engine: Engine, entity_id: int, criterion_id: str) -> list[
         quotes = [(cited, quote) for cited, quote in quotes if quote]
         if not quotes:
             return []
-        found: dict[int, int] = {}  # place in ``quotes`` -> chunk id
-        stmt = (
-            sa.select(ChunkRow.id, ChunkRow.text)
-            .where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)), present_chunk())
-            .order_by(ChunkRow.id)
-            .execution_options(yield_per=500)
-        )
-        for chunk_id, text in session.execute(stmt):
-            key = normalise_text(text)
+        found: dict[int, tuple[int, str, str]] = {}  # place in ``quotes`` -> (id, text, key)
+        cited_ids = {cited for cited, _ in quotes if cited is not None}
+        if cited_ids:
+            fast_stmt = sa.select(ChunkRow.id, ChunkRow.text).where(
+                ChunkRow.id.in_(cited_ids),
+                ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)),
+                present_chunk(),
+            )
+            cited_chunks = {
+                chunk_id: (text, normalise_text(text))
+                for chunk_id, text in session.execute(fast_stmt)
+            }
             for place, (cited, quote) in enumerate(quotes):
-                if (place not in found or chunk_id == cited) and quote in key:
-                    found[place] = chunk_id
+                if cited in cited_chunks:
+                    text, key = cited_chunks[cited]
+                    if quote in key:
+                        found[place] = (cited, text, key)
+        unresolved = [place for place in range(len(quotes)) if place not in found]
+        if unresolved:
+            stmt = (
+                sa.select(ChunkRow.id, ChunkRow.text)
+                .where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)), present_chunk())
+                .order_by(ChunkRow.id)
+                .execution_options(yield_per=500)
+            )
+            result = session.execute(stmt)
+            try:
+                for chunk_id, text in result:
+                    key = normalise_text(text)
+                    still: list[int] = []
+                    for place in unresolved:
+                        if quotes[place][1] in key:
+                            found[place] = (chunk_id, text, key)
+                        else:
+                            still.append(place)
+                    unresolved = still
+                    if not unresolved:
+                        break
+            finally:
+                result.close()
     out: list[tuple[int, str]] = []
     keys: list[str] = []
     for place, (_, quote) in enumerate(quotes):
         if place not in found or any(quote in key for key in keys):
             continue
-        out += _with_texts(engine, [found[place]])
-        keys.append(normalise_text(out[-1][1]))
+        chunk_id, text, key = found[place]
+        out.append((chunk_id, text))
+        keys.append(key)
         if len(out) == CARRIED_MAX:
             break
     return out
