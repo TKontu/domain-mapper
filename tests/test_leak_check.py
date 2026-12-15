@@ -14,6 +14,10 @@ PRIVATE_IDS = (
     "zqx_secret_offer",
     "zqx-barred.test",
     "zqx-vendor.test",
+    "private-reg.example",
+    "private-dir.example",
+    "barred-priv.example",
+    "feed.priv.example",
 )
 
 
@@ -45,6 +49,11 @@ def repo(tmp_path: Path) -> Path:
         r / "scopes/_example/seed/entities.yaml",
         "entities:\n  - id: alpha_lingua\n    website: https://www.alpha-lingua.example/\n",
     )
+    _write(
+        r / "scopes/_example/sources.yaml",
+        "sources:\n  - id: example_directory\n"
+        '    params: {base_url: "https://directory.example/"}\n',
+    )
     _write(r / "README.md", "status ids: strong weak\n")
     _git(r, "add", ".")
     _git(r, "commit", "-q", "-m", "base")
@@ -68,6 +77,31 @@ def repo(tmp_path: Path) -> Path:
         "entities:\n"
         "  - id: zqx_vendor_ent\n    website: https://www.zqx-vendor.test/about\n"
         "  - id: alpha_lingua\n    website: https://alpha-lingua.example/\n",
+    )
+    _write(
+        r / "scopes/priv/sources.yaml",
+        "sources:\n"
+        "  - id: zqx_reg_source\n"
+        "    params:\n"
+        "      base_url: https://private-reg.example/api\n"
+        "      url: https://www.private-dir.example/list\n"
+        "      public_url: https://directory.example/api\n"
+        "      rel_url: /about\n"
+        "      mail_url: mailto:info@priv.example\n"
+        "      file_url: file:///etc/hosts\n"
+        "      ftp_url: ftp://ftp.priv.example/dump\n"
+        "      bad_url: 789\n"
+        "    domains:\n"
+        "      - barred-priv.example\n"
+        "      - 123\n"
+        "      - null\n"
+        "    urls:\n"
+        "      - https://feed.priv.example/rss\n"
+        "      - /about\n"
+        "      - mailto:info@priv.example\n"
+        "      - file:///etc/hosts\n"
+        "      - 456\n"
+        "      - null\n",
     )
     return r
 
@@ -189,6 +223,61 @@ def test_domain_substring_non_match_ignored(repo: Path) -> None:
         repo,
         "notes.md",
         "notzqx-vendor.test not-zqx-vendor.test zqx-vendor.testx a.b localhost\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 0, proc.stdout
+    _assert_no_ids(proc)
+
+
+def test_private_url_and_base_url_hosts_hit(repo: Path) -> None:
+    _commit(
+        repo,
+        "notes.md",
+        "api https://PRIVATE-REG.EXAMPLE/v1\n"
+        "dir https://www.private-dir.example/items\n"
+        "bare private-dir.example\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 1
+    assert f"notes.md:1: private id (length {len('private-reg.example')})" in proc.stdout
+    assert f"notes.md:2: private id (length {len('private-dir.example')})" in proc.stdout
+    assert f"notes.md:3: private id (length {len('private-dir.example')})" in proc.stdout
+    assert "3 hit(s)" in proc.stdout
+    _assert_no_ids(proc)
+
+
+def test_private_domains_and_urls_lists_hit(repo: Path) -> None:
+    _commit(
+        repo,
+        "notes.md",
+        "blocked barred-priv.example\nfeed https://FEED.PRIV.EXAMPLE/atom\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 1
+    assert "notes.md:1" in proc.stdout
+    assert "notes.md:2" in proc.stdout
+    assert f"length {len('barred-priv.example')}" in proc.stdout
+    assert f"length {len('feed.priv.example')}" in proc.stdout
+    _assert_no_ids(proc)
+
+
+def test_public_base_url_host_in_origin_main_ignored(repo: Path) -> None:
+    _commit(
+        repo,
+        "notes.md",
+        "public register: https://www.directory.example/search\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 0, proc.stdout
+    _assert_no_ids(proc)
+
+
+def test_non_http_urls_relative_paths_and_non_strings_ignored(repo: Path) -> None:
+    _commit(
+        repo,
+        "notes.md",
+        "paths /about mailto:info@priv.example priv.example file:///etc/hosts "
+        "ftp://ftp.priv.example/dump 123 456 789\n",
     )
     proc = _run(repo)
     assert proc.returncode == 0, proc.stdout

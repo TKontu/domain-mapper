@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""LG-01 / LG-02: refuse outgoing diffs that carry private scope-pack ids or domains (D-003).
+"""LG-01/LG-02/LG-742: refuse outgoing diffs carrying private scope-pack ids or domains (D-003).
 
-Collects every ``id`` / ``*_id`` value, ``domain`` value, and normalized ``website`` hostname from
-the YAML files of each private pack under ``scopes/*/`` (``_example`` is public and skipped), drops
+Collects every ``id`` / ``*_id`` value, ``domain`` / ``domains`` / ``*_domains`` value, and
+normalized hostname from ``website``, ``url`` / ``*_url``, and ``urls`` / ``*_urls`` fields in the
+YAML files of each private pack under ``scopes/*/`` (``_example`` is public and skipped), drops
 tokens that already occur in the tracked public tree at ``origin/main`` (generic engine words and
 public domains), and checks the added lines of a git diff for whole-word/host matches. A matched
 token is NEVER printed: only file, line number and length. Exit 1 on a hit; exit 0 with
@@ -44,12 +45,25 @@ def _normalize_domain(raw: str) -> str | None:
 
 def _website_host(raw: str) -> str | None:
     text = raw.strip()
-    if not text:
+    if not text or text.startswith("/"):
         return None
-    try:
-        parsed = urlsplit(text if "://" in text else f"https://{text}")
-    except ValueError:
-        return None
+    if "://" in text:
+        try:
+            parsed = urlsplit(text)
+        except ValueError:
+            return None
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None
+    else:
+        head = text.split("/", 1)[0]
+        if ":" in head:
+            _, port = head.split(":", 1)
+            if not port.isdigit():
+                return None
+        try:
+            parsed = urlsplit(f"https://{text}")
+        except ValueError:
+            return None
     if not parsed.hostname:
         return None
     return _normalize_domain(parsed.hostname)
@@ -66,10 +80,24 @@ def _walk_ids(node: Any, out: set[str]) -> None:
                     host = _normalize_domain(value)
                     if host:
                         out.add(host)
-                elif key == "website" and isinstance(value, str):
+                elif (key == "website" or key == "url" or key.endswith("_url")) and isinstance(
+                    value, str
+                ):
                     host = _website_host(value)
                     if host:
                         out.add(host)
+                elif (key == "domains" or key.endswith("_domains")) and isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, str):
+                            host = _normalize_domain(item)
+                            if host:
+                                out.add(host)
+                elif (key == "urls" or key.endswith("_urls")) and isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, str):
+                            host = _website_host(item)
+                            if host:
+                                out.add(host)
             _walk_ids(value, out)
     elif isinstance(node, list):
         for item in node:
