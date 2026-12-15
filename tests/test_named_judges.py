@@ -455,3 +455,68 @@ def test_cli_named_judge_shows_providers_before_preflight(
     assert "DM_JUDGE2_MODEL kimi-k2 on provider kimi" in estimate
     assert res.output.index("estimate:") < res.output.index("preflight ok")
     assert not any(s in res.output for s in ("k-ds", "k-kimi", "://"))
+
+
+@pytest.mark.parametrize(
+    ("judge_opt", "env_cap", "cli_cap", "expected"),
+    [
+        ("model", None, None, 4096),
+        ("model", "8192", None, 8192),
+        ("model", None, "512", 512),
+        ("model2", None, None, 4096),
+        ("model2", None, "6000", 6000),
+    ],
+)
+def test_cli_named_judge_max_tokens_floor_override_and_preflight(
+    monkeypatch, tmp_path: Path, engine, judge_opt, env_cap, cli_cap, expected  # noqa: F811
+) -> None:  # fmt: skip
+    _fixture(engine, cells=1)
+    extra_env: dict[str, str] = {}
+    if judge_opt == "model2":
+        extra_env["DM_JUDGE2_MODEL"] = "kimi/kimi-k2"
+        extra_env["DM_MODEL_RATES"] = "deepseek-v4-flash=0.3/1.2,kimi-k2=0.6/2.5"
+    if env_cap is not None:
+        extra_env["DM_CLOUD_MAX_TOKENS"] = env_cap
+    _named_env(monkeypatch, tmp_path, engine, **extra_env)
+    out = tmp_path / "o.json"
+    model_name = "kimi-k2" if judge_opt == "model2" else "deepseek-v4-flash"
+    fakes = [SeqLLM([{}]), SeqLLM([YES])]
+    if judge_opt == "model2":
+        # Both DM_JUDGE_MODEL and DM_JUDGE2_MODEL are preflighted when both are set.
+        pre1, pre2, judge = SeqLLM([{}]), SeqLLM([{}]), SeqLLM([YES])
+        pre1.model, pre2.model, judge.model = "deepseek-v4-flash", model_name, model_name
+        fakes = [pre1, pre2, judge]
+    else:
+        for f in fakes:
+            f.model = model_name
+    args = [
+        "support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", judge_opt,
+        "--max-usd", "1.5", "--out", str(out),
+    ]  # fmt: skip
+    if cli_cap is not None:
+        args.extend(["--max-tokens", cli_cap])
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=fakes) as make:
+        res = CliRunner().invoke(cli.app, args)
+    assert res.exit_code == 0, res.output
+    # Every preflight call keeps PREFLIGHT_MAX_TOKENS (256), unaffected by floor or --max-tokens.
+    for pre_call in make.call_args_list[:-1]:
+        assert pre_call.kwargs["max_tokens"] == cli.PREFLIGHT_MAX_TOKENS == 256
+    assert make.call_args_list[-1].kwargs["max_tokens"] == expected
+    record = json.loads(out.read_text())
+    assert record["max_tokens"] == expected
+
+
+def test_cli_named_judge_estimate_reflects_max_tokens(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    _named_env(monkeypatch, tmp_path, engine)
+    estimates: list[float] = []
+    for extra in ([], ["--max-tokens", "512"]):
+        out = tmp_path / f"o_{len(estimates)}.json"
+        pre, judge = _judge_pair([YES])
+        with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[pre, judge]):
+            res = _invoke("--out", str(out), *extra)
+        assert res.exit_code == 0, res.output
+        estimates.append(json.loads(out.read_text())["estimate_usd"])
+        with engine.begin() as conn:
+            conn.execute(sa.text("DELETE FROM support_check"))
+    assert estimates[0] > estimates[1]
