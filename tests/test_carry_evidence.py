@@ -16,9 +16,10 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from app import cli
-from core import assess_staged
+from core import assess_staged, retrieve
 from core.assess import SILENT, Extraction, Quote
 from core.assessment_store import AssessmentRetrievalRow, AssessmentRow, record_assessment
+from core.chunk_store import ChunkRow
 from core.retrieve import CARRIED_MAX, carried_evidence
 from core.runs import Run, WorkUnit
 from core.snapshot_store import SnapshotRow
@@ -208,6 +209,71 @@ def test_empty_quote_carries_nothing(engine) -> None:  # noqa: F811
     eid, ids = seed(engine, "acme", ["One."])
     record(engine, eid, [(ids[0], " ")])
     assert carried_evidence(engine, eid, "iso17100") == []
+
+
+def test_fast_path_skips_full_entity_chunk_scan(engine) -> None:  # noqa: F811
+    """RETR-740: when cited chunks are current and match, no full-entity chunk scan runs."""
+    texts = ["Quote A.", "Filler 1.", "Filler 2.", "Quote A.", "Quote B."]
+    eid, ids = seed(engine, "acme", texts)
+    record(engine, eid, [(ids[3], "Quote A."), (ids[4], "Quote B.")])
+    queries: list[str] = []
+
+    def _on_execute(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        queries.append(statement)
+
+    sa.event.listen(engine, "before_cursor_execute", _on_execute)
+    try:
+        got = carried_evidence(engine, eid, "iso17100")
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", _on_execute)
+
+    assert got == [(ids[3], "Quote A."), (ids[4], "Quote B.")]
+    chunk_queries = [sql for sql in queries if "FROM chunk" in sql]
+    assert len(chunk_queries) == 1
+    assert "chunk.id IN" in chunk_queries[0]
+    assert "ORDER BY chunk.id" not in chunk_queries[0]
+
+
+def test_partial_fast_path_and_early_exit_fallback(engine) -> None:  # noqa: F811
+    """RETR-740: resolved cited chunk beats lower-id duplicate; fallback exits once matched."""
+    tail = [f"Tail noise {i}." for i in range(10)]
+    texts = ["Quote A.", "Moved quote B.", *tail, "Quote A.", "Final noise."]
+    eid, ids = seed(engine, "acme", texts)
+    old_sid = fetch(engine, eid, OTHER, ["Moved quote B."])
+    with Session(engine) as s:
+        old_cid = s.scalars(sa.select(ChunkRow.id).where(ChunkRow.snapshot_id == old_sid)).one()
+    fetch(engine, eid, OTHER, ["Superseded."])
+    record(engine, eid, [(ids[12], "Quote A."), (old_cid, "Moved quote B.")])
+
+    with mock.patch.object(retrieve, "normalise_text", wraps=retrieve.normalise_text) as spy:
+        got = carried_evidence(engine, eid, "iso17100")
+
+    assert got == [(ids[12], "Quote A."), (ids[1], "Moved quote B.")]
+    seen_texts = [call.args[0] for call in spy.call_args_list]
+    assert not any(
+        t.startswith("Tail noise") or t in {"Final noise.", "Superseded."} for t in seen_texts
+    )
+
+
+def test_fast_path_rejects_non_present_and_other_entity_cited_chunks(engine) -> None:  # noqa: F811
+    """RETR-740: fast path ignores seq >= parsed_chunks and other-entity chunks, falling back."""
+    eid, ids = seed(engine, "acme", ["Keep.", FACT])
+    other_eid, other_ids = seed(engine, "other", [FACT])
+    assert other_eid != eid
+    # Non-present cited chunk (seq >= parsed_chunks) falls back to a present chunk on another page.
+    with Session(engine) as s, s.begin():
+        s.execute(
+            sa.update(SnapshotRow).where(SnapshotRow.entity_id == eid).values(parsed_chunks=1)
+        )
+    fetch(engine, eid, OTHER, [FACT])
+    record(engine, eid, [(ids[1], FACT)])
+    [(cid, got_text)] = carried_evidence(engine, eid, "iso17100")
+    assert cid != ids[1] and got_text == FACT
+
+    # Other entity's cited chunk is ignored by fast path; fallback resolves own entity's chunk.
+    record(engine, eid, [(other_ids[0], FACT)])
+    [(cid2, got_text2)] = carried_evidence(engine, eid, "iso17100")
+    assert cid2 == cid and got_text2 == FACT
 
 
 # --- evidence of both staged paths --------------------------------------------------------------
