@@ -87,12 +87,18 @@ _REDIRECT_STATUSES: Final = frozenset({301, 302, 303, 307, 308})
 #: Most robots.txt redirects followed before the host counts as unreachable (RFC 9309).
 MAX_ROBOTS_REDIRECTS: Final = 5
 
+#: Most page redirect hops probed before falling through to the inner fetcher (CRAWL-742).
+MAX_PAGE_REDIRECTS: Final = 10
+
 #: Most expanded rule entries emitted by :func:`_merge_robots_groups` before failing closed.
 MAX_ROBOTS_MERGED_RULES: Final = 100_000
 
 #: ``fetch_robots``: ``(robots_url) -> (status, body[, location])``; may raise on failure.
 #: ``location`` is the raw ``Location`` header of a redirect, ``None`` when absent.
 RobotsFetch = Callable[[str], tuple[int, bytes] | tuple[int, bytes, str | None]]
+
+#: ``probe_redirect``: ``(url) -> (status, location)``; one no-redirect HEAD hop (CRAWL-742).
+RedirectProbe = Callable[[str], tuple[int, str | None]]
 
 
 class CrawlPolicyError(ValueError):
@@ -338,18 +344,55 @@ class RefusalFetcher:
 class ExcludingFetcher:
     """A :class:`~adapters.fetcher.Fetcher` that gives nothing from an excluded domain.
 
-    An excluded address is not fetched. The page fetcher service follows redirects itself, so
-    a page that ends on an excluded domain is known only afterwards; it is dropped here, before
-    its body reaches the raw store or the database.
+    An excluded address is not fetched. When ``probe_redirect`` is supplied (for fetchers that
+    follow redirects themselves, such as the page service), HTTP 3xx hops are probed with
+    no-redirect HEAD requests before calling ``inner.fetch`` so a barred redirect target is never
+    requested by the page service (CRAWL-742). The post-fetch ``result.final_url`` check remains
+    as a backstop for JavaScript or meta-refresh redirects before any body reaches the raw store
+    or the database.
     """
 
-    def __init__(self, inner: Fetcher, excluded: ExcludedDomains) -> None:
+    def __init__(
+        self,
+        inner: Fetcher,
+        excluded: ExcludedDomains,
+        *,
+        probe_redirect: RedirectProbe | None = None,
+        max_redirects: int = MAX_PAGE_REDIRECTS,
+    ) -> None:
         self._inner = inner
         self._excluded = excluded
+        self._probe_redirect = probe_redirect
+        self._max_redirects = max_redirects
+
+    def _probe_for_barred_redirect(self, url: str) -> None:
+        assert self._probe_redirect is not None
+        current = url
+        seen = {current}
+        for _ in range(self._max_redirects):
+            try:
+                status, location = self._probe_redirect(current)
+            except Exception:  # noqa: BLE001 - fall through to inner fetcher on probe errors
+                return
+            if status not in _REDIRECT_STATUSES or not location or not location.strip():
+                return
+            next_url = urljoin(current, location.strip())
+            if self._excluded.refuse(next_url):
+                raise SiteExcludedError(self._excluded.why(next_url))
+            try:
+                parts = urlsplit(next_url)
+            except ValueError:
+                return
+            if parts.scheme not in _HTTP_SCHEMES or not parts.hostname or next_url in seen:
+                return
+            seen.add(next_url)
+            current = next_url
 
     def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
         if self._excluded.refuse(url):
             raise SiteExcludedError(self._excluded.why(url))
+        if self._probe_redirect is not None and bool(self._excluded):
+            self._probe_for_barred_redirect(url)
         result = self._inner.fetch(url, render_js=render_js)
         if self._excluded.refuse(result.final_url):
             raise SiteExcludedError(self._excluded.why(result.final_url))

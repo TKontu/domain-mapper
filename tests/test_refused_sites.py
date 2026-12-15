@@ -14,10 +14,12 @@ import yaml
 from adapters import ch_api, scb_api, ytj_api
 from adapters.crawl_policy import (
     ExcludedDomains,
+    ExcludingFetcher,
     FetchBarred,
     RefusalFetcher,
     RefusedHosts,
     RobotsPolicy,
+    SiteExcludedError,
     SiteRefusedError,
     challenge_mark,
     refusal,
@@ -307,6 +309,7 @@ def test_page_service_asks_a_refusing_host_once(
     asked: list[str] = []
     fetcher = service({"https://ok.test/a": first}, asked)
     monkeypatch.setattr(cli, "_make_fetcher", lambda: fetcher)
+    monkeypatch.setattr(cli, "probe_redirect", lambda url, **_: (200, None))
     root = pack(tmp_path, [{**ENTRY, "domain": "kept.test"}])
     result = world.run(
         "crawl", "--scope", str(root), "--page-service", "offline fake",
@@ -523,3 +526,190 @@ def test_dossier_sources_uses_the_stored_pages_of_a_barred_site(
 def test_register_readers_send_a_generic_name(reader: object) -> None:
     name = reader.USER_AGENT  # type: ignore[attr-defined]
     assert name == "register-reader/1.0 (automated)"
+
+
+# --- pre-fetch redirect probe (CRAWL-742) ---------------------------------------------------------
+
+
+class _RecordingFetcher:
+    def __init__(self, final_url: str | None = None) -> None:
+        self.asked: list[str] = []
+        self._final_url = final_url
+
+    def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
+        self.asked.append(url)
+        return answer(self._final_url or url, 200, PAGE)
+
+
+@pytest.mark.parametrize("status", [301, 302])
+def test_excluding_fetcher_probe_blocks_single_hop_redirect_to_barred(status: int) -> None:
+    probed: list[str] = []
+
+    def probe(url: str) -> tuple[int, str | None]:
+        probed.append(url)
+        return status, "https://barred.test/landing"
+
+    inner = _RecordingFetcher()
+    excluded = FetchBarred(ExcludedDomains(), ["barred.test"])
+    fetcher = ExcludingFetcher(inner, excluded, probe_redirect=probe)
+    with pytest.raises(SiteExcludedError, match="not crawled again"):
+        fetcher.fetch("https://ok.test/go")
+    assert inner.asked == []
+    assert probed == ["https://ok.test/go"]
+
+
+def test_excluding_fetcher_probe_blocks_multi_hop_redirect_without_probing_barred() -> None:
+    probed: list[str] = []
+    hops = {
+        "https://a.test/start": (301, "https://b.test/mid"),
+        "https://b.test/mid": (302, "https://barred.test/end"),
+    }
+
+    def probe(url: str) -> tuple[int, str | None]:
+        probed.append(url)
+        return hops[url]
+
+    inner = _RecordingFetcher()
+    excluded = ExcludedDomains(["barred.test"])
+    fetcher = ExcludingFetcher(inner, excluded, probe_redirect=probe)
+    with pytest.raises(SiteExcludedError, match="excluded"):
+        fetcher.fetch("https://a.test/start")
+    assert inner.asked == []
+    assert probed == ["https://a.test/start", "https://b.test/mid"]
+
+
+def test_excluding_fetcher_probe_resolves_relative_location() -> None:
+    probed: list[str] = []
+    hops = {
+        "https://a.test/dir/start": (302, "/step"),
+        "https://a.test/step": (307, "https://barred.test/final"),
+    }
+
+    def probe(url: str) -> tuple[int, str | None]:
+        probed.append(url)
+        return hops[url]
+
+    inner = _RecordingFetcher()
+    excluded = ExcludedDomains(["barred.test"])
+    fetcher = ExcludingFetcher(inner, excluded, probe_redirect=probe)
+    with pytest.raises(SiteExcludedError):
+        fetcher.fetch("https://a.test/dir/start")
+    assert inner.asked == []
+    assert probed == ["https://a.test/dir/start", "https://a.test/step"]
+
+
+def test_excluding_fetcher_probe_stops_on_redirect_loop_and_falls_through() -> None:
+    probed: list[str] = []
+    hops = {
+        "https://a.test/1": (302, "https://b.test/2"),
+        "https://b.test/2": (302, "https://a.test/1"),
+    }
+
+    def probe(url: str) -> tuple[int, str | None]:
+        probed.append(url)
+        return hops[url]
+
+    inner = _RecordingFetcher()
+    excluded = ExcludedDomains(["barred.test"])
+    fetcher = ExcludingFetcher(inner, excluded, probe_redirect=probe)
+    result = fetcher.fetch("https://a.test/1")
+    assert result.status == 200
+    assert probed == ["https://a.test/1", "https://b.test/2"]
+    assert inner.asked == ["https://a.test/1"]
+
+
+def test_excluding_fetcher_probe_exception_falls_through() -> None:
+    def probe(url: str) -> tuple[int, str | None]:
+        raise OSError("network timeout")
+
+    inner = _RecordingFetcher()
+    excluded = ExcludedDomains(["barred.test"])
+    fetcher = ExcludingFetcher(inner, excluded, probe_redirect=probe)
+    result = fetcher.fetch("https://ok.test/a")
+    assert result.status == 200
+    assert inner.asked == ["https://ok.test/a"]
+
+
+@pytest.mark.parametrize("status", [200, 405, 403])
+def test_excluding_fetcher_probe_non_3xx_falls_through(status: int) -> None:
+    probed: list[str] = []
+
+    def probe(url: str) -> tuple[int, str | None]:
+        probed.append(url)
+        return status, None
+
+    inner = _RecordingFetcher()
+    excluded = ExcludedDomains(["barred.test"])
+    fetcher = ExcludingFetcher(inner, excluded, probe_redirect=probe)
+    result = fetcher.fetch("https://ok.test/a")
+    assert result.status == 200
+    assert probed == ["https://ok.test/a"]
+    assert inner.asked == ["https://ok.test/a"]
+
+
+def test_excluding_fetcher_post_fetch_backstop_catches_js_redirect() -> None:
+    inner = _RecordingFetcher(final_url="https://barred.test/js-target")
+    excluded = ExcludedDomains(["barred.test"])
+    fetcher = ExcludingFetcher(inner, excluded, probe_redirect=lambda url: (200, None))
+    with pytest.raises(SiteExcludedError, match="excluded"):
+        fetcher.fetch("https://ok.test/js")
+    assert inner.asked == ["https://ok.test/js"]
+
+
+def test_refusal_fetcher_with_probe_ends_redirecting_host_with_zero_inner_calls() -> None:
+    inner = _RecordingFetcher()
+    excluded = FetchBarred(ExcludedDomains(), ["barred.test"])
+    refused = RefusedHosts()
+    fetcher = RefusalFetcher(
+        ExcludingFetcher(
+            inner,
+            excluded,
+            probe_redirect=lambda url: (302, "https://barred.test/target"),
+        ),
+        refused,
+        follows_redirects=True,
+    )
+    with pytest.raises(SiteExcludedError):
+        fetcher.fetch("https://ok.test/a")
+    assert inner.asked == []
+    assert refused.reason("https://ok.test/b") == "redirect to a barred site"
+
+
+def test_site_fetcher_wires_probe_redirect_only_for_firecrawl_with_exclusions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probed: list[str] = []
+
+    def fake_probe(url: str, *, user_agent: str, timeout_s: float) -> tuple[int, str | None]:
+        probed.append(url)
+        assert user_agent == cli.USER_AGENT
+        assert timeout_s == cli._HTTP_TIMEOUT_S
+        return 302, "https://barred.test/x"
+
+    monkeypatch.setattr(cli, "probe_redirect", fake_probe)
+
+    asked: list[str] = []
+    fc = service({}, asked)
+    excluded = ExcludedDomains(["barred.test"])
+    refused = RefusedHosts()
+    wrapped = cli._site_fetcher(fc, excluded, refused)
+    with pytest.raises(SiteExcludedError):
+        wrapped.fetch("https://ok.test/a")
+    assert probed == ["https://ok.test/a"]
+    assert asked == []
+    assert refused.reason("https://ok.test/b") == "redirect to a barred site"
+
+    # Empty exclusions -> no probe wired
+    probed.clear()
+    wrapped_empty = cli._site_fetcher(fc, ExcludedDomains(), RefusedHosts())
+    assert wrapped_empty.fetch("https://ok.test/a").status == 200
+    assert probed == []
+    assert asked == ["https://ok.test/a"]
+
+    # Non-Firecrawl fetcher -> no probe wired
+    probed.clear()
+    plain = _RecordingFetcher()
+    wrapped_plain = cli._site_fetcher(plain, excluded, RefusedHosts())
+    assert wrapped_plain.fetch("https://ok.test/a").status == 200
+    assert probed == []
+    assert plain.asked == ["https://ok.test/a"]
