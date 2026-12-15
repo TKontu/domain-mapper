@@ -908,7 +908,8 @@ class _Link:
         return " ".join("".join(self.texts).split())
 
 
-_MARKS: Final = str.maketrans("\x01\x02\x03", "   ")
+_HEADING_TAGS: Final = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+_MARKS: Final = str.maketrans("\x01\x02\x03\x04", "    ")
 _LINK_START: Final = re.compile("\x01(\\d+)\x02")
 _LINK_SPAN: Final = re.compile("\x01\\d+\x02[^\x03]*(?:\x03|$)")
 _SENTENCE_END: Final = re.compile(r"(?<=[.!?])\s+(?![a-z\s])")
@@ -920,7 +921,8 @@ class _Links(_VisibleText):
     """Collect the links and frames of a page, its title and first heading, and its visible text.
 
     Image texts and titles count as text of a link. In ``parts`` each link stands as
-    ``\\x01number\\x02text\\x03``, so that :meth:`sentences` knows which links a sentence has.
+    ``\\x01number\\x02text\\x03`` and each heading block (``h1``–``h6``) begins with ``\\x04``, so
+    that :meth:`sentences` knows which links a sentence has and which sentences are headings.
     """
 
     def __init__(self) -> None:
@@ -942,6 +944,8 @@ class _Links(_VisibleText):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         super().handle_starttag(tag, attrs)
+        if tag in _HEADING_TAGS:
+            self._mark("\x04")
         if tag in self._names and not self._names[tag].strip() and not self._count["svg"]:
             self._name = tag
         given = {k: v or "" for k, v in attrs}
@@ -996,17 +1000,18 @@ def _pointed_links(sentences: Sequence[str], subject: re.Pattern[str]) -> Iterat
     """The number of each link behind which a sentence says the ``subject`` is, and the sentence.
 
     The sentence has a word of the subject and one that points to a link, and the link stands in
-    the same sentence. When it has no link but a word of a place ("below", "here", "the button"),
-    it is the next thing on the page, if that is nothing but links: any other text between them
-    can be what the sentence is about.
+    the same sentence. When it has no link, and either has a word of a place ("below", "here",
+    "the button") or is a heading (``h1``–``h6``), it is the next thing on the page, if that is
+    nothing but links: any other text between them can be what the sentence is about.
     """
     for n, marked in enumerate(sentences):
-        said = _LINK_START.sub("", marked)
+        heading = "\x04" in marked
+        said = _LINK_START.sub("", marked).replace("\x04", "")
         if not subject.search(_unaccented(said)):
             continue
         plain = _plain(unicodedata.normalize("NFC", said))
         links = _LINK_START.findall(marked)
-        if not links and _PLACE_RE.search(plain) and n + 1 < len(sentences):
+        if not links and (heading or _PLACE_RE.search(plain)) and n + 1 < len(sentences):
             after = sentences[n + 1]
             links = [] if _plain(_LINK_SPAN.sub("", after)) else _LINK_START.findall(after)
         elif not _POINTS_RE.search(plain):

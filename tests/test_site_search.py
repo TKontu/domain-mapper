@@ -23,7 +23,7 @@ from core.dossier_extract import BundlePage
 from tests.test_cli_assess import engine  # noqa: F401  (engine fixture)
 from tests.test_dossier_extract import EXAMPLE_SCOPE, FakeLLM, _cli_setup
 from tests.test_site_columns import TEXT, _row, _verdicts
-from tests.test_unit_rows import GROUP, LISTED, OTHER, _args
+from tests.test_unit_rows import LISTED, OTHER, _args
 
 EMPTY: dict[str, object] = {"turnaround": [], "price": []}
 PRICE: dict[str, object] = {
@@ -492,6 +492,60 @@ def test_such_words_count_for_a_time_and_for_an_own_page_too() -> None:
     assert _said(page, "turnaround") == ["https://acme.example/order"] and _said(page) == []
     assert _said("<p>L\u00e4pimenoajat n\u00e4et t\u00e4\u00e4lt\u00e4: "
                  f"<a href='{SHOP}'>tilaus</a></p>", "turnaround") == [SHOP]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "<h2>Prices</h2><a href='https://shop.other.example/order'>Order online</a>",
+        "<h2>Prices</h2><p><a href='https://shop.other.example/order'>Order online</a></p>",
+        "<h2>Prices</h2><a href='https://shop.other.example/order'><button>Order online</button></a>",
+        "<h2>Prices</h2><button><a href='https://shop.other.example/order'>Order online</a></button>",
+    ],
+)
+def test_a_heading_followed_only_by_an_external_button_refuses_not_disclosed(page: str) -> None:
+    url = "https://shop.other.example/order"
+    record = _links(page).record(sc.PRICE)
+    said: Any = record["said"]
+    assert [x["url"] for x in said] == [url]
+    assert said[0]["words"] == "Prices"
+    assert all(ord(c) >= 32 for c in said[0]["words"])
+    assert _said(page, sc.TURNAROUND) == []
+    assert _said(page, sc.PRICE, stored=(url,)) == []
+    gap = sc.search_gap(
+        _record(missing_links=record), pages_now=NOW, text_now="t", declaration=None
+    )
+    assert "behind a link" in gap
+
+
+def test_a_turnaround_heading_followed_only_by_an_external_button_refuses_not_disclosed() -> None:
+    url = "https://portal.other.example/"
+    page = f"<h3>Turnaround time</h3><a href='{url}'>Check portal</a>"
+    record = _links(page).record(sc.TURNAROUND)
+    said: Any = record["said"]
+    assert [x["url"] for x in said] == [url]
+    assert said[0]["words"] == "Turnaround time"
+    assert _said(page, sc.PRICE) == []
+    gap = sc.search_gap(
+        _record(kind=sc.TURNAROUND, missing_links=record),
+        pages_now=NOW,
+        text_now="t",
+        declaration=None,
+    )
+    assert "behind a link" in gap
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "<h2>Prices</h2><p>Contact us for custom work.</p><a href='https://other.example/x'>Open</a>",
+        "<h2>Prices</h2><p>We do not publish prices. <a href='https://other.example/x'>Learn more</a></p>",
+        "<h2>Prices</h2><a href='https://other.example/contact'>Request a quote</a>",
+        "<p>\x04Prices</p><a href='https://other.example/x'>Open</a>",
+    ],
+)
+def test_a_heading_does_not_fire_with_prose_contact_or_forged_marker(page: str) -> None:
+    assert _said(page, sc.PRICE) == []
 
 
 MENU_LINKS = "".join(f"<div><a href='/menu/{n}'>Menu {n}</a></div>" for n in range(9))
