@@ -160,6 +160,12 @@ def holders(model: str) -> set[str]:
     found = set()
     for lease in state["leases"]:
         ident, status, claims = lease["id"], lease["state"], lease["claims"]
+        granted_models = lease.get("models")
+        if granted_models is not None:
+            if not isinstance(granted_models, list):
+                raise TypeError("lease models must be a list")
+            if status == "granted" and any(item.strip() == model for item in granted_models):
+                found.add(ident)
         for claim in claims:
             match = LLM_CLAIM.fullmatch(claim.strip())
             if status == "granted" and match and match[1] == model:
@@ -361,6 +367,23 @@ def run_command(cmd: list[str]) -> int:
     return 128 - code if code < 0 else code
 
 
+def unload_models(cli_models: list[str]) -> list[str]:
+    """Model ids to unload inside a lease: GQ_MODELS / GQ_MODEL when set, else the CLI claims."""
+    if not cli_models:
+        return []
+    if "GQ_MODELS" in os.environ:
+        raw = [part.strip() for part in os.environ["GQ_MODELS"].split(",")]
+    elif "GQ_MODEL" in os.environ:
+        raw = [os.environ["GQ_MODEL"].strip()]
+    else:
+        return cli_models
+    seen: list[str] = []
+    for model in raw:
+        if model not in seen:
+            seen.append(model)
+    return seen
+
+
 def inside(report_path: str, models: list[str], cmd: list[str]) -> int:
     """The part inside the lease; it does not start CMD when the outer part is gone."""
     lease = os.environ.get("GQ_LEASE") or ""
@@ -380,7 +403,7 @@ def inside(report_path: str, models: list[str], cmd: list[str]) -> int:
     try:
         code = run_command(cmd)
     finally:
-        for model in models:
+        for model in unload_models(models):
             unload(model, lease)
     try:
         report.write(json.dumps({"code": code}).encode() + b"\n")
@@ -421,8 +444,12 @@ def main(argv: list[str] | None = None) -> int:
     gq += [f"--note={args.note}", f"--priority={args.priority}"]
     gq += ["--no-cuda-env"] if args.no_cuda_env else []
     inner = [sys.executable, str(Path(__file__).resolve()), *claims, "--", *cmd]
-    # An outer lease is not ours: gq sets GQ_LEASE anew, or runs without one if the broker is down.
-    env = {name: value for name, value in os.environ.items() if name != "GQ_LEASE"}
+    # An outer lease is not ours: gq sets these anew, or runs without them if the broker is down.
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in {"GQ_LEASE", "GQ_MODEL", "GQ_MODELS"}
+    }
     try:
         return run_leased(gq, inner, env)
     except OSError as error:
