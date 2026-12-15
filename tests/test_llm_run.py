@@ -44,8 +44,13 @@ env = dict(os.environ)
 no_lease = os.environ.get("FAKE_NO_LEASE")
 if not no_lease:
     env["GQ_LEASE"] = "mine"
+    if "FAKE_GQ_MODEL" in os.environ:
+        env["GQ_MODEL"] = os.environ["FAKE_GQ_MODEL"]
+    if "FAKE_GQ_MODELS" in os.environ:
+        env["GQ_MODELS"] = os.environ["FAKE_GQ_MODELS"]
 post("granted", claims=a.claim, est=a.est, note=a.note, priority=a.priority, argv=sys.argv,
-     inherited=os.environ.get("GQ_LEASE"), pid=os.getpid())
+     inherited=os.environ.get("GQ_LEASE"), inherited_model=os.environ.get("GQ_MODEL"),
+     inherited_models=os.environ.get("GQ_MODELS"), pid=os.getpid())
 cmd = a.cmd[1:] if a.cmd[0] == '--' else a.cmd
 if no_lease:
     sys.exit(subprocess.call(cmd, env=env))
@@ -151,8 +156,11 @@ class Fake:
         return [line for line in self.log if line.startswith("POST")]
 
 
-def lease(ident, *claims, state="granted"):
-    return {"id": ident, "state": state, "claims": list(claims)}
+def lease(ident, *claims, state="granted", models=None):
+    row = {"id": ident, "state": state, "claims": list(claims)}
+    if models is not None:
+        row["models"] = list(models)
+    return row
 
 
 @pytest.fixture
@@ -186,6 +194,8 @@ def mod(env, monkeypatch):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("GQ_LEASE", raising=False)
+    monkeypatch.delenv("GQ_MODEL", raising=False)
+    monkeypatch.delenv("GQ_MODELS", raising=False)
     spec = importlib.util.spec_from_file_location("llm_run", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -649,3 +659,69 @@ def test_a_run_killed_in_the_queue_does_not_start_later(fake, env, tmp_path):
     while not over.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert over.exists() and not mark.exists()
+
+
+# GQ-745: card-less llm= claims resolve to $GQ_MODELS / $GQ_MODEL and lease.models.
+def test_cardless_claim_unloads_granted_gq_model(fake, env):
+    env.update(FAKE_GQ_MODEL="c2.plain-model", FAKE_GQ_MODELS="c2.plain-model")
+    fake.leases = [lease("mine", "llm=plain-model", models=["c2.plain-model"])]
+    done = run(env, "llm=plain-model")
+    assert done.returncode == 0
+    assert fake.log == ["granted", "GET /state", f"POST {UNLOAD}/c2.plain-model", "released"]
+
+
+def test_multi_model_claim_unloads_gq_models_in_order_and_deduped(fake, env):
+    env["FAKE_GQ_MODELS"] = "c2.m1,c0.m2,c2.m1"
+    fake.leases = [lease("mine", "llm=m1", "llm=m2", models=["c2.m1", "c0.m2"])]
+    done = run(env, "llm=m1", "llm=m2")
+    assert done.returncode == 0
+    assert fake.posts == [f"POST {UNLOAD}/c2.m1", f"POST {UNLOAD}/c0.m2"]
+
+
+def test_another_granted_lease_holding_resolved_model_prevents_unload(fake, env, mod):
+    env.update(FAKE_GQ_MODEL="c2.plain-model", FAKE_GQ_MODELS="c2.plain-model")
+    fake.leases = [
+        lease("mine", "llm=plain-model", models=["c2.plain-model"]),
+        lease("theirs", "llm=plain-model", models=["c2.plain-model"]),
+        lease("queued", "llm=plain-model", state="queued", models=["c2.plain-model"]),
+    ]
+    assert mod.holders("c2.plain-model") == {"mine", "theirs"}
+    done = run(env, "llm=plain-model")
+    assert done.returncode == 0 and fake.posts == []
+    assert "NOT unloaded: c2.plain-model: another lease holds it" in done.stderr
+
+
+def test_inherited_gq_model_and_gq_models_are_stripped(fake, env):
+    env.update(GQ_LEASE="outer", GQ_MODEL="c0.outer-model", GQ_MODELS="c0.outer-model")
+    done = run(env, f"llm={MODEL}")
+    assert done.returncode == 0
+    assert fake.granted["inherited"] is None
+    assert fake.granted["inherited_model"] is None
+    assert fake.granted["inherited_models"] is None
+    assert fake.posts == [f"POST {UNLOAD}/{MODEL}"]
+
+
+def test_fallback_to_cli_models_when_gq_model_env_unset(fake, env):
+    fake.leases = [lease("mine", f"llm={MODEL}")]
+    done = run(env, f"llm={MODEL}")
+    assert done.returncode == 0
+    assert fake.posts == [f"POST {UNLOAD}/{MODEL}"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "want_posts"),
+    [
+        ({"FAKE_GQ_MODEL": "../bad"}, []),
+        ({"FAKE_GQ_MODEL": ""}, []),
+        ({"FAKE_GQ_MODELS": "../bad"}, []),
+        ({"FAKE_GQ_MODELS": ""}, []),
+        ({"FAKE_GQ_MODELS": f"{MODEL},../bad"}, [f"POST {UNLOAD}/{MODEL}"]),
+    ],
+)
+def test_malformed_gq_model_env_is_refused_safely_and_keeps_exit_code(fake, env, extra, want_posts):
+    env.update(extra)
+    fake.leases = [lease("mine", f"llm={MODEL}", models=[MODEL])]
+    done = run(env, f"llm={MODEL}", cmd=py("raise SystemExit(7)"))
+    assert done.returncode == 7
+    assert "NOT unloaded" in done.stderr
+    assert fake.posts == want_posts
