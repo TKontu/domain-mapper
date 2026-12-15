@@ -87,6 +87,9 @@ _REDIRECT_STATUSES: Final = frozenset({301, 302, 303, 307, 308})
 #: Most robots.txt redirects followed before the host counts as unreachable (RFC 9309).
 MAX_ROBOTS_REDIRECTS: Final = 5
 
+#: Most expanded rule entries emitted by :func:`_merge_robots_groups` before failing closed.
+MAX_ROBOTS_MERGED_RULES: Final = 100_000
+
 #: ``fetch_robots``: ``(robots_url) -> (status, body[, location])``; may raise on failure.
 #: ``location`` is the raw ``Location`` header of a redirect, ``None`` when absent.
 RobotsFetch = Callable[[str], tuple[int, bytes] | tuple[int, bytes, str | None]]
@@ -515,7 +518,11 @@ def _robots_lines(body: object) -> list[str]:
     return [line for line in _robots_text(body).splitlines() if line.strip()]
 
 
-def _merge_robots_groups(lines: Iterable[str]) -> list[str]:
+def _merge_robots_groups(
+    lines: Iterable[str],
+    *,
+    max_rules: int = MAX_ROBOTS_MERGED_RULES,
+) -> list[str]:
     """Merge repeated ``User-agent`` groups into one group per lowercased agent (CRAWL-737).
 
     RFC 9309 §2.2.1 combines all groups for the same user-agent, whereas Python 3.12's
@@ -523,17 +530,29 @@ def _merge_robots_groups(lines: Iterable[str]) -> list[str]:
     (and only the first ``*`` default entry). Emitting one group per distinct lowercased
     user-agent in first-seen order, with its ``Allow``/``Disallow`` rules in original order,
     makes repeated groups behave consistently across Python versions.
+
+    Raises :class:`CrawlPolicyError` before allocating if the expanded rule count would
+    exceed ``max_rules`` (CRAWL-738), so :class:`RobotsPolicy` fails closed in O(lines)
+    time and memory on pathological multi-agent files.
     """
+    if isinstance(max_rules, bool) or not isinstance(max_rules, int) or max_rules < 1:
+        raise CrawlPolicyError(f"max_rules must be an int >= 1: {max_rules!r}")
+
     rules_by_agent: dict[str, list[str]] = {}
-    current_agents: list[str] = []
+    current_agents: dict[str, None] = {}
     current_rules: list[str] = []
+    total_rules = 0
     state = 0
 
     def flush() -> None:
-        nonlocal current_agents, current_rules
+        nonlocal current_agents, current_rules, total_rules
+        added = len(current_agents) * max(len(current_rules), 1)
+        if total_rules + added > max_rules:
+            raise CrawlPolicyError(f"robots.txt expanded rule count exceeds limit ({max_rules})")
+        total_rules += added
         for agent in current_agents:
             rules_by_agent.setdefault(agent, []).extend(current_rules)
-        current_agents, current_rules = [], []
+        current_agents, current_rules = {}, []
 
     for line in lines:
         comment = line.find("#")
@@ -550,8 +569,7 @@ def _merge_robots_groups(lines: Iterable[str]) -> list[str]:
             if state == 2:
                 flush()
             agent = unquote(value.strip()).lower()
-            if agent not in current_agents:
-                current_agents.append(agent)
+            current_agents[agent] = None
             state = 1
         elif field in ("allow", "disallow", "crawl-delay", "request-rate"):
             if state == 0:
