@@ -10,8 +10,11 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import Session
 
-from adapters.llm import HttpResponse
+from adapters.llm import CloudSpendRefused, HttpResponse
+from core.runs import Run, create_all
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_KEY = "sk-fake-smoke-key-7f3a9c"
@@ -263,3 +266,139 @@ def test_warmup_single_call(env_file, tmp_path, capsys):
     assert fake.count == 2
     result = json.loads(out.read_text(encoding="utf-8"))
     assert "warmup_latency_s" in result and result["tokens_out"] == 1
+
+
+def _clear_spend_env(monkeypatch) -> None:
+    for name in (
+        "DM_LOCAL_COST_PER_MTOK_IN",
+        "DM_LOCAL_COST_PER_MTOK_OUT",
+        "DM_CLOUD_SPEND_LEDGER",
+        "DM_CLOUD_TOTAL_BUDGET_USD",
+        "DM_CLOUD_RUN_ESTIMATE_USD",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _run_count(db_path: Path) -> int:
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        with Session(engine) as session:
+            return int(session.scalar(select(func.count(Run.id))) or 0)
+    finally:
+        engine.dispose()
+
+
+def _init_db(db_path: Path) -> Path:
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        create_all(engine)
+    finally:
+        engine.dispose()
+    return db_path
+
+
+def test_cloud_spend_refused_single_mode(env_file, tmp_path, monkeypatch, capsys):
+    _clear_spend_env(monkeypatch)
+    paid_env = tmp_path / "paid.env"
+    paid_env.write_text(
+        env_file.read_text(encoding="utf-8") + "DM_LOCAL_COST_PER_MTOK_IN=0.5\n",
+        encoding="utf-8",
+    )
+    db_path = _init_db(tmp_path / "single.sqlite")
+    out = tmp_path / "single.json"
+    rec = _Recorder()
+    mod = _load()
+
+    disposed: list[bool] = []
+    real_create_engine = mod.create_engine
+
+    def _tracking_engine(*args, **kwargs):
+        eng = real_create_engine(*args, **kwargs)
+        orig_dispose = eng.dispose
+
+        def _dispose():
+            disposed.append(True)
+            return orig_dispose()
+
+        eng.dispose = _dispose  # type: ignore[method-assign]
+        return eng
+
+    monkeypatch.setattr(mod, "create_engine", _tracking_engine)
+
+    with pytest.raises(CloudSpendRefused):
+        mod.run_smoke(str(paid_env), 600.0, str(db_path), transport=rec)
+    assert rec.bodies == []
+    assert _run_count(db_path) == 0
+    assert disposed == [True]
+
+    rc = mod.main(
+        ["--env-file", str(paid_env), "--db", str(db_path), "--out", str(out)],
+        transport=rec,
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert not out.exists()
+    assert rec.bodies == []
+    assert _run_count(db_path) == 0
+    assert captured.out == ""
+    assert "DM_CLOUD_SPEND_LEDGER" in captured.err
+    assert FAKE_KEY not in captured.out + captured.err
+    assert "gateway.invalid" not in captured.out + captured.err
+    assert disposed == [True, True]
+
+
+def test_cloud_spend_refused_parallel_mode_over_cap(env_file, tmp_path, monkeypatch, capsys):
+    _clear_spend_env(monkeypatch)
+    ledger = tmp_path / "spend.jsonl"
+    ledger.write_text(json.dumps({"kind": "baseline", "cost_usd": 0.8}) + "\n", encoding="utf-8")
+    paid_env = tmp_path / "paid_cap.env"
+    paid_env.write_text(
+        env_file.read_text(encoding="utf-8")
+        + "DM_LOCAL_COST_PER_MTOK_IN=0.5\n"
+        + f"DM_CLOUD_SPEND_LEDGER={ledger}\n"
+        + "DM_CLOUD_TOTAL_BUDGET_USD=1.0\n"
+        + "DM_CLOUD_RUN_ESTIMATE_USD=0.5\n",
+        encoding="utf-8",
+    )
+    db_path = _init_db(tmp_path / "parallel.sqlite")
+    out = tmp_path / "parallel.json"
+    rec = _Recorder()
+    mod = _load()
+
+    def _no_pool(*args, **kwargs):
+        raise AssertionError("ThreadPoolExecutor must not start on refusal")
+
+    monkeypatch.setattr(mod, "ThreadPoolExecutor", _no_pool)
+
+    with pytest.raises(CloudSpendRefused):
+        mod.run_parallel(
+            str(paid_env), 600.0, str(db_path), parallel=2, rounds=2, transport=rec, warmup=True
+        )
+    assert rec.bodies == []
+    assert _run_count(db_path) == 0
+
+    rc = mod.main(
+        [
+            "--env-file",
+            str(paid_env),
+            "--db",
+            str(db_path),
+            "--out",
+            str(out),
+            "--parallel",
+            "2",
+            "--rounds",
+            "2",
+            "--warmup",
+        ],
+        transport=rec,
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert not out.exists()
+    assert rec.bodies == []
+    assert _run_count(db_path) == 0
+    assert captured.out == ""
+    assert "exceeds cap" in captured.err
+    assert FAKE_KEY not in captured.out + captured.err
+    assert "gateway.invalid" not in captured.out + captured.err
