@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""LG-01: refuse outgoing diffs that carry private scope-pack ids (D-003).
+"""LG-01 / LG-02: refuse outgoing diffs that carry private scope-pack ids or domains (D-003).
 
-Collects every ``id`` / ``*_id`` value from the YAML files of each private pack under
-``scopes/*/`` (``_example`` is public and skipped), drops ids that already occur in the
-tracked public tree at ``origin/main`` (generic engine words), and checks the added lines of
-a git diff for whole-word matches. A matched id is NEVER printed: only file, line number and
-id length. Exit 1 on a hit; exit 0 with "no private packs; skipped" when no pack is present
-(a skipped check is not a pass).
+Collects every ``id`` / ``*_id`` value, ``domain`` value, and normalized ``website`` hostname from
+the YAML files of each private pack under ``scopes/*/`` (``_example`` is public and skipped), drops
+tokens that already occur in the tracked public tree at ``origin/main`` (generic engine words and
+public domains), and checks the added lines of a git diff for whole-word/host matches. A matched
+token is NEVER printed: only file, line number and length. Exit 1 on a hit; exit 0 with
+"no private packs; skipped" when no pack is present (a skipped check is not a pass).
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -32,12 +33,43 @@ def _git(repo: Path, *args: str, check: bool = True) -> str:
     return proc.stdout
 
 
+def _normalize_domain(raw: str) -> str | None:
+    host = raw.strip().lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    if "." in host and len(host) >= 4 and not any(c.isspace() for c in host):
+        return host
+    return None
+
+
+def _website_host(raw: str) -> str | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = urlsplit(text if "://" in text else f"https://{text}")
+    except ValueError:
+        return None
+    if not parsed.hostname:
+        return None
+    return _normalize_domain(parsed.hostname)
+
+
 def _walk_ids(node: Any, out: set[str]) -> None:
     if isinstance(node, dict):
         for key, value in node.items():
-            if isinstance(key, str) and (key == "id" or key.endswith("_id")):
-                if isinstance(value, (str, int)) and str(value).strip():
-                    out.add(str(value).strip())
+            if isinstance(key, str):
+                if key == "id" or key.endswith("_id"):
+                    if isinstance(value, (str, int)) and str(value).strip():
+                        out.add(str(value).strip())
+                elif key == "domain" and isinstance(value, str):
+                    host = _normalize_domain(value)
+                    if host:
+                        out.add(host)
+                elif key == "website" and isinstance(value, str):
+                    host = _website_host(value)
+                    if host:
+                        out.add(host)
             _walk_ids(value, out)
     elif isinstance(node, list):
         for item in node:
@@ -70,7 +102,12 @@ def public_tokens(repo: Path, ref: str) -> set[str]:
     for line in out.splitlines():
         # git grep prefixes "<ref>:" on each line for tree searches.
         tok = line.split(":", 1)[1] if line.startswith(f"{ref}:") else line
+        low = tok.lower()
         tokens.add(tok)
+        tokens.add(low)
+        norm = _normalize_domain(low)
+        if norm:
+            tokens.add(norm)
         tokens.update(re.findall(r"\w+", tok))
         tokens.update(t for t in re.split(r"[.\-]", tok) if t)
     return tokens
@@ -103,15 +140,25 @@ def added_lines(repo: Path, diff_args: list[str]) -> list[tuple[str, int, str]]:
 def find_hits(rows: list[tuple[str, int, str]], ids: set[str]) -> list[tuple[str, int, int]]:
     if not ids:
         return []
-    pattern = re.compile(
-        r"(?<![\w])("
-        + "|".join(re.escape(i) for i in sorted(ids, key=len, reverse=True))
-        + r")(?![\w])"
-    )
+    plain = sorted((i for i in ids if "." not in i), key=len, reverse=True)
+    domains = sorted((i for i in ids if "." in i), key=len, reverse=True)
+    patterns: list[re.Pattern[str]] = []
+    if plain:
+        patterns.append(
+            re.compile(r"(?<![\w])(" + "|".join(re.escape(i) for i in plain) + r")(?![\w])")
+        )
+    if domains:
+        patterns.append(
+            re.compile(
+                r"(?<![\w-])(" + "|".join(re.escape(d) for d in domains) + r")(?![\w-])",
+                re.IGNORECASE,
+            )
+        )
     hits: list[tuple[str, int, int]] = []
     for path, lineno, text in rows:
-        for m in pattern.finditer(text):
-            hits.append((path, lineno, len(m.group(1))))
+        for pattern in patterns:
+            for m in pattern.finditer(text):
+                hits.append((path, lineno, len(m.group(1))))
     return hits
 
 
