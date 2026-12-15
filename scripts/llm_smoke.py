@@ -25,7 +25,7 @@ from sqlalchemy import Engine, create_engine  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 import core.llm_calls  # noqa: E402,F401  (registers llm_call)
-from adapters.llm import Transport, build_llm  # noqa: E402
+from adapters.llm import LLM, CloudSpendRefused, Transport, build_llm  # noqa: E402
 from core.config import Settings, load_settings  # noqa: E402
 from core.runs import Run, create_all  # noqa: E402
 
@@ -38,16 +38,34 @@ PROMPTS = {"short": PROMPT, "long": LONG_PROMPT}
 PURPOSE = "smoke"
 
 
-def _setup(env_file: str, db_path: str) -> tuple[Settings, Engine, int]:
+def _setup(
+    env_file: str,
+    db_path: str,
+    timeout: float,
+    transport: Transport | None,
+    max_tokens: int | None,
+) -> tuple[Settings, Engine, int, LLM]:
     settings = load_settings(env_file)
     engine = create_engine(f"sqlite:///{db_path}")
-    create_all(engine)
-    with Session(engine) as session:
-        run = Run(stage="llm_smoke")
-        session.add(run)
-        session.commit()
-        run_id = run.id
-    return settings, engine, run_id
+    try:
+        llm = build_llm(
+            settings,
+            "local",
+            db=engine,
+            transport=transport,
+            timeout=timeout,
+            max_tokens=max_tokens,
+        )
+        create_all(engine)
+        with Session(engine) as session:
+            run = Run(stage="llm_smoke")
+            session.add(run)
+            session.commit()
+            run_id = run.id
+    except BaseException:
+        engine.dispose()
+        raise
+    return settings, engine, run_id, llm
 
 
 def run_smoke(
@@ -60,11 +78,13 @@ def run_smoke(
     max_tokens: int | None = None,
     warmup: bool = False,
 ) -> dict[str, Any]:
-    settings, engine, run_id = _setup(env_file, db_path)
-    call = (settings, engine, run_id, timeout, transport, prompt, max_tokens)
-    warm = _one_call(*call)["latency_s"] if warmup else None
-    result = _one_call(*call)
-    engine.dispose()
+    settings, engine, run_id, llm = _setup(env_file, db_path, timeout, transport, max_tokens)
+    try:
+        call = (settings, llm, run_id, prompt)
+        warm = _one_call(*call)["latency_s"] if warmup else None
+        result = _one_call(*call)
+    finally:
+        engine.dispose()
     result.update(max_tokens=max_tokens, prompt=prompt)
     if warmup:
         result["warmup_latency_s"] = warm
@@ -87,27 +107,29 @@ def run_parallel(
 
     With ``warmup`` one call runs first; it is reported only as ``warmup_latency_s``.
     """
-    settings, engine, run_id = _setup(env_file, db_path)
-    call = (settings, engine, run_id, timeout, transport, prompt, max_tokens)
-    warm = _one_call(*call)["latency_s"] if warmup else None
-    round_results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=parallel) as pool:
-        for index in range(rounds):
-            started = time.monotonic()
-            futures = [pool.submit(_one_call, *call) for _ in range(parallel)]
-            calls = [f.result() for f in futures]
-            latencies = [c["latency_s"] for c in calls]
-            round_results.append(
-                {
-                    "round": index + 1,
-                    "wall_s": round(time.monotonic() - started, 3),
-                    "max_latency_s": max(latencies),
-                    "min_latency_s": min(latencies),
-                    "tokens_out_total": sum(c["tokens_out"] or 0 for c in calls),
-                    "calls": calls,
-                }
-            )
-    engine.dispose()
+    settings, engine, run_id, llm = _setup(env_file, db_path, timeout, transport, max_tokens)
+    try:
+        call = (settings, llm, run_id, prompt)
+        warm = _one_call(*call)["latency_s"] if warmup else None
+        round_results: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=parallel) as pool:
+            for index in range(rounds):
+                started = time.monotonic()
+                futures = [pool.submit(_one_call, *call) for _ in range(parallel)]
+                calls = [f.result() for f in futures]
+                latencies = [c["latency_s"] for c in calls]
+                round_results.append(
+                    {
+                        "round": index + 1,
+                        "wall_s": round(time.monotonic() - started, 3),
+                        "max_latency_s": max(latencies),
+                        "min_latency_s": min(latencies),
+                        "tokens_out_total": sum(c["tokens_out"] or 0 for c in calls),
+                        "calls": calls,
+                    }
+                )
+    finally:
+        engine.dispose()
     ok = all(c["status"] == "ok" for r in round_results for c in r["calls"])
     summary: dict[str, Any] = {
         "model": settings.local_model,
@@ -125,12 +147,9 @@ def run_parallel(
 
 def _one_call(
     settings: Settings,
-    engine: Engine,
+    llm: LLM,
     run_id: int,
-    timeout: float,
-    transport: Transport | None,
     prompt: str = "short",
-    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "model": settings.local_model,
@@ -142,14 +161,6 @@ def _one_call(
     }
     started = time.monotonic()
     try:
-        llm = build_llm(
-            settings,
-            "local",
-            db=engine,
-            transport=transport,
-            timeout=timeout,
-            max_tokens=max_tokens,
-        )
         out = llm.complete(PROMPTS[prompt], purpose=PURPOSE, run_id=run_id)
         result.update(status="ok", tokens_in=out.tokens_in, tokens_out=out.tokens_out)
     except Exception as exc:  # recorded, never re-raised: message may not be trusted
@@ -186,12 +197,16 @@ def main(argv: Sequence[str] | None = None, transport: Transport | None = None) 
         "warmup": args.warmup,
     }
     db = args.db or str(Path(tempfile.mkdtemp(prefix="llm-smoke-")) / "smoke.sqlite")
-    if args.parallel == 1 and args.rounds == 1:
-        result = run_smoke(args.env_file, args.timeout, db, transport, **opts)
-    else:
-        result = run_parallel(
-            args.env_file, args.timeout, db, args.parallel, args.rounds, transport, **opts
-        )
+    try:
+        if args.parallel == 1 and args.rounds == 1:
+            result = run_smoke(args.env_file, args.timeout, db, transport, **opts)
+        else:
+            result = run_parallel(
+                args.env_file, args.timeout, db, args.parallel, args.rounds, transport, **opts
+            )
+    except CloudSpendRefused as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     text = json.dumps(result, sort_keys=True)
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")
