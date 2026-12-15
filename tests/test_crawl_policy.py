@@ -12,9 +12,12 @@ import pytest
 
 from adapters.crawl_policy import (
     MAX_ROBOTS_BYTES,
+    MAX_ROBOTS_MERGED_RULES,
     CrawlPolicyError,
     HostRateLimiter,
     RobotsPolicy,
+    _merge_robots_groups,
+    _robots_lines,
 )
 
 ROBOTS_URL = "https://example.com/robots.txt"
@@ -887,3 +890,110 @@ def test_percent_encoded_user_agents_round_trip_without_wildcard_or_double_unquo
         )
     foo_space, _ = make_policy(foo_body, user_agent="foo bar/1.0")
     assert foo_space.allowed("https://example.com/only-foo") is True
+
+
+def test_merge_robots_groups_caps_expanded_rules() -> None:
+    lines = [
+        "User-agent: agent-a",
+        "User-agent: agent-b",
+        "User-agent: agent-c",
+        "Disallow: /one",
+        "Disallow: /two",
+    ]
+    merged = _merge_robots_groups(lines, max_rules=6)
+    assert len(merged) == 9  # 3 User-agent lines + 6 Disallow lines
+
+    with pytest.raises(CrawlPolicyError):
+        _merge_robots_groups(lines, max_rules=5)
+
+    # Cumulative across multiple groups.
+    multi_group = [
+        "User-agent: agent-a",
+        "Disallow: /1",
+        "Disallow: /2",
+        "Disallow: /3",
+        "User-agent: agent-b",
+        "Disallow: /4",
+        "Disallow: /5",
+        "Disallow: /6",
+    ]
+    assert len(_merge_robots_groups(multi_group, max_rules=6)) == 8
+    with pytest.raises(CrawlPolicyError):
+        _merge_robots_groups(multi_group, max_rules=5)
+
+    # Delay-only groups still count at least 1 rule slot per agent.
+    delay_only = [
+        "User-agent: agent-a",
+        "User-agent: agent-b",
+        "User-agent: agent-c",
+        "Crawl-delay: 2",
+    ]
+    assert len(_merge_robots_groups(delay_only, max_rules=3)) == 6
+    with pytest.raises(CrawlPolicyError):
+        _merge_robots_groups(delay_only, max_rules=2)
+
+
+@pytest.mark.parametrize("bad_max", [0, -1, True, False, 1.5, "10"])
+def test_merge_robots_groups_rejects_invalid_max_rules(bad_max: object) -> None:
+    with pytest.raises(CrawlPolicyError):
+        _merge_robots_groups(["User-agent: *", "Disallow: /"], max_rules=bad_max)  # type: ignore[arg-type]
+
+
+def test_over_cap_multi_agent_robots_fails_closed() -> None:
+    assert MAX_ROBOTS_MERGED_RULES == 100_000
+    # 500 agents x 250 rules = 125,000 expanded rules (> MAX_ROBOTS_MERGED_RULES).
+    agents = "".join(f"User-agent: bot-{i}\n" for i in range(500))
+    rules = "".join(f"Disallow: /p/{j}\n" for j in range(250))
+    body = f"{agents}Crawl-delay: 3\n{rules}".encode()
+    assert len(body) <= MAX_ROBOTS_BYTES
+
+    with pytest.raises(CrawlPolicyError):
+        _merge_robots_groups(_robots_lines(body))
+
+    policy, _ = make_policy(body, user_agent="PoliteBot/1.0")
+    assert policy.allowed("https://example.com/public") is False
+    assert policy.crawl_delay("https://example.com/public") is None
+
+
+def test_pathological_512kib_multi_agent_robots_fails_closed_in_bounded_memory() -> None:
+    # Realistic ~512 KiB pathological file: 4,000 User-agent lines + 4,000 Disallow lines
+    # would expand to 16,000,000 rules without MAX_ROBOTS_MERGED_RULES.
+    agents = "".join(f"User-agent: crawler-bot-{i:04d}\n" for i in range(4000))
+    rules = "".join(f"Disallow: /section/{j:04d}/" + ("x" * 70) + "\n" for j in range(4000))
+    body = f"{agents}Crawl-delay: 2\n{rules}".encode()
+    assert 450 * 1024 <= len(body) <= MAX_ROBOTS_BYTES
+
+    with pytest.raises(CrawlPolicyError):
+        _merge_robots_groups(_robots_lines(body))
+
+    policy, _ = make_policy(body, user_agent="crawler-bot-0000/1.0")
+    assert policy.allowed("https://example.com/public") is False
+    assert policy.allowed("https://example.com/") is False
+    assert policy.crawl_delay("https://example.com/public") is None
+
+
+def test_normal_multi_agent_robots_below_cap_unchanged() -> None:
+    body = (
+        b"User-agent: BotOne\n"
+        b"User-agent: BotTwo\n"
+        b"Disallow: /private\n"
+        b"Allow: /private/open\n"
+        b"Crawl-delay: 2\n"
+        b"User-agent: *\n"
+        b"Disallow: /admin\n"
+    )
+    assert _merge_robots_groups(_robots_lines(body)) == [
+        "User-agent: botone",
+        "Disallow: /private",
+        "Allow: /private/open",
+        "User-agent: bottwo",
+        "Disallow: /private",
+        "Allow: /private/open",
+        "User-agent: *",
+        "Disallow: /admin",
+    ]
+    bot_one, _ = make_policy(body, user_agent="BotOne/1.0")
+    assert bot_one.allowed("https://example.com/private") is False
+    assert bot_one.allowed("https://example.com/private/open") is True
+    assert bot_one.allowed("https://example.com/admin") is True
+    assert bot_one.crawl_delay("https://example.com/private") == 2.0
