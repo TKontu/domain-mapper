@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -321,3 +322,40 @@ def test_200_non_challenge_html_in_place_of_pdf_still_skips_without_ending_host(
         client.fetch(f"{HOST}/html.pdf")
     assert caught.value.reason == "not_pdf"
     assert refused.reason(HOST) is None
+
+
+@pytest.mark.parametrize("exc", [TimeoutError("timed out"), http.client.IncompleteRead(b"partial")])
+def test_peek_challenge_transport_error_falls_back_cleanly(exc: Exception) -> None:
+    def failing_read1(self: http.client.HTTPResponse, n: int = -1) -> bytes:
+        raise exc
+
+    refused = RefusedHosts()
+    client = RefusalFetcher(fetcher(max_bytes=10_000), refused)
+    with mock.patch.object(http.client.HTTPResponse, "read1", failing_read1):
+        result = client.fetch(f"{HOST}/503-plain")
+        assert (result.final_url, result.status, result.content_type, result.body_bytes) == (
+            f"{HOST}/503-plain",
+            503,
+            "",
+            b"",
+        )
+        with pytest.raises(DocumentSkippedError) as caught:
+            client.fetch(f"{HOST}/html.pdf")
+        assert caught.value.reason == "not_pdf"
+    assert refused.reason(HOST) is None
+
+
+def test_peek_challenge_past_deadline_does_not_read() -> None:
+    called = False
+
+    class FakeResponse:
+        length: int | None = None
+
+        def read1(self, n: int = -1) -> bytes:
+            nonlocal called
+            called = True
+            return b"x"
+
+    client = fetcher(max_bytes=10_000)
+    assert client._peek_challenge(FakeResponse(), deadline=0.0) == b""  # type: ignore[arg-type]
+    assert not called

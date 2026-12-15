@@ -234,14 +234,19 @@ class DocumentFetcher:
             return b""
         if response.length is not None and len(body) + response.length > cap:
             return b""
-        while len(body) <= cap:
-            remaining = cap + 1 - len(body)
-            block = response.read1(min(_BLOCK_BYTES, remaining))
-            if not block:
-                break
-            body += block
-            if len(body) > cap or time.monotonic() > deadline:
-                return b""
+        try:
+            while len(body) <= cap:
+                if time.monotonic() > deadline:
+                    return b""
+                remaining = cap + 1 - len(body)
+                block = response.read1(min(_BLOCK_BYTES, remaining))
+                if not block:
+                    break
+                body += block
+                if len(body) > cap or time.monotonic() > deadline:
+                    return b""
+        except (OSError, http.client.HTTPException):
+            return b""
         return bytes(body)
 
     def _raise_if_challenge(
