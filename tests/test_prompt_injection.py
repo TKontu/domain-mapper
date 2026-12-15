@@ -9,7 +9,10 @@ attributes, nothing is stored.
 
 from __future__ import annotations
 
+import ast
 import json
+import pathlib
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -245,11 +248,87 @@ def test_convergence_prompts_keep_case_inside_single_block(page: str) -> None:
             assert tail not in head
 
 
-def test_preflight_prompt_is_budget_only() -> None:
-    """preflight_prompt is a size estimate (app/cli.py prices it), never sent to a model."""
-    import pathlib
+_PROD_DIRS = ("core", "adapters", "app", "scripts")
 
-    src = pathlib.Path("app/cli.py").read_text(encoding="utf-8")
-    for line in src.splitlines():
-        if "preflight_prompt(" in line:
-            assert "inventory_verify.preflight_prompt(d.text, offerings)" in line
+
+def _is_preflight_prompt_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    return (isinstance(func, ast.Name) and func.id == "preflight_prompt") or (
+        isinstance(func, ast.Attribute) and func.attr == "preflight_prompt"
+    )
+
+
+def _is_direct_arg_of_planned(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
+    parent = parents.get(call)
+    if isinstance(parent, ast.keyword):
+        parent = parents.get(parent)
+    if not isinstance(parent, ast.Call):
+        return False
+    return (
+        isinstance(parent.func, ast.Name)
+        and parent.func.id == "planned"
+        and (call in parent.args or any(kw.value is call for kw in parent.keywords))
+    )
+
+
+def _find_preflight_prompt_calls(
+    source: str, filename: str = "<string>"
+) -> list[tuple[str, int, bool]]:
+    """Return ``(filename, lineno, is_budget_only)`` for every ``preflight_prompt`` call."""
+    tree = ast.parse(source, filename=filename)
+    parents: dict[ast.AST, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+    calls: list[tuple[str, int, bool]] = []
+    for node in ast.walk(tree):
+        if _is_preflight_prompt_call(node):
+            assert isinstance(node, ast.Call)
+            calls.append((filename, node.lineno, _is_direct_arg_of_planned(node, parents)))
+    return calls
+
+
+def _check_preflight_prompt_calls(sources: Sequence[tuple[str, str]]) -> list[tuple[str, int]]:
+    """Assert >=1 preflight_prompt call exists and every call is directly inside planned(...)."""
+    found: list[tuple[str, int]] = []
+    violations: list[str] = []
+    for filename, source in sources:
+        for path, lineno, is_budget_only in _find_preflight_prompt_calls(source, filename):
+            found.append((path, lineno))
+            if not is_budget_only:
+                violations.append(f"{path}:{lineno}")
+    assert found, "expected at least one preflight_prompt(...) call site; found 0"
+    assert not violations, f"preflight_prompt(...) called outside planned(...): {violations}"
+    return found
+
+
+def test_preflight_prompt_is_budget_only() -> None:
+    """preflight_prompt is a size estimate (priced via planned(...)), never sent to a model."""
+    root = pathlib.Path(__file__).resolve().parent.parent
+    sources = [
+        (str(path.relative_to(root)), path.read_text(encoding="utf-8"))
+        for pkg in _PROD_DIRS
+        for path in sorted((root / pkg).rglob("*.py"))
+    ]
+    call_sites = _check_preflight_prompt_calls(sources)
+    assert len(call_sites) >= 1
+
+
+def test_preflight_prompt_check_rejects_zero_calls() -> None:
+    def_only = "def preflight_prompt(digest_text, offerings):\n    return ''\n"
+    with pytest.raises(AssertionError, match="at least one"):
+        _check_preflight_prompt_calls([("core/inventory_verify.py", def_only), ("app/cli.py", "")])
+
+
+def test_preflight_prompt_check_rejects_llm_call() -> None:
+    src = "resp = llm.complete(inventory_verify.preflight_prompt(d.text, offerings))\n"
+    with pytest.raises(AssertionError, match="outside planned"):
+        _check_preflight_prompt_calls([("app/cli.py", src)])
+
+
+def test_preflight_prompt_check_rejects_bare_unbudgeted_call() -> None:
+    src = "prompt = preflight_prompt(text, offerings)\n"
+    with pytest.raises(AssertionError, match="outside planned"):
+        _check_preflight_prompt_calls([("core/other.py", src)])
