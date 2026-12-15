@@ -30,7 +30,7 @@ from adapters.crawl_policy import MAX_ROBOTS_BYTES
 from adapters.fetcher import FetchError
 from adapters.firecrawl import Transport
 
-__all__ = ["get_capped", "get_robots", "make_post_transport"]
+__all__ = ["get_capped", "get_robots", "make_post_transport", "probe_redirect"]
 
 
 def _check_http(url: str) -> None:
@@ -100,6 +100,24 @@ def get_robots(url: str, *, user_agent: str, timeout_s: float) -> tuple[int, byt
     _check_http(url)
     request = urllib.request.Request(url, headers={"User-Agent": user_agent}, method="GET")
     return _request(request, timeout_s, MAX_ROBOTS_BYTES)
+
+
+def probe_redirect(url: str, *, user_agent: str, timeout_s: float = 10.0) -> tuple[int, str | None]:
+    """HEAD ``url`` without following redirects; return ``(status, 3xx Location)`` (CRAWL-742).
+
+    Reads no body. Production caller: :func:`app.cli._site_fetcher`.
+    """
+    _check_http(url)
+    request = urllib.request.Request(url, headers={"User-Agent": user_agent}, method="HEAD")
+    try:
+        with _OPENER.open(request, timeout=timeout_s) as response:
+            status = int(response.status)
+            location = response.headers.get("Location") if 300 <= status < 400 else None
+            return status, location
+    except urllib.error.HTTPError as exc:
+        location = exc.headers.get("Location") if 300 <= exc.code < 400 and exc.headers else None
+        exc.close()
+        return int(exc.code), location
 
 
 def get_capped(

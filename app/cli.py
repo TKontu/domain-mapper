@@ -157,7 +157,7 @@ from adapters.firecrawl import FirecrawlFetcher
 from adapters.firecrawl import Transport as PostTransport
 from adapters.html_parser import DEFAULT_MAX_BYTES as HTML_MAX_BYTES
 from adapters.html_parser import HtmlParser
-from adapters.http_transport import get_capped, get_robots, make_post_transport
+from adapters.http_transport import get_capped, get_robots, make_post_transport, probe_redirect
 from adapters.llm import (
     LLM,
     BudgetedLLM,
@@ -698,10 +698,16 @@ def _fetch_barred(pack: ScopePack) -> Iterator[FetchBarred]:
 
 def _site_fetcher(inner: Fetcher, excluded: ExcludedDomains, refused: RefusedHosts) -> Fetcher:
     """``inner`` without barred domains and ending a host at its first refusal (CRAWL-719)."""
+    follows = isinstance(inner, FirecrawlFetcher)
+    probe = (
+        (lambda u: probe_redirect(u, user_agent=USER_AGENT, timeout_s=_HTTP_TIMEOUT_S))
+        if follows and excluded
+        else None
+    )
     return RefusalFetcher(
-        ExcludingFetcher(inner, excluded),
+        ExcludingFetcher(inner, excluded, probe_redirect=probe),
         refused,
-        follows_redirects=isinstance(inner, FirecrawlFetcher),
+        follows_redirects=follows,
     )
 
 

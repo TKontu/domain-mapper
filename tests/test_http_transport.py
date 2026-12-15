@@ -7,9 +7,9 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from adapters.http_transport import get_capped, get_robots, make_post_transport
 
 from adapters.fetcher import FetchError
+from adapters.http_transport import get_capped, get_robots, make_post_transport, probe_redirect
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -27,6 +27,24 @@ class _Handler(BaseHTTPRequestHandler):
             return
         status = 500 if self.path == "/fail" else 200
         self._send(status, b"x" * size)
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        _Handler.seen = {"method": "HEAD", "ua": self.headers["User-Agent"]}
+        if self.path == "/moved/page":
+            self._redirect()
+        elif self.path == "/target":
+            _Handler.seen = {"followed": True}
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path == "/no-head":
+            self.send_response(405)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
         _Handler.seen = {"ua": self.headers["User-Agent"]}
@@ -139,3 +157,24 @@ def test_get_capped_asks_before_following_a_redirect(base: str) -> None:
         accept_redirect=lambda target: True,
     )  # fmt: skip
     assert got[0] == 200 and "followed" in _Handler.seen
+
+
+def test_probe_redirect_returns_3xx_location_without_following(base: str) -> None:
+    _Handler.seen = {}
+    assert probe_redirect(base + "/moved/page", user_agent="ua-probe", timeout_s=5) == (
+        302,
+        "/target",
+    )
+    assert _Handler.seen == {"method": "HEAD", "ua": "ua-probe"}
+    assert "followed" not in _Handler.seen
+
+
+def test_probe_redirect_non_3xx_returns_none_location(base: str) -> None:
+    assert probe_redirect(base + "/ok", user_agent="ua-probe", timeout_s=5) == (200, None)
+    assert _Handler.seen == {"method": "HEAD", "ua": "ua-probe"}
+    assert probe_redirect(base + "/no-head", user_agent="ua-probe", timeout_s=5) == (405, None)
+
+
+def test_probe_redirect_rejects_non_http() -> None:
+    with pytest.raises(FetchError):
+        probe_redirect("file:///etc/passwd", user_agent="ua-probe", timeout_s=5)
