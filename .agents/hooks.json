@@ -1,0 +1,16 @@
+{
+  "domain-mapper-ruff": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jq -r '.toolCall.args.Path // empty' | { read -r f || exit 0; case \"$f\" in *.py) ;; *) exit 0 ;; esac; r=\"../.venv/bin/ruff\"; [ -x \"$r\" ] || r=$(command -v ruff) || exit 0; \"$r\" check --fix --quiet \"$f\"; \"$r\" format --quiet \"$f\"; } >/dev/null 2>&1 || true; echo '{}'",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

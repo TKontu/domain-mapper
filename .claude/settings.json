@@ -1,5 +1,5 @@
 {
-  "$comment": "Stack-neutral defaults. Raw gh pr merge is allowed for private scope-repo PRs (Op r557); main-repo PRs still merge only through scripts/merge_guard.py (D-002, docs/decisions.md). Project-local additions go in settings.local.json.",
+  "$comment": "Stack-neutral defaults. Main-repo PRs merge through scripts/merge_guard.py (D-002, docs/decisions.md); private scope-repo PRs merge through scripts/merge_scope_pr.py. Project-local additions go in settings.local.json.",
   "hooks": {
     "PostToolUse": [
       {
@@ -57,6 +57,7 @@
       "Bash(gh run list:*)",
       "Bash(gh run view:*)",
       "Bash(python3 scripts/merge_guard.py:*)",
+      "Bash(python3 scripts/merge_scope_pr.py:*)",
       "Bash(python3 -m unittest:*)",
       "Bash(uv sync:*)",
       "Bash(uv run pytest:*)",
@@ -74,7 +75,8 @@
       "Bash(git push --force*)",
       "Bash(git push -f*)",
       "Bash(git reset --hard*)",
-      "Bash(git clean -fd*)"
+      "Bash(git clean -fd*)",
+      "Bash(gh pr merge:*)"
     ]
   }
 }
