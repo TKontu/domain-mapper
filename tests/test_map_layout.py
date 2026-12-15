@@ -191,6 +191,59 @@ def test_names_of_the_groups() -> None:
         "Text", "Other services", "Law (sectors)", "Other sectors"]  # fmt: skip
 
 
+@pytest.mark.parametrize(
+    ("specs", "expected_labels"),
+    [
+        (
+            [("services", ""), ("sectors", "")],
+            ["Services", "Sectors served"],
+        ),
+        (
+            [("services", "Text"), ("services", ""), ("sectors", "Law"), ("sectors", "")],
+            ["Text", "Other services", "Law (sectors)", "Other sectors"],
+        ),
+    ],
+    ids=["unnamed-only", "mixed-named-and-unnamed"],
+)
+def test_topic_group_headings_consistent_across_site_data_entity_and_search(
+    specs: list[tuple[str, str]], expected_labels: list[str]
+) -> None:
+    cell = _quoted("https://alpha.example/x")
+    columns = [
+        cm.Column(g, f"{g}:C{n}", f"C{n}", {1: cell}, family) for n, (g, family) in enumerate(specs)
+    ]
+    groups = rs.topic_groups(columns)
+
+    # 1. site_data(): row_label, row IDs, and order match topic_groups()
+    data = rs.site_data(columns, PROVIDERS)
+    cols = data["cols"]
+    assert [c["row_label"] for c in cols] == expected_labels
+    assert [c["row"] for c in cols] == [rid for rid, _lbl, idxs in groups for _i in idxs]
+    assert data["order"] == [i for _rid, _lbl, idxs in groups for i in idxs]
+    assert "Other" not in [c["row_label"] for c in cols]
+    assert "Other (sectors)" not in [c["row_label"] for c in cols]
+
+    # 2. capabilities_section(): <h3> headings match resolved topic_groups() headings
+    section = rs.capabilities_section(columns, 1, domain="alpha.example")
+    headings = re.findall(r"<h3>([^<]+)</h3>", section)
+    assert headings == expected_labels
+    assert "<h3>Other</h3>" not in section
+    assert "<h3>Other (sectors)</h3>" not in section
+
+    # 3. _search_text() and rendered data-search use resolved headings
+    expected_search = " ".join(
+        ["Alpha", *(part for n, label in enumerate(expected_labels) for part in (f"C{n}", label))]
+    )
+    search = rs._search_text(columns, PROVIDERS[0])
+    assert search == expected_search
+    assert "Other (sectors)" not in search
+
+    overview = rs.render_cards(columns, PROVIDERS)
+    m = re.search(r'data-name="alpha"[^>]*data-search="([^"]+)"', overview)
+    assert m is not None
+    assert m[1] == expected_search
+
+
 def test_matrix_has_a_marker_and_the_words_only_in_the_data() -> None:
     columns = _operator_columns()
     for page in (*_pages(columns).values(),):
