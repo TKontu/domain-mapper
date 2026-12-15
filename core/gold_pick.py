@@ -404,14 +404,24 @@ def clean_prompt(cell: Cell) -> str:
     return "\n\n".join(parts)
 
 
-def prior_cloud_spend(engine: Engine, model: str) -> float:
-    """USD already logged for ``model`` or for any ``gold-pick`` run (cumulative cap basis)."""
-    stmt = (
-        sa.select(sa.func.coalesce(sa.func.sum(LlmCall.cost), 0.0))
-        .select_from(LlmCall)
-        .join(Run, Run.id == LlmCall.run_id)
-        .where(sa.or_(LlmCall.model == model, Run.stage == GOLD_PICK_STAGE))
-    )
+def prior_cloud_spend(engine: Engine, model: str, *, run_id: int | None = None) -> float:
+    """USD already logged for ``run_id`` (per-run cap) or, if ``None``, across all runs.
+
+    When ``run_id`` is given, sums ``LlmCall.cost`` only for ``LlmCall.run_id == run_id``.
+    When ``run_id`` is ``None``, sums ``LlmCall.cost`` for ``model`` or any ``gold-pick``
+    run (legacy cumulative basis).
+    """
+    if run_id is not None:
+        stmt = sa.select(sa.func.coalesce(sa.func.sum(LlmCall.cost), 0.0)).where(
+            LlmCall.run_id == run_id
+        )
+    else:
+        stmt = (
+            sa.select(sa.func.coalesce(sa.func.sum(LlmCall.cost), 0.0))
+            .select_from(LlmCall)
+            .join(Run, Run.id == LlmCall.run_id)
+            .where(sa.or_(LlmCall.model == model, Run.stage == GOLD_PICK_STAGE))
+        )
     with Session(engine) as session:
         return float(session.execute(stmt).scalar_one())
 
@@ -431,12 +441,16 @@ def make_cloud_judge(
     rate_in: float,
     rate_out: float,
     max_tokens: int,
+    run_id: int | Callable[[], int] | None = None,
 ) -> Judge:
-    """Wrap ``complete(prompt) -> parsed JSON`` with the cumulative budget check.
+    """Wrap ``complete(prompt) -> parsed JSON`` with a budget check.
 
     Before every call the logged spend (:func:`prior_cloud_spend`) plus the call's
     :func:`worst_case_cost` must stay within ``budget_usd``; otherwise :class:`GoldPickError`
-    is raised and no call is made. A budget or rate of zero refuses to build (cap must be live).
+    is raised and no call is made. When ``run_id`` (an ``int`` or zero-arg callable returning
+    one) is provided, the cap is enforced per run (``LlmCall.run_id == run_id``); when ``None``,
+    the legacy cumulative query is used. A budget or rate of zero refuses to build (cap must
+    be live).
     """
     if budget_usd <= 0:
         raise GoldPickError("--clean needs DM_LLM_BUDGET_USD > 0 (the cap must be live)")
@@ -447,11 +461,13 @@ def make_cloud_judge(
 
     def judge(cell: Cell) -> Verdict:
         prompt = clean_prompt(cell)
-        spent = prior_cloud_spend(engine, model)
+        rid = run_id() if callable(run_id) else run_id
+        spent = prior_cloud_spend(engine, model, run_id=rid)
         worst = worst_case_cost(prompt, rate_in=rate_in, rate_out=rate_out, max_tokens=max_tokens)
         if spent + worst > budget_usd:
+            label = "per-run budget" if rid is not None else "budget"
             raise GoldPickError(
-                f"budget: spent {spent:.4f} USD + next call up to {worst:.4f} USD"
+                f"{label}: spent {spent:.4f} USD + next call up to {worst:.4f} USD"
                 f" exceeds DM_LLM_BUDGET_USD {budget_usd:.4f}"
             )
         parsed = complete(prompt) or {}

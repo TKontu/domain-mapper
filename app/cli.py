@@ -12784,7 +12784,7 @@ def run_gold_pick(
 
     Read-only without ``--clean``. With ``--clean`` one cloud call judges each candidate (at most
     2 x entities x per-entity calls), each logged as an ``llm_call`` row under one ``gold-pick``
-    run row (the FK target ``cost-report`` groups by). Before every call the cumulative logged
+    run row (the FK target ``cost-report`` groups by). Before every call this run's logged
     spend plus the call's worst case must stay within ``DM_LLM_BUDGET_USD``; a zero budget or
     zero cloud rates refuse to start. Argument, budget and pack errors exit 2; nothing is
     written on a refusal.
@@ -12826,6 +12826,7 @@ def run_gold_pick(
                 rate_in=settings.cloud_cost_per_mtok_in,
                 rate_out=settings.cloud_cost_per_mtok_out,
                 max_tokens=settings.cloud_max_tokens,
+                run_id=lambda: holder["run"],
             )
             run_id = _open_run(engine, GOLD_PICK_STAGE)
             holder["run"] = run_id
