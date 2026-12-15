@@ -3076,7 +3076,9 @@ def run_tender_match(
             if not in_window(award.award_date, today, years):
                 counts["outside_window"] += 1
                 continue
-            match = match_award(award.supplier, award.winner_ids, entities)
+            match = match_award(
+                award.supplier, award.winner_ids, entities, winner_names=award.winner_names
+            )
             if match.outcome == "ambiguous":
                 counts["ambiguous"] += 1
                 typer.echo(

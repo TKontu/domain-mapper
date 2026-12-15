@@ -302,9 +302,9 @@ def test_winner_id_is_passed_and_matched_by_id(engine, monkeypatch):  # noqa: F8
     seen: list[tuple[object, tuple[str, ...]]] = []
     real = cli.match_award
 
-    def spy(supplier, winner_ids, entities):
+    def spy(supplier, winner_ids, entities, *, winner_names=()):
         seen.append((supplier, tuple(winner_ids)))
-        return real(supplier, winner_ids, entities)
+        return real(supplier, winner_ids, entities, winner_names=winner_names)
 
     notice = _notice("100009-2026", "Renamed Oy", "2026-01-05")
     notice["winner-identifier"] = ["FI12345678"]
@@ -506,3 +506,18 @@ def test_missing_older_count_is_said_and_does_not_stop_the_run(engine, monkeypat
     result = run()
     assert result.exit_code == 0, result.output
     assert "older notices without winner fields, not read: 0, not counted: FI SE\n" in result.stderr
+
+
+# TENDER-739: multi-winner notices pass all winner_names through tender-match.
+
+
+def test_multi_winner_notice_matches_second_winner_name(engine, monkeypatch, files):  # noqa: F811
+    notice = _notice("100020-2026", "Unrelated Bidder", "2026-03-04")
+    notice["winner-name"] = {"eng": ["Unrelated Bidder", "Beta Words"]}
+    files["100020-2026"] = _file("Beta Words", "Unrelated Bidder")
+    _fake_with(monkeypatch, [notice])
+    result = run("--apply")
+    assert result.exit_code == 0, result.output
+    assert "matched_by_name 1 ambiguous 0 unmatched 0 " in result.stdout
+    assert "won 1 lost 0 not_known 0 stored 1 updated 0" in result.stdout
+    assert stored(engine) == [(2, "100020-2026", "name", "third_party")]

@@ -205,3 +205,35 @@ def test_pages_are_paced() -> None:
     TedSearch(transport=t, page_size=10, sleep=sleeps.append, pace=1.0).award_notices(limit=50)
     assert len(t.calls) == 3
     assert sleeps == [1.0, 1.0]
+
+
+# TENDER-739: all winner names are read into TenderAward.winner_names.
+
+
+def test_winner_names_reads_all_values_deduplicated_in_order() -> None:
+    page = {
+        "notices": [
+            {
+                "publication-number": "10-2026",
+                "winner-name": {
+                    "fin": ["First Winner Oy", "Second Winner Oy"],
+                    "eng": ["First Winner Oy", "Third Winner Oy", "First Winner Oy"],
+                },
+            },
+            {
+                "publication-number": "11-2026",
+                "winner-name": ["Alpha Oy", "Beta Ab", "Alpha Oy"],
+            },
+            {
+                "publication-number": "12-2026",
+            },
+        ]
+    }
+    t = FakeTransport([json.dumps(page).encode()])
+    first, second, third = TedSearch(transport=t).award_notices()
+    assert first.supplier == "First Winner Oy"
+    assert first.winner_names == ("First Winner Oy", "Third Winner Oy", "Second Winner Oy")
+    assert second.supplier == "Alpha Oy"
+    assert second.winner_names == ("Alpha Oy", "Beta Ab")
+    assert third.supplier is None
+    assert third.winner_names == ()
