@@ -13771,19 +13771,33 @@ def silent_audit(
     run_silent_audit(scope, run, sample, seed, out)
 
 
-def _make_support_check_llm(settings: Settings, db: DbTarget) -> LLM:
+SUPPORT_CHECK_DEFAULT_MAX_TOKENS = 4_096
+
+
+def _make_support_check_llm(
+    settings: Settings, db: DbTarget, *, max_tokens: int | None = None
+) -> LLM:
     """Build the local judge for ``landscape support-check`` (RD-00 stage 2); the test seam."""
+    if max_tokens is not None:
+        settings = dataclasses.replace(settings, verifier_max_tokens=max_tokens)
     return _make_verify_llm(settings, db)
 
 
-def _make_support_check_cloud_llm(settings: Settings, db: DbTarget, *, budget_usd: float) -> LLM:
+def _make_support_check_cloud_llm(
+    settings: Settings, db: DbTarget, *, budget_usd: float, max_tokens: int | None = None
+) -> LLM:
     """RD-02 interim cloud judge (same family as the extractor); the test seam.
 
     ``budget_usd`` is the hard per-run cap (``BudgetedLLM``) and the CS-01 cumulative-guard
     estimate. Removed with ``--judge cloud`` once the local verifier has rerun.
     """
     return build_llm(
-        settings, "cloud", db=db, budget_usd=budget_usd, timeout=settings.llm_timeout_s
+        settings,
+        "cloud",
+        db=db,
+        budget_usd=budget_usd,
+        timeout=settings.llm_timeout_s,
+        max_tokens=max_tokens,
     )
 
 
@@ -13870,6 +13884,7 @@ def run_support_check(
     judge: str = "local",
     max_usd: float | None = None,
     cells: Sequence[int] | None = None,
+    max_tokens: int | None = None,
 ) -> None:
     """RD-00 stage 2: judge every grounded quote of the current evidenced cells; append answers.
 
@@ -13963,6 +13978,7 @@ def run_support_check(
     run_id: int | None = None
     estimate: float | None = None
     cost: float | None = None
+    judge_max_tokens: int | None = max_tokens
     spend = RunSpend()
     exclude_family = named.family if named is not None else None
     # Same resolver as named.family (DM_MODEL_FAMILIES first) for the per-cell extractor side.
@@ -13990,6 +14006,12 @@ def run_support_check(
                 )
                 raise typer.Exit(2)
         if cloud or named is not None:
+            paid_max_tokens = (
+                max_tokens
+                if max_tokens is not None
+                else max(settings.cloud_max_tokens, SUPPORT_CHECK_DEFAULT_MAX_TOKENS)
+            )
+            judge_max_tokens = paid_max_tokens
             model = named.model if named is not None else settings.cloud_llm_model
             rate_in = named.rate_in if named is not None else settings.cloud_cost_per_mtok_in
             rate_out = named.rate_out if named is not None else settings.cloud_cost_per_mtok_out
@@ -14007,7 +14029,7 @@ def run_support_check(
                     profile,
                     rate_in=rate_in,
                     rate_out=rate_out,
-                    max_tokens=settings.cloud_max_tokens,
+                    max_tokens=paid_max_tokens,
                 )
             typer.echo(
                 f"estimate: {calls} calls up to {estimate:.4f} USD on model {model}"
@@ -14038,12 +14060,19 @@ def run_support_check(
                 llm: LLM = cast(LLM, _NoCallLLM(named.model))
             elif named is not None:
                 llm = _make_support_check_named_llm(
-                    settings, engine, named, budget_usd=cap, spend=spend
-                )
+                    settings, engine, named, budget_usd=cap, spend=spend,
+                    max_tokens=judge_max_tokens,
+                )  # fmt: skip
             elif cloud:
-                llm = _make_support_check_cloud_llm(settings, engine, budget_usd=cap)
+                llm = _make_support_check_cloud_llm(
+                    settings, engine, budget_usd=cap, max_tokens=judge_max_tokens
+                )
             else:
-                llm = _make_support_check_llm(settings, engine)
+                llm = (
+                    _make_support_check_llm(settings, engine, max_tokens=max_tokens)
+                    if max_tokens is not None
+                    else _make_support_check_llm(settings, engine)
+                )
         except (ValueError, LlmError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -14109,6 +14138,7 @@ def run_support_check(
                 else support_check_mod.DECIDED_BY_JUDGE
             ),
             "cap_usd": cap if (cloud or named is not None) else None,
+            "max_tokens": judge_max_tokens,
             "prompt_version": support_check_mod.PROMPT_VERSION,
             "prompt_versions": prompt_versions,
             "estimate_usd": estimate,
@@ -14190,10 +14220,22 @@ def support_check(
             ),
         ),
     ] = None,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--max-tokens",
+            min=1,
+            help=(
+                "Output token cap per judge call (default: max(DM_CLOUD_MAX_TOKENS, 4096) for"
+                " cloud/named judges; verifier/local default for local)."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """``[--limit N] [--rubric-version V] [--out PATH] [--judge local|cloud|model|model2
-    --max-usd X] [--cell ID ...]``; ``--cell`` restricts judging to the named cells."""
-    run_support_check(scope, limit, rubric_version, out, judge, max_usd, cell)
+    --max-usd X] [--cell ID ...] [--max-tokens N]``; ``--cell`` restricts judging to the named
+    cells."""
+    run_support_check(scope, limit, rubric_version, out, judge, max_usd, cell, max_tokens)
 
 
 def run_support_review(

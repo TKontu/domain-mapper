@@ -507,7 +507,10 @@ def test_prompt_without_requires_is_unchanged_byte_for_byte() -> None:
     prompt = sc.build_prompt(CRIT, "strong", "E", _item(), RUBRIC.offerings)
     assert prompt == sc.build_prompt(CRIT, "strong", "E", _item())
     # sha256 of the prompt at the base commit (604bfba).
-    assert hashlib.sha256(prompt.encode()).hexdigest() == "91e807010ff416d19995ece62e7a50cbb58526d31cb8ba958a3016feb686d669"
+    assert (
+        hashlib.sha256(prompt.encode()).hexdigest()
+        == "91e807010ff416d19995ece62e7a50cbb58526d31cb8ba958a3016feb686d669"
+    )
 
 
 def test_prompt_shows_definition_and_exclusions() -> None:
@@ -603,3 +606,112 @@ def test_cli_summary_counts_old_verdicts_as_unchecked(monkeypatch, tmp_path, eng
     assert res.exit_code == 0, res.output
     assert "cells 2 confirmed 1 refuted 0 unsure 0 unchecked 1" in res.output
     assert json.loads(out.read_text())["prompt_versions"] == [sc.PROMPT_VERSION]
+
+
+# --- JUDGE-736: support-check --max-tokens and 4,096 cloud/named floor ------------------------
+
+
+@pytest.mark.parametrize(
+    ("env_cap", "cli_cap", "expected"),
+    [
+        (None, None, 4096),
+        ("8192", None, 8192),
+        (None, "512", 512),
+        ("8192", "512", 512),
+        (None, "6144", 6144),
+    ],
+)
+def test_cli_cloud_judge_max_tokens_floor_and_override(
+    monkeypatch, tmp_path: Path, engine, env_cap, cli_cap, expected  # noqa: F811
+) -> None:  # fmt: skip
+    _fixture(engine, cells=1)
+    _cloud_env(monkeypatch, tmp_path, engine)
+    if env_cap is not None:
+        monkeypatch.setenv("DM_CLOUD_MAX_TOKENS", env_cap)
+    out = tmp_path / "o.json"
+    llm = SeqLLM([YES])
+    llm.model = "cloud-model"
+    args = [
+        "support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "cloud",
+        "--max-usd", "1.5", "--out", str(out),
+    ]  # fmt: skip
+    if cli_cap is not None:
+        args.extend(["--max-tokens", cli_cap])
+    with mock.patch.object(cli, "_make_support_check_cloud_llm", return_value=llm) as make:
+        res = CliRunner().invoke(cli.app, args)
+    assert res.exit_code == 0, res.output
+    assert make.call_args.kwargs["max_tokens"] == expected
+    record = json.loads(out.read_text())
+    assert record["max_tokens"] == expected
+
+
+def test_cli_cloud_judge_estimate_reflects_max_tokens(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    _cloud_env(monkeypatch, tmp_path, engine)
+    estimates: list[float] = []
+    for extra in ([], ["--max-tokens", "512"]):
+        out = tmp_path / f"o_{len(estimates)}.json"
+        llm = SeqLLM([YES])
+        llm.model = "cloud-model"
+        with mock.patch.object(cli, "_make_support_check_cloud_llm", return_value=llm):
+            res = CliRunner().invoke(
+                cli.app,
+                ["support-check", "--scope", str(EXAMPLE_SCOPE), "--judge", "cloud",
+                 "--max-usd", "1.5", "--out", str(out), *extra],
+            )  # fmt: skip
+        assert res.exit_code == 0, res.output
+        estimates.append(json.loads(out.read_text())["estimate_usd"])
+        # Clear answer so the second invocation estimates the same pending quote.
+        with Session(engine) as s, s.begin():
+            s.execute(sa.text("DELETE FROM support_check"))
+    # Default floor (4096) produces a higher worst-case estimate than --max-tokens 512.
+    assert estimates[0] > estimates[1]
+
+
+def test_cli_local_judge_max_tokens_default_and_override(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _fixture(engine, cells=1)
+    _cli_env(monkeypatch, tmp_path, engine)
+    out_default = tmp_path / "default.json"
+    with mock.patch.object(cli, "_make_support_check_llm", return_value=SeqLLM([YES])) as make:
+        res = CliRunner().invoke(
+            cli.app,
+            ["support-check", "--scope", str(EXAMPLE_SCOPE), "--out", str(out_default)],
+        )
+    assert res.exit_code == 0, res.output
+    assert "max_tokens" not in make.call_args.kwargs
+    assert json.loads(out_default.read_text())["max_tokens"] is None
+
+    with Session(engine) as s, s.begin():
+        s.execute(sa.text("DELETE FROM support_check"))
+    out_set = tmp_path / "set.json"
+    with mock.patch.object(cli, "_make_support_check_llm", return_value=SeqLLM([YES])) as make:
+        res = CliRunner().invoke(
+            cli.app,
+            ["support-check", "--scope", str(EXAMPLE_SCOPE), "--max-tokens", "2048",
+             "--out", str(out_set)],
+        )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    assert make.call_args.kwargs["max_tokens"] == 2048
+    assert json.loads(out_set.read_text())["max_tokens"] == 2048
+
+
+def test_make_support_check_llm_applies_max_tokens(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _cli_env(monkeypatch, tmp_path, engine)
+    settings = cli._load(EXAMPLE_SCOPE)
+    with mock.patch.object(cli, "_make_verify_llm") as verify:
+        cli._make_support_check_llm(settings, engine, max_tokens=2048)
+    passed_settings = verify.call_args.args[0]
+    assert passed_settings.verifier_max_tokens == 2048
+
+
+def test_cli_support_check_rejects_nonpositive_max_tokens(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _cli_env(monkeypatch, tmp_path, engine)
+    res = CliRunner().invoke(
+        cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--max-tokens", "0"]
+    )
+    assert res.exit_code == 2
+    assert "--max-tokens" in res.output and "No such option" not in res.output

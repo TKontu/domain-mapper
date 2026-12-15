@@ -22,14 +22,14 @@ from sqlalchemy.pool import StaticPool
 
 from adapters.llm import (
     DEFAULT_TIMEOUT_SECONDS,
+    HTTP_RETRIES,
+    HTTP_RETRY_DELAY_SECONDS,
+    HTTP_RETRY_STATUSES,
+    SCHEMA_RETRIES,
     AnthropicLLM,
     HttpResponse,
     LlmError,
     LlmResult,
-    HTTP_RETRY_DELAY_SECONDS,
-    HTTP_RETRY_STATUSES,
-    HTTP_RETRIES,
-    SCHEMA_RETRIES,
     LlmSchemaError,
     LlmTruncated,
     OpenAICompatibleLLM,
@@ -39,7 +39,7 @@ from adapters.llm import (
 from core.config import Settings
 from core.llm_calls import ERROR, OK, LlmCall, hash_prompt, log_llm_call
 from core.log import configure_logging
-from core.runs import Base, Run, create_all
+from core.runs import Run, create_all
 
 PROMPT = "Private prompt text that must never be stored or logged"
 RESPONSE_BODY = "Private model text that must never reach an error"
@@ -909,6 +909,32 @@ class FactoryTests(LlmAdapterTestCase):
         )
         llm.complete(PROMPT, purpose="profile", run_id=self.run_id)
         self.assertEqual(json.loads(transport.calls[0].body)["max_tokens"], 1024)
+
+    def test_cloud_backend_honors_explicit_max_tokens(self) -> None:
+        for cap in (4096, 512):
+            transport = FakeTransport(
+                json_response(anthropic_payload([{"type": "text", "text": "hi"}]))
+            )
+            llm = build_llm(
+                self.settings(cloud_api_key="sk-cloud"),
+                "cloud",
+                db=self.engine,
+                transport=transport,
+                max_tokens=cap,
+            )
+            llm.complete(PROMPT, purpose="profile", run_id=self.run_id)
+            self.assertEqual(json.loads(transport.calls[0].body)["max_tokens"], cap)
+
+    def test_cloud_backend_rejects_nonpositive_max_tokens(self) -> None:
+        for bad in (0, -1):
+            with self.assertRaises(ValueError):
+                build_llm(
+                    self.settings(cloud_api_key="sk-cloud"),
+                    "cloud",
+                    db=self.engine,
+                    transport=FakeTransport(),
+                    max_tokens=bad,
+                )
 
     def test_anthropic_backend_alias(self) -> None:
         llm = build_llm(

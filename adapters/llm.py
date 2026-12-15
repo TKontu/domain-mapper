@@ -902,8 +902,8 @@ def build_llm(
     ``settings.llm_gateway_url`` with ``settings.local_model``.
     ``cloud``/``anthropic``/``claude`` select Anthropic with
     ``settings.cloud_llm_model`` and refuse to build without a key.
-    ``max_tokens`` caps local output; cloud output is capped by ``settings.cloud_max_tokens``
-    (``DM_CLOUD_MAX_TOKENS``, default 1024).
+    ``max_tokens`` caps output tokens; when omitted, local output is uncapped and cloud output
+    defaults to ``settings.cloud_max_tokens`` (``DM_CLOUD_MAX_TOKENS``, default 1024).
     ``temperature`` (CV-10-DT, 0.0..1.0) is local-only: the cloud model rejects sampling
     parameters (HTTP 400), so a cloud backend with a temperature raises ``ValueError``.
     With ``budget_usd`` the adapter is wrapped in :class:`BudgetedLLM`; wrappers built with the
@@ -1368,7 +1368,7 @@ def _build_inner(
             timeout=timeout,
             cost_per_mtok_in=settings.cloud_cost_per_mtok_in,
             cost_per_mtok_out=settings.cloud_cost_per_mtok_out,
-            max_tokens=settings.cloud_max_tokens,
+            max_tokens=settings.cloud_max_tokens if max_tokens is None else max_tokens,
             on_cost=_RECORDER.open(ledger, settings.cloud_llm_model, _db_url_of(db)),
         )
     allowed = ", ".join(sorted(_LOCAL_BACKENDS | _CLOUD_BACKENDS))
