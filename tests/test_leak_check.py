@@ -1,4 +1,4 @@
-"""LG-01: private-id leak guard over outgoing diffs (fixtures only, never the real pack)."""
+"""LG-01 / LG-02: private-id and domain leak guard over outgoing diffs (fixtures only)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,12 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "leak_check.py"
-PRIVATE_IDS = ("zqx_private_topic", "zqx_secret_offer")
+PRIVATE_IDS = (
+    "zqx_private_topic",
+    "zqx_secret_offer",
+    "zqx-barred.test",
+    "zqx-vendor.test",
+)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -32,6 +37,14 @@ def repo(tmp_path: Path) -> Path:
     _git(r, "config", "user.name", "t")
     _write(r / ".gitignore", "scopes/*\n!scopes/_example/\n")
     _write(r / "scopes/_example/rubric.yaml", "topics:\n  - id: example_topic\n")
+    _write(
+        r / "scopes/_example/scope.yaml",
+        "excluded_domains:\n  - {domain: Barred.Example}\n",
+    )
+    _write(
+        r / "scopes/_example/seed/entities.yaml",
+        "entities:\n  - id: alpha_lingua\n    website: https://www.alpha-lingua.example/\n",
+    )
     _write(r / "README.md", "status ids: strong weak\n")
     _git(r, "add", ".")
     _git(r, "commit", "-q", "-m", "base")
@@ -41,7 +54,21 @@ def repo(tmp_path: Path) -> Path:
         "status_scale:\n  - {id: strong}\n"
         "topics:\n  - id: zqx_private_topic\n    criteria:\n      - id: example_topic\n",
     )
-    _write(r / "scopes/priv/scope.yaml", "offerings:\n  - id: zqx_secret_offer\n")
+    _write(
+        r / "scopes/priv/scope.yaml",
+        "offerings:\n  - id: zqx_secret_offer\n"
+        "excluded_domains:\n"
+        "  - {domain: WWW.ZQX-BARRED.TEST.}\n"
+        "  - {domain: barred.example}\n"
+        "  - {domain: a.b}\n"
+        "  - {domain: localhost}\n",
+    )
+    _write(
+        r / "scopes/priv/seed/entities.yaml",
+        "entities:\n"
+        "  - id: zqx_vendor_ent\n    website: https://www.zqx-vendor.test/about\n"
+        "  - id: alpha_lingua\n    website: https://alpha-lingua.example/\n",
+    )
     return r
 
 
@@ -60,9 +87,11 @@ def _commit(repo: Path, name: str, text: str) -> None:
 
 
 def _assert_no_ids(proc: subprocess.CompletedProcess[str]) -> None:
+    out_low = proc.stdout.lower()
+    err_low = proc.stderr.lower()
     for pid in PRIVATE_IDS:
-        assert pid not in proc.stdout
-        assert pid not in proc.stderr
+        assert pid.lower() not in out_low
+        assert pid.lower() not in err_low
 
 
 def test_hit_reports_file_line_and_length_only(repo: Path) -> None:
@@ -119,3 +148,48 @@ def test_install_hooks_writes_pre_push(repo: Path) -> None:
     hook = common / "hooks" / "pre-push"
     assert hook.exists()
     assert "leak_check.py" in hook.read_text()
+
+
+def test_private_domain_hit(repo: Path) -> None:
+    _commit(repo, "notes.md", "blocked site: zqx-barred.test\n")
+    proc = _run(repo)
+    assert proc.returncode == 1
+    assert "notes.md:1" in proc.stdout
+    assert f"length {len('zqx-barred.test')}" in proc.stdout
+    _assert_no_ids(proc)
+
+
+def test_private_website_host_hit_www_stripped_and_mixed_case(repo: Path) -> None:
+    _commit(
+        repo,
+        "notes.md",
+        "see https://www.zqx-vendor.test/page\nalso ZQX-VENDOR.TEST here\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 1
+    assert "notes.md:1" in proc.stdout
+    assert "notes.md:2" in proc.stdout
+    assert proc.stdout.count(f"length {len('zqx-vendor.test')}") == 2
+    _assert_no_ids(proc)
+
+
+def test_public_domain_in_origin_main_ignored(repo: Path) -> None:
+    _commit(
+        repo,
+        "notes.md",
+        "public: barred.example and https://www.alpha-lingua.example/about\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 0, proc.stdout
+    _assert_no_ids(proc)
+
+
+def test_domain_substring_non_match_ignored(repo: Path) -> None:
+    _commit(
+        repo,
+        "notes.md",
+        "notzqx-vendor.test not-zqx-vendor.test zqx-vendor.testx a.b localhost\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 0, proc.stdout
+    _assert_no_ids(proc)
