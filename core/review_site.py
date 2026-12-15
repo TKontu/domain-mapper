@@ -241,8 +241,8 @@ def site_data(
     columns: Sequence[Column], providers: Sequence[Provider], *, flag_action: str = FLAG_ACTION
 ) -> dict[str, object]:
     """The JSON the drill-down, compare and tooltip read: columns, providers and cells."""
-    rows = ordered_rows(columns)
-    row_of = {i: (f"r{n}", label) for n, (label, idxs) in enumerate(rows) for i in idxs}
+    groups = topic_groups(columns)
+    row_of = {i: (rid, label) for rid, label, idxs in groups for i in idxs}
     facets = provider_facets(columns)
     kinds = cell_kinds(columns, providers)
     cells: dict[str, object] = {}
@@ -282,7 +282,7 @@ def site_data(
             for p in providers
         ],
         "cells": cells,
-        "order": [i for _label, idxs in rows for i in idxs],
+        "order": [i for _rid, _label, idxs in groups for i in idxs],
     }
 
 
@@ -290,12 +290,16 @@ def _attr(values: Iterable[str]) -> str:
     return _e(json.dumps(sorted(set(values)), ensure_ascii=False, separators=(",", ":")))
 
 
-def _search_text(columns: Sequence[Column], p: Provider) -> str:
+def _search_text(
+    columns: Sequence[Column], p: Provider, labels: Mapping[int, str] | None = None
+) -> str:
+    if labels is None:
+        labels = {i: label for _rid, label, idxs in topic_groups(columns) for i in idxs}
     words = [p.name]
-    for c in columns:
+    for i, c in enumerate(columns):
         cell = c.cells.get(p.entity_id)
         if cell is not None and cell.state not in (NOT_DISCLOSED, NOT_OFFERED):
-            words += [c.label, row_label(c)]
+            words += [c.label, labels[i]]
     return " ".join(dict.fromkeys(words))
 
 
@@ -351,6 +355,7 @@ _GAP: Final = 10  # px after each group
 def _overview_row(
     columns: Sequence[Column],
     groups: Sequence[tuple[str, str, list[int]]],
+    labels: Mapping[int, str],
     facets: Mapping[str, Mapping[int, set[str]]],
     kinds: Mapping[tuple[int, int], str],
     p: Provider,
@@ -391,7 +396,7 @@ def _overview_row(
         name = f'<a href="{_e(p.page)}">{name}</a>'
     return (
         f'<tr class="prov" data-name="{_e(p.name.casefold())}" data-filled="{filled}"'
-        f' data-search="{_e(_search_text(columns, p))}" {data}>'
+        f' data-search="{_e(_search_text(columns, p, labels))}" {data}>'
         f'<th scope="row" title="{_e(p.name)}"><div>{name}</div></th>{"".join(cells)}</tr>'
     )
 
@@ -418,9 +423,11 @@ def _overview_table(columns: Sequence[Column], providers: Sequence[Provider]) ->
             f"<span>{_e(columns[i].label)}</span></th>"
             for i in idxs
         ]
+    labels = {i: label for _rid, label, idxs in groups for i in idxs}
     ordered = sorted(providers, key=lambda p: p.name.casefold())
     rows = "".join(
-        _overview_row(columns, groups, facets, kinds, p, n == 0) for n, p in enumerate(ordered)
+        _overview_row(columns, groups, labels, facets, kinds, p, n == 0)
+        for n, p in enumerate(ordered)
     )
     return (
         f'<div class="ovwrap"><table class="ov" style="--tw:{total}px">'
@@ -783,7 +790,7 @@ def capabilities_section(columns: Sequence[Column], entity_id: int, domain: str 
     """
     registers = register_hosts(columns)
     out = [CAPS_MARKER, '<section class="caps"><h2>Capability map evidence</h2>']
-    for label, idxs in ordered_rows(columns):
+    for _rid, label, idxs in topic_groups(columns):
         have = [columns[i] for i in idxs if entity_id in columns[i].cells]
         missing = [columns[i].label for i in idxs if entity_id not in columns[i].cells]
         out.append(f"<section><h3>{_e(label)}</h3><ul>")
