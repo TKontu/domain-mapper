@@ -1,0 +1,45 @@
+{
+  "metric": "Verified grounded map-cell fill %",
+  "target_pct": 70,
+  "basis": "LLM-built, no expert; aggregate verified grounded known-cell counts on the frozen M1 map and proposed 19-topic column set (D-003 neutral)",
+  "updated": "2026-12-15",
+  "coverage": {
+    "entities_total": 23,
+    "core_entities": 8,
+    "entities_with_known_cell": 17
+  },
+  "slices": [
+    {
+      "id": "delivered_overall",
+      "label": "Delivered map (overall)",
+      "filled": 346,
+      "total": 1541,
+      "entities": 23,
+      "source_ref": "docs/runs/M1-CLOSE-2.md"
+    },
+    {
+      "id": "delivered_core",
+      "label": "Delivered map (core)",
+      "filled": 172,
+      "total": 536,
+      "entities": 8,
+      "source_ref": "docs/runs/COLUMNS-731.md"
+    },
+    {
+      "id": "proposed_overall",
+      "label": "Proposed columns (overall)",
+      "filled": 99,
+      "total": 437,
+      "entities": 23,
+      "source_ref": "docs/runs/COLUMNS-731.md"
+    },
+    {
+      "id": "proposed_core",
+      "label": "Proposed columns (core)",
+      "filled": 61,
+      "total": 152,
+      "entities": 8,
+      "source_ref": "docs/runs/COLUMNS-731.md"
+    }
+  ]
+}
