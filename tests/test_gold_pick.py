@@ -18,7 +18,15 @@ from core.assess import Extraction, Quote
 from core.assessment_store import record_assessment
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
-from core.gold_pick import is_readable, trim_to_passage
+from core.gold_pick import (
+    Cell,
+    FrozenEvidence,
+    GoldPickError,
+    is_readable,
+    make_cloud_judge,
+    prior_cloud_spend,
+    trim_to_passage,
+)
 from core.llm_calls import LlmCall
 from core.runs import Run, create_all
 from core.snapshot_store import SnapshotRow
@@ -318,28 +326,141 @@ def test_clean_call_count_is_bounded(engine, tmp_path, cloud_env, monkeypatch):
     assert lines(tmp_path / "out" / "cells.jsonl") == []
 
 
-def test_budget_is_cumulative_across_runs(engine, tmp_path, cloud_env, monkeypatch):
+def test_prior_run_spend_does_not_block_fresh_run(engine, tmp_path, cloud_env, monkeypatch):
     standard_db(engine)
     with Session(engine) as session, session.begin():
         prior = Run(stage="gold-pick", status="finished", started_at=datetime.now(UTC))
         session.add(prior)
         session.flush()
+        prior_id = prior.id
         session.add(
             LlmCall(
-                run_id=prior.id,
+                run_id=prior_id,
                 model="cloud-test",
                 purpose="gold_clean",
                 prompt_hash="0" * 64,
-                cost=24.999,
+                cost=30.0,
             )
         )
     transport = FakeTransport()
     use_transport(monkeypatch, transport)
-    result = pick(engine, tmp_path / "out", "--clean")
+    result = pick(engine, tmp_path / "out", "--entities", "2", "--per-entity", "1", "--clean")
+    assert result.exit_code == 0, result.output
+    cells = lines(tmp_path / "out" / "cells.jsonl")
+    assert len(cells) == 2
+    assert transport.calls == 2
+    rows = llm_rows(engine)
+    new_rows = [r for r in rows if r.run_id != prior_id]
+    assert len(new_rows) == 2
+    assert len({r.run_id for r in new_rows}) == 1
+
+
+def test_per_run_budget_stops_before_exceeding_call(engine, tmp_path, cloud_env, monkeypatch):
+    standard_db(engine)
+    # 1000 USD/Mtok in & out: FakeTransport logs 1.1 USD per call (1000 in, 100 out),
+    # while worst_case_cost is ~2.2 USD -> budget 3.0 allows call 1, stops before call 2.
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", "3.0")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_IN", "1000")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_OUT", "1000")
+    transport = FakeTransport()
+    use_transport(monkeypatch, transport)
+    result = pick(engine, tmp_path / "out", "--entities", "2", "--per-entity", "1", "--clean")
     assert result.exit_code == 2
-    assert "budget" in result.output
-    assert transport.calls == 0
+    assert "per-run budget" in result.output
+    assert transport.calls == 1
     assert len(llm_rows(engine)) == 1
+    assert not (tmp_path / "out" / "cells.jsonl").exists()
+    assert not (tmp_path / "out" / "cells.key.jsonl").exists()
+
+
+def test_prior_cloud_spend_and_make_cloud_judge_run_id_modes(engine):
+    with Session(engine) as session, session.begin():
+        r1 = Run(stage="gold-pick", status="finished", started_at=datetime.now(UTC))
+        r2 = Run(stage="gold-pick", status="running", started_at=datetime.now(UTC))
+        session.add_all([r1, r2])
+        session.flush()
+        r1_id, r2_id = r1.id, r2.id
+        session.add_all(
+            [
+                LlmCall(
+                    run_id=r1_id,
+                    model="cloud-test",
+                    purpose="gold_clean",
+                    prompt_hash="1" * 64,
+                    cost=9.5,
+                ),
+                LlmCall(
+                    run_id=r2_id,
+                    model="cloud-test",
+                    purpose="gold_clean",
+                    prompt_hash="2" * 64,
+                    cost=0.25,
+                ),
+            ]
+        )
+
+    assert prior_cloud_spend(engine, "cloud-test") == pytest.approx(9.75)
+    assert prior_cloud_spend(engine, "cloud-test", run_id=r1_id) == pytest.approx(9.5)
+    assert prior_cloud_spend(engine, "cloud-test", run_id=r2_id) == pytest.approx(0.25)
+
+    cell = Cell(
+        cell_id="c-0000000000000001",
+        primary_domain="a.example",
+        criterion_id="public_terms",
+        criterion="Are general terms published?",
+        evidence=(FrozenEvidence(READABLE, "https://a.example/terms", FETCHED.isoformat()),),
+        status="strong",
+        confidence=0.9,
+        assessment_id=1,
+    )
+    called: list[str] = []
+
+    def fake_complete(prompt: str) -> dict[str, object]:
+        called.append(prompt)
+        return {"accept": True, "reason": "ok", "passages": [""]}
+
+    # Legacy cumulative mode (run_id=None) sees 9.75 USD and refuses under budget 1.0.
+    legacy_judge = make_cloud_judge(
+        fake_complete,
+        engine,
+        model="cloud-test",
+        budget_usd=1.0,
+        rate_in=3.0,
+        rate_out=15.0,
+        max_tokens=1024,
+    )
+    with pytest.raises(GoldPickError, match="budget"):
+        legacy_judge(cell)
+    assert called == []
+
+    # Per-run mode (int run_id=r2_id) sees only 0.25 USD and allows the call under budget 1.0.
+    per_run_judge = make_cloud_judge(
+        fake_complete,
+        engine,
+        model="cloud-test",
+        budget_usd=1.0,
+        rate_in=3.0,
+        rate_out=15.0,
+        max_tokens=1024,
+        run_id=r2_id,
+    )
+    assert per_run_judge(cell).accept is True
+    assert len(called) == 1
+
+    # Per-run mode with callable run_id refuses with "per-run budget" when over budget.
+    tight_judge = make_cloud_judge(
+        fake_complete,
+        engine,
+        model="cloud-test",
+        budget_usd=0.26,
+        rate_in=3.0,
+        rate_out=15.0,
+        max_tokens=1024,
+        run_id=lambda: r2_id,
+    )
+    with pytest.raises(GoldPickError, match="per-run budget"):
+        tight_judge(cell)
+    assert len(called) == 1
 
 
 @pytest.mark.parametrize(
