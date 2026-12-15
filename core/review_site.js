@@ -147,8 +147,9 @@ function drawCompare(){if(!cmp||!D)return;var ids=$$('select.pick').map(function
   ids.forEach(function(id){var p=D.providers.filter(function(x){return String(x.id)===id;})[0];
     h+='<th scope="col">'+(p.page?'<a href="'+esc(p.page)+'">'+esc(p.name)+'</a>':esc(p.name))+'</th>';});
   h+='</tr></thead><tbody>';var only=$('#rs-diff')&&$('#rs-diff').checked;
-  var last='';D.order.forEach(function(i){var col=D.cols[i];var ss=ids.map(function(id){var c=D.cells[id+':'+i];return c?c.s:'not_stated';});
-    if(only&&ss.every(function(s){return s===ss[0];}))return;
+  var last='';D.order.forEach(function(i){var col=D.cols[i];var ks=ids.map(function(id){return kindOf(D.cells[id+':'+i]);});
+    if(only&&ks.every(function(k){return k===ks[0];}))return;
+    var ss=ids.map(function(id){var c=D.cells[id+':'+i];return c?c.s:'not_stated';});
     h+='<tr><td class="g">'+(col.row_label!==last?esc(topicOf(col)):'')+'</td><th scope="row">'+esc(col.label)+'</th>';last=col.row_label;
     ids.forEach(function(id,j){var c=D.cells[id+':'+i];h+='<td class="k" data-k="'+esc(id+':'+i)+'" data-s="'+ss[j]+'" data-r="'+esc(col.row)+'"'
       +(c?' data-c="'+esc(kindOf(c))+'"':'')+'><span class="v">'+esc(shown(c))+'</span>'/*op[*/+(c&&c.d.operator?'<i class="op"></i>':'')/*]op*/+'</td>';});

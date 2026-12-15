@@ -114,7 +114,9 @@ def test_kind_of_other_cells() -> None:
     assert kinds[3, 0] == "operator" and kinds[1, 0] == "own"  # evidence keeps its kind
     denied, _ = ops.apply_statements(_columns(), _columns(), [_said(3, "N")], {3})
     assert cm.cell_kinds(denied, PROVIDERS)[3, 0] == "not_offered"
-    tier = cm.Cell("x", detail={"quotes": [{"url": "https://any.example", "tier": "register document R 1"}]})
+    tier = cm.Cell(
+        "x", detail={"quotes": [{"url": "https://any.example", "tier": "register document R 1"}]}
+    )
     page = _quoted("https://p.example/")
     column = cm.Column("services", "services:A", "A", {1: tier, 2: page})
     people = [cm.Provider(1, "A", "", "a.example"), cm.Provider(2, "B")]
@@ -254,6 +256,68 @@ def test_tip_and_drawer_name_the_source_and_quote_the_operator(tmp_path: Path) -
     assert "Alpha" in got["1:0"]["tip"] and "Services" in got["1:0"]["drawer"]
 
 
+_COMPARE_JS = """
+const {readFileSync:r}=require('fs');const listeners={};
+const el=()=>({dataset:{},style:{},classList:{add(){},remove(){},toggle(){}},setAttribute(){},
+ appendChild(){},getBoundingClientRect(){return {left:0,top:0}},focus(){}});
+const cmp={innerHTML:''};
+const diff={checked:false,addEventListener(t,f){(listeners[t]=listeners[t]||[]).push(f)}};
+const picks=JSON.parse(process.argv[2]).map(v=>({value:String(v),addEventListener(){}}));
+global.window={};global.innerWidth=1000;global.innerHeight=800;global.location={search:''};
+global.document={documentElement:el(),body:el(),activeElement:null,
+ createElement(){return el();},
+ getElementById(){return {textContent:r('data.json','utf8')}},
+ querySelector(s){if(s==='#rs-compare')return cmp;if(s==='#rs-diff')return diff;return null;},
+ querySelectorAll(s){return s==='select.pick'?picks:[];},
+ addEventListener(){}};
+new Function(r('rs.js','utf8'))();
+const allHtml=cmp.innerHTML;
+diff.checked=true;
+(listeners.change||[]).forEach(f=>f());
+console.log(JSON.stringify({all:allHtml,diff:cmp.innerHTML}));
+"""
+
+
+@pytest.mark.parametrize("script", [rs.JS, rs.OPERATOR_JS], ids=["public", "operator"])
+def test_compare_only_differences_compares_cell_kind(tmp_path: Path, script: str) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    reg_quote = cm.Cell(
+        "offers", "title", REGISTER_URL,
+        detail={"quotes": [{"quote": "listed", "url": REGISTER_URL, "tier": "register document R 1"}]},
+    )  # fmt: skip
+    columns = [
+        cm.Column("services", "services:SameOwn", "SameOwn", {
+            1: _quoted("https://alpha.example/a"), 2: _quoted("https://beta.example/b")}),
+        cm.Column("services", "services:BothBlank", "BothBlank", {}),
+        cm.Column("services", "services:OwnVsOther", "OwnVsOther", {
+            1: _quoted("https://alpha.example/a"), 2: _quoted("https://else.example/b")}),
+        cm.Column("services", "services:OwnVsRegister", "OwnVsRegister", {
+            1: _quoted("https://alpha.example/a"), 2: reg_quote}),
+        cm.Column("services", "services:OwnVsBlank", "OwnVsBlank", {
+            1: _quoted("https://alpha.example/a")}),
+    ]  # fmt: skip
+    data = rs.site_data(columns, PROVIDERS)
+    # Sanity check: OwnVsOther and OwnVsRegister share legacy c.s ('offers') but differ in c.c
+    assert data["cells"]["1:2"]["s"] == data["cells"]["2:2"]["s"] == "offers"
+    assert (data["cells"]["1:2"]["c"], data["cells"]["2:2"]["c"]) == ("own", "other")
+    assert data["cells"]["1:3"]["s"] == data["cells"]["2:3"]["s"] == "offers"
+    assert (data["cells"]["1:3"]["c"], data["cells"]["2:3"]["c"]) == ("own", "register")
+
+    for name, text in (("rs.js", script), ("run.js", _COMPARE_JS), ("data.json", json.dumps(data))):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    r = subprocess.run([node, "run.js", json.dumps([1, 2])], capture_output=True, text=True, cwd=tmp_path)  # fmt: skip
+    assert r.returncode == 0, r.stderr
+    got = json.loads(r.stdout)
+
+    all_rows = re.findall(r'<th scope="row">([^<]+)</th>', got["all"])
+    diff_rows = re.findall(r'<th scope="row">([^<]+)</th>', got["diff"])
+    assert all_rows == ["SameOwn", "BothBlank", "OwnVsOther", "OwnVsRegister", "OwnVsBlank"]
+    assert diff_rows == ["OwnVsOther", "OwnVsRegister", "OwnVsBlank"]
+    assert 'data-s="' in got["diff"]
+
+
 def _luminance(colour: str) -> float:
     parts = [int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5)]
     r, g, b = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in parts)
@@ -269,7 +333,7 @@ def test_text_on_every_tint_has_contrast() -> None:
             continue
         for name, n in share.items():
             mixed = "#" + "".join(
-                f"{round((int(tokens[f'k-{name}'][i:i + 2], 16) * n + int(tokens['panel'][i:i + 2], 16) * (100 - n)) / 100):02x}"  # noqa: E501
+                f"{round((int(tokens[f'k-{name}'][i : i + 2], 16) * n + int(tokens['panel'][i : i + 2], 16) * (100 - n)) / 100):02x}"  # noqa: E501
                 for i in (1, 3, 5)
             )
             high, low = sorted((_luminance(mixed), _luminance(tokens["ink"])), reverse=True)
