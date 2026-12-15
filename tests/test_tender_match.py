@@ -265,3 +265,41 @@ def test_finnish_business_id_forms_match(given: str) -> None:
 def test_prefixed_entity_identifier_matches_hyphenated_winner() -> None:
     entities = [MatchEntity(9, "Other", ("FI12345678",))]
     assert match_award(None, ["1234567-8"], entities).entity_ids == (9,)
+
+
+# TENDER-739: match_award checks all winner_names, not only the first supplier.
+
+
+def test_second_winner_name_matches_when_first_is_unrelated() -> None:
+    m = match_award(
+        "Unrelated Oy",
+        [],
+        ENTITIES,
+        winner_names=("Unrelated Oy", "Gadget AB"),
+    )
+    assert m == Match("name", (2,))
+
+
+def test_two_different_entities_matching_two_winner_names_is_ambiguous() -> None:
+    m = match_award(
+        "Widget Works Oy",
+        [],
+        ENTITIES,
+        winner_names=("Widget Works Oy", "Gadget AB"),
+    )
+    assert m == Match("ambiguous", (1, 2))
+
+
+def test_second_winner_name_without_legal_form_is_ambiguous() -> None:
+    m = match_award(
+        "Unrelated Oy",
+        [],
+        ENTITIES,
+        winner_names=("Unrelated Oy", "Gadget"),
+    )
+    assert m == Match("ambiguous", (2,))
+
+
+def test_match_award_backward_compatible_without_winner_names() -> None:
+    assert match_award("Gadget AB", [], ENTITIES) == Match("name", (2,))
+    assert match_award("Unrelated Oy", [], ENTITIES) == Match("unmatched")

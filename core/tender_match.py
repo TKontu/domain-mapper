@@ -169,11 +169,16 @@ def normalise_identifier(value: str) -> str:
 
 
 def match_award(
-    supplier: str | None, winner_ids: Sequence[str], entities: Sequence[MatchEntity]
+    supplier: str | None,
+    winner_ids: Sequence[str],
+    entities: Sequence[MatchEntity],
+    *,
+    winner_names: Sequence[str] = (),
 ) -> Match:
     """Match one award winner to entities: identifier first, then name and legal form.
 
-    The supplier name is compared with every name of an entity (:meth:`MatchEntity.agreement`).
+    Every non-empty name in ``winner_names`` (plus ``supplier`` if present) is compared with every
+    name of an entity (:meth:`MatchEntity.agreement`).
     """
     wanted = {normalise_identifier(v) for v in winner_ids if v.strip()}
     if wanted:
@@ -184,8 +189,12 @@ def match_award(
             return Match("id", (by_id[0],))
         if len(by_id) > 1:
             return Match("ambiguous", tuple(by_id))
-    name = split_legal_form(supplier or "")
-    compared = [(e.id, e.agreement(name)) for e in entities]
+    raw_names = (*winner_names, *([supplier] if supplier else ()))
+    candidates = tuple(dict.fromkeys(n.strip() for n in raw_names if n and n.strip()))
+    if not candidates:
+        return Match("unmatched")
+    split_candidates = tuple(split_legal_form(n) for n in candidates)
+    compared = [(e.id, e.agreement(name)) for name in split_candidates for e in entities]
     by_name = sorted({i for i, agreement in compared if agreement != "different"})
     if not by_name:
         return Match("unmatched")

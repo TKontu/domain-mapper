@@ -147,10 +147,21 @@ def _first(value: object) -> str | None:
 
 
 def _all(value: object) -> tuple[str, ...]:
+    """All non-empty texts of a TED value: str, list, or language map (English first)."""
+    if isinstance(value, str):
+        text = value.strip()
+        return (text,) if text else ()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return (str(value),)
     if isinstance(value, list):
-        return tuple(t for t in (_first(v) for v in value) if t)
-    text = _first(value)
-    return (text,) if text else ()
+        return tuple(t for item in value for t in _all(item))
+    if isinstance(value, dict):
+        items: list[str] = []
+        for key in dict.fromkeys(("eng", "ENG", "en", *value.keys())):
+            if key in value:
+                items.extend(_all(value[key]))
+        return tuple(items)
+    return ()
 
 
 def _date(value: object) -> date | None:
@@ -194,6 +205,7 @@ def _award(notice: object) -> TenderAward | None:
         currency=_first(notice.get("total-value-cur")),
         source_url=url if url and url.startswith("https://") else NOTICE_URL + notice_id,
         winner_ids=tuple(dict.fromkeys(_all(notice.get("winner-identifier")))),
+        winner_names=tuple(dict.fromkeys(_all(notice.get("winner-name")))),
     )
 
 
