@@ -14,8 +14,8 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from app import cli
 from adapters.llm import LlmError
+from app import cli
 from core import assess_staged
 from core.assess import EVIDENCE_BEGIN, SILENT
 from core.runs import FINISHED, Run, WorkUnit
@@ -195,6 +195,85 @@ def test_size_cap_counts_criterion_heads_when_rubric_given() -> None:
         cost = assess_staged._unit_cost(unit, used, None, RUBRIC)
         assert cost > len(assess_staged.format_evidence(used))
         assert assess_staged._criterion_head(RUBRIC, unit.criterion) in prompt
+
+
+def test_size_cap_counts_context_block_when_brief_given() -> None:
+    packed = [
+        (assess_staged.BatchUnit(ISO, ((1, "A."),)), [(1, "A.")]),
+        (assess_staged.BatchUnit(TERMS, ((2, "B."),)), [(2, "B.")]),
+    ]
+    units_cost = sum(assess_staged._unit_cost(u, used, None, RUBRIC) for u, used in packed)
+    b = brief()
+    ctx_len = len(assess_staged.context_block(b, ()))
+    assert ctx_len > 0
+    cap = units_cost + ctx_len - 1  # units fit alone, but context_block pushes the batch over
+    assert len(assess_staged.plan_batches(packed, cap, rubric=RUBRIC)) == 1
+    assert len(assess_staged.plan_batches(packed, cap, rubric=RUBRIC, brief=None)) == 1
+    batches = assess_staged.plan_batches(packed, cap, rubric=RUBRIC, brief=b)
+    assert [[u.criterion.id for u, _ in batch] for batch in batches] == [
+        ["iso17100"],
+        ["public_terms"],
+    ]
+
+
+def test_size_cap_counts_deduped_union_items_in_context_block() -> None:
+    it1 = item(id_=10, offering_id="certified_translation")
+    it2 = item(id_=11, offering_id="interpretation")
+    b = brief(it1, it2)
+    packed_dup = [
+        (assess_staged.BatchUnit(ISO, ((1, "A."),), (it1,)), [(1, "A.")]),
+        (assess_staged.BatchUnit(TERMS, ((2, "B."),), (it1,)), [(2, "B.")]),
+    ]
+    packed_distinct = [
+        (assess_staged.BatchUnit(ISO, ((1, "A."),), (it1,)), [(1, "A.")]),
+        (assess_staged.BatchUnit(TERMS, ((2, "B."),), (it2,)), [(2, "B.")]),
+    ]
+    units_cost = sum(assess_staged._unit_cost(u, used, None, RUBRIC) for u, used in packed_dup)
+    one_item_ctx = len(assess_staged.context_block(b, (it1,)))
+    two_items_ctx = len(assess_staged.context_block(b, (it1, it2)))
+    assert two_items_ctx > one_item_ctx
+    # Exact fit for deduped single item, too tight once the second distinct item grows the union.
+    cap = units_cost + one_item_ctx
+    assert len(assess_staged.plan_batches(packed_dup, cap, rubric=RUBRIC, brief=b)) == 1
+    batches = assess_staged.plan_batches(packed_distinct, cap, rubric=RUBRIC, brief=b)
+    assert [[u.criterion.id for u, _ in batch] for batch in batches] == [
+        ["iso17100"],
+        ["public_terms"],
+    ]
+
+
+def test_size_cap_never_drops_single_oversized_unit_with_context() -> None:
+    it = item()
+    b = dataclasses.replace(brief(it), summary="x" * 600)
+    packed = [(assess_staged.BatchUnit(ISO, ((1, "A."),), (it,)), [(1, "A.")])]
+    total = assess_staged._unit_cost(packed[0][0], packed[0][1], None, RUBRIC) + len(
+        assess_staged.context_block(b, (it,))
+    )
+    batches = assess_staged.plan_batches(packed, cap=total - 10, rubric=RUBRIC, brief=b)
+    assert [[u.criterion.id for u, _ in batch] for batch in batches] == [["iso17100"]]
+
+
+def test_assess_staged_batch_splits_on_large_brief() -> None:
+    it = item(confidence="high", chunk_id=1)
+    units = [
+        assess_staged.BatchUnit(ISO, ((1, "certified translation under ISO 17100"),), (it,)),
+        assess_staged.BatchUnit(TERMS, ((2, "general terms and conditions"),)),
+    ]
+    b = dataclasses.replace(brief(it), summary="Detailed provider profile. " * 25)
+    units_cost = sum(assess_staged._unit_cost(u, list(u.chunks), None, RUBRIC) for u in units)
+    ctx_len = len(assess_staged.context_block(b, (it,)))
+    # Units fit together without context, but adding context_block(b, union) exceeds cap.
+    cap = units_cost + ctx_len - 1
+    llm = FakeLLM(
+        {"answers": [answer("iso17100", SILENT, 1, "x") | {"quotes": []}]},
+        {"answers": [answer("public_terms", SILENT, 2, "x") | {"quotes": []}]},
+    )
+    out = assess_staged.assess_staged_batch(
+        llm, FakeLLM(VERDICT), RUBRIC, units, b, run_id=1, max_batch_chars=cap
+    )
+    assert len(llm.prompts) == 2
+    assert llm.purposes == [assess_staged.BATCH_PURPOSE] * 2
+    assert set(out) == {"iso17100", "public_terms"}
 
 
 def test_batch_prompt_shape() -> None:
