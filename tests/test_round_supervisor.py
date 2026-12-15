@@ -1103,3 +1103,125 @@ class DryRunPipeTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("backoff_schedule_s", proc.stdout)
         self.assertIn("(60, 120)", proc.stdout)
+
+    def test_dry_run_with_agent_agy(self):
+        proc = self._dry_run("--agent", "agy")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("agent=agy", proc.stdout)
+        self.assertIn("--dangerously-skip-permissions", proc.stdout)
+
+
+class AgyAgentTests(unittest.TestCase):
+    """Supervisor support for running rounds with `--agent agy`."""
+
+    def test_herdr_start_agy_uses_kind_agy_without_claude_flags(self):
+        seen = []
+
+        def fake_run(cmd, _timeout):
+            seen.append(list(cmd))
+            return 0, json.dumps({"result": {}})
+
+        herdr = rs.Herdr(fake_run)
+        herdr.start("w23:p2", "", 7, ("--dangerously-skip-permissions",), agent_kind="agy")
+        self.assertEqual(len(seen), 1)
+        cmd = seen[0]
+        self.assertIn("--kind", cmd)
+        self.assertEqual(cmd[cmd.index("--kind") + 1], "agy")
+        self.assertNotIn("--session-id", cmd)
+        self.assertNotIn("-n", cmd)
+        self.assertIn("--dangerously-skip-permissions", cmd)
+
+    def test_newest_activity_agy_reads_brain_transcript(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp) / "conv-123" / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            transcript = logs_dir / "transcript.jsonl"
+            transcript.write_text("{}\n")
+            os.utime(transcript, (T0 + 500, T0 + 500))
+            with mock.patch.object(rs, "AGY_LOGS", Path(tmp)):
+                self.assertEqual(rs.newest_activity("", T0, agent_kind="agy"), T0)
+                self.assertEqual(rs.newest_activity("conv-123", T0, agent_kind="agy"), T0 + 500)
+
+    def test_begin_round_and_observe_capture_agy_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "sup"
+            state.mkdir()
+            prompts = []
+
+            class ScriptedHerdr(FakeHerdr):
+                def __init__(self):
+                    super().__init__([])
+                    self.started = []
+
+                def new_tab(self):
+                    return "w23:t9", "w23:p9"
+
+                def start(self, pane, session, round_no, extra, *, agent_kind="claude"):
+                    self.started.append((pane, session, round_no, extra, agent_kind))
+
+                def prompt(self, text):
+                    prompts.append(text)
+                    return 0, ""
+
+                def screen(self):
+                    return ""
+
+            herdr = ScriptedHerdr()
+            with (
+                mock.patch.object(rs, "STATE", state),
+                mock.patch.object(rs, "main_sha", return_value="abc12345"),
+                mock.patch.object(rs.time, "sleep"),
+            ):
+                sup = rs.Supervisor(CFG, [], herdr=herdr, agent_kind="agy")
+                sup.begin_round(5)
+                self.assertEqual(herdr.started[0][4], "agy")
+                self.assertEqual(sup.session, "")
+                self.assertIn("--agent agy", prompts[0])
+
+                herdr.listed = [
+                    {
+                        "name": rs.AGENT,
+                        "agent": "agy",
+                        "agent_status": "working",
+                        "agent_session": {"value": "agy-conv-99"},
+                    }
+                ]
+                sup.observe(T0 + 100)
+                self.assertEqual(sup.session, "agy-conv-99")
+                cur = json.loads((state / "current.json").read_text())
+                self.assertEqual(cur["session"], "agy-conv-99")
+                self.assertEqual(cur["agent_kind"], "agy")
+
+    def test_preflight_refuses_another_working_agy_session(self):
+        herdr = FakeHerdr(
+            [{"agent": "agy", "cwd": str(rs.ROOT), "pane_id": "w23:p1", "agent_status": "working"}]
+        )
+        sup = rs.Supervisor(CFG, [], herdr=herdr, agent_kind="agy")
+        env = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w23", "HERDR_PANE_ID": "w23:p2"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rs, "STATE", Path(tmp)):
+            with mock.patch.dict(os.environ, env, clear=False):
+                with self.assertRaises(SystemExit):
+                    sup.preflight(allow_other=False)
+                sup.preflight(allow_other=True)
+
+    def test_up_forwards_agent_agy(self):
+        with mock.patch.object(rs, "up", return_value=0) as fake_up:
+            rc = rs.main(["up", "--agent", "agy", "--allow-other"])
+        self.assertEqual(rc, 0)
+        fake_up.assert_called_once_with(["--agent=agy", "--allow-other"])
+
+    def test_lane_states_filters_out_recorded_lanes(self):
+        fake_mod = mock.MagicMock()
+        fake_mod.status_rows.return_value = [
+            {"label": "live-domain-mapper-old", "state": "recorded"},
+            {"label": "live-domain-mapper-cur", "state": "running"},
+        ]
+        fake_spec = mock.MagicMock()
+        fake_spec.loader = mock.MagicMock()
+        with (
+            mock.patch.object(rs.importlib.util, "spec_from_file_location", return_value=fake_spec),
+            mock.patch.object(rs.importlib.util, "module_from_spec", return_value=fake_mod),
+        ):
+            lanes, kind = rs.lane_states(FakeHerdr([]))
+        self.assertEqual(kind, "(lane state)")
+        self.assertEqual(lanes, [("live-domain-mapper-cur", "running")])
