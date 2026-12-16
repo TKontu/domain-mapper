@@ -112,6 +112,18 @@ _UNNAMED: Final = {
     "services": ("Services", "Other services"),
     "sectors": ("Sectors served", "Other sectors"),
 }
+_UNVERIFIED_LLM_NOTE: Final = "Read by an LLM; not through the answer check"
+
+
+def _unverified_llm_note(cell: Cell) -> str:
+    """Notice text for an unverified LLM-read cell, else empty string."""
+    if not cell.detail.get("unverified_llm"):
+        return ""
+    note = cell.detail.get("note")
+    if isinstance(note, str) and note.strip():
+        return note.strip()
+    return _UNVERIFIED_LLM_NOTE
+
 
 Href = Callable[[str], str]
 
@@ -273,13 +285,17 @@ def site_data(
             cell = c.cells.get(p.entity_id)
             if cell is None:
                 continue
+            detail = dict(cell.detail)
+            if unverified := _unverified_llm_note(cell):
+                detail["unverified_llm"] = True
+                detail["note"] = unverified
             cells[f"{p.entity_id}:{i}"] = {
                 "s": square_state(cell),
                 "c": kinds[p.entity_id, i],
                 "v": cell.text,
                 "t": cell.title,
                 "h": safe_url(cell.href),
-                "d": dict(cell.detail),
+                "d": detail,
                 **({"n": note} if (note := operator_note(cell)) else {}),
                 **({"pg": True} if is_parent_group(cell) else {}),
             }
@@ -639,6 +655,7 @@ def render_method(
     *,
     product: str = PRODUCT,
     href: Href = served_href,
+    banner: str = "",
 ) -> str:
     """How the map is built: column rule, sources per group, states, models and fill.
 
@@ -689,7 +706,13 @@ def render_method(
         " the questions to ask.</p></div>"
     )
     return _page(
-        "Method", body, METHOD_ID, href=href, product=product, operator=has_operator(columns)
+        "Method",
+        body,
+        METHOD_ID,
+        href=href,
+        product=product,
+        operator=has_operator(columns),
+        banner=banner,
     )
 
 
@@ -947,6 +970,7 @@ def _evidence_section(
             )
             if receipt:
                 how = f"{how} · {receipt}" if how else receipt
+            unverified = _unverified_llm_note(cell)
             out.append(
                 f'<li><span class="chip"><span class="sq" data-c="{kind}"></span>'
                 f"{_e(c.label)}</span>"
@@ -956,6 +980,7 @@ def _evidence_section(
                     if is_parent_group(cell)
                     else ""
                 )
+                + (f'<div class="src">{_e(unverified)}</div>' if unverified else "")
                 + (f'<div class="src">{how}</div>' if how else "")
                 + _operator_block(cell)
                 + (
@@ -997,18 +1022,40 @@ def off_map_section(
     )
 
 
+def _operator_meta(s: Mapping[str, object]) -> str:
+    """Format optional operator-statement metadata (date, detail, receipt, sha256) cleanly."""
+    parts: list[str] = []
+    if date := str(s.get("date") or "").strip():
+        parts.append(_e(date))
+    if detail := str(s.get("detail") or "").strip():
+        parts.append(_e(detail))
+    rec_parts: list[str] = []
+    if receipt := str(s.get("receipt") or "").strip():
+        rec_parts.append(f"receipt {_e(receipt)}")
+    if sha := str(s.get("sha256") or "").strip():
+        rec_parts.append(f"sha256 {_e(sha)}")
+    if rec_parts:
+        parts.append(", ".join(rec_parts))
+    return " · ".join(parts)
+
+
 def _operator_block(cell: Cell) -> str:
     """What the operator said about ``cell``, with date and receipt; empty without a statement."""
     said = cell.detail.get(OPERATOR_DETAIL)
     if not isinstance(said, Mapping):
         return ""
+    statements = said.get("statements")
+    if not isinstance(statements, list):
+        return ""
     head = operator_note(cell) or "operator statement, not evidence found by a model"
-    return f'<div class="src">{_e(head)}</div>' + "".join(
-        f"<blockquote>\u201c{_e(s['verbatim'])}\u201d<br>"
-        f'<span class="src">{_e(s["date"])}{" · " + _e(s["detail"]) if s["detail"] else ""}'
-        f" · receipt {_e(s['receipt'])}, sha256 {_e(s['sha256'])}</span></blockquote>"
-        for s in said["statements"]
-    )
+    blocks = []
+    for s in statements:
+        if not isinstance(s, Mapping):
+            continue
+        meta = _operator_meta(s)
+        tail = f'<br><span class="src">{meta}</span>' if meta else ""
+        blocks.append(f"<blockquote>\u201c{_e(s.get('verbatim', ''))}\u201d{tail}</blockquote>")
+    return f'<div class="src">{_e(head)}</div>' + "".join(blocks)
 
 
 def insert_section(page_html: str, section: str, marker: str = CAPS_MARKER) -> str:

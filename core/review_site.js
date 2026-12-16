@@ -45,6 +45,7 @@ function openKey(k){
     +(p?(p.page?'<a href="'+esc(p.page)+'">'+esc(p.name)+'</a>':esc(p.name)):'')+'</p><dl>';
   h+=row('Value',esc(c.v||''));h+=row('Topic',esc(topicOf(col)));h+=row('Statement',esc(d.statement||''));
   if(c.pg||d.parent_group)h+=row('Provenance',esc("Evidence from a parent group's pages"));
+  if(d.unverified_llm)h+=row('Notice',esc((d.note&&String(d.note).trim())||'Read by an LLM; not through the answer check'));
   h+=row('Basis',esc(d.basis||''));h+=row('Rule',esc(d.rule||''));
   h+=row('Model',esc([d.model,d.version].filter(Boolean).join(' \u00b7 ')));
   h+=row('Judge',esc([d.judge_model,d.verdict].filter(Boolean).join(': '))+(d.judge_reason?'<br><small>'+esc(d.judge_reason)+'</small>':''));
@@ -54,8 +55,16 @@ function openKey(k){
   (d.matches||[]).forEach(function(m){h+='<blockquote><b>'+esc(m.register)+'</b> '+esc(m.register_id||'')+' '+esc(m.status||'')
     +'<br>'+esc(m.scope||'')+'<br>'+link(m.source_url)+'</blockquote>';});
 /*op[*/  if(d.operator){h+='<h3>Operator statement (not evidence found by a model)</h3>'+(c.n?'<p>'+esc(c.n)+'</p>':'');
-    (d.operator.statements||[]).forEach(function(s){h+='<blockquote>\u201c'+esc(s.verbatim)+'\u201d<br><small>'+esc(s.date)
-      +(s.detail?' \u00b7 '+esc(s.detail):'')+' \u00b7 receipt '+esc(s.receipt)+', sha256 '+esc(s.sha256)+'</small></blockquote>';});}
+    (d.operator.statements||[]).forEach(function(s){
+      var parts=[];
+      if(s.date&&String(s.date).trim())parts.push(esc(String(s.date).trim()));
+      if(s.detail&&String(s.detail).trim())parts.push(esc(String(s.detail).trim()));
+      var rec=[];
+      if(s.receipt&&String(s.receipt).trim())rec.push('receipt '+esc(String(s.receipt).trim()));
+      if(s.sha256&&String(s.sha256).trim())rec.push('sha256 '+esc(String(s.sha256).trim()));
+      if(rec.length)parts.push(rec.join(', '));
+      var meta=parts.join(' \u00b7 ');
+      h+='<blockquote>\u201c'+esc(s.verbatim)+'\u201d'+(meta?'<br><small>'+meta+'</small>':'')+'</blockquote>';});}
 /*]op*/
   var qs=d.quotes||[];
   if(qs.length){h+='<h3>Quotes'+(d.shown?': '+esc(d.shown):' ('+qs.length+')')+'</h3>';}
