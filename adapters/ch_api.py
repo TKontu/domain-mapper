@@ -23,11 +23,13 @@ nothing is fetched. :meth:`~ChApiRegister.search` still returns nothing.
 Authentication is HTTP basic with the API key as user name and an empty password. The default
 ``key`` getter reads :data:`KEY_ENV` from the environment; the key is never logged or put in an
 error message. ``get`` is injectable (tests pass a fake) and receives ``(url, key)``; the default
-paces requests :data:`DELAY_S` apart (at most 500 requests per 5 minutes, below the
-600 limit) and returns ``b""`` on HTTP 404,
-which is an unknown number (None, cached, no receipt). A failed fetch, a malformed response or a
-missing key in live mode raises :class:`RegisterError`. With ``offline=True`` nothing is fetched
-and no key is needed: every lookup is None and its number is added to
+paces requests :data:`DELAY_S` apart (at most 500 requests per 5 minutes, below the 600 limit),
+enforces a response size cap of ``max_response_bytes`` (default :data:`MAX_RESPONSE_BYTES`, 4 MiB)
+during the socket read and post-read, and returns ``b""`` on HTTP 404, which is an unknown number
+(None, cached, no receipt). Transient HTTP errors (:data:`TRANSIENT_STATUSES`: 408, 429, 500, 502,
+503, 504) are retried at most once after ``retry_delay`` seconds. A failed fetch, a malformed
+response or a missing key in live mode raises :class:`RegisterError`. With ``offline=True`` nothing
+is fetched and no key is needed: every lookup is None and its number is added to
 :attr:`~ChApiRegister.would_fetch`.
 
 Production caller: ``landscape attributes-from-register`` (:mod:`app.cli`) for a source with
@@ -39,6 +41,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -58,26 +61,56 @@ KEY_ENV: Final = "COMPANIES_HOUSE_API_KEY"
 DELAY_S: Final = 0.6
 TIMEOUT_S: Final = 30.0
 USER_AGENT: Final = "register-reader/1.0 (automated)"
+MAX_RESPONSE_BYTES: Final = 4 * 1024 * 1024
+DEFAULT_RETRY_DELAY_S: Final = 1.0
+TRANSIENT_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504})
 OGL_NOTICE: Final = (
     "Contains public sector information licensed under the Open Government Licence v3.0."
 )
 
 __all__ = [
     "API",
+    "DEFAULT_RETRY_DELAY_S",
     "DELAY_S",
     "KEY_ENV",
+    "MAX_RESPONSE_BYTES",
     "OGL_NOTICE",
     "SEARCH_API",
+    "TRANSIENT_STATUSES",
     "ChApiRegister",
     "RegisterReceipt",
 ]
+
+
+def _require_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _validate_retry_delay(retry_delay: object) -> float:
+    if (
+        isinstance(retry_delay, bool)
+        or not isinstance(retry_delay, (int, float))
+        or not math.isfinite(retry_delay)
+        or retry_delay < 0
+    ):
+        raise ValueError("retry_delay must be a finite number of seconds >= 0")
+    return float(retry_delay)
 
 
 def _env_key() -> str | None:
     return os.environ.get(KEY_ENV) or None
 
 
-def _http_get(url: str, key: str, _last: list[float] = [0.0]) -> bytes:  # noqa: B006 - pacing
+def _http_get(
+    url: str,
+    key: str,
+    *,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+    _last: list[float] = [0.0],  # noqa: B006 - pacing
+) -> bytes:
+    limit = _require_positive_int(max_bytes, "max_bytes")
     wait = _last[0] + DELAY_S - time.monotonic()
     if wait > 0:
         time.sleep(wait)
@@ -87,13 +120,17 @@ def _http_get(url: str, key: str, _last: list[float] = [0.0]) -> bytes:  # noqa:
     )
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:  # noqa: S310
-            return bytes(response.read())
+            body = bytes(response.read(limit + 1))
     except urllib.error.HTTPError as exc:
+        exc.close()
         if exc.code == 404:
             return b""
         raise
     finally:
         _last[0] = time.monotonic()
+    if len(body) > limit:
+        raise RegisterError(f"response exceeds {limit} bytes")
+    return body
 
 
 _SUFFIXES: Final = frozenset({"LTD", "LIMITED", "PLC", "LLP"})
@@ -173,9 +210,23 @@ class ChApiRegister:
         key: Callable[[], str | None] = _env_key,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         offline: bool = False,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
+        retry_delay: float = DEFAULT_RETRY_DELAY_S,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.name = _require_text(name, "name")
-        self._get = get
+        self._max_response_bytes = _require_positive_int(max_response_bytes, "max_response_bytes")
+        self._retry_delay = _validate_retry_delay(retry_delay)
+        self._sleep = sleep
+        if get is _http_get:
+            limit = self._max_response_bytes
+
+            def _bounded_get(url: str, api_key: str) -> bytes:
+                return _http_get(url, api_key, max_bytes=limit)
+
+            self._get: Callable[[str, str], bytes] = _bounded_get
+        else:
+            self._get = get
         self._key = key
         self._clock = clock
         self._records: dict[str, BusinessRecord | None] = {}
@@ -184,6 +235,38 @@ class ChApiRegister:
         self.would_fetch: set[str] = set()
         self.requests = 0  # live HTTP requests made (profile + search)
         self.skipped_foreign = 0  # name searches skipped for a non-UK legal form
+
+    def _fetch(self, url: str, api_key: str, *, prefix: str, action: str) -> bytes:
+        self.requests += 1
+        try:
+            body = self._get(url, api_key)
+        except RegisterError:
+            raise
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code not in TRANSIENT_STATUSES:
+                raise RegisterError(f"{prefix}: {action} failed ({type(exc).__name__})") from exc
+            if self._retry_delay > 0:
+                self._sleep(self._retry_delay)
+            self.requests += 1
+            try:
+                body = self._get(url, api_key)
+            except RegisterError:
+                raise
+            except urllib.error.HTTPError as retry_exc:
+                retry_exc.close()
+                raise RegisterError(
+                    f"{prefix}: {action} failed ({type(retry_exc).__name__})"
+                ) from retry_exc
+            except OSError as retry_exc:
+                raise RegisterError(
+                    f"{prefix}: {action} failed ({type(retry_exc).__name__})"
+                ) from retry_exc
+        except OSError as exc:
+            raise RegisterError(f"{prefix}: {action} failed ({type(exc).__name__})") from exc
+        if len(body) > self._max_response_bytes:
+            raise RegisterError(f"{prefix}: response exceeds {self._max_response_bytes} bytes")
+        return body
 
     def lookup(self, register_id: str) -> BusinessRecord | None:
         number = _require_text(register_id, "register_id").strip().upper()
@@ -196,13 +279,7 @@ class ChApiRegister:
         if not api_key:
             raise RegisterError(f"register {self.name}: {KEY_ENV} is not set")
         url = API + number
-        self.requests += 1
-        try:
-            body = self._get(url, api_key)
-        except OSError as exc:
-            raise RegisterError(
-                f"register {self.name}: {number}: fetch failed ({type(exc).__name__})"
-            ) from exc
+        body = self._fetch(url, api_key, prefix=f"register {self.name}: {number}", action="fetch")
         fetched = self._clock()
         record: BusinessRecord | None = None
         if body:
@@ -211,7 +288,7 @@ class ChApiRegister:
                 if not isinstance(profile, dict):
                     raise TypeError("response is not a JSON object")
                 record = _record(profile)
-            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
                 raise RegisterError(
                     f"register {self.name}: {number}: bad response ({exc})"
                 ) from exc
@@ -249,13 +326,7 @@ class ChApiRegister:
         if not api_key:
             raise RegisterError(f"register {self.name}: {KEY_ENV} is not set")
         url = SEARCH_API + urllib.parse.quote(query)
-        self.requests += 1
-        try:
-            body = self._get(url, api_key)
-        except OSError as exc:
-            raise RegisterError(
-                f"register {self.name}: search failed ({type(exc).__name__})"
-            ) from exc
+        body = self._fetch(url, api_key, prefix=f"register {self.name}", action="search")
         fetched = self._clock()
         if not body:
             return []
@@ -273,7 +344,7 @@ class ChApiRegister:
                 and isinstance(item.get("title"), str)
                 and normalize_name(item["title"]) == wanted
             ]
-        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
             raise RegisterError(f"register {self.name}: bad search response ({exc})") from exc
         receipt = RegisterReceipt(url, fetched, hashlib.sha256(body).hexdigest())
         for record in records:
