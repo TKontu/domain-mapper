@@ -23,7 +23,11 @@ response body: input passages may hold private evidence.
 :meth:`HttpEmbedder.embed` splits its input into batches of ``batch_size`` so
 one request is in flight at a time and a caller can bound peak memory; the
 caller still holds every output vector, so streaming callers must chunk their
-own input. :meth:`HttpReranker.rerank` sends one request per call.
+own input. :meth:`HttpReranker.rerank` sends one request per call. Response
+bodies are capped at ``max_response_bytes`` (default :data:`MAX_RESPONSE_BYTES`,
+16 MiB) in both the default transport and the post-read check, and transient
+HTTP statuses (:data:`TRANSIENT_STATUSES`: 408, 429, 500, 502, 503, 504) are
+retried at most once after ``retry_delay`` seconds.
 
 The module is **unwired by design**: the first production callers are the Index
 stage row (embedder) and the Assess retrieval row (reranker), which will build
@@ -34,9 +38,10 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http.client import responses as _HTTP_REASONS
 from typing import Any, Final, Protocol, cast
@@ -45,6 +50,9 @@ from core.config import Settings
 
 DEFAULT_TIMEOUT_SECONDS: Final = 60.0
 DEFAULT_BATCH_SIZE: Final = 32
+MAX_RESPONSE_BYTES: Final = 16 * 1024 * 1024
+DEFAULT_RETRY_DELAY_SECONDS: Final = 1.0
+TRANSIENT_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504})
 
 
 @dataclass(frozen=True)
@@ -110,18 +118,26 @@ def urllib_transport(
     headers: Mapping[str, str],
     body: bytes,
     timeout: float,
+    max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> HttpResponse:
-    """Default transport: one stdlib POST, no redirects beyond urllib's own."""
+    """Default transport: one stdlib POST reading at most ``max_bytes + 1`` bytes."""
+    limit = _require_positive_int(max_bytes, "max_bytes")
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return HttpResponse(status=response.status, body=response.read())
+            data = response.read(limit + 1)
+            status = response.status
     except urllib.error.HTTPError as exc:
         # The error body is deliberately not read: it can echo input text.
-        return HttpResponse(status=exc.code)
+        code = exc.code
+        exc.close()
+        return HttpResponse(status=code)
     except OSError as exc:
         # Only the exception type: provider/transport text is not trusted here.
         raise EmbeddingError(f"transport failed: {type(exc).__name__}") from None
+    if len(data) > limit:
+        raise EmbeddingError(f"response body exceeds {limit} bytes")
+    return HttpResponse(status=status, body=data)
 
 
 def _require_text(value: str, name: str) -> str:
@@ -148,6 +164,14 @@ def _validate_timeout(timeout: float) -> float:
     return float(timeout)
 
 
+def _validate_retry_delay(retry_delay: float) -> float:
+    if isinstance(retry_delay, bool) or not isinstance(retry_delay, (int, float)):
+        raise ValueError("retry_delay must be a finite number of seconds >= 0")
+    if not math.isfinite(retry_delay) or retry_delay < 0:
+        raise ValueError("retry_delay must be a finite number of seconds >= 0")
+    return float(retry_delay)
+
+
 def _require_positive_int(value: int, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be an integer >= 1")
@@ -167,7 +191,7 @@ def _raise_for_status(response: HttpResponse) -> None:
 def _decode_body(response: HttpResponse) -> dict[str, Any]:
     try:
         payload = json.loads(response.body)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise EmbeddingError("response body is not valid JSON") from None
     if not isinstance(payload, dict):
         raise EmbeddingError("response body is not a JSON object")
@@ -252,7 +276,7 @@ def _hits_from(payload: Mapping[str, Any], *, document_count: int) -> list[Reran
 
 
 class _BaseHttpAdapter:
-    """Shared base URL, headers, timeout and POST plumbing."""
+    """Shared base URL, headers, timeout, response cap, retry and POST plumbing."""
 
     model: str
 
@@ -263,25 +287,54 @@ class _BaseHttpAdapter:
         *,
         transport: Transport | None,
         timeout: float,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
+        retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.model = _require_text(model, "model")
         self._base_url = _require_text(base_url, "base_url").rstrip("/")
-        self.transport: Transport = urllib_transport if transport is None else transport
         self._timeout = _validate_timeout(timeout)
+        self._max_response_bytes = _require_positive_int(max_response_bytes, "max_response_bytes")
+        self._retry_delay = _validate_retry_delay(retry_delay)
+        self._sleep = sleep
+        if transport is None:
+            limit = self._max_response_bytes
 
-    def _post(self, path: str, payload: Mapping[str, object]) -> dict[str, Any]:
-        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
+            def _default_transport(
+                url: str,
+                *,
+                headers: Mapping[str, str],
+                body: bytes,
+                timeout: float,
+            ) -> HttpResponse:
+                return urllib_transport(
+                    url, headers=headers, body=body, timeout=timeout, max_bytes=limit
+                )
+
+            self.transport: Transport = _default_transport
+        else:
+            self.transport = transport
+
+    def _post_once(self, url: str, headers: Mapping[str, str], body: bytes) -> HttpResponse:
         try:
-            response = self.transport(
-                f"{self._base_url}{path}", headers=headers, body=body, timeout=self._timeout
-            )
+            return self.transport(url, headers=headers, body=body, timeout=self._timeout)
         except EmbeddingError:
             raise
         except OSError as exc:
             # A custom transport may raise instead of returning a status.
             raise EmbeddingError(f"transport failed: {type(exc).__name__}") from None
+
+    def _post(self, path: str, payload: Mapping[str, object]) -> dict[str, Any]:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        url = f"{self._base_url}{path}"
+        response = self._post_once(url, headers, body)
+        if response.status in TRANSIENT_STATUSES:
+            self._sleep(self._retry_delay)
+            response = self._post_once(url, headers, body)
         _raise_for_status(response)
+        if len(response.body) > self._max_response_bytes:
+            raise EmbeddingError(f"response body exceeds {self._max_response_bytes} bytes")
         return _decode_body(response)
 
 
@@ -296,8 +349,19 @@ class HttpEmbedder(_BaseHttpAdapter):
         transport: Transport | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         batch_size: int = DEFAULT_BATCH_SIZE,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
+        retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        super().__init__(base_url, model, transport=transport, timeout=timeout)
+        super().__init__(
+            base_url,
+            model,
+            transport=transport,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            retry_delay=retry_delay,
+            sleep=sleep,
+        )
         self._batch_size = _require_positive_int(batch_size, "batch_size")
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
@@ -323,8 +387,19 @@ class HttpReranker(_BaseHttpAdapter):
         *,
         transport: Transport | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
+        retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        super().__init__(base_url, model, transport=transport, timeout=timeout)
+        super().__init__(
+            base_url,
+            model,
+            transport=transport,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            retry_delay=retry_delay,
+            sleep=sleep,
+        )
 
     def rerank(self, query: str, documents: Sequence[str], top_n: int) -> list[RerankHit]:
         query_text = _require_text(query, "query")
@@ -353,12 +428,16 @@ def build_embedder(
     transport: Transport | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
+    retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Embedder:
     """Build an :class:`Embedder` for ``settings.embedding_url`` and ``model``.
 
     With ``settings.embed_backend == "local"`` it builds an in-process
-    :class:`~adapters.local_embedding.LocalEmbedder` instead (``transport`` and
-    ``timeout`` unused; needs the ``embed`` extra at first use).
+    :class:`~adapters.local_embedding.LocalEmbedder` instead (``transport``,
+    ``timeout``, ``max_response_bytes``, ``retry_delay`` and ``sleep`` unused;
+    needs the ``embed`` extra at first use).
     """
     if settings.embed_backend == "local":
         from adapters.local_embedding import LocalEmbedder
@@ -370,6 +449,9 @@ def build_embedder(
         transport=transport,
         timeout=timeout,
         batch_size=batch_size,
+        max_response_bytes=max_response_bytes,
+        retry_delay=retry_delay,
+        sleep=sleep,
     )
 
 
@@ -379,6 +461,9 @@ def build_reranker(
     *,
     transport: Transport | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
+    retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Reranker:
     """Build a :class:`Reranker` for ``settings.reranker_url`` and ``model``.
 
@@ -392,4 +477,12 @@ def build_reranker(
         from adapters.local_embedding import LocalReranker
 
         return LocalReranker(model)
-    return HttpReranker(settings.reranker_url, model, transport=transport, timeout=timeout)
+    return HttpReranker(
+        settings.reranker_url,
+        model,
+        transport=transport,
+        timeout=timeout,
+        max_response_bytes=max_response_bytes,
+        retry_delay=retry_delay,
+        sleep=sleep,
+    )
