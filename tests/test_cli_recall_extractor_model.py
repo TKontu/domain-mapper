@@ -19,7 +19,9 @@ from typer.testing import CliRunner
 from adapters import llm as llm_module
 from adapters.llm import HttpResponse, RunSpend
 from app import cli
+from core import model_routing
 from core.candidate_store import Candidate
+from core.config import load_settings
 from core.llm_calls import LlmCall
 from core.runs import FAILED, FINISHED, Run, create_all
 
@@ -286,10 +288,95 @@ def test_extractor_model_shared_spend_cap_blocks_recall_call(
     assert _runs(engine) == [("preflight", FINISHED), ("recall", FAILED)]
 
 
-# --- 6. Help text ----------------------------------------------------------------------------
+# --- 6. --max-tokens and provider-aware default (RECALL-760) ---------------------------------
+
+
+def test_recall_extractor_model_forwards_max_tokens(
+    engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _named_env(monkeypatch)
+    bodies: list[dict[str, Any]] = []
+    calls = 0
+
+    def transport(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        nonlocal calls
+        calls += 1
+        bodies.append(json.loads(body))
+        if calls == 1:
+            return _ok_response({"ok": True})
+        return _ok_response(_proposals(("Acme", "https://acme.example/")))
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    real_named = cli.build_named_llm
+    seen_max_tokens: list[int | None] = []
+
+    def spy_named(settings: Any, named: Any, **kw: Any) -> Any:
+        seen_max_tokens.append(kw.get("max_tokens"))
+        return real_named(settings, named, **kw)
+
+    with mock.patch.object(cli, "build_named_llm", side_effect=spy_named):
+        result = _recall_cli("--extractor-model", "--max-tokens", "4096")
+
+    assert result.exit_code == 0, result.output
+    assert seen_max_tokens[0] == 4096
+    assert bodies[1]["max_tokens"] == 4096
+
+
+def test_make_recall_named_llm_provider_aware_default_max_tokens(
+    engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _named_env(monkeypatch, DM_LOCAL_MAX_TOKENS="777", DM_CLOUD_MAX_TOKENS="2048")
+    settings = load_settings()
+
+    cloud_named = model_routing.NamedModel(
+        role="extractor",
+        setting="DM_EXTRACTOR_MODEL",
+        provider="deepseek",
+        model=NAMED_MODEL,
+        family="deepseek",
+        base_url="https://ds.example/v1",
+        api_key="k-ds",
+        rate_in=0.3,
+        rate_out=1.2,
+        prefixed=True,
+    )
+    local_named = model_routing.NamedModel(
+        role="extractor",
+        setting="DM_EXTRACTOR_MODEL",
+        provider="local",
+        model="local-model",
+        family="local",
+        base_url="http://127.0.0.1:8000/v1",
+        api_key=None,
+        rate_in=0.0,
+        rate_out=0.0,
+        prefixed=True,
+    )
+
+    real_named = cli.build_named_llm
+    passed: list[tuple[str, int | None]] = []
+
+    def spy_named(s: Any, n: Any, **kw: Any) -> Any:
+        passed.append((n.provider, kw.get("max_tokens")))
+        return real_named(s, n, **kw)
+
+    with mock.patch.object(cli, "build_named_llm", side_effect=spy_named):
+        cloud_llm = cli._make_recall_named_llm(settings, cloud_named, engine)
+        local_llm = cli._make_recall_named_llm(settings, local_named, engine)
+
+    assert passed == [("deepseek", None), ("local", 777)]
+    # Underlying OpenAICompatibleLLM resolved max_tokens from cloud_max_tokens vs local_max_tokens.
+    assert cloud_llm.inner.inner._max_tokens == 2048  # type: ignore[attr-defined]
+    assert local_llm.inner._max_tokens == 777  # type: ignore[attr-defined]
+
+
+# --- 7. Help text ----------------------------------------------------------------------------
 
 
 def test_cli_help_lists_extractor_model() -> None:
     result = CliRunner().invoke(cli.app, ["recall", "--help"], env={"COLUMNS": "200"})
     assert result.exit_code == 0
     assert "--extractor-model" in result.output
+    assert "--max-tokens" in result.output

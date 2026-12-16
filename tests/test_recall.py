@@ -11,6 +11,12 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.orm import Session
+from typer.testing import CliRunner
+
+from adapters.llm import LlmResult, LlmSchemaError
+from app import cli
+from core.candidate_store import Candidate
 from core.recall import (
     RECALL_SCHEMA,
     RecallError,
@@ -18,12 +24,6 @@ from core.recall import (
     recall_candidates,
     validate_request,
 )
-from sqlalchemy.orm import Session
-from typer.testing import CliRunner
-
-from adapters.llm import LlmResult, LlmSchemaError
-from app import cli
-from core.candidate_store import Candidate
 from core.runs import Run, create_all
 from core.scope_pack import load_scope_pack
 
@@ -425,3 +425,45 @@ def test_cli_cloud_refused_by_spend_guard_exits_2(engine, monkeypatch, tmp_path)
     result = invoke("--segment", "agency", "--country", "XA", "--cloud")
     assert result.exit_code == 2, result.output
     assert "DM_CLOUD_SPEND_LEDGER" in result.output
+
+
+# --- --max-tokens (RECALL-760) ----------------------------------------------
+
+
+def test_cli_cloud_forwards_max_tokens(engine, monkeypatch) -> None:
+    llm = FakeLLM(proposals(("Acme", "https://acme.example/")))
+    seen: list[tuple[str, int | None]] = []
+
+    def fake_build(settings, backend, **kwargs):
+        seen.append((backend, kwargs.get("max_tokens")))
+        return llm
+
+    monkeypatch.setattr(cli, "build_llm", fake_build)
+    result = invoke("--segment", "agency", "--country", "XA", "--cloud", "--max-tokens", "4096")
+    assert result.exit_code == 0, result.output
+    assert seen == [("cloud", 4096)]
+
+
+def test_cli_local_forwards_max_tokens(engine, monkeypatch) -> None:
+    llm = FakeLLM(proposals(("Acme", "https://acme.example/")))
+    seen: list[tuple[str, int | None]] = []
+
+    def fake_build(settings, backend, **kwargs):
+        seen.append((backend, kwargs.get("max_tokens")))
+        return llm
+
+    monkeypatch.setattr(cli, "build_llm", fake_build)
+    result = invoke("--segment", "agency", "--country", "XA", "--max-tokens", "2048")
+    assert result.exit_code == 0, result.output
+    assert seen == [("local", 2048)]
+
+
+@pytest.mark.parametrize("bad_tokens", ["0", "-5"])
+def test_cli_bad_max_tokens_exits_2_before_llm(engine, monkeypatch, bad_tokens: str) -> None:
+    llm = FakeLLM(proposals())
+    use_llm(monkeypatch, llm)
+    result = invoke("--segment", "agency", "--country", "XA", "--max-tokens", bad_tokens)
+    assert result.exit_code == 2, result.output
+    assert "error: --max-tokens" in result.output
+    assert llm.calls == []
+    assert runs(engine) == []
