@@ -17,6 +17,7 @@ Production caller: ``landscape tender-match`` (:func:`app.cli.run_tender_match`)
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import Callable, Iterable
@@ -34,6 +35,7 @@ MAX_FAILURES: Final = 5
 MAX_RETRIES: Final = 3
 PACE_SECONDS: Final = 1.0
 BACKOFF_SECONDS: Final = 5.0
+TRANSIENT_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504})
 _NOTICE_ID = re.compile(r"[0-9]{1,12}-[0-9]{4}")
 
 NoticeTransport = Callable[[str], tuple[int, bytes]]
@@ -172,11 +174,34 @@ def _tenders(root: Element) -> NoticeTenders:
     return NoticeTenders(tuple(tenders), complete)
 
 
+def _require_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _require_non_negative_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _require_non_negative_seconds(value: object, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(f"{name} must be a finite number of seconds >= 0")
+    return float(value)
+
+
 def parse_notice(raw: bytes) -> NoticeTenders | None:
     """Read the tenders of one award notice file; ``None`` when broken, unsafe or unresolvable."""
     try:
         return _tenders(_tree(raw))
-    except (expat.ExpatError, LookupError, ValueError, AssertionError):
+    except (expat.ExpatError, LookupError, ValueError, AssertionError, RecursionError):
         return None
 
 
@@ -190,26 +215,34 @@ class NoticeFiles:
         sleep: Callable[[float], None] | None = None,
         max_bytes: int = MAX_BYTES,
         max_requests: int = MAX_REQUESTS,
+        pace: float = PACE_SECONDS,
+        backoff: float = BACKOFF_SECONDS,
+        max_retries: int = MAX_RETRIES,
+        max_failures: int = MAX_FAILURES,
     ) -> None:
         self._transport = transport
         self._sleep = sleep if sleep is not None else time.sleep
-        self._max_bytes = max_bytes
-        self._max_requests = max_requests
+        self._max_bytes = _require_positive_int(max_bytes, "max_bytes")
+        self._max_requests = _require_positive_int(max_requests, "max_requests")
+        self._pace = _require_non_negative_seconds(pace, "pace")
+        self._backoff = _require_non_negative_seconds(backoff, "backoff")
+        self._max_retries = _require_non_negative_int(max_retries, "max_retries")
+        self._max_failures = _require_positive_int(max_failures, "max_failures")
         self._failures = 0
         self.requests = 0
 
     def _get(self, url: str) -> bytes | None:
-        for attempt in range(MAX_RETRIES + 1):
-            if self.requests >= self._max_requests or self._failures >= MAX_FAILURES:
+        for attempt in range(self._max_retries + 1):
+            if self.requests >= self._max_requests or self._failures >= self._max_failures:
                 return None
-            self._sleep(BACKOFF_SECONDS * 2 ** (attempt - 1) if attempt else PACE_SECONDS)
+            self._sleep(self._backoff * 2 ** (attempt - 1) if attempt else self._pace)
             self.requests += 1
             try:
                 status, raw = self._transport(url)
             except Exception:  # noqa: BLE001 - any transport error leaves the notice unread
                 self._failures += 1
                 return None
-            if status == 429:
+            if status in TRANSIENT_STATUSES:
                 continue
             self._failures = self._failures + 1 if status >= 500 else 0
             return raw if status == 200 and len(raw) <= self._max_bytes else None

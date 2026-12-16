@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from adapters.ted_notice import NoticeFiles, own_host, parse_notice
+from adapters.ted_notice import TRANSIENT_STATUSES, NoticeFiles, own_host, parse_notice
 from core.tender_match import MatchEntity, award_outcome
 from tests.ted_notice_files import notice_xml
 
@@ -163,3 +163,177 @@ def test_own_host() -> None:
         "https://example.org/ted.europa.eu",
     ):
         assert not own_host(url)
+
+
+# AD-764B: strict constructor validation, full transient HTTP retry with doubling backoff,
+# and RecursionError guard in parse_notice.
+
+
+def test_transient_statuses_constant() -> None:
+    assert TRANSIENT_STATUSES == frozenset({408, 429, 500, 502, 503, 504})
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_bytes": 0},
+        {"max_bytes": -1},
+        {"max_bytes": True},
+        {"max_bytes": False},
+        {"max_bytes": 1.5},
+        {"max_requests": 0},
+        {"max_requests": -1},
+        {"max_requests": True},
+        {"max_requests": False},
+        {"max_requests": 1.5},
+        {"max_failures": 0},
+        {"max_failures": -1},
+        {"max_failures": True},
+        {"max_failures": False},
+        {"max_failures": 1.5},
+        {"max_retries": -1},
+        {"max_retries": True},
+        {"max_retries": False},
+        {"max_retries": 1.5},
+        {"pace": -0.1},
+        {"pace": -1},
+        {"pace": True},
+        {"pace": False},
+        {"pace": float("nan")},
+        {"pace": float("inf")},
+        {"pace": float("-inf")},
+        {"backoff": -0.1},
+        {"backoff": -1},
+        {"backoff": True},
+        {"backoff": False},
+        {"backoff": float("nan")},
+        {"backoff": float("inf")},
+        {"backoff": float("-inf")},
+    ],
+)
+def test_constructor_rejects_invalid_numeric_parameters(kwargs: dict[str, object]) -> None:
+    files = Files((200, GOOD))
+    with pytest.raises(ValueError):
+        NoticeFiles(files, **kwargs)  # type: ignore[arg-type]
+
+
+def test_constructor_accepts_boundary_values() -> None:
+    files = Files((200, GOOD))
+    reader = NoticeFiles(
+        files,
+        sleep=lambda _s: None,
+        max_bytes=1,
+        max_requests=1,
+        max_failures=1,
+        max_retries=0,
+        pace=0,
+        backoff=0,
+    )
+    assert reader.read("1-2026") is None
+    assert reader.requests == 1
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504])
+def test_transient_status_retried_with_doubling_backoff(status: int) -> None:
+    files, waits = Files((status, b""), (status, b""), (200, GOOD)), []
+    reader = NoticeFiles(files, sleep=waits.append, pace=1.0, backoff=2.0, max_retries=3)
+    assert reader.read("1-2026") is not None
+    assert reader.requests == 3
+    assert waits == [1.0, 2.0, 4.0]
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504])
+def test_transient_retry_exhaustion_increments_failures_and_trips_max_failures(status: int) -> None:
+    files, waits = Files((status, b"")), []
+    reader = NoticeFiles(
+        files,
+        sleep=waits.append,
+        pace=0.5,
+        backoff=1.0,
+        max_retries=2,
+        max_failures=2,
+    )
+    assert reader.read("1-2026") is None
+    assert reader.read("2-2026") is None
+    assert reader.read("3-2026") is None
+    assert reader.requests == 6
+    assert len(files.urls) == 6
+    assert waits == [0.5, 1.0, 2.0, 0.5, 1.0, 2.0]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+def test_non_transient_4xx_not_retried_and_resets_failures(status: int) -> None:
+    files, waits = Files(OSError("blip"), (status, b""), OSError("blip"), (200, GOOD)), []
+    reader = NoticeFiles(
+        files,
+        sleep=waits.append,
+        pace=0.5,
+        backoff=2.0,
+        max_retries=3,
+        max_failures=2,
+    )
+    assert reader.read("1-2026") is None
+    assert reader.read("2-2026") is None
+    assert reader.read("3-2026") is None
+    assert reader.read("4-2026") is not None
+    assert reader.requests == 4
+    assert waits == [0.5, 0.5, 0.5, 0.5]
+
+
+@pytest.mark.parametrize("status", [501, 505])
+def test_non_transient_5xx_not_retried_and_increments_failures(status: int) -> None:
+    files, waits = Files((status, b"")), []
+    reader = NoticeFiles(
+        files,
+        sleep=waits.append,
+        pace=0.5,
+        backoff=2.0,
+        max_retries=3,
+        max_failures=2,
+    )
+    assert reader.read("1-2026") is None
+    assert reader.read("2-2026") is None
+    assert reader.read("3-2026") is None
+    assert reader.requests == 2
+    assert waits == [0.5, 0.5]
+
+
+def test_max_retries_zero_does_not_retry_transient_status() -> None:
+    files, waits = Files((503, b""), (200, GOOD)), []
+    reader = NoticeFiles(
+        files,
+        sleep=waits.append,
+        pace=0.5,
+        backoff=2.0,
+        max_retries=0,
+        max_failures=1,
+    )
+    assert reader.read("1-2026") is None
+    assert reader.read("2-2026") is None
+    assert reader.requests == 1
+    assert waits == [0.5]
+
+
+def test_max_requests_respected_mid_retry() -> None:
+    files, waits = Files((503, b"")), []
+    reader = NoticeFiles(
+        files,
+        sleep=waits.append,
+        pace=1.0,
+        backoff=2.0,
+        max_retries=3,
+        max_requests=2,
+    )
+    assert reader.read("1-2026") is None
+    assert reader.read("2-2026") is None
+    assert reader.requests == 2
+    assert len(files.urls) == 2
+    assert waits == [1.0, 2.0]
+
+
+def test_parse_notice_catches_recursion_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(_raw: bytes) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("adapters.ted_notice._tree", _boom)
+    assert parse_notice(GOOD) is None
