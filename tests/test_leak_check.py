@@ -1,4 +1,4 @@
-"""LG-01/LG-02/LG-742/LG-756: private-id and domain leak guard over outgoing diffs (fixtures)."""
+"""LG-01/LG-02/LG-742/LG-756/LG-757: private-id and domain leak guard over outgoing diffs."""
 
 from __future__ import annotations
 
@@ -414,3 +414,133 @@ def test_csv_malformed_empty_and_invalid_utf8_do_not_crash(tmp_path: Path) -> No
     assert "csv-ok.test" in ids
     assert "csv-ok2.test" in ids
     assert "csv-ragged.test" in ids
+
+
+def test_csv_id_and_suffix_id_columns_hit_with_bom_and_blank_skip(repo: Path) -> None:
+    csv_ids = ("zqx_csv_row_1", "zqx_reg_99", "zqx_prov_42")
+    bom_path = repo / "scopes/priv/register.csv"
+    bom_path.write_bytes(
+        b"\xef\xbb\xbfid,register_id,provider_id,name\n"
+        b" zqx_csv_row_1 , zqx_reg_99 ,zqx_prov_42,ignored_free_text\n"
+        b" , , ,another_row\n"
+    )
+    _commit(
+        repo,
+        "notes.md",
+        "id: zqx_csv_row_1\nreg: zqx_reg_99\nprov: zqx_prov_42\nfree: ignored_free_text\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 1
+    assert f"{len(csv_ids)} hit(s)" in proc.stdout
+    for idx, cid in enumerate(csv_ids, start=1):
+        assert f"notes.md:{idx}: private id (length {len(cid)})" in proc.stdout
+        assert cid not in proc.stdout.lower()
+        assert cid not in proc.stderr.lower()
+    _assert_no_ids(proc)
+
+
+def test_json_nested_ids_domains_and_urls_collected_and_malformed_tolerated(
+    tmp_path: Path,
+) -> None:
+    pack = tmp_path / "scopes" / "priv"
+    pack.mkdir(parents=True)
+    (pack / "records.json").write_text(
+        """{
+            "id": "zqx_json_root",
+            "items": [
+                {
+                    "entity_id": "zqx_json_ent_1",
+                    "domain": "WWW.JSON-DOM.TEST.",
+                    "domains": ["json-list-a.test", "json-list-b.test"],
+                    "website": "https://www.json-web.test/home",
+                    "url": "https://json-url.test/p",
+                    "source_url": "https://json-src.test/api",
+                    "urls": ["https://json-u1.test/a"],
+                    "extra_urls": ["https://www.json-u2.test/b", "/rel", "mailto:a@b.test"],
+                    "name": "ignored_json_name"
+                }
+            ]
+        }""",
+        encoding="utf-8",
+    )
+    (pack / "malformed.json").write_text("{not valid json", encoding="utf-8")
+    (pack / "empty.json").write_text("", encoding="utf-8")
+    (pack / "bad_utf8.json").write_bytes(b"\xff\xfe\x00not_utf8")
+    mod = _load_module()
+    ids = mod.collect_ids([pack])
+    expected = {
+        "zqx_json_root",
+        "zqx_json_ent_1",
+        "json-dom.test",
+        "json-list-a.test",
+        "json-list-b.test",
+        "json-web.test",
+        "json-url.test",
+        "json-src.test",
+        "json-u1.test",
+        "json-u2.test",
+    }
+    assert expected.issubset(ids)
+    assert "ignored_json_name" not in ids
+
+
+def test_jsonl_records_collected_with_blank_and_malformed_lines_tolerated(
+    tmp_path: Path,
+) -> None:
+    pack = tmp_path / "scopes" / "priv"
+    pack.mkdir(parents=True)
+    (pack / "stream.jsonl").write_text(
+        "\n"
+        '{"id": "zqx_jsonl_1", "domain": "jsonl-one.test"}\n'
+        "   \n"
+        "{malformed json line\n"
+        '{"provider_id": "zqx_jsonl_2", "website": "https://www.jsonl-two.test/x", '
+        '"url": "https://jsonl-three.test/y", "name": "ignored_jsonl_name"}\n',
+        encoding="utf-8",
+    )
+    (pack / "bad_utf8.jsonl").write_bytes(b"\xff\xfe\x00not_utf8")
+    mod = _load_module()
+    ids = mod.collect_ids([pack])
+    expected = {
+        "zqx_jsonl_1",
+        "jsonl-one.test",
+        "zqx_jsonl_2",
+        "jsonl-two.test",
+        "jsonl-three.test",
+    }
+    assert expected.issubset(ids)
+    assert "ignored_jsonl_name" not in ids
+
+
+def test_json_jsonl_and_csv_id_end_to_end_hit_and_public_subtraction(repo: Path) -> None:
+    secrets = ("zqx_csv_reg_id", "zqx_json_leak_id", "jsonl-leak.test")
+    _write(
+        repo / "scopes/priv/regs.csv",
+        "register_id\nzqx_csv_reg_id\nexample_topic\n",
+    )
+    _write(
+        repo / "scopes/priv/data.json",
+        '{"entity_id": "zqx_json_leak_id", "domain": "barred.example"}\n',
+    )
+    _write(
+        repo / "scopes/priv/events.jsonl",
+        '{"id": "alpha_lingua", "website": "https://www.jsonl-leak.test/p"}\n',
+    )
+    _commit(
+        repo,
+        "notes.md",
+        "pub: example_topic barred.example alpha_lingua\n"
+        "csv: zqx_csv_reg_id\n"
+        "json: zqx_json_leak_id\n"
+        "jsonl: https://JSONL-LEAK.TEST/x\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 1
+    assert "3 hit(s)" in proc.stdout
+    assert f"notes.md:2: private id (length {len('zqx_csv_reg_id')})" in proc.stdout
+    assert f"notes.md:3: private id (length {len('zqx_json_leak_id')})" in proc.stdout
+    assert f"notes.md:4: private id (length {len('jsonl-leak.test')})" in proc.stdout
+    for secret in secrets:
+        assert secret not in proc.stdout.lower()
+        assert secret not in proc.stderr.lower()
+    _assert_no_ids(proc)
