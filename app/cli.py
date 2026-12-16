@@ -560,6 +560,21 @@ PageServiceOpt = Annotated[
         "The reason is printed.",
     ),
 ]
+HomepageOnlyOpt = Annotated[
+    bool,
+    typer.Option(
+        "--homepage-only",
+        help="Fetch only each entity's homepage "
+        "(max_pages=1, discover_links=False, max_documents=0).",
+    ),
+]
+CrawlStatusOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--status",
+        help="Crawl only entities with this status (default: all except out_of_scope).",
+    ),
+]
 
 USER_AGENT = "research-crawler/1.0 (automated page reader, follows robots.txt)"
 """Sent with every page, document, sitemap and robots.txt request; the part before ``/`` is the
@@ -626,10 +641,16 @@ def run_crawl(
     urls: list[str],
     entity_scheme: EntityScheme | None = None,
     page_service: str | None = None,
+    homepage_only: bool = False,
+    status: str | None = None,
 ) -> None:
     """Crawl ``urls`` or, without them, one homepage per entity of ``scope``'s id.
 
     ``entity_scheme`` selects the entity URL scheme (default ``https``) and exits 2 when combined
+    with ``urls``. ``homepage_only`` overrides the scope pack's crawl policy to fetch only the
+    homepage (``max_pages=1``, ``discover_links=False``, ``max_documents=0``) and exits 2 when
+    combined with ``urls``. ``status`` restricts entity mode to entities with that status (valid
+    values: ``SCREENED_STATUSES`` and ``STATUS_UNSCREENED``) and exits 2 when invalid or combined
     with ``urls``. Pages are fetched with a GET that names this client; ``page_service`` is the
     reason to use the page service instead (:func:`_page_fetcher`).
     One line per URL; exit 1 if any failed, 2 on bad setup.
@@ -638,6 +659,18 @@ def run_crawl(
     if urls and entity_scheme is not None:
         typer.echo("error: --entity-scheme cannot be combined with --url", err=True)
         raise typer.Exit(2)
+    if urls and homepage_only:
+        typer.echo("error: --homepage-only cannot be combined with --url", err=True)
+        raise typer.Exit(2)
+    if urls and status is not None:
+        typer.echo("error: --status cannot be combined with --url", err=True)
+        raise typer.Exit(2)
+    if status is not None:
+        valid_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED}
+        if status not in valid_statuses:
+            valid = ", ".join(sorted(valid_statuses))
+            typer.echo(f"error: invalid --status {status!r}; valid statuses: {valid}", err=True)
+            raise typer.Exit(2)
     scheme = (entity_scheme or EntityScheme.https).value
     settings = _load(scope)
     if dry_run:
@@ -652,7 +685,15 @@ def run_crawl(
         with _fetch_barred(pack) as excluded:
             _crawl_urls(settings, urls, excluded, page_service)
         return
-    _crawl_entities(scope, settings, limit, scheme, page_service)
+    _crawl_entities(
+        scope,
+        settings,
+        limit,
+        scheme,
+        page_service,
+        homepage_only=homepage_only,
+        status=status,
+    )
 
 
 def _pack_exclusions(pack: ScopePack) -> ExcludedDomains:
@@ -864,6 +905,9 @@ def _crawl_entities(
     limit: int | None,
     scheme: str = "https",
     page_service: str | None = None,
+    *,
+    homepage_only: bool = False,
+    status: str | None = None,
 ) -> None:
     """Crawl each entity of the scope pack id in id order, at most ``limit``, per its policy."""
     try:
@@ -872,7 +916,16 @@ def _crawl_entities(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from None
     with _fetch_barred(pack) as excluded:
-        _crawl_pack_entities(pack, settings, limit, scheme, excluded, page_service)
+        _crawl_pack_entities(
+            pack,
+            settings,
+            limit,
+            scheme,
+            excluded,
+            page_service,
+            homepage_only=homepage_only,
+            status=status,
+        )
 
 
 def _crawl_pack_entities(
@@ -882,17 +935,28 @@ def _crawl_pack_entities(
     scheme: str,
     excluded: ExcludedDomains,
     page_service: str | None = None,
+    *,
+    homepage_only: bool = False,
+    status: str | None = None,
 ) -> None:
     """:func:`_crawl_entities` for a loaded pack and its excluded domains."""
-    policy = pack.scope.crawl
+    policy = (
+        CrawlPolicy(max_pages=1, discover_links=False, max_documents=0)
+        if homepage_only
+        else pack.scope.crawl
+    )
     engine = _open_engine(settings)
     run_id: int | None = None
     skipped = 0
     pages_by_status: dict[str, int] = {}
     try:
-        # SO-11: skip screen-excluded entities; unscreened and borderline ones are crawled.
-        entities = iter_entities(
-            engine, pack.scope.id, limit=limit, exclude_status=STATUS_OUT_OF_SCOPE
+        # SO-11: skip screen-excluded entities by default; CR-762: --status targets one status.
+        entities = (
+            iter_entities(engine, pack.scope.id, limit=limit, status=status)
+            if status is not None
+            else iter_entities(
+                engine, pack.scope.id, limit=limit, exclude_status=STATUS_OUT_OF_SCOPE
+            )
         )
         try:
             first = next(entities)
@@ -7949,11 +8013,23 @@ def _register(stage: str) -> None:
             entity_scheme: EntitySchemeOpt = None,
             page_service: PageServiceOpt = None,
             direct: DirectOpt = False,
+            homepage_only: HomepageOnlyOpt = False,
+            status: CrawlStatusOpt = None,
         ) -> None:
             if direct and page_service is not None:
                 typer.echo("error: --direct cannot be combined with --page-service", err=True)
                 raise typer.Exit(2)
-            run_crawl(scope, layer, limit, dry_run, list(url or []), entity_scheme, page_service)
+            run_crawl(
+                scope,
+                layer,
+                limit,
+                dry_run,
+                list(url or []),
+                entity_scheme,
+                page_service,
+                homepage_only=homepage_only,
+                status=status,
+            )
 
         app.command(
             name=stage,
