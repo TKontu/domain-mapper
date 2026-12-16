@@ -255,7 +255,7 @@ def test_only_the_map_command_reads_statements() -> None:
     }  # fmt: skip
     assert users == {
         "app/cli.py", "core/capability_map.py", "core/operator_statements.py",
-        "core/review_site.py",
+        "core/review_site.py", "core/topic_map.py",
     }  # fmt: skip
     source = Path("app/cli.py").read_text()
     first = source.index("def capability_map_cmd(")
