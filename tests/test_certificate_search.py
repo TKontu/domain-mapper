@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from datetime import UTC, datetime
 
 import pytest
 from pydantic import ValidationError
 
+import adapters.certificate_search as certificate_search_module
 from adapters.certificate_search import (
     MIN_DELAY_S,
     USER_AGENT,
     CertificateSearch,
     CertificateSearchError,
     SearchSpec,
+    _wildcard_bars,
     name_relation,
     query_text,
 )
+from adapters.crawl_policy import MAX_ROBOTS_BYTES
 from adapters.fetcher import FetchError
 from core.tender_match import LEGAL_FORMS, normalise_supplier
 
@@ -271,3 +275,76 @@ def test_query_text_drops_the_legal_form_and_brackets_only() -> None:
     assert query_text("Älpha-Testing Oy (alpha.example)", LEGAL_FORMS) == "Älpha-Testing"
     assert query_text("Alpha Group, LLC", LEGAL_FORMS) == "Alpha Group"
     assert query_text("Oy", LEGAL_FORMS) == "Oy"
+
+
+def test_deeply_nested_json_stops_source_with_certificate_search_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_loads = json.loads
+
+    def _boom(raw: object) -> object:
+        if raw == b"nested":
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_loads(raw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(certificate_search_module.json, "loads", _boom)
+    site = Site(b"nested")
+    source = site.source()
+    with pytest.raises(CertificateSearchError, match="nested too deeply"):
+        source.lookup("Alpha")
+    with pytest.raises(CertificateSearchError, match="stopped"):
+        source.lookup("Beta")
+    assert [kind for kind, _, _ in site.log] == ["ROBOTS", "POST"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"page_size": True},
+        {"page_size": False},
+        {"max_bytes": True},
+        {"max_bytes": False},
+        {"max_requests": True},
+        {"max_requests": False},
+    ],
+)
+def test_search_spec_rejects_bool_for_int_fields(change: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        SearchSpec.model_validate({**SEARCH, **change})
+
+
+@pytest.mark.parametrize("bad_name", ["", "   ", "\t\n", None, 123])
+def test_certificate_search_rejects_blank_or_non_str_name(bad_name: object) -> None:
+    site = Site(answer())
+    with pytest.raises(ValueError, match="name"):
+        CertificateSearch(
+            name=bad_name,  # type: ignore[arg-type]
+            spec=SearchSpec.model_validate(SEARCH),
+            post=site.post,
+            get=site.get,
+            robots=site.robots,
+            sleep=site.sleep,
+            monotonic=lambda: site.now,
+        )
+
+
+def test_fetch_robots_caps_body_to_max_robots_bytes() -> None:
+    prefix = b"User-agent: *\n"
+    padding = b"#" * (MAX_ROBOTS_BYTES - len(prefix) + 64)
+    tail = b"\nDisallow: /*/search\n"
+    site = Site(answer(), robots=(200, prefix + padding + tail, None))
+    source = site.source()
+    got = source.lookup("Alpha")
+    assert got.complete
+    assert len(source._robots_body) == MAX_ROBOTS_BYTES
+
+
+def test_wildcard_bars_collapses_consecutive_wildcards() -> None:
+    assert _wildcard_bars("User-agent: *\nDisallow: /***/search$\n", URL)
+    assert not _wildcard_bars("User-agent: *\nDisallow: /***/search$\n", f"{URL}/extra")
+    # Collapsing consecutive '*' avoids exponential backtracking on repeated wildcards.
+    pathological = "User-agent: *\nDisallow: /" + "*" * 40 + "nomatch\n"
+    target = "https://certs.example/" + "a" * 30
+    started = time.monotonic()
+    assert not _wildcard_bars(pathological, target)
+    assert time.monotonic() - started < 0.5
