@@ -1,0 +1,452 @@
+"""Tests for core.topic_map (COLUMNS-732 part a): rubric-question columns & off-map partition."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+
+import pytest
+from core.topic_map import (
+    TopicSpec,
+    fill_jsonl_columns,
+    load_topic_specs,
+    partition_off_map,
+    rubric_topic_columns,
+    rubric_topics_from_pack,
+)
+
+from core.capability_map import MAX_QUOTES, OPERATOR, OPERATOR_DETAIL, Column
+from core.scope_pack import load_scope_pack
+
+EXAMPLE_PACK = Path(__file__).resolve().parents[1] / "scopes" / "_example"
+
+
+def _sample_topics() -> list[TopicSpec]:
+    return [
+        TopicSpec(
+            id="iso_cert",
+            label="ISO certification",
+            category="quality",
+            category_label="Quality & standards",
+            question="Does the provider hold an accredited ISO certificate?",
+            rule="public register or certificate reference",
+        ),
+        TopicSpec(
+            id="public_terms",
+            label="Public terms",
+            category="commercial",
+            category_label="Commercial terms",
+            question="Are general terms publicly available?",
+        ),
+        TopicSpec(
+            id="turnaround",
+            label="Turnaround time",
+            category="commercial",
+            category_label="Commercial terms",
+            question="Does the provider publish turnaround times?",
+        ),
+    ]
+
+
+# --- TopicSpec & loaders -------------------------------------------------------------------------
+
+
+def test_topic_spec_is_frozen() -> None:
+    spec = TopicSpec(id="a", label="A", category="cat", category_label="Cat")
+    with pytest.raises(FrozenInstanceError):
+        spec.label = "B"  # type: ignore[misc]
+
+
+def test_rubric_topics_from_example_pack() -> None:
+    pack = load_scope_pack(EXAMPLE_PACK)
+    specs = rubric_topics_from_pack(pack)
+
+    assert [s.id for s in specs] == ["iso17100", "public_terms"]
+    assert specs[0].category == "certification"
+    assert specs[0].category_label == "Certification & quality"
+    assert "ISO 17100" in specs[0].question
+    assert specs[0].label
+
+    assert specs[1].category == "terms"
+    assert specs[1].category_label == "Terms & commercial"
+    assert "general terms" in specs[1].question.lower()
+    assert specs[1].label
+
+
+def test_load_topic_specs_list_and_wrapper() -> None:
+    raw_list = [
+        {
+            "id": "t1",
+            "label": "Topic One",
+            "category": "cat_a",
+            "category_label": "Category A",
+            "question": "Q1?",
+            "rule": "R1",
+        },
+        {
+            "id": "t2",
+            "label": "Topic Two",
+            "category": "cat_b",
+        },
+    ]
+    from_list = load_topic_specs(raw_list)
+    from_wrapper = load_topic_specs({"topics": raw_list})
+
+    assert from_list == from_wrapper
+    assert from_list == [
+        TopicSpec(
+            id="t1",
+            label="Topic One",
+            category="cat_a",
+            category_label="Category A",
+            question="Q1?",
+            rule="R1",
+        ),
+        TopicSpec(
+            id="t2",
+            label="Topic Two",
+            category="cat_b",
+            category_label="cat_b",
+            question="",
+            rule="",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_input",
+    [
+        "not-a-list",
+        42,
+        {"wrong_key": []},
+        {"topics": "not-a-list"},
+        ["not-a-dict"],
+        [{"id": "", "label": "A", "category": "c"}],
+        [{"id": "   ", "label": "A", "category": "c"}],
+        [{"id": "a", "label": "", "category": "c"}],
+        [{"id": "a", "label": "A", "category": ""}],
+        [{"id": 123, "label": "A", "category": "c"}],
+        [{"id": "a", "label": "A", "category": "c", "question": 123}],
+        [{"id": "a", "label": "A", "category": "c", "rule": []}],
+        [
+            {"id": "dup", "label": "One", "category": "c"},
+            {"id": "dup", "label": "Two", "category": "c"},
+        ],
+    ],
+)
+def test_load_topic_specs_rejects_malformed_or_duplicate(bad_input: object) -> None:
+    with pytest.raises(ValueError):
+        load_topic_specs(bad_input)
+
+
+# --- rubric_topic_columns ------------------------------------------------------------------------
+
+
+def test_rubric_topic_columns_states_and_contract() -> None:
+    topics = _sample_topics()
+    rows: list[Mapping[str, object]] = [
+        {
+            "entity_id": 1,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "basis": "stated",
+            "evidence": [
+                {
+                    "quote": "Certified to ISO 17100.",
+                    "url": "https://alpha.example/quality",
+                    "fetched_at": "2026-12-01",
+                }
+            ],
+        },
+        {
+            "entity_id": 2,
+            "criterion_id": "iso_cert",
+            "status": "standard",
+            "basis": "inferred",
+            "quotes": [{"quote": "Group quality cert.", "url": "https://group.example/iso"}],
+            "parent_group": True,
+        },
+        {
+            "entity_id": 3,
+            "topic": "iso_cert",
+            "status": "unclear",
+            "quotes": [{"quote": "Follows international standards.", "url": "https://c.example/"}],
+            "level": "Group Page",
+        },
+        {
+            "entity_id": 4,
+            "criterion_id": "iso_cert",
+            "status": "operator",
+            "statement": "Confirmed by operator note.",
+            "receipt": "operator-receipt.md",
+        },
+        {"entity_id": 5, "criterion_id": "iso_cert", "status": "silent"},
+        {"entity_id": 6, "criterion_id": "iso_cert", "status": "not_stated"},
+        {"entity_id": 7, "criterion_id": "iso_cert", "status": "na"},
+        {"entity_id": 8, "criterion_id": "iso_cert", "status": "nothing found"},
+        {"entity_id": 9, "criterion_id": "iso_cert", "status": None},
+        {
+            "entity_id": 1,
+            "criterion_id": "public_terms",
+            "status": "red_flag",
+            "quotes": [{"quote": "Bad link.", "url": "javascript:alert(1)"}],
+        },
+    ]
+
+    cols, group_labels = rubric_topic_columns(topics, rows)
+
+    assert [c.key for c in cols] == [
+        "topic:iso_cert",
+        "topic:public_terms",
+        "topic:turnaround",
+    ]
+    assert [(c.group, c.family, c.label) for c in cols] == [
+        ("quality", "Quality & standards", "ISO certification"),
+        ("commercial", "Commercial terms", "Public terms"),
+        ("commercial", "Commercial terms", "Turnaround time"),
+    ]
+    assert group_labels == {
+        "quality": "Quality & standards",
+        "commercial": "Commercial terms",
+    }
+
+    iso_col = cols[0]
+    assert set(iso_col.cells) == {1, 2, 3, 4}
+
+    c1 = iso_col.cells[1]
+    assert c1.state == "value"
+    assert c1.text == "strong"
+    assert c1.href == "https://alpha.example/quality"
+    assert not c1.detail.get("parent_group")
+
+    c2 = iso_col.cells[2]
+    assert c2.state == "inferred"
+    assert c2.text == "standard"
+    assert c2.detail.get("parent_group") is True
+
+    c3 = iso_col.cells[3]
+    assert c3.state == "unclear"
+    assert c3.text == "unclear"
+    assert c3.detail.get("parent_group") is True
+
+    c4 = iso_col.cells[4]
+    assert c4.state == OPERATOR
+    assert OPERATOR_DETAIL in c4.detail
+    op_detail = c4.detail[OPERATOR_DETAIL]
+    assert isinstance(op_detail, Mapping)
+    assert op_detail["statement"] == "Confirmed by operator note."
+    assert op_detail["receipt"] == "operator-receipt.md"
+
+    terms_col = cols[1]
+    assert terms_col.cells[1].state == "value"
+    assert terms_col.cells[1].text == "red_flag"
+    assert terms_col.cells[1].href == ""
+    quotes = terms_col.cells[1].detail["quotes"]
+    assert isinstance(quotes, list)
+    assert quotes[0]["url"] == ""
+
+
+def test_rubric_topic_columns_caps_quotes_and_streams_iterator() -> None:
+    topics = _sample_topics()[:1]
+    many_quotes = [
+        {"quote": f"Quote {i}", "url": f"https://example.org/p{i}", "date": "2026-12-01"}
+        for i in range(MAX_QUOTES + 4)
+    ]
+
+    def row_stream() -> Iterator[Mapping[str, object]]:
+        yield {
+            "entity_id": 10,
+            "criterion_id": "iso_cert",
+            "status": "stated",
+            "quotes": many_quotes,
+        }
+
+    cols, _ = rubric_topic_columns(topics, row_stream())
+    cell = cols[0].cells[10]
+    quotes = cell.detail["quotes"]
+    assert isinstance(quotes, list)
+    assert len(quotes) == MAX_QUOTES
+    assert quotes[0]["quote"] == "Quote 0"
+    assert quotes[-1]["quote"] == f"Quote {MAX_QUOTES - 1}"
+
+
+def test_rubric_topic_columns_rejects_bad_entity_id() -> None:
+    topics = _sample_topics()[:1]
+    with pytest.raises(ValueError):
+        rubric_topic_columns(topics, [{"criterion_id": "iso_cert", "status": "strong"}])
+    with pytest.raises(ValueError):
+        rubric_topic_columns(
+            topics, [{"entity_id": True, "criterion_id": "iso_cert", "status": "strong"}]
+        )
+
+
+# --- fill_jsonl_columns --------------------------------------------------------------------------
+
+
+def test_fill_jsonl_columns_all_four_states_and_providers() -> None:
+    topics = _sample_topics()
+    fill_rows: list[Mapping[str, object]] = [
+        {
+            "entity_id": 20,
+            "provider": "Zeta Services",
+            "topic": "iso_cert",
+            "state": "known",
+            "level": "own page",
+            "quote": "We are ISO certified.",
+            "url": "https://zeta.example/about",
+            "retrieved": "2026-12-10",
+            "second_quote": "Certificate #12345 on file.",
+            "second_url": "https://zeta.example/certs",
+            "pages_searched": 4,
+        },
+        {
+            "entity_id": 10,
+            "provider": "Alpha Co",
+            "topic": "ISO certification",  # matched by label
+            "state": "unclear",
+            "level": "group page",
+            "quote": "Parent group holds quality certificates.",
+            "url": "https://group.example/quality",
+            "retrieved": "2026-12-11",
+        },
+        {
+            "entity_id": 30,
+            "provider": "beta partners",
+            "topic": "public terms",  # case-insensitive label match
+            "state": "operator",
+            "statement": "Operator confirmed standard terms apply.",
+            "receipt": "notes-2026-12.md",
+        },
+        {
+            "entity_id": 40,
+            "provider": "Delta Empty",
+            "topic": "turnaround",
+            "state": "nothing found",
+            "pages_searched": 5,
+        },
+        {
+            "entity_id": 20,
+            "provider": "Zeta Services",
+            "topic": "turnaround",
+            "state": "known",
+            "quote": "Unsafe URL test.",
+            "url": "ftp://zeta.example/file",
+        },
+    ]
+
+    cols, providers, group_labels = fill_jsonl_columns(topics, (r for r in fill_rows))
+
+    assert [c.key for c in cols] == [
+        "topic:iso_cert",
+        "topic:public_terms",
+        "topic:turnaround",
+    ]
+    assert group_labels == {
+        "quality": "Quality & standards",
+        "commercial": "Commercial terms",
+    }
+    # Providers deduplicated by entity_id and sorted by name.casefold()
+    assert [(p.entity_id, p.name) for p in providers] == [
+        (10, "Alpha Co"),
+        (30, "beta partners"),
+        (40, "Delta Empty"),
+        (20, "Zeta Services"),
+    ]
+
+    iso_col, terms_col, turnaround_col = cols
+
+    # known cell with second_quote + unverified_llm
+    c_known = iso_col.cells[20]
+    assert c_known.state == "value"
+    assert c_known.text == "yes"
+    assert c_known.href == "https://zeta.example/about"
+    assert c_known.detail["unverified_llm"] is True
+    assert c_known.detail["note"] == "Read by an LLM; not through the answer check"
+    assert not c_known.detail.get("parent_group")
+    quotes = c_known.detail["quotes"]
+    assert isinstance(quotes, list)
+    assert len(quotes) == 2
+    assert quotes[0]["quote"] == "We are ISO certified."
+    assert quotes[1]["quote"] == "Certificate #12345 on file."
+    assert quotes[1]["url"] == "https://zeta.example/certs"
+
+    # unclear cell with parent_group
+    c_unclear = iso_col.cells[10]
+    assert c_unclear.state == "unclear"
+    assert c_unclear.text == "unclear"
+    assert c_unclear.href == "https://group.example/quality"
+    assert c_unclear.detail["unverified_llm"] is True
+    assert c_unclear.detail["note"] == "Read by an LLM; not through the answer check"
+    assert c_unclear.detail["parent_group"] is True
+
+    # operator cell: not flagged as unverified_llm
+    c_op = terms_col.cells[30]
+    assert c_op.state == OPERATOR
+    assert c_op.text == "yes"
+    assert not c_op.detail.get("unverified_llm")
+    op_detail = c_op.detail[OPERATOR_DETAIL]
+    assert isinstance(op_detail, Mapping)
+    assert op_detail["statement"] == "Operator confirmed standard terms apply."
+    assert op_detail["receipt"] == "notes-2026-12.md"
+
+    # nothing found -> omitted; unsafe URL stripped
+    assert 40 not in turnaround_col.cells
+    assert turnaround_col.cells[20].href == ""
+
+
+def test_fill_jsonl_columns_validation_and_strict_mode() -> None:
+    topics = _sample_topics()[:1]
+
+    # Missing entity_id
+    with pytest.raises(ValueError):
+        fill_jsonl_columns(topics, [{"provider": "X", "topic": "iso_cert", "state": "known"}])
+
+    # Invalid state
+    with pytest.raises(ValueError):
+        fill_jsonl_columns(
+            topics, [{"entity_id": 1, "provider": "X", "topic": "iso_cert", "state": "maybe"}]
+        )
+
+    # Unknown topic in strict mode (default)
+    with pytest.raises(ValueError):
+        fill_jsonl_columns(
+            topics, [{"entity_id": 1, "provider": "X", "topic": "unknown_topic", "state": "known"}]
+        )
+
+    # Unknown topic ignored when strict=False
+    cols, providers, _ = fill_jsonl_columns(
+        topics,
+        [{"entity_id": 1, "provider": "X", "topic": "unknown_topic", "state": "known"}],
+        strict=False,
+    )
+    assert cols[0].cells == {}
+    assert providers == []
+
+
+# --- partition_off_map ---------------------------------------------------------------------------
+
+
+def test_partition_off_map_preserves_order_and_drops() -> None:
+    columns = [
+        Column("services", "services:a", "A"),
+        Column("facts", "facts:employees", "Employees"),
+        Column("services", "services:b", "B"),
+        Column("facts", "facts:founded", "Founded"),
+        Column("sectors", "sectors:c", "C"),
+    ]
+
+    kept, moved = partition_off_map(
+        columns,
+        move_keys={"facts:employees", "facts:founded"},
+        drop_keys={"sectors:c"},
+    )
+
+    assert [c.key for c in kept] == ["services:a", "services:b"]
+    assert [c.key for c in moved] == ["facts:employees", "facts:founded"]
+
+
+def test_partition_off_map_rejects_overlap() -> None:
+    columns = [Column("facts", "facts:a", "A")]
+    with pytest.raises(ValueError, match="overlap"):
+        partition_off_map(columns, move_keys={"facts:a"}, drop_keys={"facts:a"})
