@@ -178,3 +178,186 @@ def test_probe_redirect_non_3xx_returns_none_location(base: str) -> None:
 def test_probe_redirect_rejects_non_http() -> None:
     with pytest.raises(FetchError):
         probe_redirect("file:///etc/passwd", user_agent="ua-probe", timeout_s=5)
+
+
+_BAD_POSITIVE_INTS: tuple[object, ...] = (True, False, 0, -1, 1.5, "10", None)
+_BAD_TIMEOUTS: tuple[object, ...] = (
+    True,
+    False,
+    0,
+    0.0,
+    -1,
+    -0.5,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    "5",
+    None,
+)
+_BAD_USER_AGENTS: tuple[object, ...] = (
+    "",
+    "   ",
+    "\t",
+    "ua\r\nX-Inject: 1",
+    "ua\r",
+    "ua\n",
+    None,
+    123,
+)
+_BAD_URLS: tuple[str, ...] = (
+    "http://user:pass@127.0.0.1/ok",
+    "https://user@127.0.0.1/ok",
+    "http://@127.0.0.1/ok",
+    "http://127.0.0.1/ok\r\nX-Inject: 1",
+    "http://127.0.0.1/ok\r",
+    "http://127.0.0.1/ok\n",
+)
+
+
+@pytest.mark.parametrize("bad_max_bytes", _BAD_POSITIVE_INTS)
+def test_make_post_transport_rejects_invalid_max_bytes(bad_max_bytes: object) -> None:
+    with pytest.raises(ValueError):
+        make_post_transport(max_bytes=bad_max_bytes, timeout_s=5)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_timeout", _BAD_TIMEOUTS)
+def test_make_post_transport_rejects_invalid_timeout(bad_timeout: object) -> None:
+    with pytest.raises(ValueError):
+        make_post_transport(max_bytes=10, timeout_s=bad_timeout)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_timeout", _BAD_TIMEOUTS)
+def test_get_robots_rejects_invalid_timeout(bad_timeout: object) -> None:
+    with pytest.raises(ValueError):
+        get_robots(
+            "http://127.0.0.1/robots.txt",
+            user_agent="ua-test",
+            timeout_s=bad_timeout,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("bad_ua", _BAD_USER_AGENTS)
+def test_get_robots_rejects_invalid_user_agent(bad_ua: object) -> None:
+    with pytest.raises(ValueError):
+        get_robots(
+            "http://127.0.0.1/robots.txt",
+            user_agent=bad_ua,  # type: ignore[arg-type]
+            timeout_s=5,
+        )
+
+
+@pytest.mark.parametrize("bad_timeout", _BAD_TIMEOUTS)
+def test_probe_redirect_rejects_invalid_timeout(bad_timeout: object) -> None:
+    with pytest.raises(ValueError):
+        probe_redirect(
+            "http://127.0.0.1/ok",
+            user_agent="ua-probe",
+            timeout_s=bad_timeout,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("bad_ua", _BAD_USER_AGENTS)
+def test_probe_redirect_rejects_invalid_user_agent(bad_ua: object) -> None:
+    with pytest.raises(ValueError):
+        probe_redirect(
+            "http://127.0.0.1/ok",
+            user_agent=bad_ua,  # type: ignore[arg-type]
+            timeout_s=5,
+        )
+
+
+@pytest.mark.parametrize("bad_limit", _BAD_POSITIVE_INTS)
+def test_get_capped_rejects_invalid_limit(bad_limit: object) -> None:
+    with pytest.raises(ValueError):
+        get_capped(
+            "http://127.0.0.1/ok",
+            user_agent="ua-test",
+            timeout_s=5,
+            limit=bad_limit,  # type: ignore[arg-type]
+            accept_redirect=lambda _: False,
+        )
+
+
+@pytest.mark.parametrize("bad_timeout", _BAD_TIMEOUTS)
+def test_get_capped_rejects_invalid_timeout(bad_timeout: object) -> None:
+    with pytest.raises(ValueError):
+        get_capped(
+            "http://127.0.0.1/ok",
+            user_agent="ua-test",
+            timeout_s=bad_timeout,  # type: ignore[arg-type]
+            limit=10,
+            accept_redirect=lambda _: False,
+        )
+
+
+@pytest.mark.parametrize("bad_ua", _BAD_USER_AGENTS)
+def test_get_capped_rejects_invalid_user_agent(bad_ua: object) -> None:
+    with pytest.raises(ValueError):
+        get_capped(
+            "http://127.0.0.1/ok",
+            user_agent=bad_ua,  # type: ignore[arg-type]
+            timeout_s=5,
+            limit=10,
+            accept_redirect=lambda _: False,
+        )
+
+
+@pytest.mark.parametrize("bad_url", _BAD_URLS)
+def test_all_helpers_reject_credentials_and_crlf_urls(bad_url: str) -> None:
+    post = make_post_transport(max_bytes=10, timeout_s=5)
+    with pytest.raises(FetchError):
+        post(bad_url, b"", {})
+    with pytest.raises(FetchError):
+        get_robots(bad_url, user_agent="ua-test", timeout_s=5)
+    with pytest.raises(FetchError):
+        probe_redirect(bad_url, user_agent="ua-probe", timeout_s=5)
+    with pytest.raises(FetchError):
+        get_capped(
+            bad_url,
+            user_agent="ua-test",
+            timeout_s=5,
+            limit=10,
+            accept_redirect=lambda _: False,
+        )
+
+
+def test_at_sign_in_path_is_allowed(base: str) -> None:
+    post = make_post_transport(max_bytes=10, timeout_s=5)
+    assert post(base + "/user@example.com", b"", {"Content-Type": "text/plain"})[0] == 200
+    assert probe_redirect(base + "/user@example.com", user_agent="ua-probe", timeout_s=5) == (
+        200,
+        None,
+    )
+
+
+def test_validation_rejects_before_opening_connection(base: str) -> None:
+    _Handler.seen = {}
+    with pytest.raises(ValueError):
+        get_robots(base + "/robots.txt", user_agent="", timeout_s=5)
+    with pytest.raises(ValueError):
+        probe_redirect(base + "/ok", user_agent="ua-probe", timeout_s=float("inf"))
+    with pytest.raises(ValueError):
+        get_capped(
+            base + "/ok",
+            user_agent="ua-test",
+            timeout_s=5,
+            limit=0,
+            accept_redirect=lambda _: False,
+        )
+    cred_url = base.replace("http://", "http://user:pass@") + "/ok"
+    post = make_post_transport(max_bytes=10, timeout_s=5)
+    with pytest.raises(FetchError):
+        post(cred_url, b"", {})
+    with pytest.raises(FetchError):
+        get_robots(cred_url, user_agent="ua-test", timeout_s=5)
+    with pytest.raises(FetchError):
+        probe_redirect(cred_url, user_agent="ua-probe", timeout_s=5)
+    with pytest.raises(FetchError):
+        get_capped(
+            cred_url,
+            user_agent="ua-test",
+            timeout_s=5,
+            limit=10,
+            accept_redirect=lambda _: False,
+        )
+    assert _Handler.seen == {}

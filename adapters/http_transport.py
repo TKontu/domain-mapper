@@ -20,6 +20,7 @@ Production caller: the CLI ``crawl`` stage (:mod:`app.cli`).
 
 from __future__ import annotations
 
+import math
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -33,10 +34,42 @@ from adapters.firecrawl import Transport
 __all__ = ["get_capped", "get_robots", "make_post_transport", "probe_redirect"]
 
 
+def _validate_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _validate_timeout(timeout_s: object) -> float:
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0
+    ):
+        raise ValueError("timeout_s must be a positive finite number")
+    return float(timeout_s)
+
+
+def _validate_user_agent(user_agent: object) -> str:
+    if (
+        not isinstance(user_agent, str)
+        or not user_agent.strip()
+        or "\r" in user_agent
+        or "\n" in user_agent
+    ):
+        raise ValueError("user_agent must be a non-empty single-line string")
+    return user_agent
+
+
 def _check_http(url: str) -> None:
+    if "\r" in url or "\n" in url:
+        raise FetchError("transport rejects URLs containing CR/LF")
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise FetchError("transport accepts http(s) URLs only")
+    if "@" in parts.netloc:
+        raise FetchError("transport rejects URLs containing credentials")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -81,8 +114,8 @@ def _request(
 
 def make_post_transport(*, max_bytes: int, timeout_s: float) -> Transport:
     """Build a POST transport that refuses responses over ``max_bytes``."""
-    if max_bytes < 1 or timeout_s <= 0:
-        raise ValueError("max_bytes and timeout_s must be positive")
+    max_bytes = _validate_positive_int(max_bytes, "max_bytes")
+    timeout_s = _validate_timeout(timeout_s)
 
     def post(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
         _check_http(url)
@@ -97,6 +130,8 @@ def make_post_transport(*, max_bytes: int, timeout_s: float) -> Transport:
 
 def get_robots(url: str, *, user_agent: str, timeout_s: float) -> tuple[int, bytes, str | None]:
     """GET ``url`` (a robots.txt) reading at most ``MAX_ROBOTS_BYTES``; one hop, not followed."""
+    user_agent = _validate_user_agent(user_agent)
+    timeout_s = _validate_timeout(timeout_s)
     _check_http(url)
     request = urllib.request.Request(url, headers={"User-Agent": user_agent}, method="GET")
     return _request(request, timeout_s, MAX_ROBOTS_BYTES)
@@ -107,6 +142,8 @@ def probe_redirect(url: str, *, user_agent: str, timeout_s: float = 10.0) -> tup
 
     Reads no body. Production caller: :func:`app.cli._site_fetcher`.
     """
+    user_agent = _validate_user_agent(user_agent)
+    timeout_s = _validate_timeout(timeout_s)
     _check_http(url)
     request = urllib.request.Request(url, headers={"User-Agent": user_agent}, method="HEAD")
     try:
@@ -134,6 +171,9 @@ def get_capped(
     returned (SITE-707). Non-2xx bodies are dropped. Production caller:
     ``landscape dossier-sources`` (sitemaps, robots.txt).
     """
+    user_agent = _validate_user_agent(user_agent)
+    timeout_s = _validate_timeout(timeout_s)
+    limit = _validate_positive_int(limit, "limit")
     _check_http(url)
     request = urllib.request.Request(url, headers={"User-Agent": user_agent}, method="GET")
     opener = urllib.request.build_opener(_AskedRedirect(accept_redirect))
