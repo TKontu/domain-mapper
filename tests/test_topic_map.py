@@ -289,6 +289,173 @@ def test_rubric_topic_columns_rejects_bad_entity_id() -> None:
         )
 
 
+def test_rubric_topic_columns_skips_withheld_and_unverified_rows() -> None:
+    topics = _sample_topics()[:2]
+    rows: list[Mapping[str, object]] = [
+        # Withheld via boolean False
+        {
+            "entity_id": 1,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "publish": False,
+        },
+        # Withheld via publish="unverified" (exact and mixed case/whitespace)
+        {
+            "entity_id": 2,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "publish": "unverified",
+            "withheld_reason": "needs_second_judge",
+        },
+        {
+            "entity_id": 3,
+            "criterion_id": "iso_cert",
+            "status": "standard",
+            "publish": " UNVERIFIED ",
+        },
+        # Withheld via publish="withheld" (case-insensitive)
+        {
+            "entity_id": 4,
+            "criterion_id": "iso_cert",
+            "status": "stated",
+            "publish": "Withheld",
+        },
+        # Withheld via non-empty withheld_reason even when publish is omitted or "published"
+        {
+            "entity_id": 5,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "withheld_reason": "not_grounded",
+        },
+        {
+            "entity_id": 6,
+            "criterion_id": "iso_cert",
+            "status": "unclear",
+            "publish": "published",
+            "withheld_reason": "same_family_judge",
+        },
+        # Operator row explicitly marked unverified is skipped (fail-closed)
+        {
+            "entity_id": 7,
+            "criterion_id": "iso_cert",
+            "status": "operator",
+            "statement": "Should be skipped when explicitly unverified.",
+            "publish": "unverified",
+        },
+        # Allowed: published with None / empty / whitespace withheld_reason
+        {
+            "entity_id": 10,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "basis": "stated",
+            "publish": "published",
+            "withheld_reason": None,
+        },
+        {
+            "entity_id": 11,
+            "criterion_id": "iso_cert",
+            "status": "standard",
+            "publish": "published",
+            "withheld_reason": "   ",
+        },
+        # Allowed: un-gated row (no publish / withheld_reason)
+        {
+            "entity_id": 12,
+            "criterion_id": "iso_cert",
+            "status": "weak",
+        },
+        # Allowed: normal operator row without publish/withheld_reason
+        {
+            "entity_id": 13,
+            "criterion_id": "public_terms",
+            "status": "operator",
+            "statement": "Confirmed directly.",
+        },
+    ]
+
+    cols, _ = rubric_topic_columns(topics, (r for r in rows))
+    iso_col, terms_col = cols
+    assert set(iso_col.cells) == {10, 11, 12}
+    assert iso_col.cells[10].state == "value"
+    assert iso_col.cells[10].text == "strong"
+    assert iso_col.cells[11].state == "value"
+    assert iso_col.cells[11].text == "standard"
+    assert iso_col.cells[12].state == "value"
+    assert iso_col.cells[12].text == "weak"
+    assert set(terms_col.cells) == {13}
+    assert terms_col.cells[13].state == OPERATOR
+
+
+def test_rubric_topic_columns_preserves_support_metadata() -> None:
+    topics = _sample_topics()[:2]
+    rows: list[Mapping[str, object]] = [
+        # Realistic landscape export --format json --publish-gate --unit-rows row
+        {
+            "entity_id": 1,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "basis": "stated",
+            "publish": "published",
+            "withheld_reason": None,
+            "support": "confirmed",
+            "support_judge": "judge-model-v1",
+            "evidence": [
+                {
+                    "quote": "Certified under ISO 17100.",
+                    "url": "https://alpha.example/certs",
+                    "fetched_at": "2026-12-15",
+                }
+            ],
+        },
+        # Published unclear row with padded support strings
+        {
+            "entity_id": 2,
+            "criterion_id": "iso_cert",
+            "status": "unclear",
+            "publish": "published",
+            "support": " confirmed ",
+            "support_judge": " judge-b ",
+        },
+        # Un-gated row with support only (support_judge is None)
+        {
+            "entity_id": 3,
+            "criterion_id": "public_terms",
+            "status": "stated",
+            "support": "confirmed",
+            "support_judge": None,
+        },
+        # Blank / non-string support fields are omitted
+        {
+            "entity_id": 4,
+            "criterion_id": "public_terms",
+            "status": "weak",
+            "support": "   ",
+            "support_judge": 123,
+        },
+    ]
+
+    cols, _ = rubric_topic_columns(topics, (r for r in rows))
+    iso_col, terms_col = cols
+
+    c1 = iso_col.cells[1]
+    assert c1.state == "value"
+    assert c1.detail["support"] == "confirmed"
+    assert c1.detail["support_judge"] == "judge-model-v1"
+
+    c2 = iso_col.cells[2]
+    assert c2.state == "unclear"
+    assert c2.detail["support"] == "confirmed"
+    assert c2.detail["support_judge"] == "judge-b"
+
+    c3 = terms_col.cells[3]
+    assert c3.detail["support"] == "confirmed"
+    assert "support_judge" not in c3.detail
+
+    c4 = terms_col.cells[4]
+    assert "support" not in c4.detail
+    assert "support_judge" not in c4.detail
+
+
 # --- fill_jsonl_columns --------------------------------------------------------------------------
 
 
