@@ -8014,6 +8014,9 @@ def run_dossier_extract(
     except model_routing.ModelRoutingError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
+    if model_routing.is_anthropic(extractor):
+        typer.echo("error: dossier-extract needs a non-Anthropic extractor model", err=True)
+        raise typer.Exit(2)
     for m in (extractor, judge):
         if m.rate_in <= 0 or m.rate_out <= 0:
             typer.echo(f"error: {m.setting} ({m.model}) needs DM_MODEL_RATES > 0", err=True)

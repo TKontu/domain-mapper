@@ -854,7 +854,7 @@ def test_resume_keeps_old_error_free_line_with_unjudged_item(rs: _Resume) -> Non
 
 # --- ROUTE-692: an unprefixed name of a configured provider's family is refused -------------------
 
-RATES = "deepseek-v4-flash=0.3/1.2,kimi-k2=0.6/2.5,claude-x-1=1/1,alias1=1/1"
+RATES = "deepseek-v4-flash=0.3/1.2,kimi-k2=0.6/2.5,llama-x-1=1/1,alias1=1/1"
 
 
 def _runs(engine) -> int:  # noqa: F811
@@ -890,7 +890,7 @@ def test_unprefixed_provider_family_refused(
     [
         ("deepseek/deepseek-v4-flash", "deepseek", "deepseek-v4-flash"),
         ("gateway/deepseek-v4-flash", "gateway", "deepseek-v4-flash"),
-        ("claude-x-1", "gateway", "claude-x-1"),  # no provider of this family: gateway as before
+        ("llama-x-1", "gateway", "llama-x-1"),  # no provider of this family: gateway as before
     ],
 )
 def test_stored_run_resumes_and_provider_is_shown(
@@ -930,7 +930,7 @@ def test_stored_run_resumes_and_provider_is_shown(
 
 
 def test_uncalled_second_judge_may_be_unprefixed(rs: _Resume, monkeypatch) -> None:
-    monkeypatch.setenv("DM_EXTRACTOR_MODEL", "claude-x-1")
+    monkeypatch.setenv("DM_EXTRACTOR_MODEL", "llama-x-1")
     monkeypatch.setenv("DM_MODEL_RATES", RATES)
     monkeypatch.setenv("DM_JUDGE2_MODEL", "deepseek-v4-flash")
     res = rs.run("--dry-run")
