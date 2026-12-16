@@ -5609,12 +5609,26 @@ def _make_assess_llm(
     cloud: bool = False,
     temperature: float | None = None,
     spend: RunSpend | None = None,
+    named: model_routing.NamedModel | None = None,
 ) -> LLM:
     """Build the assess extractor; ``cloud`` (``assess --cloud``, CV-10) uses the cloud model.
 
+    ``named`` (``assess --extractor-model``, ASSESS-753) builds the resolved ``DM_EXTRACTOR_MODEL``
+    at its provider endpoint via :func:`build_named_llm`, billed at ``DM_MODEL_RATES``.
     ``temperature`` (``assess --temperature``, CV-10-DT, local-only) is sent when set.
     ``spend`` (LB-04) is the run's shared counter; without it the extractor has its own.
     """
+    if named is not None:
+        if temperature is not None:
+            raise ValueError("temperature is not supported with a named extractor model")
+        return build_named_llm(
+            settings,
+            named,
+            db=db,
+            budget_usd=settings.llm_budget_usd,
+            timeout=settings.llm_timeout_s,
+            spend=spend,
+        )
     if cloud:
         return build_llm(
             settings,
@@ -5804,6 +5818,7 @@ def _assess_unit_hash(
     extractor_model: str | None = None,
     verifier_model: str | None = None,
     default_models: tuple[str, str] | None = None,
+    named_extractor: str | None = None,
 ) -> tuple[str, Any]:
     """Input hash of one assess unit and, with ``staged``, its gate result (else ``None``).
 
@@ -5893,6 +5908,8 @@ def _assess_unit_hash(
             parts.append(["extractor", extractor_model])
         if verifier_model is not None and verifier_model != default_models[1]:
             parts.append(["verifier", verifier_model])
+    if named_extractor is not None:  # ASSESS-753: hash unchanged when --extractor-model is off
+        parts.append(["named_extractor", named_extractor])
     formal = []
     if before_sd04 is None:
         formal = _entity_formal_documents(engine, entity_id, pack.scope.formal_documents)
@@ -6026,6 +6043,7 @@ def _run_assess_unit(
     entity_identity: bool = False,
     carry_evidence: bool = False,
     default_models: tuple[str, str] | None = None,
+    named_extractor: str | None = None,
 ) -> _AssessOutcome | None:
     """RT-01: retrieve/extract/verify/record one pair as one StageRunner unit under ``run_id``.
 
@@ -6059,7 +6077,7 @@ def _run_assess_unit(
             conjunct_cap=conjunct_cap, quote_vote=quote_vote, temperature=temperature,
             partial_support=partial_support, entity_identity=entity_identity,
             extractor_model=llm.model, verifier_model=verify_llm.model,
-            default_models=default_models,
+            default_models=default_models, named_extractor=named_extractor,
         )  # fmt: skip
         if gated is not None and gated.deferred:
             return
@@ -6075,7 +6093,7 @@ def _run_assess_unit(
                 partial_support=partial_support, entity_identity=entity_identity,
                 before_sd04=at,
                 extractor_model=llm.model, verifier_model=verify_llm.model,
-                default_models=default_models,
+                default_models=default_models, named_extractor=named_extractor,
             )[0],
             carry_evidence=carry_evidence,
         )  # fmt: skip
@@ -6411,6 +6429,7 @@ def _run_assess_batch(
     entity_identity: bool = False,
     carry_evidence: bool = False,
     default_models: tuple[str, str] | None = None,
+    named_extractor: str | None = None,
 ) -> tuple[int, int, int, list[str]]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -6433,6 +6452,7 @@ def _run_assess_batch(
         gate_ceiling=gate_ceiling, subject_match=subject_match, conjunct_cap=conjunct_cap,
         quote_vote=quote_vote, temperature=temperature, partial_support=partial_support,
         entity_identity=entity_identity, default_models=default_models,
+        named_extractor=named_extractor,
     )  # fmt: skip
     criteria = [c for t in pack.rubric.topics for c in t.criteria]
     owed = _assess_batch_owed(
@@ -6486,6 +6506,7 @@ def _run_assess_batch(
                 quote_vote=quote_vote, temperature=temperature,
                 partial_support=partial_support, entity_identity=entity_identity,
                 carry_evidence=carry_evidence, default_models=default_models,
+                named_extractor=named_extractor,
             )  # fmt: skip
         except _AssessUnitFailed:
             failed += 1
@@ -6657,6 +6678,7 @@ def run_assess(
     partial_support: bool = False,
     entity_identity: bool = False,
     carry_evidence: bool = False,
+    extractor_model: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -6727,11 +6749,23 @@ def run_assess(
     shown after the gated items' chunks, in addition to ``n``, and a silent pair that was not shown
     them is asked once more (:func:`_owed_assess_hash`). It becomes the default after a paid run
     shows regained answers that the judge confirms, else it is removed.
+    ``extractor_model`` (``--extractor-model``, ASSESS-753, opt-in) routes the extractor through
+    :func:`core.model_routing.resolve` (``DM_EXTRACTOR_MODEL``, else ``DM_CLOUD_LLM_MODEL``) and
+    :func:`build_named_llm` priced by ``DM_MODEL_RATES``, preflighted via :func:`_preflight_named`
+    before opening the assess run. Mutually exclusive with ``--cloud`` and ``--temperature``;
+    requires ``DM_LLM_BUDGET_USD > 0`` and positive ``DM_MODEL_RATES``; joins the unit hash as
+    ``provider/model`` only when set.
     The extractor and the verifier share one spend counter on every path (LB-04): once their
     billed calls, failed ones included, reach ``DM_LLM_BUDGET_USD``, neither makes another call.
     With ``batch`` the run then stops, says on one stderr line what is not done and exits 1 (run
     ``failed``, CAP-701); a single criterion fails.
     """
+    if cloud and extractor_model:
+        typer.echo("error: --extractor-model is not combined with --cloud", err=True)
+        raise typer.Exit(2)
+    if extractor_model and temperature is not None:
+        typer.echo("error: --temperature is not supported with --extractor-model", err=True)
+        raise typer.Exit(2)
     if cloud and temperature is not None:  # CV-10-DT r322: cloud model returns HTTP 400
         typer.echo(
             "error: --temperature is local-only; the cloud model rejects sampling parameters",
@@ -6821,6 +6855,29 @@ def run_assess(
     if staged and neighbours:
         typer.echo("error: --neighbours is not supported with --staged", err=True)
         raise typer.Exit(2)
+    named: model_routing.NamedModel | None = None
+    if extractor_model:
+        if settings.llm_budget_usd <= 0:
+            typer.echo(
+                "error: assess --extractor-model needs DM_LLM_BUDGET_USD > 0"
+                " (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+        try:
+            named = model_routing.resolve(settings, model_routing.EXTRACTOR)
+            model_routing.require_explicit_provider(settings, [named])
+        except model_routing.ModelRoutingError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        if named.rate_in <= 0 or named.rate_out <= 0:
+            typer.echo(
+                f"error: {named.setting} ({named.model}) needs DM_MODEL_RATES"
+                f" {named.model}=IN/OUT > 0 (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+    named_extractor = None if named is None else f"{named.provider}/{named.model}"
 
     engine = _open_engine(settings)
     run_id: int | None = None
@@ -6840,9 +6897,14 @@ def run_assess(
                 raise typer.Exit(2)
         try:
             spend = RunSpend()  # LB-04: one budget for the extractor and the verifier
-            llm = _make_assess_llm(
-                settings, engine, cloud=cloud, temperature=temperature, spend=spend
-            )
+            assess_kw: dict[str, Any] = {
+                "cloud": cloud,
+                "temperature": temperature,
+                "spend": spend,
+            }
+            if named is not None:
+                assess_kw["named"] = named
+            llm = _make_assess_llm(settings, engine, **assess_kw)
             verify_llm = _make_verify_llm(
                 settings, engine, cloud=cloud, temperature=temperature, spend=spend
             )
@@ -6854,6 +6916,11 @@ def run_assess(
         except (ValueError, LlmError) as exc:  # unbuildable backend: bad setup, exit 2
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
+        if named is not None:  # ASSESS-753: endpoint check before opening the assess run
+            typer.echo(f"preflight: {named.setting} {named.model} on provider {named.provider}")
+            _preflight_named(
+                settings, engine, [named], budget_usd=settings.llm_budget_usd, spend=spend
+            )
         run_id = _open_run(engine, "assess")
         if all_entities:
             try:
@@ -6867,6 +6934,7 @@ def run_assess(
                     quote_vote=quote_vote, temperature=temperature,
                     partial_support=partial_support, entity_identity=entity_identity,
                     carry_evidence=carry_evidence, default_models=default_models,
+                    named_extractor=named_extractor,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -6897,6 +6965,7 @@ def run_assess(
                     quote_vote=quote_vote, temperature=temperature,
                     partial_support=partial_support, entity_identity=entity_identity,
                     carry_evidence=carry_evidence, default_models=default_models,
+                    named_extractor=named_extractor,
                 )  # fmt: skip
             except SQLAlchemyError:
                 raise
@@ -6946,6 +7015,7 @@ def run_assess(
                 entity_identity=entity_identity,
                 carry_evidence=carry_evidence,
                 default_models=default_models,
+                named_extractor=named_extractor,
             )
         except _AssessUnitFailed:
             _close_run(engine, run_id, FAILED)
@@ -11649,6 +11719,17 @@ def assess(
             "(RETR-735; the default once a paid run confirms regained answers, else removed).",
         ),
     ] = False,
+    extractor_model: Annotated[
+        bool,
+        typer.Option(
+            "--extractor-model",
+            help=(
+                "RD-00 opt-in: extractor on the named DM_EXTRACTOR_MODEL (else"
+                " DM_CLOUD_LLM_MODEL) at its provider endpoint, priced by DM_MODEL_RATES and"
+                " preflighted; not combined with --cloud."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion.
 
@@ -11698,6 +11779,7 @@ def assess(
         partial_support=partial_support,
         entity_identity=entity_identity,
         carry_evidence=carry_evidence,
+        extractor_model=extractor_model,
     )
 
 
