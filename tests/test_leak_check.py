@@ -1,4 +1,4 @@
-"""LG-01 / LG-02 / LG-742 / LG-756: private-id and domain leak guard over outgoing diffs (fixtures only)."""
+"""LG-01/LG-02/LG-742/LG-756: private-id and domain leak guard over outgoing diffs (fixtures)."""
 
 from __future__ import annotations
 
