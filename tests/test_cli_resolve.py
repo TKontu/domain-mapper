@@ -13,8 +13,8 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
-from core.candidate_store import Candidate
 from app.cli import app
+from core.candidate_store import Candidate
 from core.runs import create_all
 
 EXAMPLE_SCOPE = str(Path(__file__).resolve().parent.parent / "scopes" / "_example")
@@ -159,3 +159,92 @@ class ResolveCliTest(_CliFixture):
             result = self.invoke()
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertEqual(self.rows(), before)
+
+    def _seed_tagged(
+        self,
+        rows: list[tuple[str, str, str, str | None, str | None, int | None]],
+    ) -> None:
+        engine = sa.create_engine(self.db_url)
+        try:
+            create_all(engine)
+            with Session(engine) as session, session.begin():
+                for name, url, channel, country_hint, segment_hint, resolved in rows:
+                    session.add(
+                        Candidate(
+                            name=name,
+                            url=url,
+                            channel=channel,
+                            country_hint=country_hint,
+                            segment_hint=segment_hint,
+                            query=None,
+                            found_at=FOUND_AT,
+                            resolved_entity_id=resolved,
+                        )
+                    )
+        finally:
+            engine.dispose()
+
+    def test_dry_run_filters_channel_country_segment(self) -> None:
+        self._seed_tagged(
+            [
+                ("A", "https://a.example.com/", "search", "XA", "agency", None),
+                ("B", "https://b.example.com/", "search", "XB", "agency", None),
+                ("C", "https://c.example.com/", "search", "XA", "freelancer_network", None),
+                ("D", "https://d.example.com/", "llm_recall", "XA", "agency", None),
+            ]
+        )
+        result = self.invoke("--channel", "search", "--country", "xa", "--segment", "agency")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["a.example.com\t1\tA", "domains 1 candidates 1"],
+        )
+
+    def test_apply_with_filters_resolves_only_matching(self) -> None:
+        self._seed_tagged(
+            [
+                ("A", "https://a.example.com/", "search", "XA", "agency", None),
+                ("B", "https://b.example.com/", "llm_recall", "XA", "agency", None),
+            ]
+        )
+        result = self.invoke(
+            "--channel", "search", "--country", "XA", "--segment", "agency", "--apply"
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(result.stdout.splitlines(), ["created 1 linked 1 skipped 0"])
+        rows = self.rows()
+        self.assertIsNotNone(rows[0][5])
+        self.assertIsNone(rows[1][5])
+
+    def test_invalid_filters_exit_2_before_opening_db(self) -> None:
+        cases = [
+            (["--channel", ""], "channel"),
+            (["--channel", "   "], "channel"),
+            (["--country", "X"], "country"),
+            (["--country", "USA"], "country"),
+            (["--country", "12"], "country"),
+            (["--country", "  "], "country"),
+            (["--segment", "unknown_seg"], "segment"),
+            (["--segment", ""], "segment"),
+            (["--segment", "   "], "segment"),
+        ]
+        for extra_args, expected_word in cases:
+            with (
+                self.subTest(args=extra_args),
+                mock.patch("app.cli.create_db_engine") as mk_engine,
+            ):
+                result = self.invoke(*extra_args)
+                self.assertEqual(result.exit_code, 2, result.output)
+                self.assertIn("error:", result.stderr)
+                self.assertIn(expected_word, result.stderr.lower())
+                mk_engine.assert_not_called()
+
+    def test_segment_with_corrupt_scope_pack_exits_1(self) -> None:
+        with tempfile.TemporaryDirectory() as bad_scope:
+            Path(bad_scope, "scope.yaml").write_text("not: [valid\n", encoding="utf-8")
+            with mock.patch("app.cli.create_db_engine") as mk_engine:
+                result = self.runner.invoke(
+                    app, ["resolve", "--scope", bad_scope, "--segment", "agency"]
+                )
+            self.assertEqual(result.exit_code, 1, result.output)
+            mk_engine.assert_not_called()
