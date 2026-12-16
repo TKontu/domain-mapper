@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from email import message_from_bytes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -12,7 +13,13 @@ from typing import Any
 import pytest
 
 from adapters.http_transport import make_post_transport
-from adapters.mineru import MineruError, MineruParser
+from adapters.mineru import (
+    DEFAULT_RETRY_DELAY_SECONDS,
+    MAX_RESPONSE_BYTES,
+    TRANSIENT_STATUSES,
+    MineruError,
+    MineruParser,
+)
 from adapters.parser import Parser
 from core.parse_chunk import parse_and_chunk
 
@@ -228,3 +235,208 @@ def test_from_env_and_repr(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "hidden" not in str(caught.value)
     monkeypatch.setenv("MINERU_URL", "http://hidden.invalid")
     assert "hidden.invalid" not in repr(MineruParser.from_env(transport))
+
+
+def test_public_constants() -> None:
+    assert MAX_RESPONSE_BYTES == 32 * 1024 * 1024
+    assert DEFAULT_RETRY_DELAY_SECONDS == 1.0
+    assert TRANSIENT_STATUSES == frozenset({408, 429, 500, 502, 503, 504})
+
+
+def test_max_response_bytes_enforced_without_retry_or_url_leak() -> None:
+    payload = json.dumps(content({"type": "text", "text": "Hello", "page_idx": 0})).encode()
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_transport(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        nonlocal calls
+        calls += 1
+        return 200, payload
+
+    # Exact cap succeeds
+    client_ok = MineruParser(
+        "http://secret-mineru.invalid",
+        fake_transport,
+        max_response_bytes=len(payload),
+        sleep=sleeps.append,
+    )
+    doc = parse(client_ok)
+    assert doc.pages[0].markdown == "Hello"
+    assert calls == 1
+    assert sleeps == []
+
+    # 1 byte over cap raises MineruError, hides URL, and does not retry
+    calls = 0
+    client_small = MineruParser(
+        "http://secret-mineru.invalid",
+        fake_transport,
+        max_response_bytes=len(payload) - 1,
+        sleep=sleeps.append,
+    )
+    with pytest.raises(MineruError, match=f"response exceeds {len(payload) - 1} bytes") as caught:
+        parse(client_small)
+    assert "secret-mineru.invalid" not in str(caught.value)
+    assert calls == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("status", sorted(TRANSIENT_STATUSES))
+def test_transient_status_retries_once_and_succeeds(status: int) -> None:
+    payload = json.dumps(content({"type": "text", "text": "Recovered", "page_idx": 0})).encode()
+    responses = [(status, b"busy"), (200, payload)]
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_transport(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        nonlocal calls
+        result = responses[calls]
+        calls += 1
+        return result
+
+    client = MineruParser(
+        "http://mineru.invalid",
+        fake_transport,
+        retry_delay=0.25,
+        sleep=sleeps.append,
+    )
+    doc = parse(client)
+    assert doc.pages[0].markdown == "Recovered"
+    assert calls == 2
+    assert sleeps == [0.25]
+
+
+@pytest.mark.parametrize("status", sorted(TRANSIENT_STATUSES))
+def test_transient_status_fails_after_two_attempts(status: int) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_transport(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        nonlocal calls
+        calls += 1
+        return status, b"still failing"
+
+    client = MineruParser(
+        "http://mineru.invalid",
+        fake_transport,
+        retry_delay=0.5,
+        sleep=sleeps.append,
+    )
+    with pytest.raises(MineruError, match=f"HTTP {status}"):
+        parse(client)
+    assert calls == 2
+    assert sleeps == [0.5]
+
+
+@pytest.mark.parametrize("status", [400, 404, 422])
+def test_non_transient_4xx_does_not_retry(status: int) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_transport(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        nonlocal calls
+        calls += 1
+        return status, b"bad request"
+
+    client = MineruParser(
+        "http://mineru.invalid",
+        fake_transport,
+        retry_delay=0.5,
+        sleep=sleeps.append,
+    )
+    with pytest.raises(MineruError, match=f"HTTP {status}"):
+        parse(client)
+    assert calls == 1
+    assert sleeps == []
+
+
+def test_transport_exception_and_invalid_json_do_not_retry() -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def failing_transport(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        nonlocal calls
+        calls += 1
+        raise OSError("connection refused")
+
+    client = MineruParser(
+        "http://mineru.invalid",
+        failing_transport,
+        retry_delay=0.5,
+        sleep=sleeps.append,
+    )
+    with pytest.raises(MineruError, match="OSError"):
+        parse(client)
+    assert calls == 1
+    assert sleeps == []
+
+    calls = 0
+
+    def bad_json_transport(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        nonlocal calls
+        calls += 1
+        return 200, b"not json"
+
+    client_json = MineruParser(
+        "http://mineru.invalid",
+        bad_json_transport,
+        retry_delay=0.5,
+        sleep=sleeps.append,
+    )
+    with pytest.raises(MineruError, match="no content list"):
+        parse(client_json)
+    assert calls == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("param", ["max_bytes", "max_pages", "max_response_bytes"])
+@pytest.mark.parametrize("bad_value", [True, False, 0, -1, 1.5, "10"])
+def test_positive_int_params_rejected(param: str, bad_value: Any) -> None:
+    def noop(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        return 200, b""
+
+    with pytest.raises(ValueError):
+        MineruParser("http://mineru.invalid", noop, **{param: bad_value})
+
+
+@pytest.mark.parametrize("bad_delay", [True, False, -0.1, math.nan, math.inf, -math.inf, "1"])
+def test_retry_delay_validation_rejects_bad_values(bad_delay: Any) -> None:
+    def noop(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        return 200, b""
+
+    with pytest.raises(ValueError):
+        MineruParser("http://mineru.invalid", noop, retry_delay=bad_delay)
+
+
+def test_from_env_forwards_hardening_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = json.dumps(content({"type": "text", "text": "Ok", "page_idx": 0})).encode()
+    responses = [(503, b"retry"), (200, payload)]
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_transport(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        nonlocal calls
+        result = responses[calls]
+        calls += 1
+        return result
+
+    monkeypatch.setenv("MINERU_URL", "http://mineru.invalid")
+    client = MineruParser.from_env(
+        fake_transport,
+        max_response_bytes=len(payload),
+        retry_delay=0.125,
+        sleep=sleeps.append,
+    )
+    assert parse(client).pages[0].markdown == "Ok"
+    assert calls == 2
+    assert sleeps == [0.125]
+
+    calls = 0
+    responses[:] = [(200, payload)]
+    client_tight = MineruParser.from_env(
+        fake_transport,
+        max_response_bytes=len(payload) - 1,
+        retry_delay=0.0,
+        sleep=sleeps.append,
+    )
+    with pytest.raises(MineruError, match=f"response exceeds {len(payload) - 1} bytes"):
+        parse(client_tight)

@@ -19,8 +19,10 @@ MinerU's own Markdown, and so is any description of an image or chart.
 
 Bounds, checked here because the server has none: the body is at most ``max_bytes``; the server is
 asked for one page more than ``max_pages``, so a longer document keeps its first ``max_pages``
-pages and logs a warning; the response cap and timeout are the transport's (``app/cli.py``). One
-document is in memory at a time.
+pages and logs a warning; the raw response body is capped at ``max_response_bytes`` (default
+:data:`MAX_RESPONSE_BYTES`, 32 MiB) in addition to the transport's own cap and timeout
+(``app/cli.py``); transient HTTP statuses (:data:`TRANSIENT_STATUSES`: 408, 429, 500, 502, 503,
+504) are retried at most once after ``retry_delay`` seconds. One document is in memory at a time.
 
 Every failure is a :class:`MineruError`. Neither it nor ``repr`` carries the server's address.
 ``from_env`` reads ``MINERU_URL``. Production callers: ``landscape crawl`` with
@@ -31,7 +33,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from html.parser import HTMLParser
@@ -41,7 +45,17 @@ from urllib.parse import urlsplit
 from adapters.fetcher import DEFAULT_MAX_BYTES, FetchError
 from adapters.parser import ParsedDocument, ParsedPage, ParseError, Parser
 
-__all__ = ["MineruError", "MineruParser"]
+__all__ = [
+    "DEFAULT_RETRY_DELAY_SECONDS",
+    "MAX_RESPONSE_BYTES",
+    "MineruError",
+    "MineruParser",
+    "TRANSIENT_STATUSES",
+]
+
+MAX_RESPONSE_BYTES: Final = 32 * 1024 * 1024
+DEFAULT_RETRY_DELAY_SECONDS: Final = 1.0
+TRANSIENT_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504})
 
 _ENV_VAR: Final = "MINERU_URL"
 _MAX_PAGES: Final = 100
@@ -189,6 +203,23 @@ def _multipart(body: bytes, fields: Mapping[str, str]) -> tuple[bytes, str]:
     return encoded, f"multipart/form-data; boundary={boundary}"
 
 
+def _require_positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1")
+    return value
+
+
+def _validate_retry_delay(retry_delay: float) -> float:
+    if (
+        isinstance(retry_delay, bool)
+        or not isinstance(retry_delay, (int, float))
+        or not math.isfinite(retry_delay)
+        or retry_delay < 0
+    ):
+        raise ValueError("retry_delay must be a finite number of seconds >= 0")
+    return float(retry_delay)
+
+
 class MineruParser:
     """Parse PDFs with a MinerU 3.x ``mineru-api`` server; see the module docstring."""
 
@@ -199,6 +230,9 @@ class MineruParser:
         *,
         max_bytes: int = DEFAULT_MAX_BYTES,
         max_pages: int = _MAX_PAGES,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
+        retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         try:
             parts = urlsplit(base_url)
@@ -207,20 +241,34 @@ class MineruParser:
             usable = False
         if not usable:
             raise ValueError(f"{_ENV_VAR} must be an http(s) URL")
-        if max_bytes < 1 or max_pages < 1:
-            raise ValueError("max_bytes and max_pages must be positive")
         self._url = f"{base_url.rstrip('/')}/file_parse"
         self._transport = transport
-        self._max_bytes = max_bytes
-        self._max_pages = max_pages
+        self._max_bytes = _require_positive_int(max_bytes, "max_bytes")
+        self._max_pages = _require_positive_int(max_pages, "max_pages")
+        self._max_response_bytes = _require_positive_int(max_response_bytes, "max_response_bytes")
+        self._retry_delay = _validate_retry_delay(retry_delay)
+        self._sleep = sleep
 
     @classmethod
-    def from_env(cls, transport: _Post) -> MineruParser:
+    def from_env(
+        cls,
+        transport: _Post,
+        *,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
+        retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> MineruParser:
         """Build from ``MINERU_URL``; raise ``ValueError`` when it is unset, blank or unusable."""
         base_url = os.environ.get(_ENV_VAR, "").strip()
         if not base_url:
             raise ValueError(f"{_ENV_VAR} is not set; set it to the MinerU API base URL")
-        return cls(base_url, transport)
+        return cls(
+            base_url,
+            transport,
+            max_response_bytes=max_response_bytes,
+            retry_delay=retry_delay,
+            sleep=sleep,
+        )
 
     def __repr__(self) -> str:  # never expose the instance URL
         return "MineruParser(<base_url hidden>)"
@@ -241,6 +289,14 @@ class MineruParser:
             parser="mineru",
         )
 
+    def _post_once(self, form: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        try:
+            return self._transport(self._url, form, headers)
+        except FetchError as exc:  # the transport's own messages hold no address
+            raise MineruError(str(exc)) from None
+        except Exception as exc:  # noqa: BLE001 - any transport failure is a failed parse
+            raise MineruError(f"parser service failed: {type(exc).__name__}") from None
+
     def _post(self, body: bytes) -> bytes:
         form, form_type = _multipart(
             body,
@@ -253,14 +309,14 @@ class MineruParser:
             },
         )
         headers = {"Content-Type": form_type, "Accept": "application/json"}
-        try:
-            status, response = self._transport(self._url, form, headers)
-        except FetchError as exc:  # the transport's own messages hold no address
-            raise MineruError(str(exc)) from None
-        except Exception as exc:  # noqa: BLE001 - any transport failure is a failed parse
-            raise MineruError(f"parser service failed: {type(exc).__name__}") from None
+        status, response = self._post_once(form, headers)
+        if status in TRANSIENT_STATUSES:
+            self._sleep(self._retry_delay)
+            status, response = self._post_once(form, headers)
         if status != 200:
             raise MineruError(f"HTTP {status}")
+        if len(response) > self._max_response_bytes:
+            raise MineruError(f"response exceeds {self._max_response_bytes} bytes")
         return response
 
     @staticmethod
