@@ -13,6 +13,7 @@ from unittest import mock
 
 import pytest
 import sqlalchemy as sa
+import typer
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
@@ -372,7 +373,202 @@ def test_make_recall_named_llm_provider_aware_default_max_tokens(
     assert local_llm.inner._max_tokens == 777  # type: ignore[attr-defined]
 
 
-# --- 7. Help text ----------------------------------------------------------------------------
+# --- 7. --reasoning (RECALL-761) -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("flag_value", "expected_thinking"),
+    [
+        ("off", {"type": "disabled"}),
+        ("on", {"type": "enabled"}),
+    ],
+)
+def test_recall_extractor_model_reasoning_deepseek(
+    engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    flag_value: str,
+    expected_thinking: dict[str, str],
+) -> None:
+    _named_env(monkeypatch)
+    bodies: list[dict[str, Any]] = []
+    calls = 0
+
+    def transport(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        nonlocal calls
+        calls += 1
+        bodies.append(json.loads(body))
+        if calls == 1:
+            return _ok_response({"ok": True})
+        return _ok_response(_proposals(("Acme", "https://acme.example/")))
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    result = _recall_cli("--extractor-model", "--reasoning", flag_value)
+
+    assert result.exit_code == 0, result.output
+    assert len(bodies) == 2
+    assert "thinking" not in bodies[0]
+    assert bodies[1]["thinking"] == expected_thinking
+
+
+def test_recall_extractor_model_reasoning_low_minimax(
+    engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _named_env(
+        monkeypatch,
+        DM_MINIMAX_BASE_URL="https://mm.example/v1",
+        DM_MINIMAX_API_KEY="k-mm",
+        DM_EXTRACTOR_MODEL="minimax/mm-model",
+        DM_MODEL_RATES="mm-model=0.3/1.2",
+    )
+    bodies: list[dict[str, Any]] = []
+    calls = 0
+
+    def transport(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        nonlocal calls
+        calls += 1
+        bodies.append(json.loads(body))
+        if calls == 1:
+            return _ok_response({"ok": True})
+        return _ok_response(_proposals(("Acme", "https://acme.example/")))
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    result = _recall_cli("--extractor-model", "--reasoning", "low")
+
+    assert result.exit_code == 0, result.output
+    assert len(bodies) == 2
+    assert "reasoning_effort" not in bodies[0]
+    assert bodies[1]["reasoning_effort"] == "low"
+
+
+def test_recall_extractor_model_reasoning_unsupported_for_provider_exits_2(
+    engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _named_env(monkeypatch)
+    posts: list[str] = []
+    monkeypatch.setattr(
+        llm_module,
+        "urllib_transport",
+        lambda url, **kw: posts.append(url),  # type: ignore[func-returns-value]
+    )
+    result = _recall_cli("--extractor-model", "--reasoning", "low")
+
+    assert result.exit_code == 2, result.output
+    assert "error:" in result.output
+    assert posts == []
+    assert _runs(engine) == []
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ("--reasoning", "off"),
+        ("--cloud", "--reasoning", "off"),
+    ],
+    ids=["default-local", "cloud"],
+)
+def test_recall_reasoning_requires_extractor_model(
+    engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_args: tuple[str, ...],
+) -> None:
+    _named_env(monkeypatch)
+    posts: list[str] = []
+    monkeypatch.setattr(
+        llm_module,
+        "urllib_transport",
+        lambda url, **kw: posts.append(url),  # type: ignore[func-returns-value]
+    )
+    with mock.patch.object(cli, "_open_engine") as open_db:
+        result = _recall_cli(*extra_args)
+
+    assert result.exit_code == 2, result.output
+    assert "error: --reasoning requires --extractor-model" in result.output
+    assert not open_db.called
+    assert posts == []
+    assert _runs(engine) == []
+
+
+def test_recall_reasoning_invalid_value_cli_exits_2(
+    engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _named_env(monkeypatch)
+    posts: list[str] = []
+    monkeypatch.setattr(
+        llm_module,
+        "urllib_transport",
+        lambda url, **kw: posts.append(url),  # type: ignore[func-returns-value]
+    )
+    with mock.patch.object(cli, "_open_engine") as open_db:
+        result = _recall_cli("--extractor-model", "--reasoning", "invalid")
+
+    assert result.exit_code == 2, result.output
+    assert "Invalid value" in result.output and "--reasoning" in result.output
+    assert not open_db.called
+    assert posts == []
+    assert _runs(engine) == []
+
+
+def test_run_recall_reasoning_invalid_value_direct_exits_2(
+    engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _named_env(monkeypatch)
+    posts: list[str] = []
+    monkeypatch.setattr(
+        llm_module,
+        "urllib_transport",
+        lambda url, **kw: posts.append(url),  # type: ignore[func-returns-value]
+    )
+    with (
+        mock.patch.object(cli, "_open_engine") as open_db,
+        pytest.raises(typer.Exit) as exc_info,
+    ):
+        cli.run_recall(
+            Path(EXAMPLE_SCOPE),
+            "agency",
+            "XA",
+            20,
+            False,
+            extractor_model=True,
+            reasoning="invalid",  # type: ignore[arg-type]
+        )
+
+    assert exc_info.value.exit_code == 2
+    assert not open_db.called
+    assert posts == []
+    assert _runs(engine) == []
+
+
+def test_recall_extractor_model_default_omits_reasoning_fields(
+    engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _named_env(monkeypatch)
+    bodies: list[dict[str, Any]] = []
+    calls = 0
+
+    def transport(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        nonlocal calls
+        calls += 1
+        bodies.append(json.loads(body))
+        if calls == 1:
+            return _ok_response({"ok": True})
+        return _ok_response(_proposals(("Acme", "https://acme.example/")))
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    result = _recall_cli("--extractor-model")
+
+    assert result.exit_code == 0, result.output
+    assert len(bodies) == 2
+    for body in bodies:
+        assert "thinking" not in body
+        assert "reasoning_effort" not in body
+
+
+# --- 8. Help text ----------------------------------------------------------------------------
 
 
 def test_cli_help_lists_extractor_model() -> None:
@@ -380,3 +576,4 @@ def test_cli_help_lists_extractor_model() -> None:
     assert result.exit_code == 0
     assert "--extractor-model" in result.output
     assert "--max-tokens" in result.output
+    assert "--reasoning" in result.output

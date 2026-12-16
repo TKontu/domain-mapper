@@ -13019,6 +13019,7 @@ def _make_recall_named_llm(
     *,
     spend: RunSpend | None = None,
     max_tokens: int | None = None,
+    reasoning: Reasoning | ReasoningEffort | None = None,
 ) -> LLM:
     """Named model (``DM_EXTRACTOR_MODEL``) for ``recall --extractor-model`` (RECALL-755).
 
@@ -13039,6 +13040,7 @@ def _make_recall_named_llm(
         timeout=settings.llm_timeout_s,
         max_tokens=resolved_max_tokens,
         spend=spend,
+        reasoning=reasoning,
     )
 
 
@@ -13051,6 +13053,7 @@ def run_recall(
     cloud: bool = False,
     extractor_model: bool = False,
     max_tokens: int | None = None,
+    reasoning: Reasoning | ReasoningEffort | None = None,
 ) -> None:
     """One ``recall`` LLM call; print ``name\turl`` lines; with ``save`` store candidate rows.
 
@@ -13068,6 +13071,12 @@ def run_recall(
         raise typer.Exit(2)
     if max_tokens is not None and max_tokens < 1:
         typer.echo("error: --max-tokens must be >= 1", err=True)
+        raise typer.Exit(2)
+    if reasoning is not None and not extractor_model:
+        typer.echo("error: --reasoning requires --extractor-model", err=True)
+        raise typer.Exit(2)
+    if reasoning is not None and reasoning not in ("on", "off", "low"):
+        typer.echo("error: --reasoning must be one of on, off, low", err=True)
         raise typer.Exit(2)
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -13107,7 +13116,12 @@ def run_recall(
         try:
             if named is not None:
                 llm = _make_recall_named_llm(
-                    settings, named, engine, spend=spend, max_tokens=max_tokens
+                    settings,
+                    named,
+                    engine,
+                    spend=spend,
+                    max_tokens=max_tokens,
+                    reasoning=reasoning,
                 )
             elif max_tokens is not None:
                 llm = _make_recall_llm(settings, engine, cloud=cloud, max_tokens=max_tokens)
@@ -13176,6 +13190,14 @@ def recall(
             help="Max output tokens for the recall call (default: provider setting).",
         ),
     ] = None,
+    reasoning: Annotated[
+        Literal["on", "off", "low"] | None,
+        typer.Option(
+            "--reasoning",
+            help="Control model reasoning (on, off, low); requires --extractor-model."
+            " Default: not sent. Refused for providers without a known field.",
+        ),
+    ] = None,
 ) -> None:
     """Print one ``name\turl`` line per recalled candidate (DS-03)."""
     if not 1 <= limit <= RECALL_MAX_LIMIT:
@@ -13190,6 +13212,7 @@ def recall(
         cloud,
         extractor_model=extractor_model,
         max_tokens=max_tokens,
+        reasoning=reasoning,
     )
 
 
