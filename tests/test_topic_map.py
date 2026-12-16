@@ -19,6 +19,7 @@ from core.topic_map import (
     rubric_topic_columns,
     rubric_topics_from_pack,
 )
+from core.unit_rows import PARTLY_GROUP_EVIDENCE
 
 EXAMPLE_PACK = Path(__file__).resolve().parents[1] / "scopes" / "_example"
 
@@ -454,6 +455,269 @@ def test_rubric_topic_columns_preserves_support_metadata() -> None:
     c4 = terms_col.cells[4]
     assert "support" not in c4.detail
     assert "support_judge" not in c4.detail
+
+
+def test_rubric_topic_columns_unit_reason_parent_group_and_metadata() -> None:
+    topics = _sample_topics()[:2]
+    origin_input = {
+        "kind": "assessment",
+        "model": "extractor-v1",
+        "run_id": "run-101",
+    }
+    rows: list[Mapping[str, object]] = [
+        # Exact PARTLY_GROUP_EVIDENCE triggers parent_group and preserves unit_reason + origin
+        {
+            "entity_id": 1,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "basis": "stated",
+            "unit_reason": PARTLY_GROUP_EVIDENCE,
+            "origin": origin_input,
+        },
+        # Case-insensitive & whitespace-padded PARTLY_GROUP_EVIDENCE also triggers parent_group
+        {
+            "entity_id": 2,
+            "criterion_id": "iso_cert",
+            "status": "standard",
+            "unit_reason": f"  {PARTLY_GROUP_EVIDENCE.upper()}  ",
+        },
+        # Unrelated unit_reason does NOT set parent_group, but preserves stripped unit_reason
+        {
+            "entity_id": 3,
+            "criterion_id": "iso_cert",
+            "status": "weak",
+            "unit_reason": "  other_reservation  ",
+        },
+        # Empty / None / non-string unit_reason and empty / None / non-mapping origin are omitted
+        {
+            "entity_id": 4,
+            "criterion_id": "public_terms",
+            "status": "stated",
+            "unit_reason": "   ",
+            "origin": {},
+        },
+        {
+            "entity_id": 5,
+            "criterion_id": "public_terms",
+            "status": "stated",
+            "unit_reason": None,
+            "origin": None,
+        },
+        {
+            "entity_id": 6,
+            "criterion_id": "public_terms",
+            "status": "stated",
+            "unit_reason": 999,
+            "origin": "not-a-mapping",
+        },
+    ]
+
+    cols, _ = rubric_topic_columns(topics, (r for r in rows))
+    iso_col, terms_col = cols
+
+    # Mutate input origin after call to verify shallow-copy isolation
+    origin_input["model"] = "mutated"
+
+    c1 = iso_col.cells[1]
+    assert c1.detail["parent_group"] is True
+    assert c1.detail["unit_reason"] == PARTLY_GROUP_EVIDENCE
+    assert c1.detail["origin"] == {
+        "kind": "assessment",
+        "model": "extractor-v1",
+        "run_id": "run-101",
+    }
+
+    c2 = iso_col.cells[2]
+    assert c2.detail["parent_group"] is True
+    assert c2.detail["unit_reason"] == PARTLY_GROUP_EVIDENCE.upper()
+    assert "origin" not in c2.detail
+
+    c3 = iso_col.cells[3]
+    assert not c3.detail.get("parent_group")
+    assert c3.detail["unit_reason"] == "other_reservation"
+    assert "origin" not in c3.detail
+
+    for eid in (4, 5, 6):
+        cell = terms_col.cells[eid]
+        assert not cell.detail.get("parent_group")
+        assert "unit_reason" not in cell.detail
+        assert "origin" not in cell.detail
+
+
+def test_rubric_topic_columns_skips_ungrounded_evidence_quotes() -> None:
+    topics = _sample_topics()[:1]
+    rows: list[Mapping[str, object]] = [
+        # Mixed grounded=False, grounded=True, and absent grounded
+        {
+            "entity_id": 1,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "evidence": [
+                {
+                    "quote": "Ungrounded claim should be skipped.",
+                    "grounded": False,
+                    "url": "https://ungrounded.example/skip",
+                    "fetched_at": "2026-12-15",
+                    "source_tier": "own",
+                },
+                {
+                    "quote": "Grounded ISO 17100 quote.",
+                    "grounded": True,
+                    "url": "https://alpha.example/quality",
+                    "fetched_at": "2026-12-15T10:00:00+00:00",
+                    "source_tier": "own",
+                },
+                {
+                    "quote": "Legacy quote without grounded key.",
+                    "url": "https://alpha.example/legacy",
+                    "fetched_at": "2026-12-14",
+                },
+            ],
+        },
+        # Ungrounded items do not consume MAX_QUOTES budget
+        {
+            "entity_id": 2,
+            "criterion_id": "iso_cert",
+            "status": "standard",
+            "evidence": [
+                {"quote": f"Bad {i}", "grounded": False, "url": f"https://bad.example/{i}"}
+                for i in range(MAX_QUOTES + 2)
+            ]
+            + [
+                {"quote": f"Good {i}", "grounded": True, "url": f"https://good.example/{i}"}
+                for i in range(MAX_QUOTES)
+            ],
+        },
+        # All ungrounded -> empty quotes, no ungrounded href
+        {
+            "entity_id": 3,
+            "criterion_id": "iso_cert",
+            "status": "weak",
+            "evidence": [
+                {"quote": "Only ungrounded.", "grounded": False, "url": "https://bad.example/only"}
+            ],
+        },
+    ]
+
+    cols, _ = rubric_topic_columns(topics, (r for r in rows))
+    iso_col = cols[0]
+
+    c1 = iso_col.cells[1]
+    quotes1 = c1.detail["quotes"]
+    assert isinstance(quotes1, list)
+    assert [q["quote"] for q in quotes1] == [
+        "Grounded ISO 17100 quote.",
+        "Legacy quote without grounded key.",
+    ]
+    assert c1.href == "https://alpha.example/quality"
+    assert c1.title == "Grounded ISO 17100 quote."
+
+    c2 = iso_col.cells[2]
+    quotes2 = c2.detail["quotes"]
+    assert isinstance(quotes2, list)
+    assert len(quotes2) == MAX_QUOTES
+    assert [q["quote"] for q in quotes2] == [f"Good {i}" for i in range(MAX_QUOTES)]
+
+    c3 = iso_col.cells[3]
+    assert c3.detail["quotes"] == []
+    assert c3.href == ""
+
+
+def test_rubric_topic_columns_export_publish_gate_unit_rows_end_to_end() -> None:
+    topics = _sample_topics()[:2]
+    export_rows: list[Mapping[str, object]] = [
+        # Realistic `landscape export --format json --publish-gate --unit-rows` published row
+        {
+            "id": 501,
+            "entity_id": 10,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "basis": "stated",
+            "publish": "published",
+            "withheld_reason": None,
+            "unit_reason": PARTLY_GROUP_EVIDENCE,
+            "support": "confirmed",
+            "support_judge": "judge-model-b",
+            "origin": {
+                "kind": "assessment",
+                "extractor_model": "extractor-a",
+                "verifier_model": "judge-model-b",
+                "run_id": "run-753",
+            },
+            "evidence": [
+                {
+                    "chunk_id": 1,
+                    "quote": "Hallucinated sentence not in page.",
+                    "grounded": False,
+                    "snapshot_id": 11,
+                    "url": "https://group.example/ungrounded",
+                    "fetched_at": "2026-12-16T08:00:00+00:00",
+                    "source_tier": "own",
+                    "page_kind": "general",
+                },
+                {
+                    "chunk_id": 2,
+                    "quote": "Unit holds ISO 17100 certification.",
+                    "grounded": True,
+                    "snapshot_id": 12,
+                    "url": "https://unit.example/quality",
+                    "fetched_at": "2026-12-16T08:05:00+00:00",
+                    "source_tier": "own",
+                    "page_kind": "quality",
+                },
+            ],
+        },
+        # Realistic withheld row from `--publish-gate --unit-rows`
+        {
+            "id": 502,
+            "entity_id": 20,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "basis": "stated",
+            "publish": "unverified",
+            "withheld_reason": "unit_group_evidence",
+            "support": "confirmed",
+            "support_judge": "judge-model-b",
+            "origin": {"kind": "assessment", "run_id": "run-753"},
+            "evidence": [
+                {
+                    "chunk_id": 3,
+                    "quote": "Group-only quote.",
+                    "grounded": True,
+                    "url": "https://group.example/about",
+                    "fetched_at": "2026-12-16T08:10:00+00:00",
+                    "source_tier": "own",
+                }
+            ],
+        },
+    ]
+
+    cols, _ = rubric_topic_columns(topics, (r for r in export_rows))
+    iso_col = cols[0]
+
+    assert set(iso_col.cells) == {10}
+    cell = iso_col.cells[10]
+    assert cell.state == "value"
+    assert cell.text == "strong"
+    assert cell.href == "https://unit.example/quality"
+    assert cell.detail["parent_group"] is True
+    assert cell.detail["unit_reason"] == PARTLY_GROUP_EVIDENCE
+    assert cell.detail["origin"] == {
+        "kind": "assessment",
+        "extractor_model": "extractor-a",
+        "verifier_model": "judge-model-b",
+        "run_id": "run-753",
+    }
+    assert cell.detail["support"] == "confirmed"
+    assert cell.detail["support_judge"] == "judge-model-b"
+    assert cell.detail["quotes"] == [
+        {
+            "quote": "Unit holds ISO 17100 certification.",
+            "url": "https://unit.example/quality",
+            "date": "2026-12-16T08:05:00+00:00",
+            "tier": "own",
+        }
+    ]
 
 
 # --- fill_jsonl_columns --------------------------------------------------------------------------

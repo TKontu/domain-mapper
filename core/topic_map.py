@@ -24,6 +24,7 @@ from core.capability_map import (
     safe_url,
 )
 from core.scope_pack import ScopePack
+from core.unit_rows import PARTLY_GROUP_EVIDENCE
 
 _BLANK_STATUSES: Final = frozenset({"", "silent", "not_stated", "na", "nothing found"})
 _WITHHELD_PUBLISH_VALUES: Final = frozenset({"unverified", "withheld"})
@@ -133,7 +134,13 @@ def _parse_entity_id(row: Mapping[str, object]) -> int:
 def _is_parent_group(row: Mapping[str, object]) -> bool:
     if row.get("parent_group"):
         return True
-    return str(row.get("level") or "").strip().casefold() == "group page"
+    if str(row.get("level") or "").strip().casefold() == "group page":
+        return True
+    unit_reason = row.get("unit_reason")
+    return (
+        isinstance(unit_reason, str)
+        and unit_reason.strip().casefold() == PARTLY_GROUP_EVIDENCE.casefold()
+    )
 
 
 def _topic_lookup(
@@ -187,6 +194,8 @@ def _normalize_quotes(row: Mapping[str, object]) -> list[dict[str, str]]:
         if len(quotes) >= MAX_QUOTES:
             break
         if not isinstance(item, Mapping):
+            continue
+        if item.get("grounded") is False:
             continue
         url = safe_url(item.get("url") or item.get("source_url"))
         date = str(
@@ -268,8 +277,9 @@ def rubric_topic_columns(
     ``publish`` equal to ``False`` or (case-insensitively) ``"unverified"`` /
     ``"withheld"``, or with a non-empty string ``withheld_reason``, is skipped
     fail-closed regardless of ``status``. Published or un-gated non-blank rows
-    preserve non-empty string ``support`` and ``support_judge`` metadata in
-    ``cell.detail``.
+    filter out evidence entries explicitly marked ``grounded=False`` and preserve
+    non-empty ``support``, ``support_judge``, ``unit_reason``, and ``origin``
+    metadata in ``cell.detail``.
     """
     columns, group_labels, exact, folded = _topic_lookup(topics)
 
@@ -339,6 +349,12 @@ def rubric_topic_columns(
         raw_support_judge = row.get("support_judge")
         if isinstance(raw_support_judge, str) and raw_support_judge.strip():
             detail["support_judge"] = raw_support_judge.strip()
+        raw_unit_reason = row.get("unit_reason")
+        if isinstance(raw_unit_reason, str) and raw_unit_reason.strip():
+            detail["unit_reason"] = raw_unit_reason.strip()
+        raw_origin = row.get("origin")
+        if isinstance(raw_origin, Mapping) and raw_origin:
+            detail["origin"] = dict(raw_origin)
 
         title = (
             quotes[0]["quote"] if quotes and quotes[0]["quote"] else f"{topic.label}: {cell_text}"
