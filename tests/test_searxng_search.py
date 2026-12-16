@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from adapters.search import Search, SearchError, SearchQuery, SearchResult
-from adapters.searxng import HttpResponse, SearxngSearch
+from adapters.searxng import HttpResponse, SearxngSearch, urllib_get_transport
 
 BASE = "http://search.invalid"
 
@@ -203,3 +203,173 @@ def test_no_network_default_transport_not_called(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(urllib.request, "urlopen", boom)
     run(SearchQuery("w"), ok(hits(1)))
+
+
+def test_max_response_bytes_accepts_exact_cap() -> None:
+    body = b'{"results": []}'
+    out = SearxngSearch(
+        BASE,
+        transport=FakeTransport(HttpResponse(status=200, body=body)),
+        max_response_bytes=len(body),
+    ).search(SearchQuery("w"))
+    assert out == []
+
+
+def test_max_response_bytes_rejects_cap_plus_one() -> None:
+    body = b'{"results": [], "pad": "secret_body_token"}'
+    cap = len(body) - 1
+    with pytest.raises(SearchError, match=f"response exceeds {cap} bytes") as info:
+        SearxngSearch(
+            BASE,
+            transport=FakeTransport(HttpResponse(status=200, body=body)),
+            max_response_bytes=cap,
+        ).search(SearchQuery("w"))
+    msg = str(info.value)
+    assert "search.invalid" not in msg
+    assert "secret_body_token" not in msg
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5])
+def test_max_response_bytes_validation(bad: Any) -> None:
+    with pytest.raises(ValueError):
+        SearxngSearch(BASE, transport=FakeTransport(ok(hits(0))), max_response_bytes=bad)
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5])
+def test_from_env_max_response_bytes_validation(monkeypatch: pytest.MonkeyPatch, bad: Any) -> None:
+    monkeypatch.setenv("SEARXNG_URL", BASE)
+    with pytest.raises(ValueError):
+        SearxngSearch.from_env(transport=FakeTransport(ok(hits(0))), max_response_bytes=bad)
+
+
+def test_from_env_forwards_max_response_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SEARXNG_URL", BASE)
+    body = b'{"results": []}'
+    cap = len(body) - 1
+    with pytest.raises(SearchError, match=f"response exceeds {cap} bytes"):
+        SearxngSearch.from_env(
+            transport=FakeTransport(HttpResponse(status=200, body=body)),
+            max_response_bytes=cap,
+        ).search(SearchQuery("w"))
+
+
+class _FakeUrlopenResponse:
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        self._body = body
+        self.status = status
+        self.read_args: list[int | None] = []
+
+    def read(self, n: int | None = None) -> bytes:
+        self.read_args.append(n)
+        return self._body if n is None else self._body[:n]
+
+    def __enter__(self) -> _FakeUrlopenResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def test_urllib_get_transport_caps_read_and_raises_on_oversize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+
+    fake = _FakeUrlopenResponse(b"x" * 100 + b"secret_body")
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: fake)
+
+    with pytest.raises(SearchError, match="response exceeds 16 bytes") as info:
+        urllib_get_transport(
+            "http://secret.invalid/search",
+            headers={"Accept": "application/json"},
+            timeout=5.0,
+            max_bytes=16,
+        )
+    assert fake.read_args == [17]
+    msg = str(info.value)
+    assert "secret.invalid" not in msg
+    assert "secret_body" not in msg
+
+
+def test_urllib_get_transport_accepts_exact_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.request
+
+    fake = _FakeUrlopenResponse(b"a" * 16)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: fake)
+
+    resp = urllib_get_transport(
+        "http://search.invalid/search",
+        headers={"Accept": "application/json"},
+        timeout=5.0,
+        max_bytes=16,
+    )
+    assert fake.read_args == [17]
+    assert resp == HttpResponse(status=200, body=b"a" * 16)
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5])
+def test_urllib_get_transport_invalid_max_bytes(monkeypatch: pytest.MonkeyPatch, bad: Any) -> None:
+    import urllib.request
+
+    def boom(*a: object, **k: object) -> None:
+        raise AssertionError("network used")
+
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    with pytest.raises(ValueError):
+        urllib_get_transport(
+            "http://search.invalid/search",
+            headers={},
+            timeout=5.0,
+            max_bytes=bad,
+        )
+
+
+def test_urllib_get_transport_closes_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+
+    closed = False
+
+    class _TrackingHTTPError(urllib.error.HTTPError):
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+            super().close()
+
+    def raise_http_error(req: object, timeout: float) -> None:
+        raise _TrackingHTTPError(
+            "http://search.invalid/search", 503, "Service Unavailable", Message(), None
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", raise_http_error)
+
+    resp = urllib_get_transport("http://search.invalid/search", headers={}, timeout=5.0)
+    assert resp == HttpResponse(status=503, body=b"")
+    assert closed is True
+
+
+def test_default_transport_passes_max_response_bytes_and_no_double_wrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+
+    fake = _FakeUrlopenResponse(b"{" + b" " * 40 + b"}")
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: fake)
+
+    with pytest.raises(SearchError, match="response exceeds 16 bytes") as info:
+        SearxngSearch(BASE, max_response_bytes=16).search(SearchQuery("w"))
+    assert fake.read_args == [17]
+    assert "transport failed" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[" * 100_000 + b"]" * 100_000,
+        b'{"a":' * 100_000 + b"1" + b"}" * 100_000,
+    ],
+)
+def test_deeply_nested_json_raises_search_error(body: bytes) -> None:
+    with pytest.raises(SearchError, match="response body is not valid JSON"):
+        run(SearchQuery("w"), HttpResponse(status=200, body=body))
