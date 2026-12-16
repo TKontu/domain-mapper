@@ -1,4 +1,4 @@
-"""LG-01/LG-02/LG-742/LG-756/LG-757: private-id and domain leak guard over outgoing diffs."""
+"""LG-01/LG-02/LG-742/LG-756/LG-757/LG-758: private-id, domain, and name leak guard over outgoing diffs."""
 
 from __future__ import annotations
 
@@ -420,7 +420,7 @@ def test_csv_id_and_suffix_id_columns_hit_with_bom_and_blank_skip(repo: Path) ->
     csv_ids = ("zqx_csv_row_1", "zqx_reg_99", "zqx_prov_42")
     bom_path = repo / "scopes/priv/register.csv"
     bom_path.write_bytes(
-        b"\xef\xbb\xbfid,register_id,provider_id,name\n"
+        b"\xef\xbb\xbfid,register_id,provider_id,notes\n"
         b" zqx_csv_row_1 , zqx_reg_99 ,zqx_prov_42,ignored_free_text\n"
         b" , , ,another_row\n"
     )
@@ -544,3 +544,192 @@ def test_json_jsonl_and_csv_id_end_to_end_hit_and_public_subtraction(repo: Path)
         assert secret not in proc.stdout.lower()
         assert secret not in proc.stderr.lower()
     _assert_no_ids(proc)
+
+
+def test_collect_names_yaml_json_jsonl_csv_and_filtering(tmp_path: Path) -> None:
+    pack = tmp_path / "scopes" / "priv"
+    pack.mkdir(parents=True)
+    (pack / "entities.yaml").write_text(
+        "entities:\n"
+        '  - name: "  Zqx   Nordic\\tGroup  "\n'
+        '    legal_name: "Zqx Legal Oy"\n'
+        '    provider: "Zqx Provider"\n'
+        '    company: "Zqx Company"\n'
+        '    organization: "Zqx Org One"\n'
+        '    organisation: "Zqx Org Two"\n'
+        '    display_name: "Zqx Display"\n'
+        '    short_name: "abc"\n'
+        '    brand_name: "  ab "\n'
+        '    code_name: "123456"\n'
+        '    alnum_name: "1234zqx"\n'
+        '    four_name: "zqx4"\n'
+        "    num_name: 99999\n"
+        "    null_name: null\n"
+        '    notes: "ignored yaml note"\n',
+        encoding="utf-8",
+    )
+    (pack / "bad.yaml").write_text(":\n  - [unterminated", encoding="utf-8")
+    (pack / "records.json").write_text(
+        '{"company": "Zqx Json Corp", "items": [{"brand_name": "Zqx  Json   Brand", '
+        '"provider": {"name": "Zqx Nested Prov"}, "description": "ignored json desc"}]}',
+        encoding="utf-8",
+    )
+    (pack / "bad.json").write_text("{broken", encoding="utf-8")
+    (pack / "stream.jsonl").write_text(
+        "{bad jsonl\n"
+        '{"organisation": "Zqx Jsonl Org", "entity_name": "Zqx Jsonl Ent", "title": "ignored"}\n',
+        encoding="utf-8",
+    )
+    (pack / "vendors.csv").write_bytes(
+        b"\xef\xbb\xbfCompany, Legal_Name ,Provider,Organization,Organisation,Brand_Name,Notes\n"
+        b'"  Zqx  Csv  Co ","Zqx Csv Legal",Zqx Csv Prov,Zqx Csv Org1,Zqx Csv Org2,Zqx Csv Brand,ignored csv\n'
+        b"abc,12345, , , , ,\n"
+    )
+    (pack / "bad.csv").write_bytes(b"\xff\xfe\x00invalid")
+
+    mod = _load_module()
+    names = mod.collect_names([pack])
+    expected = {
+        "zqx nordic group",
+        "zqx legal oy",
+        "zqx provider",
+        "zqx company",
+        "zqx org one",
+        "zqx org two",
+        "zqx display",
+        "1234zqx",
+        "zqx4",
+        "zqx json corp",
+        "zqx json brand",
+        "zqx nested prov",
+        "zqx jsonl org",
+        "zqx jsonl ent",
+        "zqx csv co",
+        "zqx csv legal",
+        "zqx csv prov",
+        "zqx csv org1",
+        "zqx csv org2",
+        "zqx csv brand",
+    }
+    assert expected.issubset(names)
+    for excluded in (
+        "abc",
+        "ab",
+        "123456",
+        "12345",
+        "99999",
+        "ignored yaml note",
+        "ignored json desc",
+        "ignored",
+        "ignored csv",
+    ):
+        assert excluded not in names
+
+
+def test_private_names_hit_case_insensitive_and_flexible_whitespace_without_echo(
+    repo: Path,
+) -> None:
+    _write(
+        repo / "scopes/priv/names.yaml",
+        'entities:\n  - name: "Zqx Nordic Group"\n    brand_name: "Zqx-Solo"\n',
+    )
+    _write(
+        repo / "scopes/priv/names.json",
+        '{"company": "Zqx & Sons (Ltd.)"}\n',
+    )
+    _write(
+        repo / "scopes/priv/names.jsonl",
+        '{"legal_name": "Zqx Jsonl Partners"}\n',
+    )
+    _write(
+        repo / "scopes/priv/names.csv",
+        "Organisation,Provider\nZqx Csv Guild,ZqxSingle\n",
+    )
+    _commit(
+        repo,
+        "notes.md",
+        "line1: (ZQX   NORDIC\tGROUP) mentioned\n"
+        "line2: zqx-solo here\n"
+        "line3: see zqx & sons (ltd.) today\n"
+        "line4: Zqx  Jsonl  Partners.\n"
+        "line5: zqx csv guild and ZQXSINGLE\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 1
+    assert "6 hit(s)" in proc.stdout
+    assert f"notes.md:1: private id (length {len('ZQX   NORDIC\tGROUP')})" in proc.stdout
+    assert f"notes.md:2: private id (length {len('zqx-solo')})" in proc.stdout
+    assert f"notes.md:3: private id (length {len('zqx & sons (ltd.)')})" in proc.stdout
+    assert f"notes.md:4: private id (length {len('Zqx  Jsonl  Partners')})" in proc.stdout
+    assert f"notes.md:5: private id (length {len('zqx csv guild')})" in proc.stdout
+    assert f"notes.md:5: private id (length {len('ZQXSINGLE')})" in proc.stdout
+    for secret in (
+        "zqx nordic",
+        "zqx-solo",
+        "zqx & sons",
+        "zqx jsonl",
+        "zqx csv guild",
+        "zqxsingle",
+    ):
+        assert secret not in proc.stdout.lower()
+        assert secret not in proc.stderr.lower()
+    _assert_no_ids(proc)
+
+
+def test_private_name_boundaries_prevent_substring_false_positives(repo: Path) -> None:
+    _write(
+        repo / "scopes/priv/names.yaml",
+        'entities:\n  - name: "ZqxBrand"\n    company: "Zqx Nordic Group"\n',
+    )
+    _commit(
+        repo,
+        "notes.md",
+        "xzqxbrand zqxbrandx pre-zqxbrand zqxbrand-post my_zqxbrand zqxbrand_1\n"
+        "pre-zqx nordic group zqx nordic group-ltd xzqx nordic group zqx nordic groupx\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 0, proc.stdout
+    _assert_no_ids(proc)
+
+
+def test_public_names_in_origin_main_subtracted_with_boundaries(repo: Path) -> None:
+    _write(
+        repo / "scopes/_example/partners.yaml",
+        'entities:\n  - name: "Alpha Lingua Group"\n    company: "LinguaHub"\n',
+    )
+    _write(repo / "README.md", "status ids: strong weak beta-zqxonly\n")
+    _git(repo, "add", "scopes/_example/partners.yaml", "README.md")
+    _git(repo, "commit", "-q", "-m", "add public names")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    _write(
+        repo / "scopes/priv/overlap.yaml",
+        "entities:\n"
+        '  - name: "Alpha Lingua Group"\n'
+        '    short_name: "Alpha Lingua"\n'
+        '    company: "LinguaHub"\n'
+        '    provider: "zqxonly"\n',
+    )
+    _commit(repo, "notes.md", "Alpha   Lingua Group and Alpha Lingua and linguahub\n")
+    proc = _run(repo)
+    assert proc.returncode == 0, proc.stdout
+
+    _commit(repo, "notes2.md", "leaks ZQXONLY here\n")
+    proc2 = _run(repo)
+    assert proc2.returncode == 1
+    assert f"notes2.md:1: private id (length {len('ZQXONLY')})" in proc2.stdout
+    assert "zqxonly" not in proc2.stdout.lower()
+    assert "zqxonly" not in proc2.stderr.lower()
+
+
+def test_duplicate_id_and_name_not_double_counted(repo: Path) -> None:
+    _write(
+        repo / "scopes/priv/dup.yaml",
+        'entities:\n  - id: zqx_same_tok\n    name: "zqx_same_tok"\n',
+    )
+    _commit(repo, "notes.md", "zqx_same_tok\n")
+    proc = _run(repo)
+    assert proc.returncode == 1
+    assert "1 hit(s)" in proc.stdout
+    assert "zqx_same_tok" not in proc.stdout.lower()
+    assert "zqx_same_tok" not in proc.stderr.lower()
