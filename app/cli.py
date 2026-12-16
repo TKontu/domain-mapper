@@ -12780,9 +12780,20 @@ def web_search(
     query: Annotated[str, typer.Option("--query", help="Search text.")],
     limit: Annotated[int, typer.Option("--limit", min=1, max=100, help="Max results.")] = 10,
     language: Annotated[str | None, typer.Option("--language", help="Language code.")] = None,
+    country: Annotated[
+        str | None, typer.Option("--country", help="2-letter ISO country code.")
+    ] = None,
+    segment: Annotated[str | None, typer.Option("--segment", help="Scope segment id.")] = None,
     site: Annotated[str | None, typer.Option("--site", help="Restrict to host.")] = None,
     save: Annotated[
         bool, typer.Option("--save", help="Persist results as candidate rows.")
+    ] = False,
+    dedupe: Annotated[
+        bool,
+        typer.Option(
+            "--dedupe",
+            help="With --save, skip results whose domain is already stored or duplicated.",
+        ),
     ] = False,
 ) -> None:
     """Print one ``rank\turl\ttitle`` line per result; exit 1 on SearchError, 2 on bad setup."""
@@ -12790,7 +12801,26 @@ def web_search(
     if not query.strip():
         typer.echo("error: --query must be non-blank", err=True)
         raise typer.Exit(2)
+    if dedupe and not save:
+        typer.echo("error: --dedupe requires --save", err=True)
+        raise typer.Exit(2)
+    country_code: str | None = None
+    if country is not None:
+        cleaned = country.strip().upper()
+        if len(cleaned) != 2 or not (cleaned.isascii() and cleaned.isalpha()):
+            typer.echo("error: --country must be a 2-letter ASCII country code", err=True)
+            raise typer.Exit(2)
+        country_code = cleaned
     pack = _load_pack_or_exit(scope)
+    if segment is not None:
+        valid_segments = {s.id for s in pack.scope.segments}
+        if segment not in valid_segments:
+            valid_list = ", ".join(sorted(valid_segments))
+            typer.echo(
+                f"error: unknown --segment {segment!r}; valid: {valid_list}",
+                err=True,
+            )
+            raise typer.Exit(2)
     try:
         search = SearxngSearch.from_env()
     except ValueError as exc:  # names SEARXNG_URL, never its value
@@ -12798,7 +12828,7 @@ def web_search(
         raise typer.Exit(2) from None
     try:
         results, returned = search.search_counted(
-            SearchQuery(text=query, limit=limit, language=language, site=site)
+            SearchQuery(text=query, limit=limit, language=language, country=country_code, site=site)
         )
     except SearchError as exc:  # message omits base URL and query
         typer.echo(f"error {type(exc).__name__}: {exc}", err=True)
@@ -12819,20 +12849,42 @@ def web_search(
             channel="search",
             query=query,
             found_at=found_at,
+            country_hint=country_code,
+            segment_hint=segment,
             search_meta=meta,
         )
         for r in sorted(results, key=lambda r: r.rank)
     ]
+    existing = duplicate = 0
     try:
         engine = create_db_engine(settings.database_url)
         try:
             create_all(engine)
+            if dedupe:
+                stored = {
+                    d if (d := normalize_domain(url)) is not None else url
+                    for url, _ in iter_candidate_urls(engine)
+                }
+                seen: set[str] = set()
+                unique_rows: list[NewCandidate] = []
+                for row in rows:
+                    key = d if (d := normalize_domain(row.url)) is not None else row.url
+                    if key in stored:
+                        existing += 1
+                    elif key in seen:
+                        duplicate += 1
+                    else:
+                        seen.add(key)
+                        unique_rows.append(row)
+                rows = unique_rows
             saved = record_candidates(engine, rows)
         finally:
             engine.dispose()
     except Exception as exc:  # noqa: BLE001 - never echo the database URL
         typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
         raise typer.Exit(2) from None
+    if dedupe:
+        typer.echo(f"dedupe existing {existing} duplicate {duplicate}")
     typer.echo(f"saved {saved} candidates")
 
 
