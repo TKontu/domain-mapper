@@ -3766,7 +3766,11 @@ def run_presence_extract(
     if not terms:
         typer.echo("error: scope pack declares no presence_terms", err=True)
         raise typer.Exit(2)
-    compiled = compile_terms(terms)
+    try:
+        compiled = compile_terms(terms)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
     engine = _open_engine(settings)
     if not dry_run:
         try:

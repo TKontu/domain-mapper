@@ -27,6 +27,7 @@ from pydantic import (
 )
 
 from core.links import fold_link_term
+from core.presence_extract import MAX_PRESENCE_TERM_CHARS, MAX_PRESENCE_TERMS
 
 
 class ScopePackError(ValueError):
@@ -197,6 +198,7 @@ class Scope(_Model):
     ) -> dict[str, list[str]] | None:
         if terms is None:
             return None
+        distinct: set[str] = set()
         for country, words in terms.items():
             if not re.fullmatch(r"[A-Z]{2}", country):
                 raise ValueError(
@@ -206,8 +208,20 @@ class Scope(_Model):
             if not words:
                 raise ValueError(f"presence_terms {country} must list at least one term")
             for word in words:
-                if not word.strip():
+                stripped = word.strip()
+                if not stripped:
                     raise ValueError(f"presence_terms {country} has an empty term")
+                if len(stripped) > MAX_PRESENCE_TERM_CHARS:
+                    raise ValueError(
+                        f"presence_terms {country} term exceeds {MAX_PRESENCE_TERM_CHARS} "
+                        f"characters (got {len(stripped)})"
+                    )
+                distinct.add(stripped.casefold())
+        if len(distinct) > MAX_PRESENCE_TERMS:
+            raise ValueError(
+                f"presence_terms has {len(distinct)} distinct terms, "
+                f"exceeding maximum of {MAX_PRESENCE_TERMS}"
+            )
         return terms
 
 

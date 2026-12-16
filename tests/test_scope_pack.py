@@ -238,6 +238,46 @@ class CrawlPolicyTest(unittest.TestCase):
     def test_duplicate_path_rejected(self) -> None:
         self.assert_policy_fails("crawl: {priority_paths: [/a, /a]}", "crawl.priority_paths")
 
+    def test_presence_terms_bounds_enforced(self) -> None:
+        scope_path = self.dir / "scope.yaml"
+        base = yaml.safe_load(scope_path.read_text(encoding="utf-8"))
+
+        # Within bounds: term at 120 chars and 500 distinct casefolded terms (with cross-country dupes).
+        valid_terms = {
+            "XA": ["a" * 120, *(f"term_{i}" for i in range(499))],
+            "XB": ["A" * 120, "TERM_0"],
+        }
+        scope_path.write_text(
+            yaml.safe_dump(base | {"presence_terms": valid_terms}, sort_keys=False),
+            encoding="utf-8",
+        )
+        loaded = load_scope_pack(self.dir)
+        self.assertEqual(loaded.scope.presence_terms, valid_terms)
+
+        # Over per-term char limit (121 chars).
+        with self.assertRaisesRegex(ValidationError, "120"):
+            Scope.model_validate(base | {"presence_terms": {"XA": ["a" * 121]}})
+        scope_path.write_text(
+            yaml.safe_dump(base | {"presence_terms": {"XA": ["a" * 121]}}, sort_keys=False),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ScopePackError, "120"):
+            load_scope_pack(self.dir)
+
+        # Over distinct term count limit (501 distinct casefolded terms across countries).
+        over_terms = {
+            "XA": [f"term_{i}" for i in range(500)],
+            "XB": ["term_500"],
+        }
+        with self.assertRaisesRegex(ValidationError, "500"):
+            Scope.model_validate(base | {"presence_terms": over_terms})
+        scope_path.write_text(
+            yaml.safe_dump(base | {"presence_terms": over_terms}, sort_keys=False),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ScopePackError, "500"):
+            load_scope_pack(self.dir)
+
 
 class JsonSchemaExportTest(unittest.TestCase):
     """``scope_pack_json_schemas`` (SP-03)."""

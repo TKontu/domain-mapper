@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Final
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
@@ -26,6 +27,10 @@ from core.snapshot_store import SnapshotRow
 
 _STREAM_BATCH = 500
 _SENTENCE_WINDOW = 300
+
+# MP-749: bound regex alternation size and per-term length across pack validation and CLI runs.
+MAX_PRESENCE_TERMS: Final = 500
+MAX_PRESENCE_TERM_CHARS: Final = 120
 
 INCIDENTAL_MARKERS: tuple[str, ...] = (
     "privacy",
@@ -105,7 +110,22 @@ def compile_terms(presence_terms: Mapping[str, Sequence[str]]) -> CompiledTerms:
     by_term: dict[str, set[str]] = {}
     for country, terms in presence_terms.items():
         for term in terms:
-            by_term.setdefault(term.strip().casefold(), set()).add(country)
+            stripped = term.strip()
+            if not stripped:
+                raise ValueError(f"presence_terms {country} has an empty or blank term")
+            if len(stripped) > MAX_PRESENCE_TERM_CHARS:
+                raise ValueError(
+                    f"presence_terms {country} term exceeds {MAX_PRESENCE_TERM_CHARS} "
+                    f"characters (got {len(stripped)})"
+                )
+            by_term.setdefault(stripped.casefold(), set()).add(country)
+    if not by_term:
+        raise ValueError("presence_terms must contain at least one term")
+    if len(by_term) > MAX_PRESENCE_TERMS:
+        raise ValueError(
+            f"presence_terms has {len(by_term)} distinct terms, "
+            f"exceeding maximum of {MAX_PRESENCE_TERMS}"
+        )
     ordered = sorted(by_term, key=lambda t: (-len(t), t))  # longest first
     alternation = "|".join(re.escape(t) for t in ordered)
     pattern = re.compile(rf"(?<!\w)(?:{alternation})(?!\w)", re.IGNORECASE)
