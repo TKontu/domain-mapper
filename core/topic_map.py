@@ -1,0 +1,433 @@
+"""COLUMNS-732 (part a): rubric-question topic-map column builder & off-map partition.
+
+Pure, domain-neutral helpers that turn rubric criteria or JSON topic specs plus either
+rubric assessment/export rows or pre-read topic-fill JSONL rows into capability-map
+:class:`Column` and :class:`Provider` objects, and partition legacy columns off the
+overview map onto the entity detail page.
+
+Unwired by design: public helpers will be wired into ``landscape topic-map``
+(``app/cli.py``) in COLUMNS-732 (b) and (c).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Final
+
+from core.capability_map import (
+    MAX_QUOTES,
+    OPERATOR,
+    Cell,
+    Column,
+    Provider,
+    safe_url,
+)
+from core.scope_pack import ScopePack
+
+_BLANK_STATUSES: Final = frozenset({"", "silent", "not_stated", "na", "nothing found"})
+_FILL_STATES: Final = frozenset({"known", "unclear", "operator", "nothing found"})
+_UNVERIFIED_LLM_NOTE: Final = "Read by an LLM; not through the answer check"
+
+
+@dataclass(frozen=True)
+class TopicSpec:
+    """One rubric-question topic column specification."""
+
+    id: str
+    label: str
+    category: str
+    category_label: str
+    question: str = ""
+    rule: str = ""
+
+
+def rubric_topics_from_pack(pack: ScopePack) -> list[TopicSpec]:
+    """Convert ``pack.rubric.topics`` and their criteria into :class:`TopicSpec` entries."""
+    specs: list[TopicSpec] = []
+    for topic in pack.rubric.topics:
+        for criterion in topic.criteria:
+            label = criterion.id.replace("_", " ").strip() or criterion.id
+            specs.append(
+                TopicSpec(
+                    id=criterion.id,
+                    label=label,
+                    category=topic.id,
+                    category_label=topic.label,
+                    question=criterion.question,
+                )
+            )
+    return specs
+
+
+def _req_str(entry: Mapping[str, object], key: str, index: int) -> str:
+    val = entry.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"topic[{index}]: {key!r} must be a non-empty string")
+    return val.strip()
+
+
+def _opt_str(entry: Mapping[str, object], key: str, index: int, default: str = "") -> str:
+    val = entry.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise ValueError(f"topic[{index}]: {key!r} must be a string")
+    stripped = val.strip()
+    return stripped if stripped else default
+
+
+def load_topic_specs(raw: object) -> list[TopicSpec]:
+    """Parse a domain-neutral JSON topic specification.
+
+    Accepts either a list of ``{id, label, category, category_label?, question?, rule?}``
+    mappings or a ``{"topics": [...]}`` wrapper. Validates non-empty unique topic ids and
+    non-empty labels and categories.
+    """
+    items: object
+    if isinstance(raw, Mapping):
+        if "topics" not in raw:
+            raise ValueError("topic specification object must contain a 'topics' list")
+        items = raw["topics"]
+    else:
+        items = raw
+
+    if not isinstance(items, list):
+        raise ValueError("topic specification must be a list or a {'topics': [...]} mapping")
+
+    specs: list[TopicSpec] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"topic[{idx}]: entry must be a mapping")
+        tid = _req_str(entry, "id", idx)
+        if tid in seen_ids:
+            raise ValueError(f"topic[{idx}]: duplicate topic id {tid!r}")
+        seen_ids.add(tid)
+        label = _req_str(entry, "label", idx)
+        category = _req_str(entry, "category", idx)
+        category_label = _opt_str(entry, "category_label", idx, default=category)
+        question = _opt_str(entry, "question", idx)
+        rule = _opt_str(entry, "rule", idx)
+        specs.append(
+            TopicSpec(
+                id=tid,
+                label=label,
+                category=category,
+                category_label=category_label,
+                question=question,
+                rule=rule,
+            )
+        )
+    return specs
+
+
+def _parse_entity_id(row: Mapping[str, object]) -> int:
+    raw = row.get("entity_id")
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"missing or invalid entity_id: {raw!r}")
+    return raw
+
+
+def _is_parent_group(row: Mapping[str, object]) -> bool:
+    if row.get("parent_group"):
+        return True
+    return str(row.get("level") or "").strip().casefold() == "group page"
+
+
+def _topic_lookup(
+    topics: Sequence[TopicSpec],
+) -> tuple[
+    list[Column],
+    dict[str, str],
+    dict[str, tuple[TopicSpec, Column]],
+    dict[str, tuple[TopicSpec, Column]],
+]:
+    columns: list[Column] = []
+    group_labels: dict[str, str] = {}
+    exact: dict[str, tuple[TopicSpec, Column]] = {}
+    folded: dict[str, tuple[TopicSpec, Column]] = {}
+    for topic in topics:
+        col = Column(
+            group=topic.category,
+            key=f"topic:{topic.id}",
+            label=topic.label,
+            family=topic.category_label,
+        )
+        columns.append(col)
+        group_labels.setdefault(topic.category, topic.category_label)
+        pair = (topic, col)
+        exact[topic.id] = pair
+        exact.setdefault(topic.label, pair)
+        folded[topic.id.casefold()] = pair
+        folded.setdefault(topic.label.casefold(), pair)
+    return columns, group_labels, exact, folded
+
+
+def _match_topic(
+    name: object,
+    exact: Mapping[str, tuple[TopicSpec, Column]],
+    folded: Mapping[str, tuple[TopicSpec, Column]],
+) -> tuple[TopicSpec, Column] | None:
+    if not isinstance(name, str) or not name.strip():
+        return None
+    key = name.strip()
+    return exact.get(key) or folded.get(key.casefold())
+
+
+def _normalize_quotes(row: Mapping[str, object]) -> list[dict[str, str]]:
+    raw = row.get("quotes")
+    if raw is None:
+        raw = row.get("evidence")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    quotes: list[dict[str, str]] = []
+    for item in raw:
+        if len(quotes) >= MAX_QUOTES:
+            break
+        if not isinstance(item, Mapping):
+            continue
+        url = safe_url(item.get("url") or item.get("source_url"))
+        date = str(
+            item.get("date")
+            or item.get("retrieved")
+            or item.get("retrieved_utc")
+            or item.get("fetched_at")
+            or item.get("snapshot_date")
+            or ""
+        ).strip()
+        entry: dict[str, str] = {
+            "quote": str(item.get("quote") or "").strip(),
+            "url": url,
+            "date": date,
+        }
+        tier = str(item.get("tier") or item.get("source_tier") or "").strip()
+        if tier:
+            entry["tier"] = tier
+        quotes.append(entry)
+    return quotes
+
+
+def _first_href(quotes: Sequence[Mapping[str, str]], fallback: object = "") -> str:
+    for q in quotes:
+        url = safe_url(q.get("url"))
+        if url:
+            return url
+    return safe_url(fallback)
+
+
+def rubric_topic_columns(
+    topics: Sequence[TopicSpec],
+    rows: Iterable[Mapping[str, object]],
+    *,
+    strict: bool = False,
+) -> tuple[list[Column], dict[str, str]]:
+    """Build topic :class:`Column` objects and ``group_labels`` from rubric assessment/export rows.
+
+    Streams ``rows`` without materializing the full input sequence.
+    """
+    columns, group_labels, exact, folded = _topic_lookup(topics)
+
+    for row in rows:
+        eid = _parse_entity_id(row)
+        topic_name = (
+            row.get("criterion_id") if row.get("criterion_id") is not None else row.get("topic")
+        )
+        matched = _match_topic(topic_name, exact, folded)
+        if matched is None:
+            if strict:
+                raise ValueError(f"unknown topic/criterion: {topic_name!r}")
+            continue
+        topic, col = matched
+
+        raw_status = row.get("status")
+        if raw_status is None:
+            continue
+        status = str(raw_status).strip()
+        status_folded = status.casefold()
+        if status_folded in _BLANK_STATUSES:
+            continue
+
+        parent_group = _is_parent_group(row)
+        quotes = _normalize_quotes(row)
+        href = _first_href(quotes, row.get("url"))
+
+        if status_folded == "operator":
+            op_text = str(row.get("text") or row.get("value") or "yes").strip() or "yes"
+            op_record: dict[str, object] = {
+                "statement": str(row.get("statement") or "").strip(),
+                "receipt": str(row.get("receipt") or "").strip(),
+            }
+            if row.get("note"):
+                op_record["note"] = str(row["note"]).strip()
+            detail: dict[str, object] = {OPERATOR: op_record}
+            if parent_group:
+                detail["parent_group"] = True
+            if topic.question:
+                detail["question"] = topic.question
+            title = str(op_record["statement"] or "operator statement")
+            col.cells[eid] = Cell(op_text, title, href, OPERATOR, detail)
+            continue
+
+        basis = str(row.get("basis") or "stated").strip().casefold() or "stated"
+        if status_folded == "unclear":
+            cell_state = "unclear"
+            cell_text = "unclear"
+        else:
+            cell_state = "inferred" if basis == "inferred" else "value"
+            cell_text = status
+
+        detail = {
+            "status": status,
+            "basis": basis,
+            "quotes": quotes,
+        }
+        if parent_group:
+            detail["parent_group"] = True
+        if topic.question:
+            detail["question"] = topic.question
+        if topic.rule:
+            detail["rule"] = topic.rule
+        if row.get("note"):
+            detail["note"] = str(row["note"]).strip()
+
+        title = (
+            quotes[0]["quote"] if quotes and quotes[0]["quote"] else f"{topic.label}: {cell_text}"
+        )
+        col.cells[eid] = Cell(cell_text, title, href, cell_state, detail)
+
+    return columns, group_labels
+
+
+def _fill_quotes(row: Mapping[str, object]) -> list[dict[str, str]]:
+    quotes: list[dict[str, str]] = []
+    retrieved = str(row.get("retrieved") or row.get("retrieved_utc") or "").strip()
+    primary_quote = str(row.get("quote") or "").strip()
+    primary_url = safe_url(row.get("url"))
+    if primary_quote or primary_url:
+        quotes.append({"quote": primary_quote, "url": primary_url, "date": retrieved})
+    second_quote = str(row.get("second_quote") or "").strip()
+    second_url = safe_url(row.get("second_url"))
+    if (second_quote or second_url) and len(quotes) < MAX_QUOTES:
+        quotes.append({"quote": second_quote, "url": second_url, "date": retrieved})
+    return quotes
+
+
+def fill_jsonl_columns(
+    topics: Sequence[TopicSpec],
+    fill_rows: Iterable[Mapping[str, object]],
+    *,
+    unverified_note: str = _UNVERIFIED_LLM_NOTE,
+    strict: bool = True,
+) -> tuple[list[Column], list[Provider], dict[str, str]]:
+    """Build topic :class:`Column` objects, :class:`Provider` list, and ``group_labels``
+    from pre-read topic-fill JSONL rows.
+
+    Streams ``fill_rows`` without materializing the full input sequence.
+    """
+    columns, group_labels, exact, folded = _topic_lookup(topics)
+    providers_by_id: dict[int, Provider] = {}
+
+    for row in fill_rows:
+        eid = _parse_entity_id(row)
+        raw_state = row.get("state")
+        if not isinstance(raw_state, str) or raw_state.strip().casefold() not in _FILL_STATES:
+            raise ValueError(f"invalid fill state for entity {eid}: {raw_state!r}")
+        state_folded = raw_state.strip().casefold()
+
+        matched = _match_topic(row.get("topic"), exact, folded)
+        if matched is None:
+            if strict:
+                raise ValueError(f"unknown topic for entity {eid}: {row.get('topic')!r}")
+            continue
+        topic, col = matched
+
+        provider_name = str(row.get("provider") or "").strip() or f"Entity {eid}"
+        page = str(row.get("page") or "").strip()
+        domain = str(row.get("domain") or "").strip()
+        if eid not in providers_by_id:
+            providers_by_id[eid] = Provider(
+                entity_id=eid, name=provider_name, page=page, domain=domain
+            )
+
+        if state_folded == "nothing found":
+            continue
+
+        parent_group = _is_parent_group(row)
+
+        if state_folded == "operator":
+            op_record: dict[str, object] = {
+                "statement": str(row.get("statement") or "").strip(),
+                "receipt": str(row.get("receipt") or "").strip(),
+            }
+            if row.get("note"):
+                op_record["note"] = str(row["note"]).strip()
+            detail: dict[str, object] = {
+                OPERATOR: op_record,
+                "unverified_llm": False,
+            }
+            if parent_group:
+                detail["parent_group"] = True
+            if topic.question:
+                detail["question"] = topic.question
+            title = str(op_record["statement"] or "operator statement")
+            col.cells[eid] = Cell("yes", title, safe_url(row.get("url")), OPERATOR, detail)
+            continue
+
+        quotes = _fill_quotes(row)
+        href = _first_href(quotes)
+        cell_state = "unclear" if state_folded == "unclear" else "value"
+        cell_text = "unclear" if state_folded == "unclear" else "yes"
+
+        detail = {
+            "quotes": quotes,
+            "unverified_llm": True,
+            "note": unverified_note,
+        }
+        if parent_group:
+            detail["parent_group"] = True
+        if topic.question:
+            detail["question"] = topic.question
+        if topic.rule:
+            detail["rule"] = topic.rule
+        if row.get("pages_searched") is not None:
+            detail["pages_searched"] = row["pages_searched"]
+        if row.get("note"):
+            detail["row_note"] = str(row["note"]).strip()
+
+        title = (
+            quotes[0]["quote"] if quotes and quotes[0]["quote"] else f"{topic.label}: {cell_text}"
+        )
+        col.cells[eid] = Cell(cell_text, title, href, cell_state, detail)
+
+    providers = sorted(providers_by_id.values(), key=lambda p: (p.name.casefold(), p.entity_id))
+    return columns, providers, group_labels
+
+
+def partition_off_map(
+    columns: Sequence[Column],
+    *,
+    move_keys: Collection[str],
+    drop_keys: Collection[str] = (),
+) -> tuple[list[Column], list[Column]]:
+    """Partition ``columns`` into ``(kept_on_map, moved_to_entity_page)``, dropping ``drop_keys``.
+
+    Preserves original column order. Raises :class:`ValueError` if ``move_keys`` and
+    ``drop_keys`` overlap.
+    """
+    move_set = set(move_keys)
+    drop_set = set(drop_keys)
+    overlap = move_set & drop_set
+    if overlap:
+        raise ValueError(f"move_keys and drop_keys overlap: {', '.join(sorted(overlap))}")
+
+    kept: list[Column] = []
+    moved: list[Column] = []
+    for col in columns:
+        if col.key in drop_set:
+            continue
+        if col.key in move_set:
+            moved.append(col)
+        else:
+            kept.append(col)
+    return kept, moved

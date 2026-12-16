@@ -10,3 +10,8 @@
 "adapters/registers.py::TenderSource" = "unwired by design until AD-04: register/tender/publication interfaces and in-memory fakes await per-country implementations used by Discover/Enrich/Claim verification"
 "core/grounding.py::is_negation_quote" = "unwired by design until GR-01: precomputed-map, negation and fuzzy-verify grounding helpers have no stage caller yet"
 "core/grounding.py::verify_quote_in_source" = "unwired by design until GR-01: precomputed-map, negation and fuzzy-verify grounding helpers have no stage caller yet"
+"core/topic_map.py::fill_jsonl_columns" = "unwired by design until COLUMNS-732 (b)/(c): wired into landscape topic-map (app/cli.py)"
+"core/topic_map.py::load_topic_specs" = "unwired by design until COLUMNS-732 (b)/(c): wired into landscape topic-map (app/cli.py)"
+"core/topic_map.py::partition_off_map" = "unwired by design until COLUMNS-732 (b)/(c): wired into landscape topic-map (app/cli.py)"
+"core/topic_map.py::rubric_topic_columns" = "unwired by design until COLUMNS-732 (b)/(c): wired into landscape topic-map (app/cli.py)"
+"core/topic_map.py::rubric_topics_from_pack" = "unwired by design until COLUMNS-732 (b)/(c): wired into landscape topic-map (app/cli.py)"
