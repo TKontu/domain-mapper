@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from adapters.registers import RegisterError, TenderSource
-from adapters.ted_api import API, TedSearch, build_query
+from adapters.ted_api import API, TRANSIENT_STATUSES, TedSearch, _award, build_query
 
 
 @pytest.fixture(autouse=True)
@@ -237,3 +237,178 @@ def test_winner_names_reads_all_values_deduplicated_in_order() -> None:
     assert second.winner_names == ("Alpha Oy", "Beta Ab")
     assert third.supplier is None
     assert third.winner_names == ()
+
+
+# AD-763B: strict constructor validation, transient HTTP retry, no RegisterError double-wrap,
+# and RecursionError guards.
+
+
+class _SequenceStatusTransport:
+    """Returns a sequence of HTTP status codes before falling back to 200."""
+
+    def __init__(self, statuses: list[int], success_body: bytes | None = None) -> None:
+        self._statuses = list(statuses)
+        self._success_body = success_body if success_body is not None else _page(1)
+        self.calls = 0
+
+    def __call__(self, url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        self.calls += 1
+        if self.calls <= len(self._statuses):
+            return self._statuses[self.calls - 1], b"{}"
+        return 200, self._success_body
+
+
+def test_transient_statuses_constant() -> None:
+    assert TRANSIENT_STATUSES == frozenset({408, 429, 500, 502, 503, 504})
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504])
+def test_transient_http_status_retried_until_success(status: int) -> None:
+    sleeps: list[float] = []
+    t = _SequenceStatusTransport([status, status])
+    awards = TedSearch(transport=t, sleep=sleeps.append, backoff=2.0).award_notices()
+    assert len(awards) == 1
+    assert t.calls == 3
+    assert sleeps == [2.0, 4.0]
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504])
+def test_transient_http_status_gives_up_after_max_retries(status: int) -> None:
+    sleeps: list[float] = []
+    t = _SequenceStatusTransport([status] * 10)
+    with pytest.raises(RegisterError, match=str(status)):
+        TedSearch(transport=t, sleep=sleeps.append, max_retries=3, backoff=2.0).award_notices()
+    assert t.calls == 4
+    assert sleeps == [2.0, 4.0, 8.0]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+def test_non_transient_http_4xx_not_retried(status: int) -> None:
+    sleeps: list[float] = []
+    t = _SequenceStatusTransport([status] * 5)
+    with pytest.raises(RegisterError, match=str(status)):
+        TedSearch(transport=t, sleep=sleeps.append, max_retries=3, backoff=2.0).award_notices()
+    assert t.calls == 1
+    assert sleeps == []
+
+
+def test_transport_exception_not_retried_and_wrapped() -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def boom(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        nonlocal calls
+        calls += 1
+        raise OSError("connection reset")
+
+    with pytest.raises(RegisterError, match="TED request failed: connection reset"):
+        TedSearch(transport=boom, sleep=sleeps.append, max_retries=3).award_notices()
+    assert calls == 1
+    assert sleeps == []
+
+
+def test_transport_register_error_not_double_wrapped() -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def boom(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        nonlocal calls
+        calls += 1
+        raise RegisterError("response too large")
+
+    with pytest.raises(RegisterError) as exc_info:
+        TedSearch(transport=boom, sleep=sleeps.append, max_retries=3).award_notices()
+    assert str(exc_info.value) == "response too large"
+    assert exc_info.value.__cause__ is None
+    assert calls == 1
+    assert sleeps == []
+
+
+def test_deeply_nested_json_raises_register_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(_raw: bytes) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("adapters.ted_api.json.loads", _boom)
+
+    def transport(_url: str, _body: bytes, _headers: Mapping[str, str]) -> tuple[int, bytes]:
+        return 200, b"{}"
+
+    with pytest.raises(RegisterError, match="nested too deeply"):
+        TedSearch(transport=transport).award_notices()
+
+
+def test_deeply_nested_json_notice_end_to_end_raises_register_error() -> None:
+    payload = (
+        b'{"notices": [{"publication-number": "1-2026", "notice-title": '
+        + b"[" * 1500
+        + b'"x"'
+        + b"]" * 1500
+        + b"}]}"
+    )
+    t = FakeTransport([payload])
+    with pytest.raises(RegisterError, match="nested too deeply"):
+        TedSearch(transport=t).award_notices()
+
+
+def test_deeply_nested_notice_field_raises_register_error() -> None:
+    nested: object = "leaf"
+    for _ in range(1500):
+        nested = [nested]
+    notice = {"publication-number": "1-2026", "notice-title": nested}
+    with pytest.raises(RegisterError, match="nested too deeply"):
+        _award(notice)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"name": ""},
+        {"name": "   "},
+        {"name": None},
+        {"name": 123},
+        {"max_bytes": 0},
+        {"max_bytes": -1},
+        {"max_bytes": True},
+        {"max_bytes": False},
+        {"max_bytes": 1.5},
+        {"page_size": 0},
+        {"page_size": -5},
+        {"page_size": True},
+        {"page_size": False},
+        {"max_pages": 0},
+        {"max_pages": -1},
+        {"max_pages": True},
+        {"max_pages": False},
+        {"max_retries": -1},
+        {"max_retries": True},
+        {"max_retries": False},
+        {"max_retries": 1.5},
+        {"pace": -0.1},
+        {"pace": -1},
+        {"pace": True},
+        {"pace": False},
+        {"pace": float("nan")},
+        {"pace": float("inf")},
+        {"pace": float("-inf")},
+        {"backoff": -0.1},
+        {"backoff": -1},
+        {"backoff": True},
+        {"backoff": False},
+        {"backoff": float("nan")},
+        {"backoff": float("inf")},
+        {"backoff": float("-inf")},
+    ],
+)
+def test_constructor_rejects_invalid_parameters(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        TedSearch(transport=FakeTransport([b"{}"]), **kwargs)  # type: ignore[arg-type]
+
+
+def test_constructor_accepts_zero_retries_and_zero_delays() -> None:
+    sleeps: list[float] = []
+    t = _SequenceStatusTransport([503])
+    source = TedSearch(transport=t, sleep=sleeps.append, max_retries=0, pace=0, backoff=0.0)
+    with pytest.raises(RegisterError, match="503"):
+        source.award_notices()
+    assert t.calls == 1
+    assert sleeps == []
