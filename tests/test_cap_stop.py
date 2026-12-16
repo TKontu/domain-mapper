@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
-from adapters.llm import BudgetedLLM, LlmBudgetExceeded, LlmError, RunSpend
+from adapters.llm import BudgetedLLM, LlmBudgetExceeded, LlmError, LlmTruncated, RunSpend
 from app import cli
 from core import assess_staged, silent_audit
 from core import support_check as sc
@@ -23,6 +23,7 @@ from tests import test_assess_batch_all as ab
 from tests import test_assess_staged as ast
 from tests import test_capability_extend as ex
 from tests import test_cli_attributes_extract as ax
+from tests import test_named_judges as nj
 from tests import test_screen_cli as sn
 from tests import test_silent_audit as sa_t
 from tests import test_support_check as sc_t
@@ -624,6 +625,103 @@ def test_screen_jobs_keeps_paid_answers_behind_the_refused_entity(monkeypatch, e
     assert "screened 1 skipped 0 errors 0 not_done 5" in res.stdout
     (line,) = _stop_lines(res)
     assert f"({ids[0]}, {ids[2]}, {ids[3]}, {ids[4]}, {ids[5]})" in line
+
+
+# --- endpoint preflight (CAP-746) --------------------------------------------------------------
+
+
+def test_support_check_preflight_cap_stop_skips_second_judge_and_main_run(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    sc_t._fixture(engine, cells=2)
+    nj._named_env(monkeypatch, tmp_path, engine, DM_JUDGE2_MODEL="kimi/kimi-k2")
+    seen: list[str] = []
+
+    def make(
+        settings: Any, db: Any, named: Any, *, spend: RunSpend | None = None, **kw: Any
+    ) -> Any:
+        seen.append(named.setting)
+
+        class Refusing:
+            model = named.model
+
+            def complete(self, prompt: str, **_: Any) -> Any:
+                if spend is not None:
+                    spend.add(0.05)
+                raise LlmBudgetExceeded("spent")
+
+        return Refusing()
+
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=make):
+        res = nj._invoke()
+    assert res.exit_code == 1, res.output
+    assert seen == ["DM_JUDGE_MODEL"]
+    assert _status(engine, cli.PREFLIGHT_STAGE) == [FAILED]
+    assert _status(engine, sc.STAGE) == []
+    assert sc_t._answers(engine) == []
+    assert "error: preflight failed" not in res.stderr
+    (line,) = _stop_lines(res)
+    assert "cap 1.5000 USD, spent 0.0500 USD" in line
+    assert "preflight endpoints not done: 2 (DM_JUDGE_MODEL, DM_JUDGE2_MODEL)" in line
+    assert "run the same command again" in line
+
+
+def test_understand_preflight_cap_stop_skips_main_run(monkeypatch, engine) -> None:  # noqa: F811
+    eid, _ = un.standard_site(engine)
+    un._named_env(monkeypatch, DM_LLM_BUDGET_USD="0.50")
+    seen: list[str] = []
+
+    def make(
+        settings: Any, db: Any, named: Any, *, spend: RunSpend | None = None, **kw: Any
+    ) -> Any:
+        seen.append(named.setting)
+
+        class Refusing:
+            model = named.model
+
+            def complete(self, prompt: str, **_: Any) -> Any:
+                if spend is not None:
+                    spend.add(0.50)
+                raise LlmBudgetExceeded("spent")
+
+        return Refusing()
+
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=make):
+        res = un._understand_one(eid, "--extractor-model", "--no-verify")
+    assert res.exit_code == 1, res.output
+    assert seen == ["DM_EXTRACTOR_MODEL"]
+    assert _status(engine, cli.PREFLIGHT_STAGE) == [FAILED]
+    assert _status(engine, "understand") == []
+    assert un.briefs(engine) == []
+    assert "error: preflight failed" not in res.stderr
+    (line,) = _stop_lines(res)
+    assert "cap 0.5000 USD, spent 0.5000 USD" in line
+    assert "preflight endpoints not done: 1 (DM_EXTRACTOR_MODEL)" in line
+    assert "run the same command again" in line
+
+
+def test_preflight_non_budget_error_and_truncated_regression(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    sc_t._fixture(engine, cells=1)
+    nj._named_env(monkeypatch, tmp_path, engine)
+    err_pre, _ = nj._judge_pair([])
+    err_pre.replies = [LlmError("HTTP 500")]
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[err_pre]):
+        res = nj._invoke()
+    assert res.exit_code == 2
+    assert "error: preflight failed for DM_JUDGE_MODEL" in res.stderr
+    assert _stop_lines(res) == []
+    assert _status(engine, cli.PREFLIGHT_STAGE) == [FAILED]
+
+    cut_pre, judge = nj._judge_pair([sc_t.YES])
+    cut_pre.replies = [LlmTruncated("cut")]
+    with mock.patch.object(cli, "_make_support_check_named_llm", side_effect=[cut_pre, judge]):
+        res = nj._invoke()
+    assert res.exit_code == 0, res.output
+    assert "preflight ok: DM_JUDGE_MODEL" in res.stdout
+    assert _stop_lines(res) == []
+    assert _status(engine, cli.PREFLIGHT_STAGE) == [FAILED, FINISHED]
 
 
 # --- shared line -------------------------------------------------------------------------------
