@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
+import yaml
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
@@ -149,3 +150,48 @@ def test_set_bad_evidence_exits_2_writing_nothing(engine, chunk, owner):
     assert result.exit_code == 2
     assert len(result.output.strip().splitlines()) == 1
     assert count(engine) == 0
+
+
+def _copy_scope_with_presence_terms(tmp_path: Path, terms: dict[str, list[str]]) -> Path:
+    src = Path(SCOPE)
+    dest = tmp_path / "pack"
+    dest.mkdir()
+    for item in src.iterdir():
+        if item.is_file():
+            (dest / item.name).write_bytes(item.read_bytes())
+    data = yaml.safe_load((dest / "scope.yaml").read_text(encoding="utf-8"))
+    data["presence_terms"] = terms
+    (dest / "scope.yaml").write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return dest
+
+
+def test_presence_extract_combined_terms_over_limit_exits_2_without_opening_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pack = _copy_scope_with_presence_terms(tmp_path, {"XA": [f"term_{i}" for i in range(500)]})
+
+    def _forbid_db(_settings):
+        raise AssertionError("DB should not be opened when presence_terms exceed bounds")
+
+    monkeypatch.setattr(cli, "_open_engine", _forbid_db)
+    result = invoke(
+        "presence-extract", "--scope", str(pack), "--type", "site", "--term", "XB:term_500"
+    )
+    assert result.exit_code == 2
+    assert "error:" in result.stderr
+    assert "500" in result.stderr
+
+
+def test_presence_extract_extra_term_over_char_limit_exits_2_without_opening_db(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def _forbid_db(_settings):
+        raise AssertionError("DB should not be opened when --term exceeds char bound")
+
+    monkeypatch.setattr(cli, "_open_engine", _forbid_db)
+    result = invoke(
+        "presence-extract", "--scope", SCOPE, "--type", "site", "--term", f"XD:{'a' * 121}"
+    )
+    assert result.exit_code == 2
+    assert "error:" in result.stderr
+    assert "120" in result.stderr

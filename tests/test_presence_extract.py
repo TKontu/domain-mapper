@@ -16,7 +16,12 @@ from typer.testing import CliRunner
 from app import cli
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
-from core.presence_extract import compile_terms, extract_presence
+from core.presence_extract import (
+    MAX_PRESENCE_TERM_CHARS,
+    MAX_PRESENCE_TERMS,
+    compile_terms,
+    extract_presence,
+)
 from core.presence_store import MarketPresenceRow
 from core.runs import create_all
 from core.scope_pack import ScopePackError, load_scope_pack
@@ -210,3 +215,45 @@ def test_extra_term_changes_input_hash(engine):
     )
     assert result.exit_code == 0, result.output
     assert (2, "XD", "hq", 200) in rows(engine)
+
+
+# MP-749: explicit bounds on presence_terms count, length, and non-empty/non-blank entries.
+
+
+@pytest.mark.parametrize(
+    "bad_terms",
+    [
+        {},
+        {"XA": []},
+        {"XA": [""]},
+        {"XA": ["   "]},
+        {"XA": ["Avalor", "\t\n"]},
+    ],
+)
+def test_compile_terms_rejects_empty_or_blank_inputs(bad_terms):
+    with pytest.raises(ValueError):
+        compile_terms(bad_terms)
+
+
+def test_compile_terms_enforces_max_term_chars():
+    at_limit = "a" * MAX_PRESENCE_TERM_CHARS
+    compiled = compile_terms({"XA": [f"  {at_limit}  "]})
+    assert compiled.pattern.search(f"office in {at_limit} here")
+    with pytest.raises(ValueError, match=str(MAX_PRESENCE_TERM_CHARS)):
+        compile_terms({"XA": ["a" * (MAX_PRESENCE_TERM_CHARS + 1)]})
+
+
+def test_compile_terms_enforces_max_distinct_terms():
+    at_limit = {
+        "XA": [f"term_{i}" for i in range(MAX_PRESENCE_TERMS)],
+        "XB": [f"TERM_{i}" for i in range(50)],  # case variants / shared terms not double-counted
+    }
+    compiled = compile_terms(at_limit)
+    assert len(compiled.countries) == MAX_PRESENCE_TERMS
+    assert compiled.countries["term_0"] == ("XA", "XB")
+    over_limit = {
+        "XA": [f"term_{i}" for i in range(MAX_PRESENCE_TERMS)],
+        "XB": [f"term_{MAX_PRESENCE_TERMS}"],
+    }
+    with pytest.raises(ValueError, match=str(MAX_PRESENCE_TERMS)):
+        compile_terms(over_limit)
