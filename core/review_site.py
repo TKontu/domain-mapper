@@ -954,12 +954,46 @@ def _evidence_section(
                 for q in quotes
                 if isinstance(q, Mapping)
             )
-            how = " · ".join(
-                _e(f"{k}: {d[k]}")
-                for k in ("rule", "basis", "model", "judge_model", "verdict", "run_id",
-                          "stage", "fetched", "check_date", "support")
-                if d.get(k)
-            )  # fmt: skip
+            raw_origin = d.get("origin")
+            origin: Mapping[object, object] = raw_origin if isinstance(raw_origin, Mapping) else {}
+            raw_assessed = origin.get("assessed_at")
+            assessed = (
+                raw_assessed.strip()[:10]
+                if not d.get("check_date")
+                and isinstance(raw_assessed, str)
+                and raw_assessed.strip()
+                else ""
+            )
+            raw_support_judge = d.get("support_judge") if not d.get("judge_model") else None
+            support_judge = (
+                raw_support_judge.strip()
+                if isinstance(raw_support_judge, str)
+                else raw_support_judge
+            )
+            raw_unit_reason = d.get("unit_reason")
+            unit_reason = (
+                raw_unit_reason.strip() if isinstance(raw_unit_reason, str) else raw_unit_reason
+            )
+            meta_items: tuple[tuple[str, object], ...] = (
+                ("rule", d.get("rule")),
+                ("basis", d.get("basis")),
+                ("model", d.get("model") or origin.get("model")),
+                (
+                    "rubric_version",
+                    (d.get("version") or origin.get("rubric_version")) if origin else None,
+                ),
+                ("judge_model", d.get("judge_model")),
+                ("support_judge", support_judge),
+                ("verdict", d.get("verdict")),
+                ("run_id", d.get("run_id") or origin.get("run_id")),
+                ("stage", d.get("stage")),
+                ("fetched", d.get("fetched")),
+                ("check_date", d.get("check_date")),
+                ("assessed", assessed),
+                ("support", d.get("support")),
+                ("unit_reason", unit_reason),
+            )
+            how = " · ".join(_e(f"{k}: {v}") for k, v in meta_items if v)
             receipt = " · ".join(
                 part
                 for part in (

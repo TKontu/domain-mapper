@@ -46,11 +46,13 @@ function openKey(k){
   h+=row('Value',esc(c.v||''));h+=row('Topic',esc(topicOf(col)));h+=row('Statement',esc(d.statement||''));
   if(c.pg||d.parent_group)h+=row('Provenance',esc("Evidence from a parent group's pages"));
   if(d.unverified_llm)h+=row('Notice',esc((d.note&&String(d.note).trim())||'Read by an LLM; not through the answer check'));
+  var o=(d.origin&&typeof d.origin==='object'&&!Array.isArray(d.origin))?d.origin:{};
   h+=row('Basis',esc(d.basis||''));h+=row('Rule',esc(d.rule||''));
-  h+=row('Model',esc([d.model,d.version].filter(Boolean).join(' \u00b7 ')));
-  h+=row('Judge',esc([d.judge_model,d.verdict].filter(Boolean).join(': '))+(d.judge_reason?'<br><small>'+esc(d.judge_reason)+'</small>':''));
-  h+=row('Support',esc(d.support||''));h+=row('Run id',esc(d.run_id||''));h+=row('Item',esc(d.item||''));
-  h+=row('Checked',esc(d.check_date||''));h+=row('Register sha',esc(d.register_sha256||''));
+  h+=row('Model',esc([d.model||o.model,d.version||o.rubric_version].filter(Boolean).join(' \u00b7 ')));
+  h+=row('Judge',esc([d.judge_model||d.support_judge,d.verdict].filter(Boolean).join(': '))+(d.judge_reason?'<br><small>'+esc(d.judge_reason)+'</small>':''));
+  h+=row('Support',esc(d.support||''));h+=row('Run id',esc(d.run_id||o.run_id||''));h+=row('Item',esc(d.item||''));
+  h+=row('Checked',esc(d.check_date||(o.assessed_at?String(o.assessed_at).slice(0,10):'')));h+=row('Register sha',esc(d.register_sha256||''));
+  h+=row('Unit rule',esc(d.unit_reason||''));
   h+='</dl>';
   (d.matches||[]).forEach(function(m){h+='<blockquote><b>'+esc(m.register)+'</b> '+esc(m.register_id||'')+' '+esc(m.status||'')
     +'<br>'+esc(m.scope||'')+'<br>'+link(m.source_url)+'</blockquote>';});
