@@ -720,6 +720,140 @@ def test_rubric_topic_columns_export_publish_gate_unit_rows_end_to_end() -> None
     ]
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_rubric_topic_columns_skips_publish_summary_footer(strict: bool) -> None:
+    topics = _sample_topics()[:1]
+    rows: list[Mapping[str, object]] = [
+        {
+            "entity_id": 1,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "publish": "published",
+        },
+        {"publish_summary": {"published": 1, "unverified": 0}},
+    ]
+
+    cols, _ = rubric_topic_columns(topics, (r for r in rows), strict=strict)
+    assert set(cols[0].cells) == {1}
+    assert cols[0].cells[1].text == "strong"
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        {"criterion_id": "iso_cert", "status": "strong"},
+        {
+            "publish_summary": {"published": 1},
+            "criterion_id": "iso_cert",
+            "status": "strong",
+        },
+        {
+            "publish_summary": {"published": 1},
+            "topic": "iso_cert",
+            "status": "strong",
+        },
+    ],
+)
+def test_rubric_topic_columns_rejects_malformed_missing_entity_id(
+    strict: bool,
+    bad_row: Mapping[str, object],
+) -> None:
+    topics = _sample_topics()[:1]
+    with pytest.raises(ValueError, match="missing or invalid entity_id"):
+        rubric_topic_columns(topics, [bad_row], strict=strict)
+
+
+def test_rubric_topic_columns_backfills_origin_from_top_level_provenance() -> None:
+    topics = _sample_topics()[:1]
+    rows: list[Mapping[str, object]] = [
+        # origin=None with all top-level export provenance fields (int run_id)
+        {
+            "entity_id": 1,
+            "criterion_id": "iso_cert",
+            "status": "strong",
+            "origin": None,
+            "extractor_model": "  model-a  ",
+            "rubric_version": " 2026.1 ",
+            "run_id": 42,
+            "created_at": " 2026-12-16T09:00:00Z ",
+        },
+        # Partial origin keeps explicit model and backfills missing keys
+        {
+            "entity_id": 2,
+            "criterion_id": "iso_cert",
+            "status": "standard",
+            "origin": {"model": "explicit-model"},
+            "extractor_model": "fallback-model",
+            "rubric_version": "2026.2",
+            "run_id": " run-99 ",
+            "created_at": "2026-12-16T10:00:00Z",
+        },
+        # Blank value in origin is backfilled from top-level field
+        {
+            "entity_id": 3,
+            "criterion_id": "iso_cert",
+            "status": "standard",
+            "origin": {"model": "   "},
+            "extractor_model": "fallback-model",
+        },
+        # Neither origin nor top-level provenance omits origin
+        {
+            "entity_id": 4,
+            "criterion_id": "iso_cert",
+            "status": "weak",
+        },
+        # Non-bool run_id guard: True, False, empty/blank strings are ignored
+        {
+            "entity_id": 5,
+            "criterion_id": "iso_cert",
+            "status": "weak",
+            "origin": None,
+            "run_id": True,
+        },
+        {
+            "entity_id": 6,
+            "criterion_id": "iso_cert",
+            "status": "weak",
+            "origin": None,
+            "run_id": False,
+        },
+        {
+            "entity_id": 7,
+            "criterion_id": "iso_cert",
+            "status": "weak",
+            "origin": None,
+            "run_id": "",
+        },
+        {
+            "entity_id": 8,
+            "criterion_id": "iso_cert",
+            "status": "weak",
+            "origin": None,
+            "run_id": "   ",
+        },
+    ]
+
+    cols, _ = rubric_topic_columns(topics, (r for r in rows))
+    iso_col = cols[0]
+
+    assert iso_col.cells[1].detail["origin"] == {
+        "model": "model-a",
+        "rubric_version": "2026.1",
+        "run_id": 42,
+        "assessed_at": "2026-12-16T09:00:00Z",
+    }
+    assert iso_col.cells[2].detail["origin"] == {
+        "model": "explicit-model",
+        "rubric_version": "2026.2",
+        "run_id": "run-99",
+        "assessed_at": "2026-12-16T10:00:00Z",
+    }
+    assert iso_col.cells[3].detail["origin"] == {"model": "fallback-model"}
+    for eid in (4, 5, 6, 7, 8):
+        assert "origin" not in iso_col.cells[eid].detail
+
+
 # --- fill_jsonl_columns --------------------------------------------------------------------------
 
 
