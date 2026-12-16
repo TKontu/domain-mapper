@@ -1622,23 +1622,67 @@ def run_recall_estimate(format: str, key: str = "domain") -> None:
                 )
 
 
-def run_resolve(scope: Path, apply: bool = False) -> None:
+def run_resolve(
+    scope: Path,
+    apply: bool = False,
+    *,
+    channel: str | None = None,
+    country: str | None = None,
+    segment: str | None = None,
+) -> None:
     """Print unresolved candidates grouped by normalised domain; exit 2 on a database error.
 
     With ``apply`` link them to entities of the scope pack id and print the write summary.
+    Optional ``channel``, ``country``, and ``segment`` filter unresolved candidates in SQL.
     """
     settings = _load(scope)
-    if apply:
+    channel_value: str | None = None
+    if channel is not None:
+        cleaned_channel = channel.strip()
+        if not cleaned_channel:
+            typer.echo("error: --channel must be non-blank", err=True)
+            raise typer.Exit(2)
+        channel_value = cleaned_channel
+    country_code: str | None = None
+    if country is not None:
+        cleaned_country = country.strip().upper()
+        if len(cleaned_country) != 2 or not (
+            cleaned_country.isascii() and cleaned_country.isalpha()
+        ):
+            typer.echo("error: --country must be a 2-letter ASCII country code", err=True)
+            raise typer.Exit(2)
+        country_code = cleaned_country
+    pack = None
+    if apply or segment is not None:
         try:
-            scope_id = load_scope_pack(scope).scope.id
+            pack = load_scope_pack(scope)
         except ScopePackError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(1) from None
+    if segment is not None:
+        assert pack is not None
+        valid_segments = {s.id for s in pack.scope.segments}
+        if segment not in valid_segments:
+            valid_list = ", ".join(sorted(valid_segments))
+            typer.echo(
+                f"error: unknown --segment {segment!r}; valid: {valid_list}",
+                err=True,
+            )
+            raise typer.Exit(2)
+    if apply:
+        assert pack is not None
+        scope_id = pack.scope.id
         try:
             engine = create_db_engine(settings.database_url)
             try:
                 create_all(engine)
-                applied, skipped = _run_resolve_unit(engine, scope_id)
+                applied, skipped = _run_resolve_unit(
+                    engine,
+                    scope_id,
+                    channel=channel_value,
+                    country=country_code,
+                    segment=segment,
+                )
             finally:
                 engine.dispose()
         except Exception as exc:  # noqa: BLE001 - never echo the database URL
@@ -1652,7 +1696,12 @@ def run_resolve(scope: Path, apply: bool = False) -> None:
         engine = create_db_engine(settings.database_url)
         try:
             create_all(engine)
-            summary = group_candidates(engine)
+            summary = group_candidates(
+                engine,
+                channel=channel_value,
+                country=country_code,
+                segment=segment,
+            )
         finally:
             engine.dispose()
     except Exception as exc:  # noqa: BLE001 - never echo the database URL
@@ -1665,26 +1714,61 @@ def run_resolve(scope: Path, apply: bool = False) -> None:
         typer.echo(f"skipped {summary.skipped}")
 
 
-def _run_resolve_unit(engine: Engine, scope_id: str) -> tuple[ApplySummary, int]:
-    """RT-01: run ``apply_resolution`` as one :class:`core.runs.StageRunner` unit under one run.
+def _run_resolve_unit(
+    engine: Engine,
+    scope_id: str,
+    *,
+    channel: str | None = None,
+    country: str | None = None,
+    segment: str | None = None,
+) -> tuple[ApplySummary, int]:
+    """RT-01/RV-759: run ``apply_resolution`` as one :class:`core.runs.StageRunner` unit.
 
-    Stage ``resolve``, unit key ``"<scope_id>"``, input hash = sha256 over the scope id and the
-    candidate count + max candidate id (one aggregate query). A unit already ``done`` for the
-    same hash is skipped (``apply_resolution`` not called, zero summary). The run row is
-    FINISHED on success; any error fails the unit and the run, then propagates. Returns
-    ``(summary, skipped)``.
+    Stage ``resolve``, unit key ``"<scope_id>"`` (or ``"<scope_id>|<filter-suffix>"`` when any
+    filter is set), input hash = sha256 over the scope id, active filters, and the matching
+    candidate count + max candidate id (one aggregate query). Unfiltered runs keep the exact
+    unit key ``scope_id`` and hash ``sha256(f"{scope_id}\\0{n}\\0{top}")``. A unit already
+    ``done`` for the same hash is skipped (``apply_resolution`` not called, zero summary). The
+    run row is FINISHED on success; any error fails the unit and the run, then propagates.
+    Returns ``(summary, skipped)``.
     """
     run_id = _open_run(engine, "resolve")
     applied = ApplySummary(created=0, linked=0, skipped=0)
 
     def units() -> Iterator[tuple[str, str]]:
+        stmt = select(func.count(Candidate.id), func.max(Candidate.id))
+        parts: list[str] = []
+        if channel is not None:
+            stmt = stmt.where(Candidate.channel == channel)
+            parts.append(f"channel={channel}")
+        if country is not None:
+            stmt = stmt.where(Candidate.country_hint == country)
+            parts.append(f"country={country}")
+        if segment is not None:
+            stmt = stmt.where(Candidate.segment_hint == segment)
+            parts.append(f"segment={segment}")
         with engine.connect() as conn:
-            n, top = conn.execute(select(func.count(Candidate.id), func.max(Candidate.id))).one()
-        yield scope_id, hashlib.sha256(f"{scope_id}\0{n}\0{top}".encode()).hexdigest()
+            n, top = conn.execute(stmt).one()
+        if not parts:
+            yield scope_id, hashlib.sha256(f"{scope_id}\0{n}\0{top}".encode()).hexdigest()
+        else:
+            unit_key = f"{scope_id}|{'&'.join(parts)}"
+            payload = (
+                f"{scope_id}\0channel={channel or ''}\0country={country or ''}"
+                f"\0segment={segment or ''}\0{n}\0{top}"
+            )
+            yield unit_key, hashlib.sha256(payload.encode()).hexdigest()
 
     def handle(_key: str) -> None:
         nonlocal applied
-        applied = apply_resolution(engine, scope_id, run_id=run_id)
+        applied = apply_resolution(
+            engine,
+            scope_id,
+            run_id=run_id,
+            channel=channel,
+            country=country,
+            segment=segment,
+        )
 
     try:
         summary = StageRunner(engine).run("resolve", units(), handle, run_id=run_id, catch=())
@@ -11698,9 +11782,19 @@ def resolve(
     apply: Annotated[
         bool, typer.Option("--apply", help="Create/link entity rows per normalised domain.")
     ] = False,
+    channel: Annotated[
+        str | None, typer.Option("--channel", help="Filter candidates by discovery channel.")
+    ] = None,
+    country: Annotated[
+        str | None,
+        typer.Option("--country", help="Filter candidates by 2-letter ISO country code."),
+    ] = None,
+    segment: Annotated[
+        str | None, typer.Option("--segment", help="Filter candidates by scope segment id.")
+    ] = None,
 ) -> None:
     """Group unresolved ``candidate`` rows by normalised domain; ``--apply`` links entities."""
-    run_resolve(scope, apply)
+    run_resolve(scope, apply, channel=channel, country=country, segment=segment)
 
 
 @app.command(name="screen", help="Screen unscreened entities with the small local model.")

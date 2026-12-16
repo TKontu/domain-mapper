@@ -13,9 +13,9 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
+from app.cli import app
 from core import resolve as resolve_mod
 from core.candidate_store import Candidate
-from app.cli import app
 from core.entity_store import Entity
 from core.resolve import ApplySummary, apply_resolution
 from core.runs import Run, create_all
@@ -214,6 +214,82 @@ class ApplyResolutionTest(unittest.TestCase):
     def test_rejects_bad_batch(self) -> None:
         with self.assertRaises(ValueError):
             apply_resolution(self.engine, "example", batch=0)
+
+    def _seed_tagged(
+        self,
+        rows: list[tuple[str, str, str, str | None, str | None, int | None]],
+    ) -> None:
+        with Session(self.engine) as session, session.begin():
+            for name, url, channel, country_hint, segment_hint, resolved in rows:
+                session.add(
+                    Candidate(
+                        name=name,
+                        url=url,
+                        channel=channel,
+                        country_hint=country_hint,
+                        segment_hint=segment_hint,
+                        query=None,
+                        found_at=FOUND_AT,
+                        resolved_entity_id=resolved,
+                    )
+                )
+
+    def test_filters_resolve_only_matching_candidates(self) -> None:
+        self._seed_tagged(
+            [
+                ("A-search", "https://a.example.com/", "search", "XA", "agency", None),
+                ("B-search-xb", "https://b.example.com/", "search", "XB", "agency", None),
+                (
+                    "C-search-fn",
+                    "https://c.example.com/",
+                    "search",
+                    "XA",
+                    "freelancer_network",
+                    None,
+                ),
+                ("D-llm", "https://d.example.com/", "llm_recall", "XA", "agency", None),
+                (
+                    "A-llm-same-domain",
+                    "https://a.example.com/2",
+                    "llm_recall",
+                    "XA",
+                    "agency",
+                    None,
+                ),
+            ]
+        )
+        summary = apply_resolution(
+            self.engine, "example", channel="search", country="XA", segment="agency"
+        )
+        self.assertEqual(summary, ApplySummary(created=1, linked=1, skipped=0))
+        ents = _entities(self.engine)
+        self.assertEqual([d for _, _, _, d, _, _ in ents], ["a.example.com"])
+        links = _links(self.engine)
+        self.assertEqual(links[0][1], ents[0][0])
+        self.assertEqual([e for _, e in links[1:]], [None, None, None, None])
+
+        # Resolving llm_recall reuses the existing a.example.com entity and creates d.example.com.
+        summary2 = apply_resolution(self.engine, "example", channel="llm_recall")
+        self.assertEqual(summary2, ApplySummary(created=1, linked=2, skipped=0))
+        ents2 = _entities(self.engine)
+        self.assertEqual([d for _, _, _, d, _, _ in ents2], ["a.example.com", "d.example.com"])
+        links2 = _links(self.engine)
+        self.assertEqual(links2[1][1], None)
+        self.assertEqual(links2[2][1], None)
+        self.assertEqual(links2[3][1], ents2[1][0])
+        self.assertEqual(links2[4][1], ents2[0][0])
+
+    def test_rejects_blank_filters(self) -> None:
+        for kwargs in (
+            {"channel": ""},
+            {"channel": "  "},
+            {"country": ""},
+            {"country": "  "},
+            {"segment": ""},
+            {"segment": "\n"},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                apply_resolution(self.engine, "example", **kwargs)
 
 
 class ResolveApplyCliTest(unittest.TestCase):

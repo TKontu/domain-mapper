@@ -179,3 +179,72 @@ def test_performs_no_insert_update_or_delete(engine: sa.Engine) -> None:
     assert writes == []
     after = [(r.id, r.name, r.url, r.resolved_entity_id) for r in list_rows(engine)]
     assert after == before
+
+
+def _seed_tagged(
+    engine: sa.Engine,
+    rows: Iterable[tuple[str, str, str, str | None, str | None, int | None]],
+) -> None:
+    """Insert ``(name, url, channel, country_hint, segment_hint, resolved_entity_id)`` rows."""
+    with Session(engine) as session, session.begin():
+        for name, url, channel, country_hint, segment_hint, resolved in rows:
+            session.add(
+                Candidate(
+                    name=name,
+                    url=url,
+                    channel=channel,
+                    country_hint=country_hint,
+                    segment_hint=segment_hint,
+                    query=None,
+                    found_at=FOUND_AT,
+                    resolved_entity_id=resolved,
+                )
+            )
+
+
+def test_group_candidates_filters_by_channel_country_segment(engine: sa.Engine) -> None:
+    _seed_tagged(
+        engine,
+        [
+            ("S-XA-A", "https://a.example.com/", "search", "XA", "agency", None),
+            ("S-XA-F", "https://b.example.com/", "search", "XA", "freelancer_network", None),
+            ("S-XB-A", "https://c.example.com/", "search", "XB", "agency", None),
+            ("L-XA-A", "https://d.example.com/", "llm_recall", "XA", "agency", None),
+            ("S-NULL", "https://e.example.com/", "search", None, None, None),
+            ("L-BAD", "not a url", "llm_recall", "XA", "agency", None),
+            ("S-RESOLVED", "https://f.example.com/", "search", "XA", "agency", 99),
+        ],
+    )
+    by_channel = group_candidates(engine, channel="llm_recall")
+    assert by_channel.groups == (DomainGroup(domain="d.example.com", name="L-XA-A", count=1),)
+    assert (by_channel.candidates, by_channel.skipped) == (1, 1)
+
+    by_country = group_candidates(engine, country="XB")
+    assert by_country.groups == (DomainGroup(domain="c.example.com", name="S-XB-A", count=1),)
+    assert (by_country.candidates, by_country.skipped) == (1, 0)
+
+    by_segment = group_candidates(engine, segment="freelancer_network")
+    assert by_segment.groups == (DomainGroup(domain="b.example.com", name="S-XA-F", count=1),)
+    assert (by_segment.candidates, by_segment.skipped) == (1, 0)
+
+    combined = group_candidates(engine, channel="search", country="XA", segment="agency")
+    assert combined.groups == (DomainGroup(domain="a.example.com", name="S-XA-A", count=1),)
+    assert (combined.candidates, combined.skipped) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"channel": ""}, "channel"),
+        ({"channel": "   "}, "channel"),
+        ({"country": ""}, "country"),
+        ({"country": "  "}, "country"),
+        ({"segment": ""}, "segment"),
+        ({"segment": "\t"}, "segment"),
+    ],
+)
+def test_group_candidates_rejects_blank_filters(
+    engine: sa.Engine, kwargs: dict[str, str], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        group_candidates(engine, **kwargs)

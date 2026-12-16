@@ -114,22 +114,51 @@ def _is_ip_literal(host: str) -> bool:
     return True
 
 
-def group_candidates(engine: Engine, *, batch: int = DEFAULT_BATCH) -> ResolveSummary:
+def _normalize_filter(name: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{name} must not be blank")
+    return cleaned
+
+
+def _candidate_filters(
+    channel: str | None,
+    country: str | None,
+    segment: str | None,
+) -> list[sa.ColumnElement[bool]]:
+    clauses: list[sa.ColumnElement[bool]] = [Candidate.resolved_entity_id.is_(None)]
+    if (ch := _normalize_filter("channel", channel)) is not None:
+        clauses.append(Candidate.channel == ch)
+    if (co := _normalize_filter("country", country)) is not None:
+        clauses.append(Candidate.country_hint == co)
+    if (seg := _normalize_filter("segment", segment)) is not None:
+        clauses.append(Candidate.segment_hint == seg)
+    return clauses
+
+
+def group_candidates(
+    engine: Engine,
+    *,
+    batch: int = DEFAULT_BATCH,
+    channel: str | None = None,
+    country: str | None = None,
+    segment: str | None = None,
+) -> ResolveSummary:
     """Count unresolved candidates per normalised domain, sorted by count then domain.
 
     Rows stream in insertion order with ``yield_per(batch)``; ``skipped`` counts rows whose URL
-    does not normalise. Read-only: no INSERT/UPDATE/DELETE and no commit.
+    does not normalise. Optional ``channel``, ``country``, and ``segment`` filter rows in SQL
+    before grouping. Read-only: no INSERT/UPDATE/DELETE and no commit.
     """
     if batch < 1:
         raise ValueError(f"batch must be >= 1, got {batch}")
+    filters = _candidate_filters(channel, country, segment)
     counts: dict[str, int] = {}
     names: dict[str, str] = {}
     skipped = 0
-    stmt = (
-        sa.select(Candidate.name, Candidate.url)
-        .where(Candidate.resolved_entity_id.is_(None))
-        .order_by(Candidate.id)
-    )
+    stmt = sa.select(Candidate.name, Candidate.url).where(*filters).order_by(Candidate.id)
     with Session(engine) as session:
         for name, url in session.execute(stmt).yield_per(batch):
             domain = normalize_domain(url)
@@ -149,24 +178,33 @@ def group_candidates(engine: Engine, *, batch: int = DEFAULT_BATCH) -> ResolveSu
 
 
 def apply_resolution(
-    engine: Engine, scope_id: str, *, batch: int = DEFAULT_BATCH, run_id: int | None = None
+    engine: Engine,
+    scope_id: str,
+    *,
+    batch: int = DEFAULT_BATCH,
+    run_id: int | None = None,
+    channel: str | None = None,
+    country: str | None = None,
+    segment: str | None = None,
 ) -> ApplySummary:
     """Link unresolved candidates to per-domain entities of ``scope_id``; create missing ones.
 
     Candidates are paged in id order by keyset (``id > last``, ``LIMIT batch``) with each page
     read, resolved and committed in its own transaction; the read uses ``yield_per(batch)``.
+    Optional ``channel``, ``country``, and ``segment`` restrict the unresolved rows in SQL.
     Memory holds only the committed ``domain -> entity_id`` map (bounded by distinct domains).
     Newly created entities get ``created_run = run_id``; reused entities are not modified.
     """
     if batch < 1:
         raise ValueError(f"batch must be >= 1, got {batch}")
+    filters = _candidate_filters(channel, country, segment)
     known: dict[str, int] = {}
     created = linked = skipped = 0
     last_id = 0
     while True:
         stmt = (
             sa.select(Candidate.id, Candidate.name, Candidate.url)
-            .where(Candidate.resolved_entity_id.is_(None), Candidate.id > last_id)
+            .where(*filters, Candidate.id > last_id)
             .order_by(Candidate.id)
             .limit(batch)
         )
