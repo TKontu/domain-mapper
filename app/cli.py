@@ -5804,7 +5804,13 @@ def _make_assess_llm(
     )
 
 
-def _make_cloud_llm(settings: Settings, db: DbTarget, *, temperature: float | None = None) -> LLM:
+def _make_cloud_llm(
+    settings: Settings,
+    db: DbTarget,
+    *,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+) -> LLM:
     """Cloud model (``DM_CLOUD_LLM_MODEL``) for ``assess --cloud``; output cap is the adapter's.
 
     Temperature is local-only (CV-10-DT r322); ``build_llm`` refuses it for the cloud backend.
@@ -5815,6 +5821,7 @@ def _make_cloud_llm(settings: Settings, db: DbTarget, *, temperature: float | No
         db=db,
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
+        max_tokens=settings.cloud_max_tokens if max_tokens is None else max_tokens,
         temperature=temperature,
     )
 
@@ -12982,20 +12989,26 @@ def web_search(
     typer.echo(f"saved {saved} candidates")
 
 
-def _make_recall_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -> LLM:
+def _make_recall_llm(
+    settings: Settings,
+    db: DbTarget,
+    *,
+    cloud: bool = False,
+    max_tokens: int | None = None,
+) -> LLM:
     """Build the model used for LLM recall (DS-03); the test seam for a fake adapter.
 
     ``cloud`` routes to :func:`_make_cloud_llm` (same budget cap and ``llm_call`` logging).
     """
     if cloud:
-        return _make_cloud_llm(settings, db)
+        return _make_cloud_llm(settings, db, max_tokens=max_tokens)
     return build_llm(
         settings,
         "local",
         db=db,
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
-        max_tokens=settings.local_max_tokens,
+        max_tokens=max_tokens if max_tokens is not None else settings.local_max_tokens,
     )
 
 
@@ -13005,6 +13018,7 @@ def _make_recall_named_llm(
     db: DbTarget,
     *,
     spend: RunSpend | None = None,
+    max_tokens: int | None = None,
 ) -> LLM:
     """Named model (``DM_EXTRACTOR_MODEL``) for ``recall --extractor-model`` (RECALL-755).
 
@@ -13012,13 +13026,18 @@ def _make_recall_named_llm(
     ``DM_MODEL_RATES``, guarded by the CS-01 cumulative ledger and capped per run by
     ``settings.llm_budget_usd`` on the shared ``spend`` counter.
     """
+    resolved_max_tokens = (
+        max_tokens
+        if max_tokens is not None
+        else (settings.local_max_tokens if named.provider == "local" else None)
+    )
     return build_named_llm(
         settings,
         named,
         db=db,
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
-        max_tokens=settings.local_max_tokens,
+        max_tokens=resolved_max_tokens,
         spend=spend,
     )
 
@@ -13031,6 +13050,7 @@ def run_recall(
     save: bool,
     cloud: bool = False,
     extractor_model: bool = False,
+    max_tokens: int | None = None,
 ) -> None:
     """One ``recall`` LLM call; print ``name\turl`` lines; with ``save`` store candidate rows.
 
@@ -13045,6 +13065,9 @@ def run_recall(
     """
     if cloud and extractor_model:
         typer.echo("error: --cloud and --extractor-model cannot be combined", err=True)
+        raise typer.Exit(2)
+    if max_tokens is not None and max_tokens < 1:
+        typer.echo("error: --max-tokens must be >= 1", err=True)
         raise typer.Exit(2)
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -13083,7 +13106,11 @@ def run_recall(
         spend = RunSpend()
         try:
             if named is not None:
-                llm = _make_recall_named_llm(settings, named, engine, spend=spend)
+                llm = _make_recall_named_llm(
+                    settings, named, engine, spend=spend, max_tokens=max_tokens
+                )
+            elif max_tokens is not None:
+                llm = _make_recall_llm(settings, engine, cloud=cloud, max_tokens=max_tokens)
             else:
                 llm = _make_recall_llm(settings, engine, cloud=cloud)
         except (ValueError, LlmError) as exc:
@@ -13142,12 +13169,28 @@ def recall(
             help="RD-00 opt-in: recall on the named DM_EXTRACTOR_MODEL (else DM_CLOUD_LLM_MODEL).",
         ),
     ] = False,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--max-tokens",
+            help="Max output tokens for the recall call (default: provider setting).",
+        ),
+    ] = None,
 ) -> None:
     """Print one ``name\turl`` line per recalled candidate (DS-03)."""
     if not 1 <= limit <= RECALL_MAX_LIMIT:
         typer.echo(f"error: --limit must be between 1 and {RECALL_MAX_LIMIT}", err=True)
         raise typer.Exit(2)
-    run_recall(scope, segment, country, limit, save, cloud, extractor_model=extractor_model)
+    run_recall(
+        scope,
+        segment,
+        country,
+        limit,
+        save,
+        cloud,
+        extractor_model=extractor_model,
+        max_tokens=max_tokens,
+    )
 
 
 def _cost_line(row: CostSummaryRow) -> str:
