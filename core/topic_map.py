@@ -254,6 +254,48 @@ def _operator_record(row: Mapping[str, object]) -> tuple[dict[str, object], str]
     return record, first_verbatim
 
 
+def _is_export_footer(row: Mapping[str, object]) -> bool:
+    """Return True for a trailing ``landscape export --publish-gate`` summary footer."""
+    return (
+        "publish_summary" in row
+        and "entity_id" not in row
+        and "criterion_id" not in row
+        and "topic" not in row
+    )
+
+
+def _has_origin_value(val: object) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, int):
+        return True
+    return bool(val)
+
+
+def _extract_origin(row: Mapping[str, object]) -> dict[object, object]:
+    """Return ``origin`` metadata, backfilling missing keys from top-level export provenance."""
+    raw_origin = row.get("origin")
+    origin: dict[object, object] = dict(raw_origin) if isinstance(raw_origin, Mapping) else {}
+    for dest, src in (
+        ("model", "extractor_model"),
+        ("rubric_version", "rubric_version"),
+        ("assessed_at", "created_at"),
+    ):
+        if not _has_origin_value(origin.get(dest)):
+            val = row.get(src)
+            if isinstance(val, str) and val.strip():
+                origin[dest] = val.strip()
+    if not _has_origin_value(origin.get("run_id")):
+        raw_run_id = row.get("run_id")
+        if isinstance(raw_run_id, int) and not isinstance(raw_run_id, bool):
+            origin["run_id"] = raw_run_id
+        elif isinstance(raw_run_id, str) and raw_run_id.strip():
+            origin["run_id"] = raw_run_id.strip()
+    return origin
+
+
 def _is_withheld(row: Mapping[str, object]) -> bool:
     """Return True if a gated export row is marked unverified or withheld."""
     publish = row.get("publish")
@@ -284,6 +326,8 @@ def rubric_topic_columns(
     columns, group_labels, exact, folded = _topic_lookup(topics)
 
     for row in rows:
+        if _is_export_footer(row):
+            continue
         eid = _parse_entity_id(row)
         topic_name = (
             row.get("criterion_id") if row.get("criterion_id") is not None else row.get("topic")
@@ -352,9 +396,9 @@ def rubric_topic_columns(
         raw_unit_reason = row.get("unit_reason")
         if isinstance(raw_unit_reason, str) and raw_unit_reason.strip():
             detail["unit_reason"] = raw_unit_reason.strip()
-        raw_origin = row.get("origin")
-        if isinstance(raw_origin, Mapping) and raw_origin:
-            detail["origin"] = dict(raw_origin)
+        origin = _extract_origin(row)
+        if origin:
+            detail["origin"] = origin
 
         title = (
             quotes[0]["quote"] if quotes and quotes[0]["quote"] else f"{topic.label}: {cell_text}"
