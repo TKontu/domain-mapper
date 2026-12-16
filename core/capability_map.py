@@ -73,10 +73,14 @@ GROUP_LABELS: Final = {
 TURNAROUND_KEY: Final = "facts:site_turnaround"
 PRICE_KEY: Final = "facts:site_price"
 NOT_DISCLOSED: Final = "not_disclosed"  # cell state (GRID-716): searched, nothing found; a blank
+UNCLEAR: Final = "unclear"  # cell state (COLUMNS-732): mentioned in source, but unclear
 # OPFACT-721: cell states of core.operator_statements, and the detail key of what the operator said
 OPERATOR: Final = "operator"  # the value rests only on the operator's statement
 NOT_OFFERED: Final = "not_offered"  # the operator says that the provider does not offer it
 OPERATOR_DETAIL: Final = "operator"
+# COLUMNS-732: evidence from a parent group's pages
+PARENT_GROUP_DETAIL: Final = "parent_group"
+PARENT_GROUP_NOTE: Final = "Evidence from a parent group's pages"
 SITE_COLUMN_KEYS: Final = frozenset({TURNAROUND_KEY, PRICE_KEY})
 CHECKABLE_CONFIDENCE: Final = frozenset({"high", "medium"})
 PROFILE_MARKER: Final = "<!-- capability-profile -->"
@@ -816,23 +820,33 @@ def assign_families(
             c.family = of.get((c.group, c.label), OTHER_FAMILY)
 
 
+def _group_order(columns: Sequence[Column]) -> list[str]:
+    """``GROUPS`` first, followed by any custom groups present in ``columns`` in order."""
+    extra = dict.fromkeys(c.group for c in columns if c.group not in GROUPS)
+    return [*GROUPS, *extra]
+
+
 def fill_counts(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, int]:
     """The three counts of the map's cells: value or listed; checked, not listed; blank.
 
-    'Not disclosed' is a part of blank: see :func:`not_disclosed_count`. Cells that rest only on
-    an operator statement are in none of the three: they have counts of their own, which are there
-    only when such a cell is.
+    'Not disclosed' is a part of blank: see :func:`not_disclosed_count`. Cells that are unclear or
+    rest only on an operator statement are in none of the three: they have counts of their own,
+    which are there only when such a cell is.
     """
     cells = [c.cells.get(p.entity_id) for c in columns for p in providers]
     blank = sum(1 for c in cells if c is None or c.state == NOT_DISCLOSED)
     absent = sum(1 for c in cells if c is not None and c.state == "not_listed")
     states = [c.state for c in cells if c is not None]
-    said = {"operator_statement": states.count(OPERATOR), "not_offered": states.count(NOT_OFFERED)}
+    extra = {
+        "unclear": states.count(UNCLEAR),
+        "operator_statement": states.count(OPERATOR),
+        "not_offered": states.count(NOT_OFFERED),
+    }
     return {
-        "value_or_listed": len(cells) - blank - absent - sum(said.values()),
+        "value_or_listed": len(cells) - blank - absent - sum(extra.values()),
         "checked_not_listed": absent,
         "blank": blank,
-        **{k: n for k, n in said.items() if n},
+        **{k: n for k, n in extra.items() if n},
     }
 
 
@@ -867,7 +881,7 @@ def fill(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, 
         return out
 
     out: dict[str, object] = {"providers": len(providers), "overall": rate(columns)}
-    out["groups"] = {g: rate([c for c in columns if c.group == g]) for g in GROUPS}
+    out["groups"] = {g: rate([c for c in columns if c.group == g]) for g in _group_order(columns)}
     return out
 
 
@@ -950,7 +964,8 @@ _CSS = (
     "body{font-family:sans-serif;margin:1em}table{border-collapse:collapse;font-size:12px}"
     "th,td{border:1px solid #ddd;padding:2px 4px}th.group{background:#eef}"
     "td.blank{background:#fafafa}td.value{background:#dff3df}td.listed{background:#bfe6bf}"
-    "td.not_listed{background:#f6e7c8}.filters select{margin-right:1em}"
+    "td.not_listed{background:#f6e7c8}td.unclear{background:#ede4f5}"
+    ".filters select{margin-right:1em}"
     "th.family{background:#f4f4ff;cursor:pointer;white-space:nowrap}"
     "td.famsum{background:#e8f4e8;text-align:center}.famhidden{display:none}"
 )
@@ -960,7 +975,12 @@ _OPERATOR_CSS = (
     ".op{position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;"
     "background:#c2337f}"
 )
+_PARENT_GROUP_CSS = (
+    "td.k{position:relative}.pg{position:absolute;bottom:2px;right:2px;width:6px;height:6px;"
+    "border-radius:1px;background:#2f6fb0;transform:rotate(45deg)}"
+)
 OPERATOR_MARK: Final = '<i class="op" role="img" aria-label="operator statement"></i>'
+PARENT_GROUP_MARK: Final = '<i class="pg" role="img" aria-label="parent group evidence"></i>'
 _JS = """
 function capFilter(){
   var q=document.getElementById('rs-q'),term=(q&&q.value||'').toLowerCase().trim();
@@ -968,6 +988,7 @@ function capFilter(){
   document.querySelectorAll('tr.provider').forEach(function(r){
     var ok=!term||(r.getAttribute('data-search')||'').toLowerCase().indexOf(term)>=0;
     for(var k in f){if(!f[k])continue;
+      if(k==='gate'){if(r.getAttribute('data-gate')!==f[k])ok=false;continue;}
       var v=JSON.parse(r.getAttribute('data-'+k)||'[]');
       if(v.indexOf(f[k])<0){ok=false;}}
     r.style.display=ok?'':'none';});
@@ -1011,6 +1032,7 @@ def square_state(cell: Cell | None) -> str:
         "listed": "offers",
         "not_listed": "not_stated",
         NOT_DISCLOSED: "not_stated",
+        UNCLEAR: UNCLEAR,
         "inferred": "inferred",
         "na": "na",
         "unverified": "unverified",
@@ -1050,7 +1072,7 @@ def cell_kind(column: Column, entity_id: int, domain: str, registers: Collection
     cell = column.cells.get(entity_id)
     if cell is None or cell.state == "na":
         return "blank"
-    if cell.state in ("not_listed", NOT_DISCLOSED, OPERATOR, NOT_OFFERED):
+    if cell.state in ("not_listed", NOT_DISCLOSED, UNCLEAR, OPERATOR, NOT_OFFERED):
         return cell.state
     detail = cell.detail
     if (
@@ -1112,6 +1134,21 @@ def has_operator(columns: Iterable[Column], entity_id: int | None = None) -> boo
     )
 
 
+def is_parent_group(cell: Cell) -> bool:
+    """Whether ``cell`` rests on evidence from a parent group's pages."""
+    return bool(cell.detail.get(PARENT_GROUP_DETAIL))
+
+
+def has_parent_group(columns: Iterable[Column], entity_id: int | None = None) -> bool:
+    """Whether a cell (of ``entity_id``) rests on evidence from a parent group's pages."""
+    return any(
+        is_parent_group(cell)
+        for c in columns
+        for e, cell in c.cells.items()
+        if entity_id is None or e == entity_id
+    )
+
+
 def _attr(values: Iterable[str]) -> str:
     """Facet values as an escaped JSON array: labels may contain any separator."""
     return html.escape(
@@ -1134,7 +1171,7 @@ def provider_facets(columns: Sequence[Column]) -> dict[str, dict[int, set[str]]]
     facets: dict[str, dict[int, set[str]]] = {k: {} for k in FILTERS}
     for c in columns:
         for eid, cell in c.cells.items():
-            if cell.state == NOT_OFFERED:
+            if cell.state in (NOT_OFFERED, UNCLEAR):
                 continue
             if c.group == "services":
                 facets["service"].setdefault(eid, set()).add(c.label)
@@ -1148,16 +1185,44 @@ def provider_facets(columns: Sequence[Column]) -> dict[str, dict[int, set[str]]]
     return facets
 
 
+_GATE_STATES: Final = frozenset({"offers", "inferred"})
+
+
+def _is_gate_filled(cell: Cell | None) -> bool:
+    return cell is not None and (square_state(cell) in _GATE_STATES or cell.state == OPERATOR)
+
+
+def _group_label(g: str, cols: Sequence[Column], labels: Mapping[str, str] | None) -> str:
+    if labels and g in labels:
+        return labels[g]
+    if g in GROUP_LABELS:
+        return GROUP_LABELS[g]
+    return (cols[0].family if cols and cols[0].family else "") or g
+
+
 def render_map(
-    columns: Sequence[Column], providers: Sequence[Provider], *, title: str = "Capability map"
+    columns: Sequence[Column],
+    providers: Sequence[Provider],
+    *,
+    title: str = "Capability map",
+    group_labels: Mapping[str, str] | None = None,
+    row_filter_key: str = "",
 ) -> str:
     """Static HTML grid with client-side filters (service, sector, country, accredited)."""
-    by_group = [(g, [c for c in columns if c.group == g]) for g in GROUPS]
+    by_group = [(g, [c for c in columns if c.group == g]) for g in _group_order(columns)]
     by_group = [(g, cs) for g, cs in by_group if cs]
+    gate_col = (
+        next((c for c in columns if c.key == row_filter_key), None) if row_filter_key else None
+    )
     facets = provider_facets(columns)
     index = {id(c): i for i, c in enumerate(columns)}
     kinds = cell_kinds(columns, providers)
-    css = _CSS + NARROW_TABLE_CSS + (_OPERATOR_CSS if has_operator(columns) else "")
+    css = (
+        _CSS
+        + NARROW_TABLE_CSS
+        + (_OPERATOR_CSS if has_operator(columns) else "")
+        + (_PARENT_GROUP_CSS if has_parent_group(columns) else "")
+    )
     out = [
         f"<!doctype html><html><head><meta charset='utf-8'>{VIEWPORT}",
         f"<title>{html.escape(title)}</title><style>{css}</style></head><body>",
@@ -1177,13 +1242,20 @@ def render_map(
             )
             + "</select></label>"
         )
+    if gate_col is not None:
+        out.append(
+            '<label>Topic filter <select id="rs-topic-filter" name="gate" onchange="capFilter()">'
+            '<option value="">All providers</option>'
+            f'<option value="1">Only: {html.escape(gate_col.label)}</option></select></label>'
+        )
     segs = [(g, _segments(cs, g)) for g, cs in by_group]
     out.append("</div><table><thead><tr><th rowspan='3'>Provider</th>")
     for g, ss in segs:
         span = sum(len(cs) for _fam, cs in ss)  # visible columns; count columns start hidden
+        gcols = [c for _fam, cs in ss for c in cs]
         out.append(
-            f'<th class="group" data-group="{g}" colspan="{span}">'
-            f"{html.escape(GROUP_LABELS[g])}</th>"
+            f'<th class="group" data-group="{_e(g)}" colspan="{span}">'
+            f"{html.escape(_group_label(g, gcols, group_labels))}</th>"
         )
     out.append("</tr><tr>")
     fam_ids: dict[tuple[str, str], str] = {}
@@ -1195,7 +1267,7 @@ def render_map(
             fid = fam_ids.setdefault((g, fam), f"f{len(fam_ids) + 1}")
             name = "All" if len(ss) == 1 and fam == OTHER_FAMILY else fam  # "other" than what?
             out.append(
-                f'<th class="family" data-fam="{fid}" data-g="{g}" data-n="{len(cs)}"'
+                f'<th class="family" data-fam="{fid}" data-g="{_e(g)}" data-n="{len(cs)}"'
                 f' colspan="{len(cs)}"'
                 f' onclick="capToggle(this)" title="click to collapse or expand">'
                 f"<span>▾ </span>{html.escape(name)} ({len(cs)})</th>"
@@ -1211,11 +1283,16 @@ def render_map(
     out.append("</tr></thead><tbody>")
     for p in providers:
         data = " ".join(f'data-{k}="{_attr(facets[k].get(p.entity_id, set()))}"' for k in FILTERS)
+        gate = (
+            f' data-gate="{"1" if _is_gate_filled(gate_col.cells.get(p.entity_id)) else "0"}"'
+            if gate_col is not None
+            else ""
+        )
         name = html.escape(p.name)
         if p.page:
             name = f'<a href="{html.escape(p.page, quote=True)}">{name}</a>'
         search = f' data-search="{_e(p.name)}"'  # STYLE-597: top-bar search
-        out.append(f'<tr class="provider" {data}{search}><td>{name}</td>')
+        out.append(f'<tr class="provider" {data}{gate}{search}><td>{name}</td>')
         for g, ss in segs:
             for fam, cs in ss:
                 fid = fam_ids.get((g, fam), "")
@@ -1233,6 +1310,9 @@ def render_map(
                     if OPERATOR_DETAIL in cell.detail:
                         text += OPERATOR_MARK
                         told = " · ".join(x for x in (told, operator_note(cell)) if x)
+                    if is_parent_group(cell):
+                        text += PARENT_GROUP_MARK
+                        told = " · ".join(x for x in (told, PARENT_GROUP_NOTE) if x)
                     state = "blank" if cell.state == NOT_DISCLOSED else cell.state
                     out.append(
                         f'<td class="{_e(state)} k"{mark}{k} data-s="{square_state(cell)}"'
@@ -1242,7 +1322,7 @@ def render_map(
                 if fid:
                     states = [c.cells[p.entity_id].state for c in cs if p.entity_id in c.cells]
                     said = states.count(OPERATOR)
-                    n = len(states) - said - states.count(NOT_OFFERED)
+                    n = len(states) - said - states.count(NOT_OFFERED) - states.count(UNCLEAR)
                     shown = " + ".join([str(n)] * bool(n) + [f"{said} operator"] * bool(said))
                     out.append(f'<td class="famsum famhidden"{mark}>{shown}</td>')
         out.append("</tr>")

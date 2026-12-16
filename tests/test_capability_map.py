@@ -1106,3 +1106,120 @@ def test_cli_taxonomy_families_limit(tax_cli: _Tax, extra: list[str], limit: int
     res = tax_cli.run("--families", *extra)
     assert res.exit_code == 0, res.output
     assert tax_cli.max_tokens == [limit] and "warning" not in res.stderr
+
+
+# --- COLUMNS-732A1: unclear state, parent-group mark, custom groups, row filter ---------------
+
+
+def test_unclear_state_square_kind_and_fill_counts() -> None:
+    assert cm.UNCLEAR == "unclear"
+    unclear_cell = cm.Cell("mentioned", state=cm.UNCLEAR)
+    assert cm.square_state(unclear_cell) == "unclear"
+    col = cm.Column(
+        "services",
+        "services:a",
+        "Service A",
+        {1: cm.Cell("yes", state="value"), 2: unclear_cell},
+    )
+    providers = [
+        cm.Provider(1, "Alpha", domain="a.example"),
+        cm.Provider(2, "Beta"),
+        cm.Provider(3, "Gamma"),
+    ]
+    assert cm.cell_kind(col, 2, "b.example", ()) == "unclear"
+    counts = cm.fill_counts([col], providers)
+    assert counts == {"value_or_listed": 1, "checked_not_listed": 0, "blank": 1, "unclear": 1}
+    # Legacy map without unclear cells omits "unclear" key
+    legacy_col = cm.Column("services", "services:b", "Service B", {1: cm.Cell("yes")})
+    legacy_counts = cm.fill_counts([legacy_col], providers)
+    assert "unclear" not in legacy_counts
+    assert legacy_counts == {"value_or_listed": 1, "checked_not_listed": 0, "blank": 2}
+
+
+def test_parent_group_helpers_and_render_map_mark() -> None:
+    assert cm.PARENT_GROUP_DETAIL == "parent_group"
+    pg_cell = cm.Cell("yes", title="From parent", detail={cm.PARENT_GROUP_DETAIL: True})
+    plain_cell = cm.Cell("yes", title="Direct")
+    assert cm.is_parent_group(pg_cell) is True
+    assert cm.is_parent_group(plain_cell) is False
+    cols = [cm.Column("services", "services:a", "AlphaSvc", {1: pg_cell, 2: plain_cell})]
+    providers = [cm.Provider(1, "Alpha"), cm.Provider(2, "Beta")]
+    assert cm.has_parent_group(cols) is True
+    assert cm.has_parent_group(cols, entity_id=1) is True
+    assert cm.has_parent_group(cols, entity_id=2) is False
+
+    page = cm.render_map(cols, providers)
+    assert cm.PARENT_GROUP_MARK in page
+    assert "Evidence from a parent group" in page
+    assert ".pg{" in page
+
+    plain_cols = [cm.Column("services", "services:a", "AlphaSvc", {2: plain_cell})]
+    plain_page = cm.render_map(plain_cols, providers)
+    assert cm.PARENT_GROUP_MARK not in plain_page
+    assert ".pg{" not in plain_page
+
+
+def test_custom_groups_in_render_map_and_fill() -> None:
+    cols = [
+        cm.Column("topic_z", "topic_z:c1", "Topic Z1", {1: cm.Cell("yes")}, family="Custom Z"),
+        cm.Column("services", "services:s1", "Svc 1", {1: cm.Cell("yes")}),
+        cm.Column("topic_a", "topic_a:c2", "Topic A1", {2: cm.Cell("yes")}),
+    ]
+    providers = [cm.Provider(1, "Alpha"), cm.Provider(2, "Beta")]
+
+    page = cm.render_map(cols, providers, group_labels={"topic_a": "Alpha <Group>"})
+    # Legacy GROUPS first ("services"), then extra groups in first-appearance order ("topic_z", "topic_a")
+    pos_svc = page.index('data-group="services"')
+    pos_z = page.index('data-group="topic_z"')
+    pos_a = page.index('data-group="topic_a"')
+    assert pos_svc < pos_z < pos_a
+    assert ">Custom Z</th>" in page
+    assert ">Alpha &lt;Group&gt;</th>" in page
+    assert "<Group>" not in page
+
+    # Fallback to group id when no group_labels and no family
+    page_fallback = cm.render_map(cols, providers)
+    assert ">topic_a</th>" in page_fallback
+
+    f = cm.fill(cols, providers)
+    groups = f["groups"]
+    assert isinstance(groups, dict)
+    assert list(groups.keys()) == [*cm.GROUPS, "topic_z", "topic_a"]
+    assert groups["topic_z"]["value_or_listed"] == 1
+    assert groups["topic_a"]["value_or_listed"] == 1
+
+    # Legacy-only columns keep exact GROUPS keys
+    f_legacy = cm.fill([cols[1]], providers)
+    assert list(f_legacy["groups"].keys()) == list(cm.GROUPS)  # type: ignore[union-attr]
+
+
+def test_render_map_row_filter_key() -> None:
+    cols = [
+        cm.Column(
+            "topic_g",
+            "topic_g:gate",
+            "Has <Gate>",
+            {
+                1: cm.Cell("yes", state="value"),
+                2: cm.Cell("maybe", state=cm.UNCLEAR),
+                3: cm.Cell("yes", state=cm.OPERATOR),
+                4: cm.Cell("no", state=cm.NOT_OFFERED),
+            },
+        ),
+    ]
+    providers = [cm.Provider(i, f"P{i}") for i in range(1, 6)]
+    page = cm.render_map(cols, providers, row_filter_key="topic_g:gate")
+    assert 'id="rs-topic-filter"' in page
+    assert "All providers" in page
+    assert "Only: Has &lt;Gate&gt;" in page
+    assert "<Gate>" not in page
+    # P1 (value) -> 1, P2 (unclear) -> 0, P3 (operator) -> 1, P4 (not_offered) -> 0, P5 (blank) -> 0
+    rows = [line for line in page.splitlines() if line.startswith('<tr class="provider"')]
+    gates = [line.split('data-gate="')[1].split('"')[0] for line in rows]
+    assert gates == ["1", "0", "1", "0", "0"]
+
+    # Empty or unknown key adds no control or attribute
+    no_filter = cm.render_map(cols, providers)
+    assert "rs-topic-filter" not in no_filter and "data-gate=" not in no_filter
+    unknown_filter = cm.render_map(cols, providers, row_filter_key="topic_g:missing")
+    assert "rs-topic-filter" not in unknown_filter and "data-gate=" not in unknown_filter

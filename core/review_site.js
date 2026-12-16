@@ -44,6 +44,7 @@ function openKey(k){
   h+='<h3>'+esc(col.label)+'</h3><p><span class="chip"><span class="sq" data-c="'+esc(kind)+'"></span>'+esc(WORDS[kind])+'</span> '
     +(p?(p.page?'<a href="'+esc(p.page)+'">'+esc(p.name)+'</a>':esc(p.name)):'')+'</p><dl>';
   h+=row('Value',esc(c.v||''));h+=row('Topic',esc(topicOf(col)));h+=row('Statement',esc(d.statement||''));
+  if(c.pg||d.parent_group)h+=row('Provenance',esc("Evidence from a parent group's pages"));
   h+=row('Basis',esc(d.basis||''));h+=row('Rule',esc(d.rule||''));
   h+=row('Model',esc([d.model,d.version].filter(Boolean).join(' \u00b7 ')));
   h+=row('Judge',esc([d.judge_model,d.verdict].filter(Boolean).join(': '))+(d.judge_reason?'<br><small>'+esc(d.judge_reason)+'</small>':''));
@@ -72,7 +73,8 @@ function showTip(t){if(!t||!D){tip.style.display='none';mark(null);return;}
     +'<span class="sq" data-c="'+esc(kind)+'"></span> '+esc(WORDS[kind])+(v&&kind!=='not_listed'?': '+esc(v):'')
     +(c.s==='inferred'||c.s==='unverified'?' \u00b7 '+c.s:'')+(d.statements?' \u00b7 '+esc(d.statements):'')
     +(q?'<q>\u201c'+esc(String(q.quote).slice(0,160))+'\u201d</q><small>'+esc(host(q.url))+'</small>':'')
-    +(!q&&!d.matches/*op[*/&&!d.operator/*]op*/&&d.why?'<small>'+esc(d.why)+'</small>':'')/*op[*/
+    +(!q&&!d.matches/*op[*/&&!d.operator/*]op*/&&d.why?'<small>'+esc(d.why)+'</small>':'')
+    +(c.pg||d.parent_group?'<small>'+esc("Evidence from a parent group's pages")+'</small>':'')/*op[*/
     +(d.operator?'<div class="said">'+esc(c.n||'')+(d.operator.statements||[]).map(function(s){
       return '<q>\u201c'+esc(String(s.verbatim).slice(0,240))+'\u201d</q>';}).join('')+'</div>':'')/*]op*/;
   tip.style.display='block';mark(k);}
@@ -114,8 +116,10 @@ $$('button[data-kind]').forEach(function(b){b.addEventListener('click',function(
   applyHl();});});
 var q=$('#rs-q');
 function filterAll(){var term=(q&&q.value||'').toLowerCase().trim();var f=$('#rs-filter'),fv=f?f.value:'';
+  var tf=$('#rs-topic-filter'),tv=tf?tf.value:'';
   $$('[data-search]').forEach(function(x){var ok=!term||x.getAttribute('data-search').toLowerCase().indexOf(term)>=0;
     if(ok&&fv){var parts=fv.split('=');var v=JSON.parse(x.getAttribute('data-'+parts[0])||'[]');ok=v.indexOf(parts.slice(1).join('='))>=0;}
+    if(ok&&tv){ok=x.getAttribute('data-gate')===tv;}
     x.style.display=ok?'':'none';});
   countGroups();
   if(window.capFilter)window.capFilter();}
@@ -123,6 +127,7 @@ if(q){var m=/[?&]q=([^&]*)/.exec(location.search);if(m)q.value=decodeURIComponen
   q.addEventListener('input',filterAll);
   q.addEventListener('keydown',function(e){if(e.key==='Enter'&&!$('[data-search]')){location.href=q.dataset.home+'?q='+encodeURIComponent(q.value);}});}
 var f=$('#rs-filter');if(f)f.addEventListener('change',filterAll);
+var tf=$('#rs-topic-filter');if(tf)tf.addEventListener('change',filterAll);
 // the rows of the overview in their order, under a heading with a count for each group
 var so=$('#rs-sort'),gb=$('#rs-group'),ov=$('.ov');
 function visible(body){return $$('tr.prov',body).filter(function(r){return r.style.display!=='none';}).length;}
@@ -152,7 +157,7 @@ function drawCompare(){if(!cmp||!D)return;var ids=$$('select.pick').map(function
     var ss=ids.map(function(id){var c=D.cells[id+':'+i];return c?c.s:'not_stated';});
     h+='<tr><td class="g">'+(col.row_label!==last?esc(topicOf(col)):'')+'</td><th scope="row">'+esc(col.label)+'</th>';last=col.row_label;
     ids.forEach(function(id,j){var c=D.cells[id+':'+i];h+='<td class="k" data-k="'+esc(id+':'+i)+'" data-s="'+ss[j]+'" data-r="'+esc(col.row)+'"'
-      +(c?' data-c="'+esc(kindOf(c))+'"':'')+'><span class="v">'+esc(shown(c))+'</span>'/*op[*/+(c&&c.d.operator?'<i class="op"></i>':'')/*]op*/+'</td>';});
+      +(c?' data-c="'+esc(kindOf(c))+'"':'')+'><span class="v">'+esc(shown(c))+'</span>'+(c&&c.pg?'<span class="pg"></span>':'')/*op[*/+(c&&c.d.operator?'<i class="op"></i>':'')/*]op*/+'</td>';});
     h+='</tr>';});
   cmp.innerHTML=h+'</tbody></table>';applyHl();}
 $$('select.pick').forEach(function(s){s.addEventListener('change',drawCompare);});

@@ -43,9 +43,11 @@ from core.capability_map import (
     OPERATOR,
     OPERATOR_DETAIL,
     OTHER_FAMILY,
+    PARENT_GROUP_NOTE,
     PROFILE_MARKER,
     SCOPE_GROUP,
     SITE_COLUMN_KEYS,
+    UNCLEAR,
     VIEWPORT,
     Cell,
     Column,
@@ -54,6 +56,8 @@ from core.capability_map import (
     cell_kinds,
     fill_counts,
     has_operator,
+    has_parent_group,
+    is_parent_group,
     not_disclosed_count,
     operator_note,
     provider_facets,
@@ -78,6 +82,7 @@ COMPARE_ID: Final = "compare"
 METHOD_ID: Final = "method"
 SITE_MARK: Final = "<!-- review-site -->"
 CAPS_MARKER: Final = "<!-- capability-evidence -->"
+OFF_MAP_MARKER: Final = "<!-- off-map-evidence -->"
 _VIEWPORT_RE: Final = re.compile(r"<meta\s+name=[\"']?viewport\b", re.I)
 FLAG_ACTION: Final = "/api/flag"
 
@@ -89,13 +94,18 @@ KIND_WORDS: Final[Mapping[str, str]] = {
     "value": "Source not known",
     "not_listed": "Checked, not listed",
     "not_disclosed": "Not disclosed",
+    UNCLEAR: "Mentioned, unclear",
     "blank": "Blank",
 }
 OPERATOR_KINDS: Final[Mapping[str, str]] = {
     OPERATOR: "Operator statement",
     NOT_OFFERED: "Not offered (operator)",
 }
-_ALWAYS: Final = frozenset(KIND_WORDS) - {"other", "value"}  # the rest only when a cell has it
+_ALWAYS: Final = frozenset(KIND_WORDS) - {
+    "other",
+    "value",
+    UNCLEAR,
+}  # the rest only when a cell has it
 _FILLED: Final = frozenset({"offers", "inferred"})
 
 _UNNAMED: Final = {
@@ -164,6 +174,7 @@ def wrap(
     title: str = PRODUCT,
     href: Href = served_href,
     operator: bool = False,
+    banner: str = "",
 ) -> str:
     """``page_html`` with the site style, top bar and script injected (earlier copies replaced).
 
@@ -178,6 +189,9 @@ def wrap(
     if "class='site-main'" not in text:  # legacy pages (mosaic, entity): one padded column
         text = re.sub(r"(<body[^>]*>)", r"\1<main class='site-main'>", text, count=1)
         text = text.replace("</body>", "</main></body>", 1)
+    if banner:
+        notice = f'{SITE_MARK}<div class="banner" role="note">{_e(banner)}</div>{SITE_MARK}'
+        text = text.replace("<main class='site-main'>", "<main class='site-main'>" + notice, 1)
     text = text.replace("</head>", style + "</head>", 1) if "</head>" in text else style + text
     m = re.search(r"<body[^>]*>", text)
     text = text[: m.end()] + bar + text[m.end() :] if m else bar + text
@@ -186,14 +200,21 @@ def wrap(
 
 
 def _page(
-    title: str, body: str, active: str, *, href: Href, product: str, operator: bool = False
+    title: str,
+    body: str,
+    active: str,
+    *,
+    href: Href,
+    product: str,
+    operator: bool = False,
+    banner: str = "",
 ) -> str:
     doc = (
         f"<!doctype html><html><head><meta charset='utf-8'>{VIEWPORT}"
         f"<title>{_e(title)}</title></head>"
         f"<body><main class='site-main'>{body}</main></body></html>"
     )
-    return wrap(doc, active, title=product, href=href, operator=operator)
+    return wrap(doc, active, title=product, href=href, operator=operator, banner=banner)
 
 
 # --- data -------------------------------------------------------------------------------------
@@ -204,13 +225,14 @@ def row_label(column: Column) -> str:
     if column.group in ("services", "sectors"):
         fam = column.family or OTHER_FAMILY
         return fam if column.group == "services" else f"{fam} (sectors)"
-    return GROUP_LABELS[column.group]
+    return GROUP_LABELS.get(column.group) or column.family or column.group
 
 
 def ordered_rows(columns: Sequence[Column]) -> list[tuple[str, list[int]]]:
     """``(topic family, column indexes)`` in group order, families in first-appearance order."""
+    extra = dict.fromkeys(c.group for c in columns if c.group not in GROUPS)
     rows: dict[str, list[int]] = {}
-    for g in GROUPS:
+    for g in (*GROUPS, *extra):
         for i, c in enumerate(columns):
             if c.group == g:
                 rows.setdefault(row_label(c), []).append(i)
@@ -259,6 +281,7 @@ def site_data(
                 "h": safe_url(cell.href),
                 "d": dict(cell.detail),
                 **({"n": note} if (note := operator_note(cell)) else {}),
+                **({"pg": True} if is_parent_group(cell) else {}),
             }
     return {
         "flag": flag_action,
@@ -339,8 +362,13 @@ def _legend(columns: Sequence[Column], providers: Sequence[Provider]) -> str:
     )
     mark = ""
     if has_operator(columns):
-        mark = '<span class="key"><span class="sq"><i class="op"></i></span>operator statement'
+        mark += '<span class="key"><span class="sq"><i class="op"></i></span>operator statement'
         mark += " beside it</span>"
+    if has_parent_group(columns):
+        mark += (
+            '<span class="key"><span class="sq"><i class="pg"></i></span>'
+            "evidence from a parent group's pages</span>"
+        )
     return (
         f'<div class="keys" role="group" aria-label="Legend"><span class="lead">'
         f"All {counts.total()} cells, click to highlight</span>"
@@ -352,6 +380,18 @@ _CELL: Final = 16  # px, the pitch of the columns of the overview; the box in it
 _GAP: Final = 10  # px after each group
 
 
+def _gate_match(cell: Cell | None) -> bool:
+    return cell is not None and (square_state(cell) in _FILLED or cell.state == OPERATOR)
+
+
+def _topic_filter_select(col: Column) -> str:
+    return (
+        '<label>Topic filter<select id="rs-topic-filter" name="gate">'
+        '<option value="">All providers</option>'
+        f'<option value="1">Only: {_e(col.label)}</option></select></label>'
+    )
+
+
 def _overview_row(
     columns: Sequence[Column],
     groups: Sequence[tuple[str, str, list[int]]],
@@ -360,6 +400,8 @@ def _overview_row(
     kinds: Mapping[tuple[int, int], str],
     p: Provider,
     first: bool,
+    *,
+    gate_col: Column | None = None,
 ) -> str:
     words = {**KIND_WORDS, **OPERATOR_KINDS}
     cells: list[str] = []
@@ -370,12 +412,18 @@ def _overview_row(
             filled += square_state(cell) in _FILLED
             said = cell is not None and OPERATOR_DETAIL in cell.detail
             noted = said and kind not in OPERATOR_KINDS
+            pg = cell is not None and is_parent_group(cell)
+            aria = words[kind]
+            if noted:
+                aria += ", with an operator statement"
+            if pg:
+                aria += ", evidence from a parent group's pages"
+            marks = ('<i class="op"></i>' if said else "") + ('<i class="pg"></i>' if pg else "")
             cells.append(
                 f'<td><button class="sq" data-k="{p.entity_id}:{i}" data-r="{rid}"'
                 + (f' data-c="{kind}"' if kind != "blank" else "")
-                + f' tabindex="{-1 if cells or not first else 0}" aria-label="{_e(words[kind])}'
-                + (', with an operator statement"><i class="op"></i>' if noted else '">')
-                + ('<i class="op"></i>' if said and not noted else "")
+                + f' tabindex="{-1 if cells or not first else 0}" aria-label="{_e(aria)}">'
+                + marks
                 + "</button></td>"
             )
     yes = facets["accredited"].get(p.entity_id, set())
@@ -391,17 +439,27 @@ def _overview_row(
         [f'data-{k}="{_attr(facets[k].get(p.entity_id, set()))}"' for k in FILTERS]
         + [f'data-by-{k}="{_e(v)}"' for k, v in by.items()]
     )
+    gate = (
+        f' data-gate="{"1" if _gate_match(gate_col.cells.get(p.entity_id)) else "0"}"'
+        if gate_col is not None
+        else ""
+    )
     name = _e(p.name)
     if p.page:
         name = f'<a href="{_e(p.page)}">{name}</a>'
     return (
         f'<tr class="prov" data-name="{_e(p.name.casefold())}" data-filled="{filled}"'
-        f' data-search="{_e(_search_text(columns, p, labels))}" {data}>'
+        f' data-search="{_e(_search_text(columns, p, labels))}"{gate} {data}>'
         f'<th scope="row" title="{_e(p.name)}"><div>{name}</div></th>{"".join(cells)}</tr>'
     )
 
 
-def _overview_table(columns: Sequence[Column], providers: Sequence[Provider]) -> str:
+def _overview_table(
+    columns: Sequence[Column],
+    providers: Sequence[Provider],
+    *,
+    gate_col: Column | None = None,
+) -> str:
     """One row per provider, one narrow column per topic, the topics under their group."""
     groups = topic_groups(columns)
     facets = provider_facets(columns)
@@ -426,7 +484,7 @@ def _overview_table(columns: Sequence[Column], providers: Sequence[Provider]) ->
     labels = {i: label for _rid, label, idxs in groups for i in idxs}
     ordered = sorted(providers, key=lambda p: p.name.casefold())
     rows = "".join(
-        _overview_row(columns, groups, labels, facets, kinds, p, n == 0)
+        _overview_row(columns, groups, labels, facets, kinds, p, n == 0, gate_col=gate_col)
         for n, p in enumerate(ordered)
     )
     return (
@@ -446,8 +504,13 @@ def render_cards(
     title: str = "Capability map",
     product: str = PRODUCT,
     href: Href = served_href,
+    row_filter_key: str = "",
+    banner: str = "",
 ) -> str:
     """The overview: a table of small boxes, providers as rows, topics as columns in groups."""
+    gate_col = (
+        next((c for c in columns if c.key == row_filter_key), None) if row_filter_key else None
+    )
     body = [
         f"<h1>{_e(title)}: {len(providers)} providers, {len(columns)} topics</h1>",
         '<p class="lede">Colour: where the answer comes from. Point at a box for its value, click'
@@ -455,6 +518,7 @@ def render_cards(
         "</p>",
         '<div class="controls">',
         _filter_select(columns, providers),
+        *([_topic_filter_select(gate_col)] if gate_col is not None else []),
         '<label>Group by<select id="rs-group"><option value="">None</option>'
         '<option value="country">Country</option><option value="accredited">Accreditation</option>'
         "</select></label>",
@@ -462,15 +526,44 @@ def render_cards(
         '<option value="filled">Most filled</option></select></label>',
         _legend(columns, providers),
         "</div>",
-        _overview_table(columns, providers),
+        _overview_table(columns, providers, gate_col=gate_col),
         _json_script(site_data(columns, providers)),
     ]
     return _page(
-        title, "".join(body), CARDS_ID, href=href, product=product, operator=has_operator(columns)
+        title,
+        "".join(body),
+        CARDS_ID,
+        href=href,
+        product=product,
+        operator=has_operator(columns),
+        banner=banner,
     )
 
 
 _CELL_TITLE_RE: Final = re.compile(r'(<td class="[^"]* k"[^>]*?) title="[^"]*"')
+
+
+def _inject_matrix_gate(table_html: str, gate_col: Column, providers: Sequence[Provider]) -> str:
+    text = table_html
+    if 'id="rs-topic-filter"' not in text:
+        ctrl = (
+            '<label>Topic filter <select id="rs-topic-filter" name="gate" onchange="capFilter()">'
+            '<option value="">All providers</option>'
+            f'<option value="1">Only: {_e(gate_col.label)}</option></select></label>'
+        )
+        text = text.replace(
+            '<div class="filters controls">', '<div class="filters controls">' + ctrl, 1
+        )
+    if "data-gate=" not in text:
+        it = iter(providers)
+
+        def _add_gate(m: re.Match[str]) -> str:
+            p = next(it, None)
+            val = "1" if p is not None and _gate_match(gate_col.cells.get(p.entity_id)) else "0"
+            return f'{m.group(0)}data-gate="{val}" '
+
+        text = re.sub(r'<tr class="provider" ', _add_gate, text)
+    return text
 
 
 def matrix_page(
@@ -480,6 +573,8 @@ def matrix_page(
     *,
     product: str = PRODUCT,
     href: Href = served_href,
+    row_filter_key: str = "",
+    banner: str = "",
 ) -> str:
     """The providers x columns table (``render_map``) inside the site, every cell clickable."""
     text = _CELL_TITLE_RE.sub(r"\1", table_html)  # the tip and the drawer show it from the data
@@ -488,8 +583,15 @@ def matrix_page(
     text = text.replace("</table>", "</table></div>", 1)
     text = text.replace("<body>", "<body><main class='site-main'>", 1)
     text = text.replace('<div class="filters">', '<div class="filters controls">', 1)
+    gate_col = (
+        next((c for c in columns if c.key == row_filter_key), None) if row_filter_key else None
+    )
+    if gate_col is not None:
+        text = _inject_matrix_gate(text, gate_col, providers)
     text = text.replace("</body>", _json_script(site_data(columns, providers)) + "</main></body>")
-    return wrap(text, MATRIX_ID, title=product, href=href, operator=has_operator(columns))
+    return wrap(
+        text, MATRIX_ID, title=product, href=href, operator=has_operator(columns), banner=banner
+    )
 
 
 def render_compare(
@@ -498,6 +600,7 @@ def render_compare(
     *,
     product: str = PRODUCT,
     href: Href = served_href,
+    banner: str = "",
 ) -> str:
     """Pick 2 to 4 providers and see every column side by side (client-side from the data)."""
     ordered = sorted(providers, key=lambda p: p.name.casefold())
@@ -519,7 +622,13 @@ def render_compare(
         + _json_script(site_data(columns, providers))
     )
     return _page(
-        "Compare", body, COMPARE_ID, href=href, product=product, operator=has_operator(columns)
+        "Compare",
+        body,
+        COMPARE_ID,
+        href=href,
+        product=product,
+        operator=has_operator(columns),
+        banner=banner,
     )
 
 
@@ -555,6 +664,11 @@ def render_method(
             f"<li><b>{_e(GROUP_LABELS[g])}</b> ({groups.get(g, 0)}): {_e(_GROUP_SOURCE[g])}</li>"
             for g in GROUPS
             if g != SCOPE_GROUP or groups.get(g)  # only a map made with --scope-lines has it
+        )
+        + "".join(
+            f"<li><b>{_e(next((c.family for c in columns if c.group == g and c.family), g))}</b>"
+            f" ({groups.get(g, 0)})</li>"
+            for g in dict.fromkeys(c.group for c in columns if c.group not in GROUPS)
         )
         + (f"<li>{_e(SITE_COLUMNS_NOTE)}</li>" if _has_site_columns(columns) else "")
         + (f"<li>{_e(NOT_DISCLOSED_NOTE)}</li>" if not_disclosed_count(columns, providers) else "")
@@ -764,6 +878,7 @@ _KIND_MEANING: Final[Mapping[str, str]] = {
     "value": "there is a value, but not from which site or register it is",
     "not_listed": "the complete register was checked and does not list the provider",
     "not_disclosed": "the stored pages of the provider were searched and do not say it",
+    UNCLEAR: "a source mentions the topic, but what the provider offers or does is not clear",
     "blank": "no accepted source states it, or the column does not apply",
     OPERATOR: "only the operator of this map states it",
     NOT_OFFERED: "the operator of this map says that the provider does not offer it",
@@ -783,13 +898,21 @@ _GROUP_SOURCE: Final[Mapping[str, str]] = {
 # --- entity page ------------------------------------------------------------------------------
 
 
-def capabilities_section(columns: Sequence[Column], entity_id: int, domain: str = "") -> str:
+def _evidence_section(
+    columns: Sequence[Column],
+    entity_id: int,
+    domain: str = "",
+    *,
+    marker: str = CAPS_MARKER,
+    heading: str = "Capability map evidence",
+    section_class: str = "caps",
+) -> str:
     """Marker-wrapped evidence of one provider, whose own web address is ``domain``.
 
     A cell has at most ``MAX_QUOTES`` quotes (:mod:`core.capability_map` cuts them).
     """
     registers = register_hosts(columns)
-    out = [CAPS_MARKER, '<section class="caps"><h2>Capability map evidence</h2>']
+    out = [marker, f'<section class="{section_class}"><h2>{_e(heading)}</h2>']
     for _rid, label, idxs in topic_groups(columns):
         have = [columns[i] for i in idxs if entity_id in columns[i].cells]
         missing = [columns[i].label for i in idxs if entity_id not in columns[i].cells]
@@ -828,6 +951,11 @@ def capabilities_section(columns: Sequence[Column], entity_id: int, domain: str 
                 f'<li><span class="chip"><span class="sq" data-c="{kind}"></span>'
                 f"{_e(c.label)}</span>"
                 f" {_e(cell.text)}{' · ' + _e(d['shown']) if d.get('shown') else ''}{src}"
+                + (
+                    f'<div class="src">{_e(PARENT_GROUP_NOTE)}</div>'
+                    if is_parent_group(cell)
+                    else ""
+                )
                 + (f'<div class="src">{how}</div>' if how else "")
                 + _operator_block(cell)
                 + (
@@ -842,8 +970,31 @@ def capabilities_section(columns: Sequence[Column], entity_id: int, domain: str 
             out.append(f'<p class="none">Not stated: {_e(", ".join(missing))}</p>')
         out.append("</section>")
     out.append("</section>")
-    out.append(CAPS_MARKER)
+    out.append(marker)
     return "".join(out)
+
+
+def capabilities_section(columns: Sequence[Column], entity_id: int, domain: str = "") -> str:
+    """Marker-wrapped evidence of one provider, whose own web address is ``domain``."""
+    return _evidence_section(columns, entity_id, domain)
+
+
+def off_map_section(
+    columns: Sequence[Column],
+    entity_id: int,
+    domain: str = "",
+    *,
+    heading: str = "Additional details (not on overview map)",
+) -> str:
+    """Marker-wrapped evidence for columns that leave the overview map."""
+    return _evidence_section(
+        columns,
+        entity_id,
+        domain,
+        marker=OFF_MAP_MARKER,
+        heading=heading,
+        section_class="caps off-map",
+    )
 
 
 def _operator_block(cell: Cell) -> str:
@@ -861,12 +1012,17 @@ def _operator_block(cell: Cell) -> str:
 
 
 def insert_section(page_html: str, section: str, marker: str = CAPS_MARKER) -> str:
-    """``page_html`` with ``section`` replacing an earlier copy, else after the profile/body."""
+    """``page_html`` with ``section`` replacing an earlier copy, else after caps/profile/body."""
     first = page_html.find(marker)
     if first >= 0:
         last = page_html.find(marker, first + len(marker))
         if last >= 0:
             return page_html[:first] + section + page_html[last + len(marker) :]
+    if marker != CAPS_MARKER:
+        caps = page_html.rfind(CAPS_MARKER)
+        if caps >= 0:
+            at = caps + len(CAPS_MARKER)
+            return page_html[:at] + section + page_html[at:]
     prof = page_html.rfind(PROFILE_MARKER)
     if prof >= 0:
         at = prof + len(PROFILE_MARKER)
@@ -885,7 +1041,16 @@ def entity_page(
     domain: str = "",
     product: str = PRODUCT,
     href: Href = served_href,
+    off_map_columns: Sequence[Column] = (),
+    banner: str = "",
 ) -> str:
     """An entity page with its capability evidence and the site shell."""
     text = insert_section(page_html, capabilities_section(columns, entity_id, domain))
-    return wrap(text, "", title=product, href=href, operator=has_operator(columns, entity_id))
+    if off_map_columns:
+        text = insert_section(
+            text,
+            off_map_section(off_map_columns, entity_id, domain),
+            marker=OFF_MAP_MARKER,
+        )
+    has_op = has_operator(columns, entity_id) or has_operator(off_map_columns, entity_id)
+    return wrap(text, "", title=product, href=href, operator=has_op, banner=banner)
