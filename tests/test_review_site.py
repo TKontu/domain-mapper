@@ -617,3 +617,277 @@ def test_drawer_and_tooltip_show_the_count(tmp_path):
     assert "serves · 1 statement<q>" in one["tip"]
     assert "<h3>Quotes (1)</h3>" in fact["drawer"] and "12 · inferred<q>" in fact["tip"]
     assert "statement" not in fact["drawer"] + fact["tip"]
+
+
+# --- COLUMNS-732A1: unclear, parent_group, custom groups, row_filter_key, off_map, banner -----
+
+
+def test_unclear_state_in_review_site() -> None:
+    assert rs.KIND_WORDS[cm.UNCLEAR] == "Mentioned, unclear"
+    assert cm.UNCLEAR not in rs._ALWAYS
+    assert cm.UNCLEAR not in rs._FILLED
+    assert cm.UNCLEAR in rs._KIND_MEANING
+    assert "[data-c=unclear]" in rs.CSS or '[data-c="unclear"]' in rs.CSS
+
+    # Legacy map without unclear cells does not show unclear in legend
+    legacy_page = rs.render_cards(_columns(), PROVIDERS)
+    assert 'data-val="unclear"' not in legacy_page
+
+    # Map with unclear cell shows it in legend, square, entity page, and does not count as filled
+    cols = [
+        cm.Column(
+            "services",
+            "services:a",
+            "Topic A",
+            {
+                1: cm.Cell("offers", state="value"),
+                2: cm.Cell("mentioned", state=cm.UNCLEAR, title="Vague mention"),
+            },
+        )
+    ]
+    page = rs.render_cards(cols, PROVIDERS[:2])
+    assert 'data-val="unclear"' in page
+    assert "Mentioned, unclear" in page
+    assert 'data-c="unclear"' in page
+    # Provider 1 has 1 filled, Provider 2 has 0 filled (unclear is not in _FILLED)
+    p2_row = next(r for r in page.split('<tr class="prov"')[1:] if 'data-name="beta lingua"' in r)
+    assert 'data-filled="0"' in p2_row
+
+    sec = rs.capabilities_section(cols, 2)
+    assert 'data-c="unclear"' in sec
+
+
+def test_parent_group_mark_in_review_site() -> None:
+    # Legacy map has no parent-group legend key or pg flag
+    legacy_cols = _columns()
+    legacy_page = rs.render_cards(legacy_cols, PROVIDERS)
+    legacy_body = legacy_page.split("<script")[0]
+    assert 'class="pg"' not in legacy_body
+    assert "evidence from a parent group" not in legacy_body.lower()
+    assert all("pg" not in cell for cell in _data(legacy_page)["cells"].values())  # type: ignore[union-attr]
+
+    cols = [
+        cm.Column(
+            "services",
+            "services:a",
+            "Topic A",
+            {
+                1: cm.Cell("offers", detail={cm.PARENT_GROUP_DETAIL: True}),
+                2: cm.Cell("offers"),
+            },
+        )
+    ]
+    page = rs.render_cards(cols, PROVIDERS[:2])
+    assert '<i class="pg"></i>' in page
+    assert "evidence from a parent group" in page.lower()
+    data = _data(page)
+    assert data["cells"]["1:0"]["pg"] is True  # type: ignore[index]
+    assert "pg" not in data["cells"]["2:0"]  # type: ignore[index]
+
+    sec1 = rs.capabilities_section(cols, 1)
+    assert "Evidence from a parent group" in sec1
+    sec2 = rs.capabilities_section(cols, 2)
+    assert "Evidence from a parent group" not in sec2
+
+
+def test_custom_topic_groups_in_review_site() -> None:
+    cols = [
+        cm.Column("rubric_b", "rubric_b:1", "Col B", {1: cm.Cell("yes")}, family="Group B"),
+        cm.Column("services", "services:1", "Svc 1", {1: cm.Cell("offers")}, family="Core"),
+        cm.Column("rubric_a", "rubric_a:1", "Col A", {2: cm.Cell("yes")}),
+    ]
+    assert rs.row_label(cols[0]) == "Group B"
+    assert rs.row_label(cols[2]) == "rubric_a"
+
+    ordered = rs.ordered_rows(cols)
+    # GROUPS ("services") first, then extra groups in first-appearance order ("Group B", "rubric_a")
+    assert [label for label, _idxs in ordered] == ["Core", "Group B", "rubric_a"]
+    assert [idxs for _label, idxs in ordered] == [[1], [0], [2]]
+
+    page = rs.render_cards(cols, PROVIDERS[:2])
+    assert "Group B" in page and "rubric_a" in page
+    method = rs.render_method(cols, PROVIDERS[:2], {"rule": "r1"})
+    assert "Group B" in method and "rubric_a" in method
+
+
+def test_row_filter_key_in_cards_and_matrix() -> None:
+    cols = [
+        cm.Column(
+            "services",
+            "services:gate",
+            "Key <Topic>",
+            {
+                1: cm.Cell("offers", state="value"),
+                2: cm.Cell("mentioned", state=cm.UNCLEAR),
+                3: cm.Cell("yes", state=cm.OPERATOR),
+            },
+        )
+    ]
+    # Without row_filter_key: no topic filter control or data-gate
+    plain_cards = rs.render_cards(cols, PROVIDERS)
+    assert 'id="rs-topic-filter"' not in plain_cards and "data-gate=" not in plain_cards
+
+    # With row_filter_key on render_cards
+    cards = rs.render_cards(cols, PROVIDERS, row_filter_key="services:gate")
+    assert 'id="rs-topic-filter"' in cards
+    assert "All providers" in cards
+    assert "Only: Key &lt;Topic&gt;" in cards
+    assert "<Topic>" not in cards.split("<script")[0]
+    # Check data-gate values per provider
+    by_name = {}
+    for chunk in cards.split('<tr class="prov"')[1:]:
+        name = re.search(r'data-name="([^"]+)"', chunk)
+        gate = re.search(r'data-gate="([01])"', chunk)
+        assert name and gate
+        by_name[name.group(1)] = gate.group(1)
+    assert by_name == {
+        "alpha translations": "1",
+        "beta lingua": "0",
+        "gamma &lt;/script&gt; words": "1",
+    }
+
+    # With row_filter_key on matrix_page (from render_map without row_filter_key)
+    raw_map = cm.render_map(cols, PROVIDERS)
+    mx = rs.matrix_page(raw_map, cols, PROVIDERS, row_filter_key="services:gate")
+    assert mx.count('id="rs-topic-filter"') == 1
+    assert "Only: Key &lt;Topic&gt;" in mx
+    assert re.findall(r'data-gate="([01])"', mx) == ["1", "0", "1"]
+
+    # When render_map already had row_filter_key, matrix_page does not duplicate it
+    raw_map_gated = cm.render_map(cols, PROVIDERS, row_filter_key="services:gate")
+    mx2 = rs.matrix_page(raw_map_gated, cols, PROVIDERS, row_filter_key="services:gate")
+    assert mx2.count('id="rs-topic-filter"') == 1
+    assert re.findall(r'data-gate="([01])"', mx2) == ["1", "0", "1"]
+
+
+def test_off_map_section_and_entity_page_idempotency() -> None:
+    assert rs.OFF_MAP_MARKER == "<!-- off-map-evidence -->"
+    main_cols = _columns()
+    extra_cols = [
+        cm.Column(
+            "extra",
+            "extra:notes",
+            "Extra Note",
+            {1: cm.Cell("detail text", detail={cm.PARENT_GROUP_DETAIL: True})},
+            family="Supplementary",
+        )
+    ]
+    sec = rs.off_map_section(extra_cols, 1)
+    assert sec.startswith(rs.OFF_MAP_MARKER) and sec.endswith(rs.OFF_MAP_MARKER)
+    assert "Additional details (not on overview map)" in sec
+    assert "Extra Note" in sec and "Evidence from a parent group" in sec
+
+    custom_sec = rs.off_map_section(extra_cols, 1, heading="More <Details>")
+    assert "More &lt;Details&gt;" in custom_sec and "<Details>" not in custom_sec
+
+    base_html = cm.minimal_entity_page("Alpha", [], 1)
+    once = rs.entity_page(base_html, main_cols, 1, off_map_columns=extra_cols)
+    assert once.count(rs.OFF_MAP_MARKER) == 2
+    assert once.count(rs.CAPS_MARKER) == 2
+    assert "Additional details (not on overview map)" in once
+
+    # Idempotent on re-run
+    twice = rs.entity_page(once, main_cols, 1, off_map_columns=extra_cols)
+    assert twice.count(rs.OFF_MAP_MARKER) == 2
+    assert twice.count(rs.CAPS_MARKER) == 2
+    assert twice.count("Additional details (not on overview map)") == 1
+
+    # Without off_map_columns, no off-map marker is inserted
+    plain = rs.entity_page(base_html, main_cols, 1)
+    assert rs.OFF_MAP_MARKER not in plain
+
+
+def test_notice_banner_across_pages_and_escaping() -> None:
+    cols = _columns()
+    hostile = 'Preview <script>alert("x")</script> notice'
+    escaped = rs._e(hostile)
+
+    cards = rs.render_cards(cols, PROVIDERS, banner=hostile)
+    assert escaped in cards and "<script>alert" not in cards
+    assert 'class="banner"' in cards
+
+    mx = rs.matrix_page(cm.render_map(cols, PROVIDERS), cols, PROVIDERS, banner=hostile)
+    assert escaped in mx and "<script>alert" not in mx
+
+    cmp_page = rs.render_compare(cols, PROVIDERS, banner=hostile)
+    assert escaped in cmp_page and "<script>alert" not in cmp_page
+
+    base_html = cm.minimal_entity_page("Alpha", [], 1)
+    ent = rs.entity_page(base_html, cols, 1, banner=hostile)
+    assert ent.count('class="banner"') == 1
+    assert escaped in ent and "<script>alert" not in ent
+    # Idempotent on re-run
+    ent2 = rs.entity_page(ent, cols, 1, banner=hostile)
+    assert ent2.count('class="banner"') == 1
+
+    # Empty banner omits notice bar
+    assert 'class="banner"' not in rs.render_cards(cols, PROVIDERS)
+    assert 'class="banner"' not in rs.render_compare(cols, PROVIDERS)
+    assert 'class="banner"' not in rs.entity_page(base_html, cols, 1)
+
+
+def test_js_drawer_unclear_parent_group_and_topic_filter(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    cols = [
+        cm.Column(
+            "services",
+            "services:a",
+            "Topic A",
+            {
+                1: cm.Cell("mentioned", state=cm.UNCLEAR, detail={cm.PARENT_GROUP_DETAIL: True}),
+                2: cm.Cell("offers", state="value"),
+            },
+        )
+    ]
+    for name, text in (
+        ("rs.js", rs.JS),
+        ("stub.js", _DOM_STUB),
+        ("data.json", json.dumps(rs.site_data(cols, PROVIDERS[:2]))),
+    ):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    r = subprocess.run(
+        [node, "stub.js", "rs.js", "data.json", json.dumps(["1:0", "2:0"])],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert r.returncode == 0, r.stderr
+    res = json.loads(r.stdout)
+    assert "Mentioned, unclear" in res["1:0"]["drawer"]
+    assert "Evidence from a parent group" in res["1:0"]["drawer"]
+    assert "Evidence from a parent group" not in res["2:0"]["drawer"]
+
+    # Also verify #rs-topic-filter wiring in JS
+    filter_stub = """
+const fs=require('fs'),[,,js]=process.argv;
+const listeners={};
+const tf={value:'1',addEventListener(t,f){listeners['tf:'+t]=f;}};
+const rows=[
+  {style:{},getAttribute(a){return a==='data-search'?'alpha':a==='data-gate'?'1':'';}},
+  {style:{},getAttribute(a){return a==='data-search'?'beta':a==='data-gate'?'0':'';}},
+];
+const node=()=>({style:{},dataset:{},classList:{add(){},remove(){},toggle(){}},setAttribute(){}});
+global.window=global;global.innerWidth=1000;global.location={search:''};
+global.localStorage={getItem(){return null;},setItem(){}};
+global.document={documentElement:node(),body:{appendChild(){},classList:node().classList},
+ createElement(){return node();},getElementById(){return null;},
+ querySelector(s){return s==='#rs-topic-filter'?tf:null;},
+ querySelectorAll(s){return s==='[data-search]'?rows:[];},
+ addEventListener(){}};
+new Function(fs.readFileSync(js,'utf8'))();
+console.log(JSON.stringify(rows.map(r=>r.style.display)));
+"""
+    (tmp_path / "filter_stub.js").write_text(filter_stub, encoding="utf-8")
+    rf = subprocess.run(
+        [node, "filter_stub.js", "rs.js"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert rf.returncode == 0, rf.stderr
+    assert json.loads(rf.stdout) == ["", "none"]
