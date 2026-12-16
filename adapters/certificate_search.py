@@ -46,7 +46,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from adapters.crawl_policy import RobotsFetch, RobotsPolicy
+from adapters.crawl_policy import MAX_ROBOTS_BYTES, RobotsFetch, RobotsPolicy
 from adapters.fetcher import FetchError
 from adapters.firecrawl import Transport
 from adapters.registers import RegisterError
@@ -85,6 +85,13 @@ class SearchSpec(BaseModel):
     constants: dict[str, str] = Field(default_factory=dict)
     max_bytes: int = Field(default=2_000_000, ge=1, le=50_000_000)
     max_requests: int = Field(default=MAX_REQUESTS, ge=1, le=MAX_REQUESTS)
+
+    @field_validator("page_size", "max_bytes", "max_requests", mode="before")
+    @classmethod
+    def _no_bool(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("must be an integer, not a boolean")
+        return value
 
     @field_validator("url")
     @classmethod
@@ -198,7 +205,8 @@ def _wildcard_bars(robots: str, url: str) -> bool:
         rule = value.strip()
         if field.strip().lower() != "disallow" or not ("*" in rule or rule.endswith("$")):
             continue
-        pattern = re.escape(rule.removesuffix("$")).replace(r"\*", ".*")
+        collapsed = re.sub(r"\*+", "*", rule.removesuffix("$"))
+        pattern = re.escape(collapsed).replace(r"\*", ".*")
         if re.match(pattern + ("$" if rule.endswith("$") else ""), path):
             return True
     return False
@@ -219,6 +227,8 @@ class CertificateSearch:
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("source name must be a non-blank string")
         self.name = name
         self.requests = 0
         self._spec = spec
@@ -270,7 +280,7 @@ class CertificateSearch:
         status, body = response[0], response[1]
         if 400 <= status < 500 and status != 404:
             raise OSError("robots.txt refused")  # the policy would read this as "no robots.txt"
-        self._robots_body = bytes(body).decode("utf-8", errors="replace")
+        self._robots_body = bytes(body[:MAX_ROBOTS_BYTES]).decode("utf-8", errors="replace")
         return status, body, response[2] if len(response) > 2 else None
 
     def _clear_robots(self) -> None:
@@ -311,6 +321,8 @@ class CertificateSearch:
         spec = self._spec
         try:
             answer = json.loads(raw)
+        except RecursionError as exc:
+            raise ValueError("the answer is nested too deeply") from exc
         except ValueError as exc:
             raise ValueError("the answer is not JSON (refusal page or changed layout)") from exc
         for path, wanted in spec.expect.items():
