@@ -11,7 +11,13 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from adapters.search import Search, SearchError, SearchQuery, SearchResult
-from adapters.searxng import HttpResponse, SearxngSearch, urllib_get_transport
+from adapters.searxng import (
+    DEFAULT_RETRY_DELAY_SECONDS,
+    TRANSIENT_STATUSES,
+    HttpResponse,
+    SearxngSearch,
+    urllib_get_transport,
+)
 
 BASE = "http://search.invalid"
 
@@ -45,7 +51,7 @@ def run(
     query: SearchQuery, response: HttpResponse | Exception
 ) -> tuple[list[SearchResult], FakeTransport]:
     t = FakeTransport(response)
-    return SearxngSearch(BASE, transport=t).search(query), t
+    return SearxngSearch(BASE, transport=t, sleep=lambda _: None).search(query), t
 
 
 def params(t: FakeTransport) -> tuple[str, dict[str, list[str]]]:
@@ -373,3 +379,171 @@ def test_default_transport_passes_max_response_bytes_and_no_double_wrap(
 def test_deeply_nested_json_raises_search_error(body: bytes) -> None:
     with pytest.raises(SearchError, match="response body is not valid JSON"):
         run(SearchQuery("w"), HttpResponse(status=200, body=body))
+
+
+class SequenceTransport:
+    def __init__(self, responses: list[HttpResponse | Exception]) -> None:
+        self._responses = list(responses)
+        self.calls: list[tuple[str, dict[str, str], float]] = []
+
+    def __call__(self, url: str, *, headers: Mapping[str, str], timeout: float) -> HttpResponse:
+        self.calls.append((url, dict(headers), timeout))
+        if not self._responses:
+            raise AssertionError("transport called more times than expected")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def test_transient_constants() -> None:
+    assert TRANSIENT_STATUSES == frozenset({408, 429, 500, 502, 503, 504})
+    assert DEFAULT_RETRY_DELAY_SECONDS == 1.0
+
+
+@pytest.mark.parametrize("status", sorted({408, 429, 500, 502, 503, 504}))
+def test_transient_status_retries_once_and_succeeds(status: int) -> None:
+    t = SequenceTransport([HttpResponse(status=status), ok(hits(2))])
+    sleeps: list[float] = []
+    out = SearxngSearch(
+        BASE,
+        transport=t,
+        retry_delay=0.25,
+        sleep=sleeps.append,
+    ).search(SearchQuery("widgets"))
+    assert len(out) == 2
+    assert len(t.calls) == 2
+    assert t.calls[0][0] == t.calls[1][0]
+    assert sleeps == [0.25]
+
+
+def test_two_consecutive_transient_statuses_fail_without_third_attempt() -> None:
+    t = SequenceTransport(
+        [
+            HttpResponse(status=503),
+            HttpResponse(status=502),
+            ok(hits(1)),
+        ]
+    )
+    sleeps: list[float] = []
+    with pytest.raises(SearchError, match="HTTP 502") as info:
+        SearxngSearch(
+            BASE,
+            transport=t,
+            retry_delay=0.5,
+            sleep=sleeps.append,
+        ).search(SearchQuery("secret_query"))
+    assert len(t.calls) == 2
+    assert sleeps == [0.5]
+    msg = str(info.value)
+    assert "search.invalid" not in msg
+    assert "secret_query" not in msg
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_non_transient_4xx_does_not_retry(status: int) -> None:
+    t = SequenceTransport([HttpResponse(status=status)])
+    sleeps: list[float] = []
+    with pytest.raises(SearchError, match=f"HTTP {status}"):
+        SearxngSearch(
+            BASE,
+            transport=t,
+            retry_delay=0.5,
+            sleep=sleeps.append,
+        ).search(SearchQuery("w"))
+    assert len(t.calls) == 1
+    assert sleeps == []
+
+
+def test_transport_exception_does_not_retry() -> None:
+    t = SequenceTransport([OSError("boom http://search.invalid")])
+    sleeps: list[float] = []
+    with pytest.raises(SearchError, match="OSError") as info:
+        SearxngSearch(
+            BASE,
+            transport=t,
+            retry_delay=0.5,
+            sleep=sleeps.append,
+        ).search(SearchQuery("w"))
+    assert len(t.calls) == 1
+    assert sleeps == []
+    assert "search.invalid" not in str(info.value)
+
+
+def test_retry_transport_exception_after_transient_status() -> None:
+    t = SequenceTransport(
+        [
+            HttpResponse(status=503),
+            TimeoutError("timed out at http://search.invalid/search?q=secret_query"),
+        ]
+    )
+    sleeps: list[float] = []
+    with pytest.raises(SearchError, match="TimeoutError") as info:
+        SearxngSearch(
+            BASE,
+            transport=t,
+            retry_delay=0.5,
+            sleep=sleeps.append,
+        ).search(SearchQuery("secret_query"))
+    assert len(t.calls) == 2
+    assert sleeps == [0.5]
+    msg = str(info.value)
+    assert "search.invalid" not in msg
+    assert "secret_query" not in msg
+
+
+def test_oversized_and_json_errors_do_not_retry() -> None:
+    sleeps: list[float] = []
+    t_over = SequenceTransport([SearchError("response exceeds 16 bytes")])
+    with pytest.raises(SearchError, match="response exceeds 16 bytes"):
+        SearxngSearch(BASE, transport=t_over, sleep=sleeps.append).search(SearchQuery("w"))
+    assert len(t_over.calls) == 1
+    assert sleeps == []
+
+    t_json = SequenceTransport([HttpResponse(status=200, body=b"not json")])
+    with pytest.raises(SearchError, match="not valid JSON"):
+        SearxngSearch(BASE, transport=t_json, sleep=sleeps.append).search(SearchQuery("w"))
+    assert len(t_json.calls) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("bad", [-1, -0.1, math.nan, math.inf, -math.inf, True, False, "1"])
+def test_retry_delay_validation(bad: Any) -> None:
+    with pytest.raises(ValueError):
+        SearxngSearch(BASE, transport=FakeTransport(ok(hits(0))), retry_delay=bad)
+
+
+@pytest.mark.parametrize("delay", [0, 0.0, 2])
+def test_retry_delay_accepts_zero_and_non_negative(delay: float) -> None:
+    t = SequenceTransport([HttpResponse(status=429), ok(hits(1))])
+    sleeps: list[float] = []
+    out = SearxngSearch(
+        BASE,
+        transport=t,
+        retry_delay=delay,
+        sleep=sleeps.append,
+    ).search(SearchQuery("w"))
+    assert len(out) == 1
+    assert len(t.calls) == 2
+    assert sleeps == [float(delay)]
+
+
+def test_from_env_forwards_retry_delay_and_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SEARXNG_URL", BASE)
+    t = SequenceTransport([HttpResponse(status=503), ok(hits(1))])
+    sleeps: list[float] = []
+    out = SearxngSearch.from_env(
+        transport=t,
+        retry_delay=0.75,
+        sleep=sleeps.append,
+    ).search(SearchQuery("w"))
+    assert len(out) == 1
+    assert len(t.calls) == 2
+    assert sleeps == [0.75]
+
+
+@pytest.mark.parametrize("bad", [-1, math.nan, math.inf, True])
+def test_from_env_retry_delay_validation(monkeypatch: pytest.MonkeyPatch, bad: Any) -> None:
+    monkeypatch.setenv("SEARXNG_URL", BASE)
+    with pytest.raises(ValueError):
+        SearxngSearch.from_env(transport=FakeTransport(ok(hits(0))), retry_delay=bad)
