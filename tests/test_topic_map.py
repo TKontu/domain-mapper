@@ -7,6 +7,10 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
+
+from core.capability_map import MAX_QUOTES, OPERATOR, OPERATOR_DETAIL, Column, Provider
+from core.review_site import entity_page, render_cards
+from core.scope_pack import load_scope_pack
 from core.topic_map import (
     TopicSpec,
     fill_jsonl_columns,
@@ -15,9 +19,6 @@ from core.topic_map import (
     rubric_topic_columns,
     rubric_topics_from_pack,
 )
-
-from core.capability_map import MAX_QUOTES, OPERATOR, OPERATOR_DETAIL, Column
-from core.scope_pack import load_scope_pack
 
 EXAMPLE_PACK = Path(__file__).resolve().parents[1] / "scopes" / "_example"
 
@@ -235,8 +236,15 @@ def test_rubric_topic_columns_states_and_contract() -> None:
     assert OPERATOR_DETAIL in c4.detail
     op_detail = c4.detail[OPERATOR_DETAIL]
     assert isinstance(op_detail, Mapping)
-    assert op_detail["statement"] == "Confirmed by operator note."
-    assert op_detail["receipt"] == "operator-receipt.md"
+    assert op_detail["statements"] == [
+        {
+            "verbatim": "Confirmed by operator note.",
+            "date": "",
+            "detail": "",
+            "receipt": "operator-receipt.md",
+            "sha256": "",
+        }
+    ]
 
     terms_col = cols[1]
     assert terms_col.cells[1].state == "value"
@@ -387,8 +395,15 @@ def test_fill_jsonl_columns_all_four_states_and_providers() -> None:
     assert not c_op.detail.get("unverified_llm")
     op_detail = c_op.detail[OPERATOR_DETAIL]
     assert isinstance(op_detail, Mapping)
-    assert op_detail["statement"] == "Operator confirmed standard terms apply."
-    assert op_detail["receipt"] == "notes-2026-12.md"
+    assert op_detail["statements"] == [
+        {
+            "verbatim": "Operator confirmed standard terms apply.",
+            "date": "",
+            "detail": "",
+            "receipt": "notes-2026-12.md",
+            "sha256": "",
+        }
+    ]
 
     # nothing found -> omitted; unsafe URL stripped
     assert 40 not in turnaround_col.cells
@@ -450,3 +465,108 @@ def test_partition_off_map_rejects_overlap() -> None:
     columns = [Column("facts", "facts:a", "A")]
     with pytest.raises(ValueError, match="overlap"):
         partition_off_map(columns, move_keys={"facts:a"}, drop_keys={"facts:a"})
+
+
+# --- Operator detail harmonisation with review_site ----------------------------------------------
+
+
+def test_operator_cells_render_through_review_site_without_keyerror() -> None:
+    topics = _sample_topics()[:2]
+
+    rubric_cols, _ = rubric_topic_columns(
+        topics,
+        [
+            {
+                "entity_id": 1,
+                "criterion_id": "iso_cert",
+                "status": "operator",
+                "verbatim": "Operator verified ISO cert.",
+                "date": "2026-12-10",
+                "detail": "phone call",
+                "receipt": "call-log.md",
+                "sha256": "abc123",
+                "note": "verified directly",
+            },
+            {
+                "entity_id": 2,
+                "criterion_id": "public_terms",
+                "status": "operator",
+                "statements": [
+                    {
+                        "verbatim": "First statement.",
+                        "date": "2026-12-01",
+                        "receipt": "r1.md",
+                    },
+                    {
+                        "statement": "Second statement.",
+                        "detail": "email",
+                        "sha256": "def456",
+                    },
+                ],
+            },
+        ],
+    )
+
+    fill_cols, fill_providers, _ = fill_jsonl_columns(
+        topics,
+        [
+            {
+                "entity_id": 3,
+                "provider": "Gamma Corp",
+                "topic": "iso_cert",
+                "state": "operator",
+                "statement": "Confirmed by operator.",
+                "date": "2026-12-12",
+                "receipt": "gamma.md",
+                "note": "manual check",
+            },
+            {
+                "entity_id": 4,
+                "provider": "Delta Ltd",
+                "topic": "public_terms",
+                "state": "operator",
+                "statements": [
+                    {
+                        "verbatim": "Structured fill statement.",
+                        "date": "2026-12-13",
+                        "detail": "letter",
+                        "receipt": "delta.md",
+                        "sha256": "999aaa",
+                    }
+                ],
+            },
+        ],
+    )
+
+    rubric_providers = [
+        Provider(entity_id=1, name="Alpha Co", page="alpha.html"),
+        Provider(entity_id=2, name="Beta Co", page="beta.html"),
+    ]
+
+    cards_rubric = render_cards(rubric_cols, rubric_providers, title="Rubric map")
+    assert "Operator verified ISO cert." in cards_rubric
+    assert "First statement." in cards_rubric
+
+    ep1 = entity_page("<!doctype html><html><body><h1>Alpha Co</h1></body></html>", rubric_cols, 1)
+    assert "Operator verified ISO cert." in ep1
+    assert "call-log.md" in ep1
+    assert "abc123" in ep1
+    assert "verified directly" in ep1
+
+    ep2 = entity_page("<!doctype html><html><body><h1>Beta Co</h1></body></html>", rubric_cols, 2)
+    assert "First statement." in ep2
+    assert "Second statement." in ep2
+    assert "def456" in ep2
+
+    cards_fill = render_cards(fill_cols, fill_providers, title="Fill map")
+    assert "Confirmed by operator." in cards_fill
+    assert "Structured fill statement." in cards_fill
+
+    ep3 = entity_page("<!doctype html><html><body><h1>Gamma Corp</h1></body></html>", fill_cols, 3)
+    assert "Confirmed by operator." in ep3
+    assert "gamma.md" in ep3
+    assert "manual check" in ep3
+
+    ep4 = entity_page("<!doctype html><html><body><h1>Delta Ltd</h1></body></html>", fill_cols, 4)
+    assert "Structured fill statement." in ep4
+    assert "999aaa" in ep4

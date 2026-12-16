@@ -1,12 +1,11 @@
-"""COLUMNS-732 (part a): rubric-question topic-map column builder & off-map partition.
+"""COLUMNS-732: rubric-question topic-map column builder & off-map partition.
 
 Pure, domain-neutral helpers that turn rubric criteria or JSON topic specs plus either
 rubric assessment/export rows or pre-read topic-fill JSONL rows into capability-map
 :class:`Column` and :class:`Provider` objects, and partition legacy columns off the
 overview map onto the entity detail page.
 
-Unwired by design: public helpers will be wired into ``landscape topic-map``
-(``app/cli.py``) in COLUMNS-732 (b) and (c).
+Production caller: ``landscape topic-map`` (``app/cli.py``).
 """
 
 from __future__ import annotations
@@ -18,6 +17,7 @@ from typing import Final
 from core.capability_map import (
     MAX_QUOTES,
     OPERATOR,
+    OPERATOR_DETAIL,
     Cell,
     Column,
     Provider,
@@ -216,6 +216,34 @@ def _first_href(quotes: Sequence[Mapping[str, str]], fallback: object = "") -> s
     return safe_url(fallback)
 
 
+def _normalize_operator_statement(entry: Mapping[str, object]) -> dict[str, str]:
+    return {
+        "verbatim": str(entry.get("verbatim") or entry.get("statement") or "").strip(),
+        "date": str(entry.get("date") or "").strip(),
+        "detail": str(entry.get("detail") or "").strip(),
+        "receipt": str(entry.get("receipt") or "").strip(),
+        "sha256": str(entry.get("sha256") or "").strip(),
+    }
+
+
+def _operator_record(row: Mapping[str, object]) -> tuple[dict[str, object], str]:
+    """Build a ``review_site``-compatible operator detail record and its first verbatim text."""
+    raw_statements = row.get("statements")
+    statements: list[dict[str, str]] = []
+    if isinstance(raw_statements, Sequence) and not isinstance(raw_statements, (str, bytes)):
+        for item in raw_statements:
+            if isinstance(item, Mapping):
+                statements.append(_normalize_operator_statement(item))
+    if not statements:
+        statements.append(_normalize_operator_statement(row))
+
+    record: dict[str, object] = {"statements": statements}
+    if row.get("note"):
+        record["note"] = str(row["note"]).strip()
+    first_verbatim = next((s["verbatim"] for s in statements if s["verbatim"]), "")
+    return record, first_verbatim
+
+
 def rubric_topic_columns(
     topics: Sequence[TopicSpec],
     rows: Iterable[Mapping[str, object]],
@@ -254,18 +282,13 @@ def rubric_topic_columns(
 
         if status_folded == "operator":
             op_text = str(row.get("text") or row.get("value") or "yes").strip() or "yes"
-            op_record: dict[str, object] = {
-                "statement": str(row.get("statement") or "").strip(),
-                "receipt": str(row.get("receipt") or "").strip(),
-            }
-            if row.get("note"):
-                op_record["note"] = str(row["note"]).strip()
-            detail: dict[str, object] = {OPERATOR: op_record}
+            op_record, first_verbatim = _operator_record(row)
+            detail: dict[str, object] = {OPERATOR_DETAIL: op_record}
             if parent_group:
                 detail["parent_group"] = True
             if topic.question:
                 detail["question"] = topic.question
-            title = str(op_record["statement"] or "operator statement")
+            title = first_verbatim or "operator statement"
             col.cells[eid] = Cell(op_text, title, href, OPERATOR, detail)
             continue
 
@@ -356,21 +379,16 @@ def fill_jsonl_columns(
         parent_group = _is_parent_group(row)
 
         if state_folded == "operator":
-            op_record: dict[str, object] = {
-                "statement": str(row.get("statement") or "").strip(),
-                "receipt": str(row.get("receipt") or "").strip(),
-            }
-            if row.get("note"):
-                op_record["note"] = str(row["note"]).strip()
+            op_record, first_verbatim = _operator_record(row)
             detail: dict[str, object] = {
-                OPERATOR: op_record,
+                OPERATOR_DETAIL: op_record,
                 "unverified_llm": False,
             }
             if parent_group:
                 detail["parent_group"] = True
             if topic.question:
                 detail["question"] = topic.question
-            title = str(op_record["statement"] or "operator statement")
+            title = first_verbatim or "operator statement"
             col.cells[eid] = Cell("yes", title, safe_url(row.get("url")), OPERATOR, detail)
             continue
 

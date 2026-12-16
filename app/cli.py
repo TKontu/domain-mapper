@@ -223,6 +223,7 @@ from core import screen as screen_mod
 from core import silent_audit as silent_audit_mod
 from core import site_columns as site_columns_mod
 from core import support_check as support_check_mod
+from core import topic_map as topic_map_mod
 from core import understand as understand_mod
 from core import understand_mapreduce as mapreduce_mod
 from core import unit_rows as unit_rows_mod
@@ -14681,6 +14682,360 @@ def certificate_lookup(
 ) -> None:
     """Print lookups per source; with --live, ask and store the receipts."""
     run_certificate_lookup(scope, live, out, entity or [], source or [], names)
+
+
+_TOPIC_MAP_PREVIEW_BANNER: Final = "Preview: read by an LLM; not through the answer check."
+
+
+def _split_csv_flags(values: Sequence[str] | None) -> list[str]:
+    keys: list[str] = []
+    for item in values or ():
+        for part in item.split(","):
+            stripped = part.strip()
+            if stripped:
+                keys.append(stripped)
+    return keys
+
+
+def _normalize_topic_keys(keys: Sequence[str], valid_keys: Collection[str]) -> list[str]:
+    out: list[str] = []
+    for k in keys:
+        if k in valid_keys:
+            out.append(k)
+        elif f"topic:{k}" in valid_keys:
+            out.append(f"topic:{k}")
+        else:
+            out.append(k)
+    return out
+
+
+def _iter_rows_json(path: Path) -> Iterator[dict[str, Any]]:
+    """Stream JSONL objects or iterate a JSON array of objects from ``path``."""
+    with path.open(encoding="utf-8") as handle:
+        first_char = ""
+        while True:
+            ch = handle.read(1)
+            if not ch:
+                break
+            if not ch.isspace():
+                first_char = ch
+                break
+    if first_char == "[":
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            raise ValueError(f"{path}: expected a JSON array of objects")
+        for idx, entry in enumerate(raw, 1):
+            if not isinstance(entry, dict):
+                raise ValueError(f"{path}[{idx}]: not a JSON object")
+            yield entry
+        return
+    yield from _iter_jsonl(path)
+
+
+def _load_providers_json(path: Path) -> dict[int, capability_map_mod.Provider]:
+    """Load provider metadata from a JSON list, ``{"providers": [...]}``, or id-keyed mapping."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    items: list[Mapping[str, object]] = []
+    if isinstance(raw, Mapping):
+        if isinstance(raw.get("providers"), list):
+            items = [e for e in raw["providers"] if isinstance(e, Mapping)]
+        else:
+            for k, v in raw.items():
+                if isinstance(v, Mapping):
+                    items.append({"entity_id": int(str(k)), **v})
+    elif isinstance(raw, list):
+        items = [e for e in raw if isinstance(e, Mapping)]
+    else:
+        raise ValueError(f"{path}: expected a JSON list or object of providers")
+
+    out: dict[int, capability_map_mod.Provider] = {}
+    for entry in items:
+        raw_eid = entry.get("entity_id")
+        if isinstance(raw_eid, bool) or not isinstance(raw_eid, int):
+            raise ValueError(f"{path}: provider missing integer entity_id: {raw_eid!r}")
+        name = (
+            str(
+                entry.get("name") or entry.get("provider") or entry.get("entity_name") or ""
+            ).strip()
+            or f"Entity {raw_eid}"
+        )
+        page = str(entry.get("page") or "").strip()
+        domain = str(entry.get("domain") or "").strip()
+        out[raw_eid] = capability_map_mod.Provider(
+            entity_id=raw_eid, name=name, page=page, domain=domain
+        )
+    return out
+
+
+def _provider_slug(provider: capability_map_mod.Provider) -> str:
+    if provider.page:
+        stem = Path(provider.page).stem.strip()
+        if stem and stem not in (".", "..") and "/" not in stem and "\\" not in stem:
+            return stem
+    return f"entity-{provider.entity_id}"
+
+
+@app.command(
+    name="topic-map",
+    help="Render a static rubric-topic review site from rubric rows or pre-read topic-fill JSONL.",
+)
+def topic_map_cmd(
+    out: Annotated[
+        Path, typer.Option("--out", help="Output directory for the static review site.")
+    ],
+    scope: Annotated[
+        Path | None,
+        typer.Option("--scope", help="Scope pack directory (loads rubric topics)."),
+    ] = None,
+    topics_json: Annotated[
+        Path | None,
+        typer.Option("--topics-json", help="JSON topic specification file (overrides --scope)."),
+    ] = None,
+    fill_jsonl: Annotated[
+        Path | None,
+        typer.Option(
+            "--fill-jsonl", help="Pre-read topic-fill JSONL file (exclusive with --rows-json)."
+        ),
+    ] = None,
+    rows_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--rows-json",
+            help="Rubric assessment/export JSONL or JSON array (exclusive with --fill-jsonl).",
+        ),
+    ] = None,
+    providers_json: Annotated[
+        Path | None,
+        typer.Option("--providers-json", help="Optional provider metadata JSON for --rows-json."),
+    ] = None,
+    row_filter_topic: Annotated[
+        str,
+        typer.Option(
+            "--row-filter-topic",
+            help="Topic id or topic:<id> key used as the overview/matrix row filter.",
+        ),
+    ] = "",
+    banner: Annotated[
+        str | None,
+        typer.Option("--banner", help="Optional notice banner shown at the top of review pages."),
+    ] = None,
+    off_map_keys: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--off-map-keys",
+            help="Column keys to move off the overview map onto entity pages (repeatable/CSV).",
+        ),
+    ] = None,
+    drop_keys: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--drop-keys",
+            help="Column keys to drop from both map and entity pages (repeatable/CSV).",
+        ),
+    ] = None,
+    entity_pages: Annotated[
+        Path | None,
+        typer.Option(
+            "--entity-pages",
+            help="Optional directory of existing entity HTML pages to enrich.",
+        ),
+    ] = None,
+    title: Annotated[
+        str,
+        typer.Option("--title", help="Site and map title."),
+    ] = "Topic map",
+    served_links: Annotated[
+        bool,
+        typer.Option(
+            "--served-links/--static-links",
+            help="Use served /p/<id> sibling links instead of static <id>.html links.",
+        ),
+    ] = False,
+) -> None:
+    """Build and write a static rubric-topic review site under ``--out``."""
+    if topics_json is None and scope is None:
+        typer.echo("error: provide --topics-json or --scope", err=True)
+        raise typer.Exit(2)
+    if (fill_jsonl is None) == (rows_json is None):
+        typer.echo("error: provide exactly one of --fill-jsonl or --rows-json", err=True)
+        raise typer.Exit(2)
+
+    try:
+        if topics_json is not None:
+            raw_topics = json.loads(topics_json.read_text(encoding="utf-8"))
+            topics = topic_map_mod.load_topic_specs(raw_topics)
+        else:
+            assert scope is not None
+            pack = load_scope_pack(scope)
+            topics = topic_map_mod.rubric_topics_from_pack(pack)
+
+        if fill_jsonl is not None:
+            columns, providers, group_labels = topic_map_mod.fill_jsonl_columns(
+                topics, _iter_jsonl(fill_jsonl)
+            )
+        else:
+            assert rows_json is not None
+            providers_by_id: dict[int, capability_map_mod.Provider] = {}
+
+            def _stream_rows_and_providers() -> Iterator[Mapping[str, object]]:
+                for row in _iter_rows_json(rows_json):
+                    raw_eid = row.get("entity_id")
+                    if not isinstance(raw_eid, bool) and isinstance(raw_eid, int):
+                        if raw_eid not in providers_by_id:
+                            name = (
+                                str(
+                                    row.get("provider")
+                                    or row.get("name")
+                                    or row.get("entity_name")
+                                    or ""
+                                ).strip()
+                                or f"Entity {raw_eid}"
+                            )
+                            page = str(row.get("page") or "").strip()
+                            domain = str(row.get("domain") or "").strip()
+                            providers_by_id[raw_eid] = capability_map_mod.Provider(
+                                entity_id=raw_eid, name=name, page=page, domain=domain
+                            )
+                    yield row
+
+            columns, group_labels = topic_map_mod.rubric_topic_columns(
+                topics, _stream_rows_and_providers()
+            )
+            if providers_json is not None:
+                providers_by_id.update(_load_providers_json(providers_json))
+            providers = sorted(
+                providers_by_id.values(), key=lambda p: (p.name.casefold(), p.entity_id)
+            )
+
+        all_keys = {c.key for c in columns}
+        move_list = _normalize_topic_keys(_split_csv_flags(off_map_keys), all_keys)
+        drop_list = _normalize_topic_keys(_split_csv_flags(drop_keys), all_keys)
+        kept, moved = topic_map_mod.partition_off_map(
+            columns, move_keys=move_list, drop_keys=drop_list
+        )
+    except (OSError, ValueError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+
+    kept_keys = {c.key for c in kept}
+    resolved_filter_key = ""
+    if row_filter_topic.strip():
+        candidate = row_filter_topic.strip()
+        if candidate in kept_keys:
+            resolved_filter_key = candidate
+        elif f"topic:{candidate}" in kept_keys:
+            resolved_filter_key = f"topic:{candidate}"
+        else:
+            resolved_filter_key = candidate
+
+    if banner is not None:
+        resolved_banner = banner
+    elif fill_jsonl is not None:
+        resolved_banner = _TOPIC_MAP_PREVIEW_BANNER
+    else:
+        resolved_banner = ""
+
+    href: review_site.Href = (
+        review_site.served_href if served_links else (lambda pid: f"{pid}.html")
+    )
+    provider_slugs = [(p, _provider_slug(p)) for p in providers]
+    linked_providers = [
+        dataclasses.replace(p, page=slug if served_links else f"{slug}.html")
+        for p, slug in provider_slugs
+    ]
+
+    out.mkdir(parents=True, exist_ok=True)
+
+    cards_html = review_site.render_cards(
+        kept,
+        linked_providers,
+        title=title,
+        product=title,
+        href=href,
+        row_filter_key=resolved_filter_key,
+        banner=resolved_banner,
+    )
+    _write_atomic(out / "capability-map.html", cards_html)
+    _write_atomic(out / "index.html", cards_html)
+
+    matrix_table = capability_map_mod.render_map(
+        kept,
+        linked_providers,
+        title=f"{title} — Matrix",
+        group_labels=group_labels,
+        row_filter_key=resolved_filter_key,
+    )
+    matrix_html = review_site.matrix_page(
+        matrix_table,
+        kept,
+        linked_providers,
+        product=title,
+        href=href,
+        row_filter_key=resolved_filter_key,
+        banner=resolved_banner,
+    )
+    _write_atomic(out / "capability-matrix.html", matrix_html)
+
+    compare_html = review_site.render_compare(
+        kept,
+        linked_providers,
+        product=title,
+        href=href,
+        banner=resolved_banner,
+    )
+    _write_atomic(out / "compare.html", compare_html)
+
+    method_report: dict[str, object] = {
+        "rule": "rubric topic columns (COLUMNS-732)",
+    }
+    method_html = review_site.render_method(
+        kept,
+        linked_providers,
+        method_report,
+        product=title,
+        href=href,
+    )
+    _write_atomic(out / "method.html", method_html)
+
+    for p, slug in provider_slugs:
+        existing_page = entity_pages / f"{slug}.html" if entity_pages is not None else None
+        if existing_page is not None and existing_page.is_file():
+            base_html = existing_page.read_text(encoding="utf-8")
+        else:
+            base_html = capability_map_mod.minimal_entity_page(p.name, (), p.entity_id)
+        ep_html = review_site.entity_page(
+            base_html,
+            kept,
+            p.entity_id,
+            domain=p.domain,
+            product=title,
+            href=href,
+            off_map_columns=moved,
+            banner=resolved_banner,
+        )
+        _write_atomic(out / f"{slug}.html", ep_html)
+
+    pages_index: dict[str, str] = {
+        capability_map_mod.MAP_PAGE_ID: title,
+        review_site.MATRIX_ID: "Matrix",
+        review_site.COMPARE_ID: "Compare",
+        review_site.METHOD_ID: "Method",
+    }
+    for p, slug in provider_slugs:
+        pages_index[slug] = p.name
+    _write_atomic(out / "pages.json", json.dumps(pages_index, indent=2) + "\n")
+
+    report: dict[str, object] = {
+        "topics": len(topics),
+        "columns_on_map": len(kept),
+        "columns_off_map": len(moved),
+        "columns_dropped": len(columns) - len(kept) - len(moved),
+        "providers": len(providers),
+        "unverified_llm": fill_jsonl is not None,
+        "fill": capability_map_mod.fill(kept, providers),
+    }
+    _write_atomic(out / "fill.json", json.dumps(report, indent=2) + "\n")
+    typer.echo(json.dumps(report, indent=2))
 
 
 def main() -> None:
