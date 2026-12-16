@@ -1,14 +1,26 @@
-"""LG-01 / LG-02: private-id and domain leak guard over outgoing diffs (fixtures only)."""
+"""LG-01 / LG-02 / LG-742 / LG-756: private-id and domain leak guard over outgoing diffs (fixtures only)."""
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "leak_check.py"
+
+
+def _load_module() -> Any:
+    spec = importlib.util.spec_from_file_location("leak_check_under_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 PRIVATE_IDS = (
     "zqx_private_topic",
     "zqx_secret_offer",
@@ -282,3 +294,123 @@ def test_non_http_urls_relative_paths_and_non_strings_ignored(repo: Path) -> Non
     proc = _run(repo)
     assert proc.returncode == 0, proc.stdout
     _assert_no_ids(proc)
+
+
+def test_csv_domain_website_and_suffix_columns_hit(repo: Path) -> None:
+    csv_domains = (
+        "csv-dom.test",
+        "csv-alt.test",
+        "csv-multi-a.test",
+        "csv-multi-b.test",
+        "csv-site.test",
+        "csv-web-a.test",
+        "csv-web-b.test",
+        "csv-profile.test",
+        "csv-src-a.test",
+        "csv-src-b.test",
+    )
+    _write(
+        repo / "scopes/priv/items.csv",
+        "name, Domain ,alt_domain,extra_domains,Website,websites,profile_url,source_urls\n"
+        'item1,WWW.CSV-DOM.TEST.,csv-alt.test,"csv-multi-a.test; csv-multi-b.test",'
+        "https://www.csv-site.test/home,"
+        '"https://csv-web-a.test/1, https://www.csv-web-b.test/2",'
+        "https://CSV-PROFILE.TEST/p,"
+        '"https://csv-src-a.test/a https://csv-src-b.test/b"\n',
+    )
+    _commit(
+        repo,
+        "notes.md",
+        "\n".join(
+            [
+                "dom: csv-dom.test",
+                "alt: CSV-ALT.TEST",
+                "m1: csv-multi-a.test",
+                "m2: csv-multi-b.test",
+                "site: https://www.csv-site.test/about",
+                "w1: csv-web-a.test",
+                "w2: csv-web-b.test",
+                "prof: csv-profile.test",
+                "s1: https://csv-src-a.test/x",
+                "s2: csv-src-b.test",
+            ]
+        )
+        + "\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 1
+    assert f"{len(csv_domains)} hit(s)" in proc.stdout
+    for idx, dom in enumerate(csv_domains, start=1):
+        assert f"notes.md:{idx}: private id (length {len(dom)})" in proc.stdout
+        assert dom not in proc.stdout.lower()
+        assert dom not in proc.stderr.lower()
+    _assert_no_ids(proc)
+
+
+def test_csv_utf8_bom_first_column_hit(repo: Path) -> None:
+    bom_path = repo / "scopes/priv/bom.csv"
+    bom_path.write_bytes(
+        b"\xef\xbb\xbfdomain,url\ncsv-bom-dom.test,https://www.csv-bom-url.test/page\n"
+    )
+    _commit(repo, "notes.md", "bom1: csv-bom-dom.test\nbom2: CSV-BOM-URL.TEST\n")
+    proc = _run(repo)
+    assert proc.returncode == 1
+    assert f"notes.md:1: private id (length {len('csv-bom-dom.test')})" in proc.stdout
+    assert f"notes.md:2: private id (length {len('csv-bom-url.test')})" in proc.stdout
+    for dom in ("csv-bom-dom.test", "csv-bom-url.test"):
+        assert dom not in proc.stdout.lower()
+        assert dom not in proc.stderr.lower()
+    _assert_no_ids(proc)
+
+
+def test_csv_ignores_non_domain_columns_relative_paths_and_non_http_schemes(repo: Path) -> None:
+    _write(
+        repo / "scopes/priv/other.csv",
+        "notes,description,url,urls\n"
+        "see ignored-note.test,visit https://ignored-desc.test/x,"
+        "/relative/path,"
+        '"mailto:info@csv-mail.test; ftp://ftp.csv-ftp.test/dump; javascript:alert(1); /local"\n',
+    )
+    _commit(
+        repo,
+        "notes.md",
+        "ignored-note.test ignored-desc.test /relative/path "
+        "mailto:info@csv-mail.test csv-mail.test ftp.csv-ftp.test javascript:alert(1)\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 0, proc.stdout
+    _assert_no_ids(proc)
+
+
+def test_csv_public_domains_in_origin_main_subtracted(repo: Path) -> None:
+    _write(
+        repo / "scopes/priv/public_overlap.csv",
+        "domain,website,base_url\n"
+        "barred.example,https://www.alpha-lingua.example/about,https://directory.example/list\n",
+    )
+    _commit(
+        repo,
+        "notes.md",
+        "public: barred.example alpha-lingua.example directory.example\n",
+    )
+    proc = _run(repo)
+    assert proc.returncode == 0, proc.stdout
+    _assert_no_ids(proc)
+
+
+def test_csv_malformed_empty_and_invalid_utf8_do_not_crash(tmp_path: Path) -> None:
+    pack = tmp_path / "scopes" / "priv"
+    pack.mkdir(parents=True)
+    (pack / "empty.csv").write_text("", encoding="utf-8")
+    (pack / "header_only.csv").write_text("domain,website\n", encoding="utf-8")
+    (pack / "bad_utf8.csv").write_bytes(b"\xff\xfe\x00invalid")
+    (pack / "nul_byte.csv").write_bytes(b"domain\ncsv-nul.test\x00bad\n")
+    (pack / "ragged.csv").write_text(
+        "domain,website\ncsv-ok.test\ncsv-ok2.test,https://csv-ragged.test/a,extra_col\n",
+        encoding="utf-8",
+    )
+    mod = _load_module()
+    ids = mod.collect_ids([pack])
+    assert "csv-ok.test" in ids
+    assert "csv-ok2.test" in ids
+    assert "csv-ragged.test" in ids

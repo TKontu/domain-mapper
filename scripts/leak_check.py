@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""LG-01/LG-02/LG-742: refuse outgoing diffs carrying private scope-pack ids or domains (D-003).
+"""LG-01/LG-02/LG-742/LG-756: refuse outgoing diffs carrying private pack ids or domains (D-003).
 
 Collects every ``id`` / ``*_id`` value, ``domain`` / ``domains`` / ``*_domains`` value, and
 normalized hostname from ``website``, ``url`` / ``*_url``, and ``urls`` / ``*_urls`` fields in the
-YAML files of each private pack under ``scopes/*/`` (``_example`` is public and skipped), drops
-tokens that already occur in the tracked public tree at ``origin/main`` (generic engine words and
-public domains), and checks the added lines of a git diff for whole-word/host matches. A matched
-token is NEVER printed: only file, line number and length. Exit 1 on a hit; exit 0 with
-"no private packs; skipped" when no pack is present (a skipped check is not a pass).
+YAML files and domain/URL columns in the CSV files of each private pack under ``scopes/*/``
+(``_example`` is public and skipped), drops tokens that already occur in the tracked public tree
+at ``origin/main`` (generic engine words and public domains), and checks the added lines of a git
+diff for whole-word/host matches. A matched token is NEVER printed: only file, line number and
+length. Exit 1 on a hit; exit 0 with "no private packs; skipped" when no pack is present (a skipped
+check is not a pass).
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import re
 import subprocess
 import sys
@@ -112,6 +114,36 @@ def private_packs(scopes_dir: Path) -> list[Path]:
     )
 
 
+def _is_domain_header(header: str) -> bool:
+    return header in ("domain", "domains") or header.endswith(("_domain", "_domains"))
+
+
+def _is_url_header(header: str) -> bool:
+    return header in ("website", "websites", "url", "urls") or header.endswith(("_url", "_urls"))
+
+
+def _collect_csv_ids(path: Path, out: set[str]) -> None:
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as fh:
+            for row in csv.DictReader(fh):
+                for key, value in row.items():
+                    if not isinstance(key, str) or not isinstance(value, str):
+                        continue
+                    header = key.strip().casefold()
+                    if _is_domain_header(header):
+                        for item in re.split(r"[;,\s]+", value):
+                            host = _normalize_domain(item)
+                            if host:
+                                out.add(host)
+                    elif _is_url_header(header):
+                        for item in re.split(r"[;,\s]+", value):
+                            host = _website_host(item)
+                            if host:
+                                out.add(host)
+    except (csv.Error, UnicodeDecodeError, OSError):
+        return
+
+
 def collect_ids(packs: list[Path]) -> set[str]:
     ids: set[str] = set()
     for pack in packs:
@@ -121,6 +153,8 @@ def collect_ids(packs: list[Path]) -> set[str]:
                     _walk_ids(doc, ids)
             except (yaml.YAMLError, UnicodeDecodeError, OSError):
                 continue
+        for path in sorted(pack.rglob("*.csv")):
+            _collect_csv_ids(path, ids)
     return ids
 
 
