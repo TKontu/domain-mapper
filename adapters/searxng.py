@@ -27,8 +27,10 @@ and caps socket reads at ``max_bytes + 1`` bytes.
 
 Bound: one response body in memory, capped at ``max_response_bytes`` (default
 :data:`MAX_RESPONSE_BYTES`, 4 MiB) in both the default transport and the
-post-read backstop; at most ``query.limit`` results; page 1 only. No
-pagination, retries, rate limiting or caching.
+post-read backstop; at most ``query.limit`` results; page 1 only; at most one
+retry (2 GETs total) after ``retry_delay`` on transient HTTP statuses
+(:data:`TRANSIENT_STATUSES`: 408, 429, 500, 502, 503, 504). No pagination, rate
+limiting or caching.
 
 ``from_env()`` reads ``SEARXNG_URL`` (mirrors ``FirecrawlFetcher.from_env``).
 The first production caller is the CLI ``web-search`` command (DS-01); Discover
@@ -40,9 +42,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from http.client import responses as _HTTP_REASONS
 from typing import Any, Final, Protocol
 from urllib.parse import urlencode, urlsplit
@@ -51,16 +54,20 @@ from adapters.embedding import HttpResponse
 from adapters.search import Search, SearchError, SearchQuery, SearchResult
 
 __all__ = [
+    "DEFAULT_RETRY_DELAY_SECONDS",
     "HttpResponse",
     "MAX_RESPONSE_BYTES",
     "SearxngSearch",
+    "TRANSIENT_STATUSES",
     "Transport",
     "urllib_get_transport",
 ]
 
 BACKEND: Final = "searxng"
 DEFAULT_TIMEOUT_SECONDS: Final = 10.0
+DEFAULT_RETRY_DELAY_SECONDS: Final = 1.0
 MAX_RESPONSE_BYTES: Final = 4 * 1024 * 1024
+TRANSIENT_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504})
 _ENV_VAR: Final = "SEARXNG_URL"
 
 
@@ -117,6 +124,17 @@ def _validate_timeout(timeout: float) -> float:
     return float(timeout)
 
 
+def _validate_retry_delay(retry_delay: float) -> float:
+    if (
+        isinstance(retry_delay, bool)
+        or not isinstance(retry_delay, (int, float))
+        or not math.isfinite(retry_delay)
+        or retry_delay < 0
+    ):
+        raise ValueError("retry_delay must be a finite number of seconds >= 0")
+    return float(retry_delay)
+
+
 class SearxngSearch:
     """:class:`~adapters.search.Search` over a SearXNG instance's JSON API."""
 
@@ -127,12 +145,16 @@ class SearxngSearch:
         transport: Transport | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
+        retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if not _is_http_url(base_url):
             raise ValueError("base_url must be an http(s) URL")
         self._base = base_url.rstrip("/")
         self._timeout = _validate_timeout(timeout)
         self._max_response_bytes = _positive_int("max_response_bytes", max_response_bytes)
+        self._retry_delay = _validate_retry_delay(retry_delay)
+        self._sleep = sleep
         if transport is None:
             limit = self._max_response_bytes
 
@@ -152,6 +174,8 @@ class SearxngSearch:
         transport: Transport | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
+        retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> SearxngSearch:
         """Build from ``SEARXNG_URL``; ``ValueError`` names the variable, never its value."""
         base_url = os.environ.get(_ENV_VAR, "").strip()
@@ -164,6 +188,8 @@ class SearxngSearch:
             transport=transport,
             timeout=timeout,
             max_response_bytes=max_response_bytes,
+            retry_delay=retry_delay,
+            sleep=sleep,
         )
 
     def __repr__(self) -> str:  # never expose the instance URL
@@ -181,15 +207,21 @@ class SearxngSearch:
             params["language"] = lang
         return f"{self._base}/search?{urlencode(params)}"
 
-    def _fetch(self, url: str) -> list[Any]:
+    def _get_once(self, url: str) -> HttpResponse:
         try:
-            response = self._transport(
+            return self._transport(
                 url, headers={"Accept": "application/json"}, timeout=self._timeout
             )
         except SearchError:
             raise
         except Exception as exc:
             raise SearchError(f"transport failed: {type(exc).__name__}") from None
+
+    def _fetch(self, url: str) -> list[Any]:
+        response = self._get_once(url)
+        if response.status in TRANSIENT_STATUSES:
+            self._sleep(self._retry_delay)
+            response = self._get_once(url)
         if not 200 <= response.status < 300:
             reason = _HTTP_REASONS.get(response.status, "error")
             raise SearchError(f"HTTP {response.status} {reason}")
