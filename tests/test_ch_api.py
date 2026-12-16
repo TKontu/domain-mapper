@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import math
+import urllib.error
 from datetime import UTC, date, datetime
+from http.client import HTTPMessage
 from pathlib import Path
 
 import pytest
 
 import adapters.ch_api as ch_api_module
-from adapters.ch_api import API, DELAY_S, KEY_ENV, OGL_NOTICE, ChApiRegister
+from adapters.ch_api import (
+    API,
+    DELAY_S,
+    KEY_ENV,
+    OGL_NOTICE,
+    SEARCH_API,
+    ChApiRegister,
+    _http_get,
+)
 from adapters.registers import RegisterError
 
 BODY = (Path(__file__).parent / "fixtures" / "ch_api" / "00000006.json").read_bytes()
@@ -154,7 +166,6 @@ def _search_body(*titles: str) -> bytes:
 
 
 def test_named_exact_match_with_receipt() -> None:
-    from adapters.ch_api import SEARCH_API
 
     body = _search_body("ACME WIDGETS LIMITED", "ACME WIDGETS HOLDINGS LIMITED")
     get = FakeGet(body)
@@ -225,8 +236,19 @@ def test_named_skips_foreign_legal_form_without_request(name: str) -> None:
     assert get.calls == [] and register.requests == 0 and register.skipped_foreign == 1
 
 
-@pytest.mark.parametrize("name", ["Example Ltd", "Example SA", "Example PLC", "Example Inc",
-                                  "Example Limited", "Example LLP", "Example SL", "Boy"])  # fmt: skip
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Example Ltd",
+        "Example SA",
+        "Example PLC",
+        "Example Inc",
+        "Example Limited",
+        "Example LLP",
+        "Example SL",
+        "Boy",
+    ],
+)
 def test_named_still_searches_uk_or_ambiguous_forms(name: str) -> None:
     get = FakeGet(b'{"items": []}')
     register = _register(get)
@@ -238,3 +260,359 @@ def test_named_offline_foreign_form_not_in_would_fetch() -> None:
     register = ChApiRegister(name="ch", get=FakeGet(b""), key=lambda: None, offline=True)
     assert register.named("Example Oy", "GB") == []
     assert register.would_fetch == set() and register.skipped_foreign == 1
+
+
+# AD-763A: response-size capping, HTTPError.close(), RecursionError guard,
+# strict validation, and bounded single transient HTTP retry.
+
+
+class SequenceGet:
+    def __init__(self, outcomes: list[bytes | Exception]) -> None:
+        self._outcomes = list(outcomes)
+        self.calls: list[tuple[str, str]] = []
+
+    def __call__(self, url: str, key: str) -> bytes:
+        self.calls.append((url, key))
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class _TrackingHTTPError(urllib.error.HTTPError):
+    def __init__(self, code: int, msg: str | None = None, url: str = API + NUMBER) -> None:
+        super().__init__(url, code, msg or f"HTTP {code}", HTTPMessage(), io.BytesIO(b"err"))
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+        super().close()
+
+
+class _FakeResponse:
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+        self.read_sizes: list[int | None] = []
+
+    def read(self, size: int | None = None) -> bytes:
+        self.read_sizes.append(size)
+        return self._payload if size is None else self._payload[:size]
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def test_constants_match_contract_and_exported() -> None:
+    assert ch_api_module.MAX_RESPONSE_BYTES == 4 * 1024 * 1024
+    assert ch_api_module.DEFAULT_RETRY_DELAY_S == 1.0
+    assert ch_api_module.TRANSIENT_STATUSES == frozenset({408, 429, 500, 502, 503, 504})
+    for name in ("MAX_RESPONSE_BYTES", "DEFAULT_RETRY_DELAY_S", "TRANSIENT_STATUSES"):
+        assert name in ch_api_module.__all__
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, False, 1.5, "10"])
+def test_http_get_rejects_invalid_max_bytes(bad: object) -> None:
+    with pytest.raises(ValueError, match="max_bytes"):
+        _http_get("https://example.invalid/ok", "k", max_bytes=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, False, 1.5, "10"])
+def test_init_rejects_invalid_max_response_bytes(bad: object) -> None:
+    with pytest.raises(ValueError, match="max_response_bytes"):
+        ChApiRegister(
+            name="ch",
+            get=FakeGet(BODY),
+            key=lambda: "k",
+            max_response_bytes=bad,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("bad", [-0.1, math.nan, math.inf, -math.inf, True, False, "1"])
+def test_init_rejects_invalid_retry_delay(bad: object) -> None:
+    with pytest.raises(ValueError, match="retry_delay"):
+        ChApiRegister(
+            name="ch",
+            get=FakeGet(BODY),
+            key=lambda: "k",
+            retry_delay=bad,  # type: ignore[arg-type]
+        )
+
+
+def test_http_get_reads_bounded_bytes_and_rejects_oversized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ch_api_module.time, "sleep", lambda _: None)
+    exact_resp = _FakeResponse(b"12345")
+    monkeypatch.setattr(ch_api_module.urllib.request, "urlopen", lambda req, timeout: exact_resp)
+    assert _http_get("https://example.invalid/ok", "k", max_bytes=5, _last=[0.0]) == b"12345"
+    assert exact_resp.read_sizes == [6]
+
+    over_resp = _FakeResponse(b"1234567890")
+    monkeypatch.setattr(ch_api_module.urllib.request, "urlopen", lambda req, timeout: over_resp)
+    with pytest.raises(RegisterError, match="exceeds 5 bytes"):
+        _http_get("https://example.invalid/big", "k", max_bytes=5, _last=[0.0])
+    assert over_resp.read_sizes == [6]
+
+
+def test_http_get_closes_http_error_on_404_and_reraise(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ch_api_module.time, "sleep", lambda _: None)
+
+    err404 = _TrackingHTTPError(404)
+
+    def _boom_404(req: object, timeout: float) -> object:
+        raise err404
+
+    monkeypatch.setattr(ch_api_module.urllib.request, "urlopen", _boom_404)
+    assert _http_get("https://example.invalid/missing", "k", _last=[0.0]) == b""
+    assert err404.closed is True
+
+    err503 = _TrackingHTTPError(503)
+
+    def _boom_503(req: object, timeout: float) -> object:
+        raise err503
+
+    monkeypatch.setattr(ch_api_module.urllib.request, "urlopen", _boom_503)
+    with pytest.raises(urllib.error.HTTPError):
+        _http_get("https://example.invalid/err", "k", _last=[0.0])
+    assert err503.closed is True
+
+
+def test_default_get_enforces_max_response_bytes_during_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ch_api_module.time, "sleep", lambda _: None)
+
+    resp_lookup = _FakeResponse(b"x" * 20)
+    monkeypatch.setattr(ch_api_module.urllib.request, "urlopen", lambda req, timeout: resp_lookup)
+    register = ChApiRegister(name="ch", key=lambda: "k", max_response_bytes=10)
+    with pytest.raises(RegisterError, match="exceeds 10 bytes"):
+        register.lookup(NUMBER)
+    assert resp_lookup.read_sizes == [11]
+    assert register.receipt_for(NUMBER) is None
+
+    resp_named = _FakeResponse(b"y" * 20)
+    monkeypatch.setattr(ch_api_module.urllib.request, "urlopen", lambda req, timeout: resp_named)
+    with pytest.raises(RegisterError, match="exceeds 10 bytes"):
+        register.named("Acme Widgets", "GB")
+    assert resp_named.read_sizes == [11]
+
+
+def test_injected_get_enforces_max_response_bytes_post_read_lookup() -> None:
+    exact = ChApiRegister(
+        name="ch", get=FakeGet(BODY), key=lambda: "k", max_response_bytes=len(BODY)
+    )
+    assert exact.lookup(NUMBER) is not None
+    assert exact.receipt_for(NUMBER) is not None
+
+    sleeps: list[float] = []
+    get = FakeGet(BODY)
+    too_small = ChApiRegister(
+        name="ch",
+        get=get,
+        key=lambda: "k",
+        max_response_bytes=len(BODY) - 1,
+        sleep=sleeps.append,
+    )
+    with pytest.raises(RegisterError, match="exceeds"):
+        too_small.lookup(NUMBER)
+    assert too_small.receipt_for(NUMBER) is None
+    assert len(get.calls) == 1 and too_small.requests == 1 and sleeps == []
+    # Not cached: a second lookup attempts again.
+    with pytest.raises(RegisterError, match="exceeds"):
+        too_small.lookup(NUMBER)
+    assert len(get.calls) == 2 and too_small.requests == 2
+
+
+def test_injected_get_enforces_max_response_bytes_post_read_named() -> None:
+    body = _search_body("ACME WIDGETS LIMITED")
+    exact = ChApiRegister(
+        name="ch", get=FakeGet(body), key=lambda: "k", max_response_bytes=len(body)
+    )
+    assert len(exact.named("Acme Widgets Limited", "GB")) == 1
+
+    sleeps: list[float] = []
+    get = FakeGet(body)
+    too_small = ChApiRegister(
+        name="ch",
+        get=get,
+        key=lambda: "k",
+        max_response_bytes=len(body) - 1,
+        sleep=sleeps.append,
+    )
+    with pytest.raises(RegisterError, match="exceeds"):
+        too_small.named("Acme Widgets Limited", "GB")
+    assert len(get.calls) == 1 and too_small.requests == 1 and sleeps == []
+
+
+def test_register_error_from_get_is_preserved_without_double_wrapping() -> None:
+    original = RegisterError("response exceeds 10 bytes")
+    sleeps: list[float] = []
+    get = FakeGet(original)
+    register = ChApiRegister(name="ch", get=get, key=lambda: "k", sleep=sleeps.append)
+
+    with pytest.raises(RegisterError) as info_lookup:
+        register.lookup(NUMBER)
+    assert info_lookup.value is original
+
+    with pytest.raises(RegisterError) as info_named:
+        register.named("Acme Widgets", "GB")
+    assert info_named.value is original
+    assert sleeps == [] and register.requests == 2
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504])
+def test_lookup_transient_http_error_retries_once_and_succeeds(status: int) -> None:
+    err = _TrackingHTTPError(status)
+    get = SequenceGet([err, BODY])
+    sleeps: list[float] = []
+    register = ChApiRegister(
+        name="ch",
+        get=get,
+        key=lambda: "k",
+        clock=lambda: NOW,
+        retry_delay=0.25,
+        sleep=sleeps.append,
+    )
+    record = register.lookup(NUMBER)
+    assert record is not None and record.register_id == NUMBER
+    assert err.closed is True
+    assert sleeps == [0.25]
+    assert get.calls == [(API + NUMBER, "k"), (API + NUMBER, "k")]
+    assert register.requests == 2
+    assert register.receipt_for(NUMBER) is not None
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504])
+def test_named_transient_http_error_retries_once_and_succeeds(status: int) -> None:
+    body = _search_body("ACME WIDGETS LIMITED")
+    err = _TrackingHTTPError(status, url=SEARCH_API + "Acme%20Widgets")
+    get = SequenceGet([err, body])
+    sleeps: list[float] = []
+    register = ChApiRegister(
+        name="ch",
+        get=get,
+        key=lambda: "k",
+        clock=lambda: NOW,
+        retry_delay=0.25,
+        sleep=sleeps.append,
+    )
+    records = register.named("Acme Widgets", "GB")
+    assert len(records) == 1
+    assert err.closed is True
+    assert sleeps == [0.25]
+    assert len(get.calls) == 2 and register.requests == 2
+    assert register.receipt_for(records[0].register_id) is not None
+
+
+def test_transient_http_error_with_zero_retry_delay_skips_sleep() -> None:
+    err = _TrackingHTTPError(503)
+    get = SequenceGet([err, BODY])
+    sleeps: list[float] = []
+    register = ChApiRegister(
+        name="ch", get=get, key=lambda: "k", retry_delay=0.0, sleep=sleeps.append
+    )
+    assert register.lookup(NUMBER) is not None
+    assert err.closed is True and sleeps == [] and register.requests == 2
+
+
+def test_lookup_transient_http_error_exhausted_closes_both_and_hides_key() -> None:
+    secret = "super-secret-ch-key"
+    err1 = _TrackingHTTPError(502, msg=f"bad gateway {secret}")
+    err2 = _TrackingHTTPError(503, msg=f"unavailable {secret}")
+    get = SequenceGet([err1, err2])
+    sleeps: list[float] = []
+    register = ChApiRegister(
+        name="ch", get=get, key=lambda: secret, retry_delay=0.5, sleep=sleeps.append
+    )
+    with pytest.raises(RegisterError, match="fetch failed") as info:
+        register.lookup(NUMBER)
+    assert secret not in str(info.value)
+    assert err1.closed is True and err2.closed is True
+    assert sleeps == [0.5]
+    assert len(get.calls) == 2 and register.requests == 2
+    assert register.receipt_for(NUMBER) is None
+
+
+def test_named_transient_http_error_exhausted_with_oserror_hides_key() -> None:
+    secret = "super-secret-ch-key"
+    err1 = _TrackingHTTPError(429, msg=f"rate limited {secret}")
+    err2 = OSError(f"reset {secret}")
+    get = SequenceGet([err1, err2])
+    sleeps: list[float] = []
+    register = ChApiRegister(
+        name="ch", get=get, key=lambda: secret, retry_delay=0.5, sleep=sleeps.append
+    )
+    with pytest.raises(RegisterError, match="search failed") as info:
+        register.named("Acme Widgets", "GB")
+    assert secret not in str(info.value)
+    assert err1.closed is True
+    assert sleeps == [0.5]
+    assert len(get.calls) == 2 and register.requests == 2
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_non_transient_http_error_not_retried_and_closed(status: int) -> None:
+    secret = "secret-token-xyz"
+    err_lookup = _TrackingHTTPError(status, msg=f"denied {secret}")
+    get_lookup = SequenceGet([err_lookup, BODY])
+    sleeps: list[float] = []
+    reg_lookup = ChApiRegister(
+        name="ch", get=get_lookup, key=lambda: secret, retry_delay=0.5, sleep=sleeps.append
+    )
+    with pytest.raises(RegisterError, match="fetch failed") as info_lookup:
+        reg_lookup.lookup(NUMBER)
+    assert secret not in str(info_lookup.value)
+    assert err_lookup.closed is True and sleeps == [] and reg_lookup.requests == 1
+    assert reg_lookup.receipt_for(NUMBER) is None
+
+    err_named = _TrackingHTTPError(status, msg=f"denied {secret}")
+    get_named = SequenceGet([err_named, _search_body("ACME WIDGETS")])
+    reg_named = ChApiRegister(
+        name="ch", get=get_named, key=lambda: secret, retry_delay=0.5, sleep=sleeps.append
+    )
+    with pytest.raises(RegisterError, match="search failed") as info_named:
+        reg_named.named("Acme Widgets", "GB")
+    assert secret not in str(info_named.value)
+    assert err_named.closed is True and sleeps == [] and reg_named.requests == 1
+
+
+def test_plain_os_error_is_not_retried() -> None:
+    sleeps: list[float] = []
+    get_lookup = SequenceGet([OSError("connection reset"), BODY])
+    reg_lookup = ChApiRegister(
+        name="ch", get=get_lookup, key=lambda: "k", retry_delay=0.5, sleep=sleeps.append
+    )
+    with pytest.raises(RegisterError, match="fetch failed"):
+        reg_lookup.lookup(NUMBER)
+    assert sleeps == [] and reg_lookup.requests == 1
+
+    get_named = SequenceGet([OSError("connection reset"), _search_body("ACME WIDGETS")])
+    reg_named = ChApiRegister(
+        name="ch", get=get_named, key=lambda: "k", retry_delay=0.5, sleep=sleeps.append
+    )
+    with pytest.raises(RegisterError, match="search failed"):
+        reg_named.named("Acme Widgets", "GB")
+    assert sleeps == [] and reg_named.requests == 1
+
+
+def test_deeply_nested_json_recursion_error_maps_to_register_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(text: str) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(ch_api_module.json, "loads", _boom)
+    sleeps: list[float] = []
+    get = FakeGet(b"{}")
+    register = ChApiRegister(name="ch", get=get, key=lambda: "k", sleep=sleeps.append)
+
+    with pytest.raises(RegisterError, match="bad response"):
+        register.lookup(NUMBER)
+    assert register.receipt_for(NUMBER) is None
+
+    with pytest.raises(RegisterError, match="bad search response"):
+        register.named("Acme Widgets", "GB")
+    assert sleeps == [] and register.requests == 2
