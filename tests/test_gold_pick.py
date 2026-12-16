@@ -21,9 +21,11 @@ from core.entity_store import Entity
 from core.gold_pick import (
     Cell,
     FrozenEvidence,
+    GoldPickBudgetExceeded,
     GoldPickError,
     is_readable,
     make_cloud_judge,
+    pick_cells,
     prior_cloud_spend,
     trim_to_passage,
 )
@@ -367,10 +369,152 @@ def test_per_run_budget_stops_before_exceeding_call(engine, tmp_path, cloud_env,
     result = pick(engine, tmp_path / "out", "--entities", "2", "--per-entity", "1", "--clean")
     assert result.exit_code == 2
     assert "per-run budget" in result.output
+    assert "picked 1/2 cells" in result.output
+    assert "1 target left" in result.output
+    assert "6 open candidates left" in result.output
+    assert "judged 1" in result.output
+    assert "DM_LLM_BUDGET_USD" in result.output
+    assert "--entities" in result.output
     assert transport.calls == 1
     assert len(llm_rows(engine)) == 1
     assert not (tmp_path / "out" / "cells.jsonl").exists()
     assert not (tmp_path / "out" / "cells.key.jsonl").exists()
+    with Session(engine) as session:
+        runs = list(session.query(Run).filter(Run.stage == "gold-pick"))
+        assert len(runs) == 1
+        assert runs[0].status == "failed"
+
+
+def test_per_run_budget_stops_at_zero_picked_cli(engine, tmp_path, cloud_env, monkeypatch):
+    standard_db(engine)
+    # worst_case_cost is ~2.2 USD at 1000/1000 -> budget 0.5 refuses before call 1.
+    monkeypatch.setenv("DM_LLM_BUDGET_USD", "0.5")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_IN", "1000")
+    monkeypatch.setenv("DM_CLOUD_COST_PER_MTOK_OUT", "1000")
+    transport = FakeTransport()
+    use_transport(monkeypatch, transport)
+    result = pick(engine, tmp_path / "out", "--entities", "2", "--per-entity", "1", "--clean")
+    assert result.exit_code == 2
+    assert "per-run budget" in result.output
+    assert "picked 0/2 cells" in result.output
+    assert "2 target left" in result.output
+    assert "8 open candidates left" in result.output
+    assert "judged 0" in result.output
+    assert "DM_LLM_BUDGET_USD" in result.output
+    assert "--entities" in result.output
+    assert transport.calls == 0
+    assert len(llm_rows(engine)) == 0
+    assert not (tmp_path / "out" / "cells.jsonl").exists()
+    assert not (tmp_path / "out" / "cells.key.jsonl").exists()
+
+
+def test_pick_cells_budget_exceeded_mid_run_and_zero_picked(engine):
+    standard_db(engine)
+    criteria = {
+        "iso17100": "Is ISO 17100 certified?",
+        "public_terms": "Are general terms published?",
+    }
+    with Session(engine) as session, session.begin():
+        run = Run(stage="gold-pick", status="running", started_at=datetime.now(UTC))
+        session.add(run)
+        session.flush()
+        run_id = run.id
+
+    def log_call(cost: float):
+        def _complete(_prompt: str) -> dict[str, object]:
+            with Session(engine) as session, session.begin():
+                session.add(
+                    LlmCall(
+                        run_id=run_id,
+                        model="cloud-test",
+                        purpose="gold_clean",
+                        prompt_hash="a" * 64,
+                        cost=cost,
+                    )
+                )
+            return {"accept": True, "reason": "ok", "passages": [""]}
+
+        return _complete
+
+    # Zero-picked case: budget too small for even the first call (worst ~2.2 USD).
+    zero_judge = make_cloud_judge(
+        log_call(1.1),
+        engine,
+        model="cloud-test",
+        budget_usd=0.5,
+        rate_in=1000.0,
+        rate_out=1000.0,
+        max_tokens=1024,
+        run_id=run_id,
+    )
+    with pytest.raises(GoldPickBudgetExceeded) as zero_info:
+        pick_cells(engine, "example", criteria, entities=2, per_entity=1, judge=zero_judge)
+    zero_exc = zero_info.value
+    assert isinstance(zero_exc, GoldPickError)
+    assert "per-run budget" in str(zero_exc)
+    assert "picked 0/2 cells" in str(zero_exc)
+    assert "2 target left" in str(zero_exc)
+    assert "8 open candidates left" in str(zero_exc)
+    assert "judged 0" in str(zero_exc)
+    assert zero_exc.picked == 0
+    assert zero_exc.target == 2
+    assert zero_exc.remaining_target == 2
+    assert zero_exc.remaining_candidates == 8
+    assert zero_exc.judged == 0
+    assert zero_exc.spent_usd == pytest.approx(0.0)
+    assert zero_exc.budget_usd == pytest.approx(0.5)
+    assert zero_exc.worst_usd > 0.5
+
+    # Mid-run case (per-run): budget 3.0 allows 1 call (cost 1.1), refuses call 2 (1.1 + ~2.2 > 3.0).
+    mid_judge = make_cloud_judge(
+        log_call(1.1),
+        engine,
+        model="cloud-test",
+        budget_usd=3.0,
+        rate_in=1000.0,
+        rate_out=1000.0,
+        max_tokens=1024,
+        run_id=run_id,
+    )
+    with pytest.raises(GoldPickBudgetExceeded) as mid_info:
+        pick_cells(engine, "example", criteria, entities=2, per_entity=1, judge=mid_judge)
+    mid_exc = mid_info.value
+    assert isinstance(mid_exc, GoldPickError)
+    assert "per-run budget" in str(mid_exc)
+    assert "picked 1/2 cells" in str(mid_exc)
+    assert "1 target left" in str(mid_exc)
+    assert "6 open candidates left" in str(mid_exc)
+    assert "judged 1" in str(mid_exc)
+    assert mid_exc.picked == 1
+    assert mid_exc.target == 2
+    assert mid_exc.remaining_target == 1
+    assert mid_exc.remaining_candidates == 6
+    assert mid_exc.judged == 1
+    assert mid_exc.spent_usd == pytest.approx(1.1)
+    assert mid_exc.budget_usd == pytest.approx(3.0)
+    assert mid_exc.spent_usd + mid_exc.worst_usd > mid_exc.budget_usd
+
+    # Legacy cumulative mode (run_id=None) keeps "budget" wording and attaches remaining counts.
+    legacy_judge = make_cloud_judge(
+        log_call(1.1),
+        engine,
+        model="cloud-test",
+        budget_usd=1.5,
+        rate_in=1000.0,
+        rate_out=1000.0,
+        max_tokens=1024,
+        run_id=None,
+    )
+    with pytest.raises(GoldPickBudgetExceeded) as legacy_info:
+        pick_cells(engine, "example", criteria, entities=2, per_entity=1, judge=legacy_judge)
+    legacy_exc = legacy_info.value
+    assert "budget:" in str(legacy_exc)
+    assert "per-run budget" not in str(legacy_exc)
+    assert legacy_exc.picked == 0
+    assert legacy_exc.target == 2
+    assert legacy_exc.remaining_target == 2
+    assert legacy_exc.remaining_candidates == 8
+    assert legacy_exc.judged == 0
 
 
 def test_prior_cloud_spend_and_make_cloud_judge_run_id_modes(engine):
@@ -458,8 +602,18 @@ def test_prior_cloud_spend_and_make_cloud_judge_run_id_modes(engine):
         max_tokens=1024,
         run_id=lambda: r2_id,
     )
-    with pytest.raises(GoldPickError, match="per-run budget"):
+    with pytest.raises(GoldPickBudgetExceeded, match="per-run budget") as tight_info:
         tight_judge(cell)
+    tight_exc = tight_info.value
+    assert isinstance(tight_exc, GoldPickError)
+    assert tight_exc.spent_usd == pytest.approx(0.25)
+    assert tight_exc.budget_usd == pytest.approx(0.26)
+    assert tight_exc.worst_usd > 0.01
+    assert tight_exc.picked is None
+    assert tight_exc.target is None
+    assert tight_exc.remaining_target is None
+    assert tight_exc.remaining_candidates is None
+    assert tight_exc.judged is None
     assert len(called) == 1
 
 

@@ -62,6 +62,33 @@ class GoldPickError(ValueError):
     """Gold pick cannot proceed (bad arguments or a budget refusal)."""
 
 
+class GoldPickBudgetExceeded(GoldPickError):
+    """Cloud judge stopped because the next call would exceed ``DM_LLM_BUDGET_USD``."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        spent_usd: float,
+        worst_usd: float,
+        budget_usd: float,
+        picked: int | None = None,
+        target: int | None = None,
+        remaining_target: int | None = None,
+        remaining_candidates: int | None = None,
+        judged: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.spent_usd = spent_usd
+        self.worst_usd = worst_usd
+        self.budget_usd = budget_usd
+        self.picked = picked
+        self.target = target
+        self.remaining_target = remaining_target
+        self.remaining_candidates = remaining_candidates
+        self.judged = judged
+
+
 def is_readable(text: str) -> bool:
     """Length/printable heuristic: 40..6000 chars, >=97% printable, >=50% letters/space."""
     if not MIN_EVIDENCE_CHARS <= len(text) <= MAX_EVIDENCE_CHARS:
@@ -326,8 +353,29 @@ def pick_cells(
             if max_judge_calls is not None and result.judged >= max_judge_calls:
                 result.exhausted_calls = True
                 return result
+            try:
+                verdict = judge(cell)
+            except GoldPickBudgetExceeded as exc:
+                picked = len(result.cells)
+                target = entities * per_entity
+                remaining_target = max(target - picked, 0)
+                remaining_candidates = len(open_)
+                raise GoldPickBudgetExceeded(
+                    f"{exc}; picked {picked}/{target} cells "
+                    f"({remaining_target} target left, "
+                    f"{remaining_candidates} open candidates left; "
+                    f"judged {result.judged}). "
+                    f"Raise DM_LLM_BUDGET_USD or lower --entities/--per-entity and retry.",
+                    spent_usd=exc.spent_usd,
+                    worst_usd=exc.worst_usd,
+                    budget_usd=exc.budget_usd,
+                    picked=picked,
+                    target=target,
+                    remaining_target=remaining_target,
+                    remaining_candidates=remaining_candidates,
+                    judged=result.judged,
+                ) from exc
             result.judged += 1
-            verdict = judge(cell)
             if not verdict.accept:
                 result.rejected += 1
                 continue
@@ -446,8 +494,9 @@ def make_cloud_judge(
     """Wrap ``complete(prompt) -> parsed JSON`` with a budget check.
 
     Before every call the logged spend (:func:`prior_cloud_spend`) plus the call's
-    :func:`worst_case_cost` must stay within ``budget_usd``; otherwise :class:`GoldPickError`
-    is raised and no call is made. When ``run_id`` (an ``int`` or zero-arg callable returning
+    :func:`worst_case_cost` must stay within ``budget_usd``; otherwise
+    :class:`GoldPickBudgetExceeded` (a :class:`GoldPickError` subclass) is raised and no call is
+    made. When ``run_id`` (an ``int`` or zero-arg callable returning
     one) is provided, the cap is enforced per run (``LlmCall.run_id == run_id``); when ``None``,
     the legacy cumulative query is used. A budget or rate of zero refuses to build (cap must
     be live).
@@ -466,9 +515,12 @@ def make_cloud_judge(
         worst = worst_case_cost(prompt, rate_in=rate_in, rate_out=rate_out, max_tokens=max_tokens)
         if spent + worst > budget_usd:
             label = "per-run budget" if rid is not None else "budget"
-            raise GoldPickError(
+            raise GoldPickBudgetExceeded(
                 f"{label}: spent {spent:.4f} USD + next call up to {worst:.4f} USD"
-                f" exceeds DM_LLM_BUDGET_USD {budget_usd:.4f}"
+                f" exceeds DM_LLM_BUDGET_USD {budget_usd:.4f}",
+                spent_usd=spent,
+                worst_usd=worst,
+                budget_usd=budget_usd,
             )
         parsed = complete(prompt) or {}
         passages = parsed.get("passages")
