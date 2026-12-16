@@ -37,6 +37,7 @@ from __future__ import annotations
 import codecs
 import http.client
 import ipaddress
+import math
 import re
 import socket
 import ssl
@@ -108,14 +109,16 @@ def _connect(address: tuple[str, int], timeout: float, *_: object) -> socket.soc
     raise error
 
 
-def _connection(scheme: str, host: str, port: int | None) -> http.client.HTTPConnection:
+def _connection(
+    scheme: str, host: str, port: int | None, timeout: float = _READ_TIMEOUT_S
+) -> http.client.HTTPConnection:
     connection: http.client.HTTPConnection
     if scheme == "https":
         connection = http.client.HTTPSConnection(
-            host, port, timeout=_READ_TIMEOUT_S, context=ssl.create_default_context()
+            host, port, timeout=timeout, context=ssl.create_default_context()
         )
     else:
-        connection = http.client.HTTPConnection(host, port, timeout=_READ_TIMEOUT_S)
+        connection = http.client.HTTPConnection(host, port, timeout=timeout)
     # The stdlib's own hook for the TCP connect; TLS still verifies the host name.
     connection._create_connection = _connect  # type: ignore[attr-defined]
     return connection
@@ -132,9 +135,39 @@ class DocumentFetcher:
         user_agent: str,
         accept_redirect: Callable[[str], bool],
         max_bytes: int = DEFAULT_MAX_BYTES,
+        max_redirects: int = _MAX_REDIRECTS,
+        read_timeout: float = _READ_TIMEOUT_S,
+        total_timeout: float = _TOTAL_TIMEOUT_S,
     ) -> None:
-        if max_bytes < 1:
-            raise ValueError("max_bytes must be positive")
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive integer")
+        if (
+            not isinstance(user_agent, str)
+            or not user_agent.strip()
+            or "\r" in user_agent
+            or "\n" in user_agent
+        ):
+            raise ValueError("user_agent must be a non-empty single-line string")
+        if (
+            isinstance(max_redirects, bool)
+            or not isinstance(max_redirects, int)
+            or max_redirects < 0
+        ):
+            raise ValueError("max_redirects must be a non-negative integer")
+        if (
+            isinstance(read_timeout, bool)
+            or not isinstance(read_timeout, (int, float))
+            or not math.isfinite(read_timeout)
+            or read_timeout <= 0
+        ):
+            raise ValueError("read_timeout must be a positive finite number")
+        if (
+            isinstance(total_timeout, bool)
+            or not isinstance(total_timeout, (int, float))
+            or not math.isfinite(total_timeout)
+            or total_timeout <= 0
+        ):
+            raise ValueError("total_timeout must be a positive finite number")
         self._headers = {
             "User-Agent": user_agent,
             "Accept": self._accept,
@@ -142,11 +175,14 @@ class DocumentFetcher:
         }
         self._accept_redirect = accept_redirect
         self._max_bytes = max_bytes
+        self._max_redirects = max_redirects
+        self._read_timeout = float(read_timeout)
+        self._total_timeout = float(total_timeout)
 
     def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
         """GET ``url``; ``render_js`` is accepted for the protocol and changes nothing."""
-        deadline = time.monotonic() + _TOTAL_TIMEOUT_S
-        for _ in range(_MAX_REDIRECTS + 1):
+        deadline = time.monotonic() + self._total_timeout
+        for _ in range(self._max_redirects + 1):
             try:
                 outcome = self._get(url, deadline)
             except FetchError:
@@ -164,13 +200,17 @@ class DocumentFetcher:
 
     def _get(self, url: str, deadline: float) -> FetchResult | str:
         """One request: the response, or the absolute address it redirects to."""
+        if "\r" in url or "\n" in url:
+            raise FetchError("URL must not contain CR or LF")
         parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
+        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
             raise FetchError("not an http(s) URL")
         target = quote(parts.path or "/", safe="/%:@!$&'()*+,;=~")
         if parts.query:
             target += "?" + quote(parts.query, safe="/%:@!$&'()*+,;=~?")
-        connection = _connection(parts.scheme, parts.hostname, parts.port)
+        connection = _connection(
+            parts.scheme, parts.hostname, parts.port, timeout=self._read_timeout
+        )
         try:
             connection.request("GET", target, headers=self._headers)
             response = connection.getresponse()
@@ -211,13 +251,15 @@ class DocumentFetcher:
 
     @staticmethod
     def _redirect_target(url: str, location: str | None) -> str:
+        if not location or "\r" in location or "\n" in location:
+            raise DocumentSkippedError("redirect_refused")
         try:
-            target = urldefrag(urljoin(url, (location or "").strip())).url
+            target = urldefrag(urljoin(url, location.strip())).url
             parts = urlsplit(target)
         except ValueError:
             raise DocumentSkippedError("redirect_refused") from None
         usable = parts.scheme in ("http", "https") and parts.hostname and "@" not in parts.netloc
-        if not location or not usable or target == url:
+        if not usable or target == url:
             raise DocumentSkippedError("redirect_refused")
         return target
 
@@ -266,7 +308,13 @@ class DocumentFetcher:
             raise DocumentSkippedError("too_large")
         body = bytearray()
         checked = False
-        while block := response.read1(_BLOCK_BYTES):
+        while True:
+            if time.monotonic() > deadline:
+                raise TransientFetchError("document took too long")
+            remaining = self._max_bytes + 1 - len(body)
+            block = response.read1(min(_BLOCK_BYTES, remaining))
+            if not block:
+                break
             body += block
             if len(body) > self._max_bytes:
                 raise DocumentSkippedError("too_large")

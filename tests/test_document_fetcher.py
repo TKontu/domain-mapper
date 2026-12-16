@@ -13,7 +13,7 @@ import pytest
 from adapters import document_fetcher
 from adapters.crawl_policy import RefusalFetcher, RefusedHosts, SiteRefusedError
 from adapters.document_fetcher import DocumentFetcher, DocumentSkippedError, PageFetcher
-from adapters.fetcher import Fetcher, TransientFetchError
+from adapters.fetcher import Fetcher, FetchError, TransientFetchError
 from adapters.html_parser import HtmlParser
 
 PDF = b"%PDF-1.7\n\x00\xff\xfe binary \x80 body"
@@ -36,6 +36,7 @@ class _Handler(BaseHTTPRequestHandler):
         _Handler.seen.append((self.path, self.headers["User-Agent"]))
         redirects = {
             "/moved.pdf": "/a.pdf",
+            "/hop1.pdf": "/moved.pdf",
             "/off.pdf": "http://other.invalid/a.pdf",
             "/inside.pdf": f"http://127.0.0.1:{self.server.server_address[1]}/a.pdf",
             "/file.pdf": "file:///etc/hostname",
@@ -359,3 +360,189 @@ def test_peek_challenge_past_deadline_does_not_read() -> None:
     client = fetcher(max_bytes=10_000)
     assert client._peek_challenge(FakeResponse(), deadline=0.0) == b""  # type: ignore[arg-type]
     assert not called
+
+
+@pytest.mark.parametrize("cls", [DocumentFetcher, PageFetcher])
+def test_init_rejects_invalid_max_bytes(cls: type[DocumentFetcher]) -> None:
+    for bad_max_bytes in (0, -1, True, False, 1.5, "100"):
+        with pytest.raises(ValueError, match="max_bytes"):
+            cls(user_agent="agent/1", accept_redirect=lambda url: False, max_bytes=bad_max_bytes)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("cls", [DocumentFetcher, PageFetcher])
+def test_init_rejects_invalid_user_agent(cls: type[DocumentFetcher]) -> None:
+    for bad_user_agent in (
+        "",
+        "   ",
+        "\t",
+        "agent\r\nX-Bad: 1",
+        "agent\nfoo",
+        "agent\rfoo",
+        None,
+        123,
+    ):
+        with pytest.raises(ValueError, match="user_agent"):
+            cls(user_agent=bad_user_agent, accept_redirect=lambda url: False)  # type: ignore[arg-type]
+
+
+def test_init_rejects_invalid_max_redirects() -> None:
+    for bad_redirects in (-1, True, False, 1.5, "2"):
+        with pytest.raises(ValueError, match="max_redirects"):
+            DocumentFetcher(
+                user_agent="agent/1",
+                accept_redirect=lambda url: False,
+                max_redirects=bad_redirects,  # type: ignore[arg-type]
+            )
+
+
+@pytest.mark.parametrize("param", ["read_timeout", "total_timeout"])
+def test_init_rejects_invalid_timeouts(param: str) -> None:
+    for bad_timeout in (
+        0,
+        0.0,
+        -1,
+        -0.5,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        "5",
+    ):
+        kwargs: dict[str, object] = {
+            "user_agent": "agent/1",
+            "accept_redirect": lambda url: False,
+            param: bad_timeout,
+        }
+        with pytest.raises(ValueError, match=param):
+            DocumentFetcher(**kwargs)  # type: ignore[arg-type]
+
+
+def test_connection_uses_configured_read_timeout() -> None:
+    http_conn = document_fetcher._connection("http", "docs.example.com", None, timeout=7.5)
+    https_conn = document_fetcher._connection("https", "docs.example.com", None, timeout=7.5)
+    assert http_conn.timeout == 7.5
+    assert https_conn.timeout == 7.5
+
+    seen_timeouts: list[float] = []
+    real_connection = document_fetcher._connection
+
+    def capture_connection(
+        scheme: str, host: str, port: int | None, timeout: float = document_fetcher._READ_TIMEOUT_S
+    ) -> http.client.HTTPConnection:
+        seen_timeouts.append(timeout)
+        return real_connection(scheme, host, port, timeout=timeout)
+
+    client = DocumentFetcher(
+        user_agent="agent/1", accept_redirect=lambda url: True, read_timeout=4.25
+    )
+    with mock.patch.object(document_fetcher, "_connection", capture_connection):
+        result = client.fetch(f"{HOST}/a.pdf")
+    assert result.status == 200
+    assert seen_timeouts == [4.25]
+
+
+def test_configurable_max_redirects_bounds_hops() -> None:
+    no_redirects = DocumentFetcher(
+        user_agent="agent/1", accept_redirect=lambda url: True, max_redirects=0
+    )
+    with pytest.raises(DocumentSkippedError) as caught:
+        no_redirects.fetch(f"{HOST}/moved.pdf")
+    assert caught.value.reason == "redirect_refused"
+    assert [path for path, _ in _Handler.seen] == ["/moved.pdf"]
+
+    _Handler.seen.clear()
+    one_redirect = DocumentFetcher(
+        user_agent="agent/1", accept_redirect=lambda url: True, max_redirects=1
+    )
+    assert one_redirect.fetch(f"{HOST}/moved.pdf").final_url == f"{HOST}/a.pdf"
+    with pytest.raises(DocumentSkippedError) as caught_two:
+        one_redirect.fetch(f"{HOST}/hop1.pdf")
+    assert caught_two.value.reason == "redirect_refused"
+
+
+def test_configurable_total_timeout_is_used_for_deadline() -> None:
+    client = DocumentFetcher(
+        user_agent="agent/1", accept_redirect=lambda url: True, total_timeout=2.5
+    )
+    with (
+        mock.patch.object(document_fetcher.time, "monotonic", side_effect=[100.0, 102.6]),
+        pytest.raises(TransientFetchError, match="document took too long"),
+    ):
+        client.fetch(f"{HOST}/a.pdf")
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://user:pass@docs.example.com/a.pdf",
+        "http://user@docs.example.com/a.pdf",
+        f"{HOST}/a.pdf\r\nX-Inject: 1",
+        f"{HOST}/a.pdf\nfoo",
+        f"{HOST}/a.pdf\rfoo",
+    ],
+)
+def test_initial_url_rejects_credentials_and_crlf(bad_url: str) -> None:
+    with pytest.raises(FetchError):
+        fetcher().fetch(bad_url)
+    assert _Handler.seen == []
+
+
+@pytest.mark.parametrize(
+    "bad_location",
+    ["/next.pdf\r\nX-Inject: 1", "/next.pdf\nfoo", "/next.pdf\rfoo"],
+)
+def test_redirect_target_rejects_crlf(bad_location: str) -> None:
+    with pytest.raises(DocumentSkippedError) as caught:
+        DocumentFetcher._redirect_target(f"{HOST}/start.pdf", bad_location)
+    assert caught.value.reason == "redirect_refused"
+
+
+def test_read_past_deadline_does_not_call_read1() -> None:
+    called = False
+
+    class FakeResponse:
+        length: int | None = None
+
+        def read1(self, n: int = -1) -> bytes:
+            nonlocal called
+            called = True
+            return PDF
+
+    client = fetcher(max_bytes=1000)
+    with pytest.raises(TransientFetchError, match="document took too long"):
+        client._read(f"{HOST}/a.pdf", FakeResponse(), deadline=0.0)  # type: ignore[arg-type]
+    assert not called
+
+
+def test_read_bounds_read1_requests_to_exact_cap() -> None:
+    requested: list[int] = []
+    exact_body = PDF + b"x" * (50 - len(PDF))
+    chunks = iter([exact_body[:30], exact_body[30:], b""])
+
+    class FakeResponse:
+        length: int | None = None
+
+        def read1(self, n: int = -1) -> bytes:
+            requested.append(n)
+            return next(chunks)
+
+    client = fetcher(max_bytes=50)
+    body = client._read(f"{HOST}/a.pdf", FakeResponse(), deadline=1e12)  # type: ignore[arg-type]
+    assert body == exact_body
+    assert requested == [51, 21, 1]
+
+    overflow_requested: list[int] = []
+    overflow_chunks = iter([exact_body, b"!"])
+
+    class OverflowResponse:
+        length: int | None = None
+
+        def read1(self, n: int = -1) -> bytes:
+            overflow_requested.append(n)
+            return next(overflow_chunks)
+
+    with pytest.raises(DocumentSkippedError) as caught:
+        client._read(f"{HOST}/a.pdf", OverflowResponse(), deadline=1e12)  # type: ignore[arg-type]
+    assert caught.value.reason == "too_large"
+    assert overflow_requested == [51, 1]
