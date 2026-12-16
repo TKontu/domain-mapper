@@ -12764,14 +12764,53 @@ def _make_recall_llm(settings: Settings, db: DbTarget, *, cloud: bool = False) -
     )
 
 
+def _make_recall_named_llm(
+    settings: Settings,
+    named: model_routing.NamedModel,
+    db: DbTarget,
+    *,
+    spend: RunSpend | None = None,
+) -> LLM:
+    """Named model (``DM_EXTRACTOR_MODEL``) for ``recall --extractor-model`` (RECALL-755).
+
+    Routes through :func:`build_named_llm` at the resolved provider endpoint, priced by
+    ``DM_MODEL_RATES``, guarded by the CS-01 cumulative ledger and capped per run by
+    ``settings.llm_budget_usd`` on the shared ``spend`` counter.
+    """
+    return build_named_llm(
+        settings,
+        named,
+        db=db,
+        budget_usd=settings.llm_budget_usd,
+        timeout=settings.llm_timeout_s,
+        max_tokens=settings.local_max_tokens,
+        spend=spend,
+    )
+
+
 def run_recall(
-    scope: Path, segment: str, country: str, limit: int, save: bool, cloud: bool = False
+    scope: Path,
+    segment: str,
+    country: str,
+    limit: int,
+    save: bool,
+    cloud: bool = False,
+    extractor_model: bool = False,
 ) -> None:
     """One ``recall`` LLM call; print ``name\turl`` lines; with ``save`` store candidate rows.
 
     Exits 2 on bad input/setup before any LLM call, 1 on invalid model output or a failed call
     (nothing saved). The call is logged under its own ``recall`` run row, like ``screen``.
+
+    ``extractor_model`` (``recall --extractor-model``, RECALL-755, opt-in) routes through the
+    named ``DM_EXTRACTOR_MODEL`` (else ``DM_CLOUD_LLM_MODEL``) via :func:`_make_recall_named_llm`,
+    priced by ``DM_MODEL_RATES`` and preflighted via :func:`_preflight_named` before opening the
+    ``recall`` run. Mutually exclusive with ``--cloud``; requires ``DM_LLM_BUDGET_USD > 0`` and
+    positive ``DM_MODEL_RATES``.
     """
+    if cloud and extractor_model:
+        typer.echo("error: --cloud and --extractor-model cannot be combined", err=True)
+        raise typer.Exit(2)
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
     try:
@@ -12779,16 +12818,47 @@ def run_recall(
     except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
+    named: model_routing.NamedModel | None = None
+    if extractor_model:
+        if settings.llm_budget_usd <= 0:
+            typer.echo(
+                "error: recall --extractor-model needs DM_LLM_BUDGET_USD > 0"
+                " (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+        try:
+            named = model_routing.resolve(settings, model_routing.EXTRACTOR)
+            model_routing.require_explicit_provider(settings, [named])
+        except model_routing.ModelRoutingError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        if named.rate_in <= 0 or named.rate_out <= 0:
+            typer.echo(
+                f"error: {named.setting} ({named.model}) needs DM_MODEL_RATES"
+                f" {named.model}=IN/OUT > 0 (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
 
     engine = _open_engine(settings)
     run_id: int | None = None
     saved: int | None = None
     try:
+        spend = RunSpend()
         try:
-            llm = _make_recall_llm(settings, engine, cloud=cloud)
+            if named is not None:
+                llm = _make_recall_named_llm(settings, named, engine, spend=spend)
+            else:
+                llm = _make_recall_llm(settings, engine, cloud=cloud)
         except (ValueError, LlmError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
+        if named is not None:  # RECALL-755: endpoint check before opening the recall run
+            typer.echo(f"preflight: {named.setting} {named.model} on provider {named.provider}")
+            _preflight_named(
+                settings, engine, [named], budget_usd=settings.llm_budget_usd, spend=spend
+            )
         run_id = _open_run(engine, "recall")
         try:
             try:
@@ -12830,12 +12900,19 @@ def recall(
     cloud: Annotated[
         bool, typer.Option("--cloud", help="Use the cloud model (DM_CLOUD_LLM_MODEL).")
     ] = False,
+    extractor_model: Annotated[
+        bool,
+        typer.Option(
+            "--extractor-model",
+            help="RD-00 opt-in: recall on the named DM_EXTRACTOR_MODEL (else DM_CLOUD_LLM_MODEL).",
+        ),
+    ] = False,
 ) -> None:
     """Print one ``name\turl`` line per recalled candidate (DS-03)."""
     if not 1 <= limit <= RECALL_MAX_LIMIT:
         typer.echo(f"error: --limit must be between 1 and {RECALL_MAX_LIMIT}", err=True)
         raise typer.Exit(2)
-    run_recall(scope, segment, country, limit, save, cloud)
+    run_recall(scope, segment, country, limit, save, cloud, extractor_model=extractor_model)
 
 
 def _cost_line(row: CostSummaryRow) -> str:
