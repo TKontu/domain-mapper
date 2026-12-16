@@ -67,11 +67,22 @@ def family_of(settings: Settings, model: str) -> str:
     return model_family(model)
 
 
+def _model_tokens(model: str) -> Iterable[str]:
+    segments = model.split("/")
+    for seg in segments:
+        yield from seg.split(".")
+    tail = segments[-1]
+    for sep in ("-", ":"):
+        tail = tail.split(sep, 1)[0]
+    yield from tail.split(".")
+
+
 def is_anthropic(named: NamedModel) -> bool:
-    """Whether ``named`` is an Anthropic model: by family, or by provider or vendor prefix
-    (``anthropic/...``) whatever ``DM_MODEL_FAMILIES`` says. ``claude-*`` has family ``claude``."""
-    names = (named.family, named.provider, *named.model.split("/")[:-1])
-    return any(n.strip().lower() in ANTHROPIC_NAMES for n in names)
+    """Whether ``named`` is an Anthropic model: by family, provider, or ``/``/``.``-separated
+    vendor or model token (e.g. ``anthropic/...``, ``us.anthropic.claude-...``) whatever
+    ``DM_MODEL_FAMILIES`` says."""
+    tokens = (named.family, named.provider, *_model_tokens(named.model))
+    return any(t.strip().lower() in ANTHROPIC_NAMES for t in tokens)
 
 
 def role_value(settings: Settings, role: str) -> str | None:

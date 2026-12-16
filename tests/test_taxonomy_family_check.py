@@ -1,4 +1,4 @@
-"""FAM-697: ``capability-taxonomy`` refuses an Anthropic extractor on every path (offline fakes)."""
+"""FAM-697 / FAM-746: ``capability-taxonomy`` refuses an Anthropic extractor on every path."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from app import cli
+from core import model_routing as mr
 from tests.test_capability_map import TAX, FakeLLM, _write_items
 from tests.test_dossier_extract import _cli_setup, _runs
 from tests.test_support_check import EXAMPLE_SCOPE
@@ -27,9 +28,10 @@ def _run(monkeypatch, tmp_path: Path, db, path: str, value: str):  # noqa: ANN00
     if value.startswith("claude/"):
         monkeypatch.setenv("DM_CLAUDE_BASE_URL", "https://c.test/v1")
     monkeypatch.setenv(
-        "DM_MODEL_FAMILIES", "alias1=anthropic,alias2=Claude,alias3=other,vendor/alias3=other,"
-        "anthropic/alias3=other",
-    )  # fmt: skip
+        "DM_MODEL_FAMILIES",
+        "alias1=anthropic,alias2=Claude,alias3=other,vendor/alias3=other,"
+        "anthropic/alias3=other,anthropic.alias3=other",
+    )
     out = tmp_path / "tax.json"
     _write_items(tmp_path / "items.jsonl")
     args = ["--items", str(tmp_path / "items.jsonl")]
@@ -69,6 +71,12 @@ def _run(monkeypatch, tmp_path: Path, db, path: str, value: str):  # noqa: ANN00
         "anthropic/alias3",  # provider wins over the override "other"
         "claude/alias3",
         "gateway/anthropic/alias3",  # vendor prefix kept in the model name
+        "anthropic.claude-x",
+        "gateway/anthropic.claude-x",
+        "gateway/us.anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "deepseek/us.anthropic.claude-x",
+        "gateway/anthropic.alias3",  # dotted vendor wins over the override "other"
+        "gateway/claude.v2",
     ],
 )
 def test_anthropic_extractor_is_refused(
@@ -83,7 +91,16 @@ def test_anthropic_extractor_is_refused(
 
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize(
-    "value", ["deepseek/deepseek-v4-flash", "gateway/alias3", "gateway/vendor/alias3"]
+    "value",
+    [
+        "deepseek/deepseek-v4-flash",
+        "gateway/alias3",
+        "gateway/vendor/alias3",
+        "gateway/vendor.other-1",
+        "gateway/myclaude-1",
+        "gateway/anthropicx.model-1",
+        "gateway/qwen2.5-72b",
+    ],
 )
 def test_other_extractor_still_runs(
     monkeypatch, tmp_path: Path, engine, path: str, value: str  # noqa: F811
@@ -91,3 +108,34 @@ def test_other_extractor_still_runs(
     res, built, out = _run(monkeypatch, tmp_path, engine, path, value)
     assert res.exit_code == 0, res.output
     assert built == [value.partition("/")[2]] and _runs(engine) == 1 and out.exists()
+
+
+@pytest.mark.parametrize(
+    ("model", "family", "expected"),
+    [
+        ("anthropic.claude-x", "anthropic.claude", True),
+        ("us.anthropic.claude-3-5-sonnet-20241022-v2:0", "us.anthropic.claude", True),
+        ("us.anthropic.claude-x", "other", True),
+        ("anthropic.alias3", "other", True),
+        ("claude.v2", "claude.v2", True),
+        ("us.claude-3-5:0", "us.claude", True),
+        ("US.Anthropic.Claude-3-5", "other", True),
+        ("us.anthropic/alias3", "other", True),
+        ("vendor.claude:latest", "other", True),
+        ("deepseek-v4-flash", "deepseek", False),
+        ("vendor.other-1", "vendor.other", False),
+        ("myclaude-1", "myclaude", False),
+        ("anthropicx.model-1", "anthropicx.model", False),
+        ("qwen2.5-72b", "qwen2.5", False),
+    ],
+)
+def test_is_anthropic_dotted_names(model: str, family: str, expected: bool) -> None:
+    named = mr.NamedModel(
+        role=mr.EXTRACTOR,
+        setting="DM_EXTRACTOR_MODEL",
+        provider="gateway",
+        model=model,
+        family=family,
+        base_url="https://gw.test/v1",
+    )
+    assert mr.is_anthropic(named) is expected
