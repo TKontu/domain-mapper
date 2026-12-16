@@ -13840,17 +13840,20 @@ def _preflight_named(
     budget_usd: float,
     spend: RunSpend,
 ) -> None:
-    """One tiny call per configured judge endpoint under one ``preflight`` run; exit 2 on failure.
+    """One tiny call per configured judge endpoint under one ``preflight`` run.
 
-    Calls are logged to ``llm_call`` with their model and cost and count against ``spend``.
-    A reply cut at the output limit before any text (:class:`LlmTruncated`) is a pass: the
-    endpoint answered and billed. Its ``llm_call`` row still has status ``error``.
-    Error text names the setting, provider and error type only (never a key or URL).
+    Exits 1 on a spend-cap stop (:class:`LlmBudgetExceeded`) via :func:`_echo_cap_stop` without
+    calling remaining endpoints, and exits 2 on any other failure. Calls are logged to
+    ``llm_call`` with their model and cost and count against ``spend``. A reply cut at the output
+    limit before any text (:class:`LlmTruncated`) is a pass: the endpoint answered and billed.
+    Its ``llm_call`` row still has status ``error``. Error text names the setting, provider and
+    error type only (never a key or URL).
     """
     run_id = _open_run(engine, PREFLIGHT_STAGE)
     failed: list[str] = []
-    for named in judges:
+    for idx, named in enumerate(judges):
         note = ""
+        llm: LLM | None = None
         try:
             llm = _make_support_check_named_llm(
                 settings, engine, named, budget_usd=budget_usd, spend=spend,
@@ -13859,6 +13862,21 @@ def _preflight_named(
             llm.complete(PREFLIGHT_PROMPT, purpose=PREFLIGHT_STAGE, run_id=run_id)
         except LlmTruncated:
             note = " (reachable; reply cut at the output limit before any text)"
+        except LlmBudgetExceeded:
+            _close_run(engine, run_id, FAILED)
+            remaining = [j.setting for j in judges[idx:]]
+            spent = (
+                max(spend.total, _run_spend(llm, engine, run_id))
+                if llm is not None
+                else spend.total
+            )
+            _echo_cap_stop(
+                budget_usd,
+                spent,
+                _not_done("preflight endpoints", len(remaining), remaining),
+                "no main work ran; raise the spend cap and run the same command again",
+            )
+            raise typer.Exit(1) from None
         except (ValueError, LlmError) as exc:
             failed.append(
                 f"{named.setting} ({named.model} on provider {named.provider}):"
