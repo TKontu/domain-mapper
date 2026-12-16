@@ -1728,6 +1728,29 @@ def _make_screen_cloud_llm(settings: Settings, db: DbTarget) -> LLM:
     )
 
 
+def _make_screen_named_llm(
+    settings: Settings,
+    named: model_routing.NamedModel,
+    db: DbTarget,
+    *,
+    spend: RunSpend | None = None,
+) -> LLM:
+    """Named model (``DM_EXTRACTOR_MODEL``) for ``screen --extractor-model`` (SCREEN-754).
+
+    Routes through :func:`build_named_llm` at the resolved provider endpoint, priced by
+    ``DM_MODEL_RATES``, guarded by the CS-01 cumulative ledger and capped per run by
+    ``settings.llm_budget_usd`` on the shared ``spend`` counter. No temperature is sent.
+    """
+    return build_named_llm(
+        settings,
+        named,
+        db=db,
+        budget_usd=settings.llm_budget_usd,
+        timeout=settings.llm_timeout_s,
+        spend=spend,
+    )
+
+
 def _refuse_run_budget(
     projected: float, budget: float, model: str, *, basis: str | None = None, measured: bool = False
 ) -> NoReturn:
@@ -1852,6 +1875,7 @@ def run_screen(
     jobs: int = 1,
     rescreen_changed: bool = False,
     cloud: bool = False,
+    extractor_model: bool = False,
 ) -> None:
     """Screen each ``unscreened`` entity of ``scope``'s id with the small local model.
 
@@ -1875,7 +1899,16 @@ def run_screen(
     ``cloud`` (``screen --cloud``, SC-06) screens on the cloud model via
     :func:`_make_screen_cloud_llm`: the CS-01 ledger guard refuses before any call or run row
     (exit 2), and ``settings.llm_budget_usd`` caps the run's spend.
+
+    ``extractor_model`` (``screen --extractor-model``, SCREEN-754, opt-in) screens on the named
+    ``DM_EXTRACTOR_MODEL`` (else ``DM_CLOUD_LLM_MODEL``) via :func:`_make_screen_named_llm`,
+    priced by ``DM_MODEL_RATES`` and preflighted via :func:`_preflight_named` before opening the
+    ``screen`` run. Mutually exclusive with ``--cloud``; requires ``DM_LLM_BUDGET_USD > 0`` and
+    positive ``DM_MODEL_RATES``.
     """
+    if cloud and extractor_model:
+        typer.echo("error: --extractor-model is not combined with --cloud", err=True)
+        raise typer.Exit(2)
     settings = _load(scope)
     if dry_run:
         _print_plan("screen", scope, layer, limit, settings)
@@ -1885,19 +1918,49 @@ def run_screen(
     except ScopePackError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
+    named: model_routing.NamedModel | None = None
+    if extractor_model:
+        if settings.llm_budget_usd <= 0:
+            typer.echo(
+                "error: screen --extractor-model needs DM_LLM_BUDGET_USD > 0"
+                " (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+        try:
+            named = model_routing.resolve(settings, model_routing.EXTRACTOR)
+            model_routing.require_explicit_provider(settings, [named])
+        except model_routing.ModelRoutingError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        if named.rate_in <= 0 or named.rate_out <= 0:
+            typer.echo(
+                f"error: {named.setting} ({named.model}) needs DM_MODEL_RATES"
+                f" {named.model}=IN/OUT > 0 (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+    named_extractor = None if named is None else f"{named.provider}/{named.model}"
 
     engine = _open_engine(settings)
     run_id: int | None = None
     try:
+        spend = RunSpend()
         try:
-            llm = (
-                _make_screen_cloud_llm(settings, engine)
-                if cloud
-                else _make_screen_llm(settings, engine)
-            )
+            if named is not None:
+                llm = _make_screen_named_llm(settings, named, engine, spend=spend)
+            elif cloud:
+                llm = _make_screen_cloud_llm(settings, engine)
+            else:
+                llm = _make_screen_llm(settings, engine)
         except (ValueError, LlmError) as exc:  # unbuildable backend: bad setup, exit 2
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
+        if named is not None:  # SCREEN-754: endpoint check before opening the screen run
+            typer.echo(f"preflight: {named.setting} {named.model} on provider {named.provider}")
+            _preflight_named(
+                settings, engine, [named], budget_usd=settings.llm_budget_usd, spend=spend
+            )
 
         run_id = _open_run(engine, "screen")
         screened = skipped = errors = unchanged = 0
@@ -1946,7 +2009,13 @@ def run_screen(
                     if not text.strip():
                         window.append((entity, None))
                         continue
-                    digest = _screen_unit_digest(pack.scope.id, text, cloud=cloud)
+                    digest = (
+                        _screen_unit_digest(pack.scope.id, text, cloud=cloud)
+                        if named_extractor is None
+                        else _screen_unit_digest(
+                            pack.scope.id, text, cloud=cloud, named_extractor=named_extractor
+                        )
+                    )
                     if rescreen_changed and not is_screen_owed(engine, entity.id, digest):
                         unchanged += 1
                         continue
@@ -5956,18 +6025,28 @@ def _brief_labels_changed(engine: Engine, brief: CurrentBrief, terms: Sequence[s
     return labels_changed(engine, stored, terms)
 
 
-def _screen_unit_digest(scope_id: str, text: str, *, cloud: bool = False) -> str:
+def _screen_unit_digest(
+    scope_id: str,
+    text: str,
+    *,
+    cloud: bool = False,
+    named_extractor: str | None = None,
+) -> str:
     """Screen skip-state digest; joins ``screen.PROMPT_VERSION`` only when != "v1" (PV-02).
 
     ``screen.SCREEN_TEMPERATURE`` always joins (SC-08), so a verdict taken with the server's
     default sampling is owed again under ``--rescreen-changed``. ``cloud`` (``screen --cloud``,
-    SC-06) sends no temperature, so its digest joins ``temperature=None`` instead: a cloud verdict
-    is not current for a later local temperature-0 re-screen. Local digests are unchanged.
+    SC-06) and ``named_extractor`` (``screen --extractor-model``, SCREEN-754) send no temperature,
+    so their digests join ``temperature=None`` instead; ``named_extractor`` also appends
+    ``extractor=<provider>/<model>`` so named-extractor verdicts are cache-separated from local,
+    cloud and other named-extractor models. Local and cloud digests are unchanged.
     """
-    temperature = None if cloud else screen_mod.SCREEN_TEMPERATURE
+    temperature = None if (cloud or named_extractor is not None) else screen_mod.SCREEN_TEMPERATURE
     key = f"{scope_id}\0{text}\0temperature={temperature}"
     if screen_mod.PROMPT_VERSION != "v1":
         key += f"\0{screen_mod.PROMPT_VERSION}"
+    if named_extractor is not None:
+        key += f"\0extractor={named_extractor}"
     return hashlib.sha256(key.encode()).hexdigest()
 
 
@@ -11566,9 +11645,29 @@ def screen(
         bool,
         typer.Option("--cloud", help="Screen on the cloud model (DM_CLOUD_LLM_MODEL, SC-06)."),
     ] = False,
+    extractor_model: Annotated[
+        bool,
+        typer.Option(
+            "--extractor-model",
+            help=(
+                "RD-00 opt-in: screen on the named DM_EXTRACTOR_MODEL (else"
+                " DM_CLOUD_LLM_MODEL) at its provider endpoint, priced by DM_MODEL_RATES and"
+                " preflighted; not combined with --cloud."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Classify each ``unscreened`` entity of the scope from its stored chunk text."""
-    run_screen(scope, layer, limit, dry_run, jobs, rescreen_changed, cloud)
+    run_screen(
+        scope,
+        layer,
+        limit,
+        dry_run,
+        jobs,
+        rescreen_changed,
+        cloud,
+        extractor_model=extractor_model,
+    )
 
 
 @app.command(name="assess", help="Assess one entity against one rubric criterion.")
