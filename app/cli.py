@@ -14009,8 +14009,33 @@ def _make_silent_audit_llm(settings: Settings, db: DbTarget) -> LLM:
     )
 
 
+def _make_silent_audit_named_llm(
+    settings: Settings,
+    db: DbTarget,
+    named: model_routing.NamedModel,
+    *,
+    spend: RunSpend | None = None,
+) -> LLM:
+    """Build the named extractor model for ``silent-audit --extractor-model`` (AUDIT-757)."""
+    return build_named_llm(
+        settings,
+        named,
+        db=db,
+        budget_usd=settings.llm_budget_usd,
+        timeout=settings.llm_timeout_s,
+        max_tokens=settings.cloud_max_tokens,
+        spend=spend,
+    )
+
+
 def run_silent_audit(
-    scope: Path, run: int, sample: int, seed: int, out: Path | None = None
+    scope: Path,
+    run: int,
+    sample: int,
+    seed: int,
+    out: Path | None = None,
+    *,
+    extractor_model: bool = False,
 ) -> None:
     """CV-13: seeded sample of staged gated-out cells of assess run ``run``; counts only.
 
@@ -14018,8 +14043,12 @@ def run_silent_audit(
     ``route_kind='silent'`` and a non-null ``abstain_reason`` (SQL seeded-hash order, bounded
     batches); :func:`core.silent_audit.prepare` retrieves each cell's most similar chunks (BM25).
     Pre-flight like ``understand`` (per run; BG-02): the worst-case cost of every planned call
-    must stay within ``DM_LLM_BUDGET_USD`` (budget and cloud rates above zero), otherwise exit 2
-    before any call or run row. Then one run row of stage ``silent_audit`` and one call per cell
+    must stay within ``DM_LLM_BUDGET_USD`` (budget and rates above zero), otherwise exit 2
+    before any call or run row. ``extractor_model`` (``--extractor-model``, AUDIT-757, opt-in)
+    routes through ``DM_EXTRACTOR_MODEL`` (:func:`core.model_routing.resolve`, else
+    ``DM_CLOUD_LLM_MODEL``) via :func:`_make_silent_audit_named_llm`, priced by ``DM_MODEL_RATES``
+    and preflighted via :func:`_preflight_named` after the budget check and before opening the
+    ``silent_audit`` run. Then one run row of stage ``silent_audit`` and one call per cell
     (purpose ``silent_audit`` in the LLM call log). Prints ``sampled S yes Y no N ungrounded U
     errors E no_evidence X`` and one ``reason R ...`` line per abstain reason; no assessment row
     changes and no page text is printed. With ``out``, after the run closes and the
@@ -14037,17 +14066,40 @@ def run_silent_audit(
             "error: silent-audit needs DM_LLM_BUDGET_USD > 0 (the cap must be live)", err=True
         )
         raise typer.Exit(2)
-    if settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0:
-        typer.echo(
-            "error: silent-audit needs DM_CLOUD_COST_PER_MTOK_IN/OUT > 0 (the cap must be live)",
-            err=True,
-        )
-        raise typer.Exit(2)
+    named: model_routing.NamedModel | None = None
+    if extractor_model:
+        try:
+            named = model_routing.resolve(settings, model_routing.EXTRACTOR)
+            model_routing.require_explicit_provider(settings, [named])
+        except model_routing.ModelRoutingError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        if named.rate_in <= 0 or named.rate_out <= 0:
+            typer.echo(
+                f"error: {named.setting} ({named.model}) needs DM_MODEL_RATES"
+                f" {named.model}=IN/OUT > 0 (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+        rate_in, rate_out = named.rate_in, named.rate_out
+    else:
+        if settings.cloud_cost_per_mtok_in <= 0 or settings.cloud_cost_per_mtok_out <= 0:
+            typer.echo(
+                "error: silent-audit needs DM_CLOUD_COST_PER_MTOK_IN/OUT > 0"
+                " (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+        rate_in, rate_out = settings.cloud_cost_per_mtok_in, settings.cloud_cost_per_mtok_out
     engine = _open_engine(settings)
     run_id: int | None = None
     try:
+        spend = RunSpend() if named is not None else None
         try:
-            llm = _make_silent_audit_llm(settings, engine)
+            if named is not None:
+                llm = _make_silent_audit_named_llm(settings, engine, named, spend=spend)
+            else:
+                llm = _make_silent_audit_llm(settings, engine)
         except (ValueError, LlmError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -14056,8 +14108,8 @@ def run_silent_audit(
         projected = sum(
             understand_mod.worst_case_cost(
                 silent_audit_mod.build_prompt(crit, chunks),
-                rate_in=settings.cloud_cost_per_mtok_in,
-                rate_out=settings.cloud_cost_per_mtok_out,
+                rate_in=rate_in,
+                rate_out=rate_out,
                 max_tokens=settings.cloud_max_tokens,
             )
             for _, crit, chunks in items
@@ -14065,6 +14117,12 @@ def run_silent_audit(
         )
         if projected > settings.llm_budget_usd:  # per-run: this run has spent 0 (BG-02)
             _refuse_run_budget(projected, settings.llm_budget_usd, llm.model)
+        if named is not None:  # AUDIT-757: endpoint check after budget check, before audit run
+            assert spend is not None
+            typer.echo(f"preflight: {named.setting} {named.model} on provider {named.provider}")
+            _preflight_named(
+                settings, engine, [named], budget_usd=settings.llm_budget_usd, spend=spend
+            )
         run_id = _open_run(engine, silent_audit_mod.STAGE)
         try:
             counts = silent_audit_mod.audit(
@@ -14130,9 +14188,20 @@ def silent_audit(
         Path | None,
         typer.Option("--out", help="Also write the counts as JSON here (after the run closes)."),
     ] = None,
+    extractor_model: Annotated[
+        bool,
+        typer.Option(
+            "--extractor-model",
+            help=(
+                "RD-00 opt-in: audit on the named DM_EXTRACTOR_MODEL (else DM_CLOUD_LLM_MODEL)"
+                " at its provider endpoint, priced by DM_MODEL_RATES and preflighted before"
+                " opening the run."
+            ),
+        ),
+    ] = False,
 ) -> None:
-    """``--run ID --sample N --seed S [--out PATH]``; counts only."""
-    run_silent_audit(scope, run, sample, seed, out)
+    """``--run ID --sample N --seed S [--out PATH] [--extractor-model]``; counts only."""
+    run_silent_audit(scope, run, sample, seed, out, extractor_model=extractor_model)
 
 
 SUPPORT_CHECK_DEFAULT_MAX_TOKENS = 4_096
