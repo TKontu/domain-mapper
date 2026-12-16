@@ -234,3 +234,189 @@ class WebSearchSaveTest(_CliFixture):
             result = self.invoke("--query", "crawler")
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertNotIn("saved", result.stdout)
+
+
+def _body_items(items: list[tuple[str, str]]) -> bytes:
+    return json.dumps(
+        {"results": [{"url": u, "title": t, "content": "x"} for u, t in items]}
+    ).encode()
+
+
+class WebSearchM2OptionsTest(WebSearchSaveTest):
+    """DS-758: ``--country``, ``--segment``, and ``--dedupe`` on ``landscape web-search``."""
+
+    def fake_urlopen_items(self, items: list[tuple[str, str]]):
+        def opener(request, timeout):  # noqa: ANN001
+            self.urls.append(request.full_url)
+            return _Resp(_body_items(items))
+
+        return mock.patch("urllib.request.urlopen", side_effect=opener)
+
+    def test_country_normalised_passed_to_search_and_saved(self) -> None:
+        with self.fake_urlopen(2):
+            result = self.invoke(
+                "--query", "crawler", "--language", "sv", "--country", " se ", "--save"
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        params = parse_qs(urlsplit(self.urls[0]).query)
+        self.assertEqual(params["language"], ["sv-SE"])
+        rows = self.rows()
+        self.assertEqual(len(rows), 2)
+        for r in rows:
+            self.assertEqual(r.country_hint, "SE")
+            self.assertIsNone(r.segment_hint)
+
+    def test_country_without_language_passed_to_search_query_and_saved(self) -> None:
+        from adapters.search import SearchQuery, SearchResult
+
+        seen_queries: list[SearchQuery] = []
+
+        def fake_search_counted(
+            self_search: SearxngSearch, query: SearchQuery
+        ) -> tuple[list[SearchResult], int]:
+            seen_queries.append(query)
+            return (
+                [
+                    SearchResult(
+                        query=query.text,
+                        url="https://alpha.example/1",
+                        title="Alpha",
+                        snippet="x",
+                        rank=1,
+                        backend="searxng",
+                    )
+                ],
+                1,
+            )
+
+        with mock.patch.object(SearxngSearch, "search_counted", fake_search_counted):
+            result = self.invoke("--query", "crawler", "--country", "se", "--save")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(len(seen_queries), 1)
+        self.assertEqual(seen_queries[0].country, "SE")
+        rows = self.rows()
+        self.assertEqual([r.country_hint for r in rows], ["SE"])
+
+    def test_invalid_country_exits_2_before_search(self) -> None:
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")):
+            for bad in ("", "  ", "S", "USA", "12", "S1", "äö"):
+                result = self.invoke("--query", "crawler", "--country", bad)
+                self.assertEqual(result.exit_code, 2, (bad, result.output))
+                self.assertIn("error: --country", result.stderr)
+
+    def test_segment_valid_saved_on_candidate(self) -> None:
+        with self.fake_urlopen(2):
+            result = self.invoke(
+                "--query", "crawler", "--segment", "agency", "--country", "xa", "--save"
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        rows = self.rows()
+        self.assertEqual(len(rows), 2)
+        for r in rows:
+            self.assertEqual(r.segment_hint, "agency")
+            self.assertEqual(r.country_hint, "XA")
+
+    def test_invalid_segment_exits_2_before_search(self) -> None:
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")):
+            for bad in ("", "unknown_segment"):
+                result = self.invoke("--query", "crawler", "--segment", bad)
+                self.assertEqual(result.exit_code, 2, (bad, result.output))
+                self.assertIn("error: unknown --segment", result.stderr)
+
+    def test_dedupe_without_save_exits_2_before_search(self) -> None:
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")):
+            result = self.invoke("--query", "crawler", "--dedupe")
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("--dedupe", result.stderr)
+        self.assertIn("--save", result.stderr)
+
+    def test_save_dedupe_skips_existing_and_in_batch_duplicates_in_rank_order(self) -> None:
+        # First save populates alpha.example in the candidate table.
+        with self.fake_urlopen_items([("https://alpha.example/home", "Alpha Home")]):
+            first = self.invoke("--query", "seed", "--save")
+        self.assertEqual(first.exit_code, 0, first.output)
+        self.assertEqual(len(self.rows()), 1)
+
+        # Second search returns:
+        # 1. www.alpha.example/about -> existing (normalises to alpha.example)
+        # 2. beta.example/first      -> new (kept)
+        # 3. www.beta.example/second -> duplicate in batch (normalises to beta.example)
+        # 4. gamma.example/page      -> new (kept)
+        batch = [
+            ("https://www.alpha.example/about", "Alpha About"),
+            ("https://beta.example/first", "Beta First"),
+            ("https://www.beta.example/second", "Beta Second"),
+            ("https://gamma.example/page", "Gamma Page"),
+        ]
+        with self.fake_urlopen_items(batch):
+            result = self.invoke("--query", "second", "--save", "--dedupe")
+        self.assertEqual(result.exit_code, 0, result.output)
+        lines = result.stdout.splitlines()
+        self.assertEqual(
+            lines[-3:],
+            [
+                "search returned 4 kept 4",
+                "dedupe existing 1 duplicate 1",
+                "saved 2 candidates",
+            ],
+        )
+        rows = self.rows()
+        self.assertEqual(
+            [(r.name, r.url) for r in rows],
+            [
+                ("Alpha Home", "https://alpha.example/home"),
+                ("Beta First", "https://beta.example/first"),
+                ("Gamma Page", "https://gamma.example/page"),
+            ],
+        )
+
+    def test_save_dedupe_falls_back_to_exact_url_when_normalize_domain_returns_none(self) -> None:
+        with (
+            mock.patch("app.cli.normalize_domain", return_value=None),
+            self.fake_urlopen_items([("https://opaque.example/a", "Opaque A")]),
+        ):
+            first = self.invoke("--query", "seed", "--save")
+        self.assertEqual(first.exit_code, 0, first.output)
+
+        batch = [
+            ("https://opaque.example/a", "Opaque A again"),  # existing exact URL
+            ("https://opaque.example/b", "Opaque B 1"),  # new exact URL
+            ("https://opaque.example/b", "Opaque B 2"),  # duplicate exact URL in batch
+        ]
+        with (
+            mock.patch("app.cli.normalize_domain", return_value=None),
+            self.fake_urlopen_items(batch),
+        ):
+            result = self.invoke("--query", "second", "--save", "--dedupe")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(
+            result.stdout.splitlines()[-3:],
+            [
+                "search returned 3 kept 3",
+                "dedupe existing 1 duplicate 1",
+                "saved 1 candidates",
+            ],
+        )
+        rows = self.rows()
+        self.assertEqual(
+            [(r.name, r.url) for r in rows],
+            [
+                ("Opaque A", "https://opaque.example/a"),
+                ("Opaque B 1", "https://opaque.example/b"),
+            ],
+        )
+
+    def test_save_without_dedupe_keeps_duplicates_and_unchanged_output(self) -> None:
+        batch = [
+            ("https://dup.example/1", "Dup 1"),
+            ("https://www.dup.example/2", "Dup 2"),
+        ]
+        with self.fake_urlopen_items(batch):
+            result = self.invoke("--query", "dup", "--save")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(
+            result.stdout.splitlines()[-2:],
+            ["search returned 2 kept 2", "saved 2 candidates"],
+        )
+        self.assertNotIn("dedupe", result.stdout)
+        self.assertEqual(len(self.rows()), 2)
