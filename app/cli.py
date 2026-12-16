@@ -14767,12 +14767,49 @@ def _load_providers_json(path: Path) -> dict[int, capability_map_mod.Provider]:
     return out
 
 
+_TOPIC_MAP_RESERVED_SLUGS: frozenset[str] = frozenset(
+    {
+        "index",
+        capability_map_mod.MAP_PAGE_ID,
+        review_site.MATRIX_ID,
+        review_site.COMPARE_ID,
+        review_site.METHOD_ID,
+        "pages",
+    }
+)
+
+
 def _provider_slug(provider: capability_map_mod.Provider) -> str:
     if provider.page:
         stem = Path(provider.page).stem.strip()
-        if stem and stem not in (".", "..") and "/" not in stem and "\\" not in stem:
+        if (
+            stem
+            and stem not in (".", "..")
+            and "/" not in stem
+            and "\\" not in stem
+            and stem.casefold() not in _TOPIC_MAP_RESERVED_SLUGS
+        ):
             return stem
     return f"entity-{provider.entity_id}"
+
+
+def _assign_provider_slugs(
+    providers: Sequence[capability_map_mod.Provider],
+) -> list[tuple[capability_map_mod.Provider, str]]:
+    used: set[str] = set(_TOPIC_MAP_RESERVED_SLUGS)
+    assigned: list[tuple[capability_map_mod.Provider, str]] = []
+    for provider in providers:
+        slug = _provider_slug(provider)
+        if slug.casefold() in used:
+            fallback = f"entity-{provider.entity_id}"
+            slug = fallback
+            suffix = 2
+            while slug.casefold() in used:
+                slug = f"{fallback}-{suffix}"
+                suffix += 1
+        used.add(slug.casefold())
+        assigned.append((provider, slug))
+    return assigned
 
 
 @app.command(
@@ -14938,103 +14975,109 @@ def topic_map_cmd(
     href: review_site.Href = (
         review_site.served_href if served_links else (lambda pid: f"{pid}.html")
     )
-    provider_slugs = [(p, _provider_slug(p)) for p in providers]
+    provider_slugs = _assign_provider_slugs(providers)
     linked_providers = [
         dataclasses.replace(p, page=slug if served_links else f"{slug}.html")
         for p, slug in provider_slugs
     ]
 
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        out.mkdir(parents=True, exist_ok=True)
 
-    cards_html = review_site.render_cards(
-        kept,
-        linked_providers,
-        title=title,
-        product=title,
-        href=href,
-        row_filter_key=resolved_filter_key,
-        banner=resolved_banner,
-    )
-    _write_atomic(out / "capability-map.html", cards_html)
-    _write_atomic(out / "index.html", cards_html)
-
-    matrix_table = capability_map_mod.render_map(
-        kept,
-        linked_providers,
-        title=f"{title} — Matrix",
-        group_labels=group_labels,
-        row_filter_key=resolved_filter_key,
-    )
-    matrix_html = review_site.matrix_page(
-        matrix_table,
-        kept,
-        linked_providers,
-        product=title,
-        href=href,
-        row_filter_key=resolved_filter_key,
-        banner=resolved_banner,
-    )
-    _write_atomic(out / "capability-matrix.html", matrix_html)
-
-    compare_html = review_site.render_compare(
-        kept,
-        linked_providers,
-        product=title,
-        href=href,
-        banner=resolved_banner,
-    )
-    _write_atomic(out / "compare.html", compare_html)
-
-    method_report: dict[str, object] = {
-        "rule": "rubric topic columns (COLUMNS-732)",
-    }
-    method_html = review_site.render_method(
-        kept,
-        linked_providers,
-        method_report,
-        product=title,
-        href=href,
-    )
-    _write_atomic(out / "method.html", method_html)
-
-    for p, slug in provider_slugs:
-        existing_page = entity_pages / f"{slug}.html" if entity_pages is not None else None
-        if existing_page is not None and existing_page.is_file():
-            base_html = existing_page.read_text(encoding="utf-8")
-        else:
-            base_html = capability_map_mod.minimal_entity_page(p.name, (), p.entity_id)
-        ep_html = review_site.entity_page(
-            base_html,
+        cards_html = review_site.render_cards(
             kept,
-            p.entity_id,
-            domain=p.domain,
+            linked_providers,
+            title=title,
             product=title,
             href=href,
-            off_map_columns=moved,
+            row_filter_key=resolved_filter_key,
             banner=resolved_banner,
         )
-        _write_atomic(out / f"{slug}.html", ep_html)
+        _write_atomic(out / "capability-map.html", cards_html)
+        _write_atomic(out / "index.html", cards_html)
 
-    pages_index: dict[str, str] = {
-        capability_map_mod.MAP_PAGE_ID: title,
-        review_site.MATRIX_ID: "Matrix",
-        review_site.COMPARE_ID: "Compare",
-        review_site.METHOD_ID: "Method",
-    }
-    for p, slug in provider_slugs:
-        pages_index[slug] = p.name
-    _write_atomic(out / "pages.json", json.dumps(pages_index, indent=2) + "\n")
+        matrix_table = capability_map_mod.render_map(
+            kept,
+            linked_providers,
+            title=f"{title} — Matrix",
+            group_labels=group_labels,
+            row_filter_key=resolved_filter_key,
+        )
+        matrix_html = review_site.matrix_page(
+            matrix_table,
+            kept,
+            linked_providers,
+            product=title,
+            href=href,
+            row_filter_key=resolved_filter_key,
+            banner=resolved_banner,
+        )
+        _write_atomic(out / "capability-matrix.html", matrix_html)
 
-    report: dict[str, object] = {
-        "topics": len(topics),
-        "columns_on_map": len(kept),
-        "columns_off_map": len(moved),
-        "columns_dropped": len(columns) - len(kept) - len(moved),
-        "providers": len(providers),
-        "unverified_llm": fill_jsonl is not None,
-        "fill": capability_map_mod.fill(kept, providers),
-    }
-    _write_atomic(out / "fill.json", json.dumps(report, indent=2) + "\n")
+        compare_html = review_site.render_compare(
+            kept,
+            linked_providers,
+            product=title,
+            href=href,
+            banner=resolved_banner,
+        )
+        _write_atomic(out / "compare.html", compare_html)
+
+        method_report: dict[str, object] = {
+            "rule": "rubric topic columns (COLUMNS-732)",
+        }
+        method_html = review_site.render_method(
+            kept,
+            linked_providers,
+            method_report,
+            product=title,
+            href=href,
+            banner=resolved_banner,
+        )
+        _write_atomic(out / "method.html", method_html)
+
+        for p, slug in provider_slugs:
+            existing_page = entity_pages / f"{slug}.html" if entity_pages is not None else None
+            if existing_page is not None and existing_page.is_file():
+                base_html = existing_page.read_text(encoding="utf-8")
+            else:
+                base_html = capability_map_mod.minimal_entity_page(p.name, (), p.entity_id)
+            ep_html = review_site.entity_page(
+                base_html,
+                kept,
+                p.entity_id,
+                domain=p.domain,
+                product=title,
+                href=href,
+                off_map_columns=moved,
+                banner=resolved_banner,
+            )
+            _write_atomic(out / f"{slug}.html", ep_html)
+
+        pages_index: dict[str, str] = {
+            capability_map_mod.MAP_PAGE_ID: title,
+            review_site.MATRIX_ID: "Matrix",
+            review_site.COMPARE_ID: "Compare",
+            review_site.METHOD_ID: "Method",
+        }
+        for p, slug in provider_slugs:
+            pages_index[slug] = p.name
+        _write_atomic(out / "pages.json", json.dumps(pages_index, indent=2) + "\n")
+
+        report: dict[str, object] = {
+            "topics": len(topics),
+            "columns_on_map": len(kept),
+            "columns_off_map": len(moved),
+            "columns_dropped": len(columns) - len(kept) - len(moved),
+            "providers": len(providers),
+            "unverified_llm": fill_jsonl is not None,
+            "fill": capability_map_mod.fill(kept, providers),
+        }
+        _write_atomic(out / "fill.json", json.dumps(report, indent=2) + "\n")
+    except OSError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+
     typer.echo(json.dumps(report, indent=2))
 
 
