@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from app.cli import app
@@ -160,6 +161,9 @@ def test_topic_map_fill_jsonl_renders_full_static_site(tmp_path: Path) -> None:
     compare_html = (out_dir / "compare.html").read_text(encoding="utf-8")
     assert "Preview: read by an LLM; not through the answer check." in compare_html
 
+    method_html = (out_dir / "method.html").read_text(encoding="utf-8")
+    assert "Preview: read by an LLM; not through the answer check." in method_html
+
     alpha_html = (out_dir / "alpha-co.html").read_text(encoding="utf-8")
     assert "Legacy metric" in alpha_html
     assert "off-map" in alpha_html
@@ -247,6 +251,10 @@ def test_topic_map_rows_json_with_scope_and_entity_pages(tmp_path: Path) -> None
     assert 'href="capability-matrix"' in cards_html
     assert 'href="nordic"' in cards_html
 
+    method_html = (out_dir / "method.html").read_text(encoding="utf-8")
+    assert "Preview: read by an LLM" not in method_html
+    assert 'class="banner"' not in method_html
+
     nordic_html = (out_dir / "nordic.html").read_text(encoding="utf-8")
     assert "Existing profile." in nordic_html
     assert "ISO 17100 certified since 2020." in nordic_html
@@ -306,6 +314,8 @@ def test_topic_map_rows_json_array_and_providers_json_and_custom_banner(tmp_path
     assert "Five Ltd" in cards_html
     assert "Custom review notice." in cards_html
     assert (out_dir / "five.html").is_file()
+    method_html = (out_dir / "method.html").read_text(encoding="utf-8")
+    assert "Custom review notice." in method_html
 
 
 def test_topic_map_cli_error_cases(tmp_path: Path) -> None:
@@ -437,7 +447,251 @@ def test_topic_map_csv_and_repeatable_keys_and_empty_banner(tmp_path: Path) -> N
     assert res.exit_code == 0, res.output
     cards_html = (out_dir / "capability-map.html").read_text(encoding="utf-8")
     assert "Preview: read by an LLM" not in cards_html
+    method_html = (out_dir / "method.html").read_text(encoding="utf-8")
+    assert "Preview: read by an LLM" not in method_html
+    assert 'class="banner"' not in method_html
     fill_report = json.loads((out_dir / "fill.json").read_text(encoding="utf-8"))
     assert fill_report["columns_on_map"] == 1
     assert fill_report["columns_off_map"] == 2
     assert fill_report["columns_dropped"] == 1
+
+
+def test_topic_map_slug_collisions_with_reserved_stems_and_duplicates(tmp_path: Path) -> None:
+    topics_path = _sample_topics_json(tmp_path / "topics.json")
+    fill_path = tmp_path / "fill.jsonl"
+    _write_jsonl(
+        fill_path,
+        [
+            {
+                "entity_id": 1,
+                "provider": "A Index",
+                "page": "index.html",
+                "topic": "iso_cert",
+                "state": "known",
+                "quote": "A quote.",
+                "url": "https://a.example/",
+            },
+            {
+                "entity_id": 2,
+                "provider": "B Method",
+                "page": "Method.HTML",
+                "topic": "iso_cert",
+                "state": "known",
+                "quote": "B quote.",
+                "url": "https://b.example/",
+            },
+            {
+                "entity_id": 3,
+                "provider": "C Map",
+                "page": "capability-map.html",
+                "topic": "iso_cert",
+                "state": "known",
+                "quote": "C quote.",
+                "url": "https://c.example/",
+            },
+            {
+                "entity_id": 4,
+                "provider": "D Matrix",
+                "page": "capability-matrix.html",
+                "topic": "iso_cert",
+                "state": "known",
+                "quote": "D quote.",
+                "url": "https://d.example/",
+            },
+            {
+                "entity_id": 5,
+                "provider": "E Compare",
+                "page": "compare.html",
+                "topic": "iso_cert",
+                "state": "known",
+                "quote": "E quote.",
+                "url": "https://e.example/",
+            },
+            {
+                "entity_id": 6,
+                "provider": "F Pages",
+                "page": "pages.html",
+                "topic": "iso_cert",
+                "state": "known",
+                "quote": "F quote.",
+                "url": "https://f.example/",
+            },
+            {
+                "entity_id": 10,
+                "provider": "G Shared First",
+                "page": "shared.html",
+                "topic": "iso_cert",
+                "state": "known",
+                "quote": "G quote.",
+                "url": "https://g.example/",
+            },
+            {
+                "entity_id": 20,
+                "provider": "H Shared Second",
+                "page": "Shared.html",
+                "topic": "iso_cert",
+                "state": "known",
+                "quote": "H quote.",
+                "url": "https://h.example/",
+            },
+            {
+                "entity_id": 25,
+                "provider": "I Claims Fallback",
+                "page": "entity-30.html",
+                "topic": "iso_cert",
+                "state": "known",
+                "quote": "I quote.",
+                "url": "https://i.example/",
+            },
+            {
+                "entity_id": 30,
+                "provider": "J Needs Disambiguation",
+                "page": "index.html",
+                "topic": "iso_cert",
+                "state": "known",
+                "quote": "J quote.",
+                "url": "https://j.example/",
+            },
+        ],
+    )
+    out_dir = tmp_path / "site"
+    res = runner.invoke(
+        app,
+        [
+            "topic-map",
+            "--topics-json",
+            str(topics_path),
+            "--fill-jsonl",
+            str(fill_path),
+            "--out",
+            str(out_dir),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+
+    # Site pages must not be overwritten by entity pages.
+    cards_html = (out_dir / "capability-map.html").read_text(encoding="utf-8")
+    assert (out_dir / "index.html").read_text(encoding="utf-8") == cards_html
+    assert "<h1>Method</h1>" in (out_dir / "method.html").read_text(encoding="utf-8")
+    assert not (out_dir / "pages.html").exists()
+
+    expected_slugs = {
+        "entity-1": ("A Index", "A quote."),
+        "entity-2": ("B Method", "B quote."),
+        "entity-3": ("C Map", "C quote."),
+        "entity-4": ("D Matrix", "D quote."),
+        "entity-5": ("E Compare", "E quote."),
+        "entity-6": ("F Pages", "F quote."),
+        "shared": ("G Shared First", "G quote."),
+        "entity-20": ("H Shared Second", "H quote."),
+        "entity-30": ("I Claims Fallback", "I quote."),
+        "entity-30-2": ("J Needs Disambiguation", "J quote."),
+    }
+
+    pages_index = json.loads((out_dir / "pages.json").read_text(encoding="utf-8"))
+    for slug, (name, quote) in expected_slugs.items():
+        page_file = out_dir / f"{slug}.html"
+        assert page_file.is_file(), f"missing entity page {slug}.html"
+        html_text = page_file.read_text(encoding="utf-8")
+        assert name in html_text
+        assert quote in html_text
+        assert pages_index[slug] == name
+        assert f'href="{slug}.html"' in cards_html
+
+
+def test_topic_map_io_errors_exit_2_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    topics_path = _sample_topics_json(tmp_path / "topics.json")
+    fill_path = tmp_path / "fill.jsonl"
+    _write_jsonl(
+        fill_path,
+        [
+            {
+                "entity_id": 1,
+                "provider": "Alpha Co",
+                "page": "alpha.html",
+                "topic": "iso_cert",
+                "state": "known",
+                "quote": "Certified.",
+                "url": "https://alpha.example/",
+            }
+        ],
+    )
+
+    # 1. out.mkdir fails when --out is an existing file.
+    out_file = tmp_path / "not-a-dir"
+    out_file.write_text("blocker", encoding="utf-8")
+    res_mkdir = runner.invoke(
+        app,
+        [
+            "topic-map",
+            "--topics-json",
+            str(topics_path),
+            "--fill-jsonl",
+            str(fill_path),
+            "--out",
+            str(out_file),
+        ],
+    )
+    assert res_mkdir.exit_code == 2
+    assert isinstance(res_mkdir.exception, SystemExit)
+    assert "error:" in res_mkdir.output
+
+    # 2. Reading an existing page from --entity-pages raises OSError.
+    existing_pages = tmp_path / "existing"
+    existing_pages.mkdir()
+    target_existing = existing_pages / "alpha.html"
+    target_existing.write_text("<html><body>Alpha</body></html>", encoding="utf-8")
+    orig_read_text = Path.read_text
+
+    def _fail_read_existing(self: Path, *args: object, **kwargs: object) -> str:
+        if self == target_existing:
+            raise PermissionError("permission denied")
+        return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", _fail_read_existing)
+    res_read = runner.invoke(
+        app,
+        [
+            "topic-map",
+            "--topics-json",
+            str(topics_path),
+            "--fill-jsonl",
+            str(fill_path),
+            "--entity-pages",
+            str(existing_pages),
+            "--out",
+            str(tmp_path / "out-read-err"),
+        ],
+    )
+    assert res_read.exit_code == 2
+    assert isinstance(res_read.exception, SystemExit)
+    assert "error:" in res_read.output
+    monkeypatch.undo()
+
+    # 3. Writing output files raises OSError.
+    out_write = tmp_path / "out-write-err"
+    orig_write_text = Path.write_text
+
+    def _fail_write_tmp(self: Path, *args: object, **kwargs: object) -> int:
+        if self.parent == out_write and self.name.endswith(".tmp"):
+            raise OSError("disk full")
+        return orig_write_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "write_text", _fail_write_tmp)
+    res_write = runner.invoke(
+        app,
+        [
+            "topic-map",
+            "--topics-json",
+            str(topics_path),
+            "--fill-jsonl",
+            str(fill_path),
+            "--out",
+            str(out_write),
+        ],
+    )
+    assert res_write.exit_code == 2
+    assert isinstance(res_write.exception, SystemExit)
+    assert "error:" in res_write.output
