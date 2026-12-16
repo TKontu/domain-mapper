@@ -26,7 +26,7 @@ Every model forbids unknown keys, and ids must be unique within their file.
 | `rubric.yaml` | yes | Status scale and topics (mosaic rows) holding criteria (cells). |
 | `vocabulary.yaml` | no | Search terms per segment and language for discovery queries. |
 | `sources.yaml` | no | Discovery channels, registers and verification sources. |
-| `attributes.yaml` | no | Structured attributes (int, float, enum, bool, date) per entity. |
+| `attributes.yaml` | no | Structured attributes (int, float, enum, bool, date, str) per entity. |
 | `profiles.yaml` | no | Weight profiles keyed by topic or criterion id. |
 | `views.yaml` | no | Output view configuration (`id`, `label`, `kind`, `options`). |
 | `seed/` | no | Seed entities; illustrative only, not yet loaded by the engine. |
@@ -111,9 +111,11 @@ With these two files the pack validates. Add optional files as you need them.
 
 - `vocabulary.yaml` — `entries`: each `id`, `terms` (language → list of terms), optional `segments`.
 - `sources.yaml` — `sources`: each `id`, `role` (`discovery` | `register` | `verification`),
-  `adapter`; optional `countries`, `access`, `licence`, `params`. See "Verification source" below.
-- `attributes.yaml` — `attributes`: each `id`, `label`, `type`; optional `unit`, `values` (for
-  enum), `applies_to`, `query_terms`.
+  `adapter`; optional `countries`, `access`, `licence`, `params`, `tender_query` (`cpv`, optional
+  `countries`, `years`). See "Verification source" below.
+- `attributes.yaml` — `attributes`: each `id`, `label`, `type` (`int` | `float` | `enum` | `bool` |
+  `date` | `str`); optional `unit`, `values` (for enum), `applies_to`, `query_terms`,
+  `register_field`. Optional `implied_practices`: each `id`, `criterion`, `attributes`.
 - `profiles.yaml` — `profiles`: each `id`, `label`, `weights` (topic or criterion id → number).
 - `views.yaml` — `views`: each `id`, `label`, `kind`; optional `options`.
 
