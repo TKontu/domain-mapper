@@ -7200,6 +7200,7 @@ def _run_attributes_extract_batch(
     limit: int | None,
     *,
     skip_existing: bool = False,
+    named_extractor: str | None = None,
 ) -> tuple[int, int, int, int, int, int, list[str]]:
     """AT-08 batch: every ``in_scope`` entity × each attribute, sequentially.
 
@@ -7257,7 +7258,11 @@ def _run_attributes_extract_batch(
                     continue
                 key = f"{entity.id}:{attribute.id}"
                 digest = _attribute_unit_hash(
-                    pack.scope.id, definitions[attribute.id], n, fingerprints.get(entity.id, "")
+                    pack.scope.id,
+                    definitions[attribute.id],
+                    n,
+                    fingerprints.get(entity.id, ""),
+                    named_extractor=named_extractor,
                 )
                 in_flight.clear()
                 in_flight[key] = (entity.id, attribute)
@@ -7487,11 +7492,20 @@ def _attribute_definition(attribute: Attribute) -> str:
     return json.dumps(attribute.model_dump(mode="json"), sort_keys=True)
 
 
-def _attribute_unit_hash(scope_id: str, definition: str, n: int, chunks: str) -> str:
+def _attribute_unit_hash(
+    scope_id: str,
+    definition: str,
+    n: int,
+    chunks: str,
+    *,
+    named_extractor: str | None = None,
+) -> str:
     """Input hash of one ``attributes_extract`` unit, shared by single and batch modes (RT-01)."""
     key = f"{scope_id}\0{definition}\0{n}\0{chunks}"
     if attribute_extract_mod.PROMPT_VERSION != "v1":  # PV-01: hash unchanged at the initial version
         key += f"\0{attribute_extract_mod.PROMPT_VERSION}"
+    if named_extractor is not None:  # ATTR-756: hash unchanged when --extractor-model is off
+        key += f"\0named_extractor={named_extractor}"
     return hashlib.sha256(key.encode()).hexdigest()
 
 
@@ -7507,6 +7521,8 @@ def _run_attribute_unit(
     entity_id: int,
     attribute: Attribute,
     n: int,
+    *,
+    named_extractor: str | None = None,
 ) -> _PairExtraction | None:
     """RT-01: run one single-mode pair as one StageRunner unit under ``run_id``.
 
@@ -7521,7 +7537,13 @@ def _run_attribute_unit(
 
     def units() -> Iterator[tuple[str, str]]:
         chunks = _chunk_fingerprints(engine, [entity_id]).get(entity_id, "")
-        digest = _attribute_unit_hash(pack.scope.id, _attribute_definition(attribute), n, chunks)
+        digest = _attribute_unit_hash(
+            pack.scope.id,
+            _attribute_definition(attribute),
+            n,
+            chunks,
+            named_extractor=named_extractor,
+        )
         _reopen_reverted_unit(engine, "attributes_extract", key, digest, entity_id, pack)
         yield key, digest
 
@@ -7608,11 +7630,19 @@ def run_attributes_extract(
     limit: int | None = None,
     skip_existing: bool = False,
     cloud: bool = False,
+    extractor_model: bool = False,
 ) -> None:
     """Extract attribute values inside one ``attributes_extract`` run (AT-07, AT-08, AT-09).
 
     ``cloud`` (``--cloud``) builds the extractor on the cloud model via
     ``_make_assess_llm(cloud=True)`` in both modes; ``--dry-run`` names the route, no call.
+
+    ``extractor_model`` (``--extractor-model``, ATTR-756, opt-in) routes through the named
+    ``DM_EXTRACTOR_MODEL`` (else ``DM_CLOUD_LLM_MODEL``) via ``_make_assess_llm(named=...)``,
+    priced by ``DM_MODEL_RATES`` and preflighted via :func:`_preflight_named` before opening the
+    ``attributes_extract`` run. Mutually exclusive with ``--cloud``; requires
+    ``DM_LLM_BUDGET_USD > 0`` and positive ``DM_MODEL_RATES``. Unit hashes separate named-extractor
+    runs from default-model runs while leaving default hashes unchanged.
 
     Single mode (AT-07, ``--entity E --attribute A``): unchanged output and behaviour.
     ``--all`` (AT-08, no ``--entity``): every ``in_scope`` entity of the scope, every pack
@@ -7651,14 +7681,42 @@ def run_attributes_extract(
     same stage, key and hash as the batch); an unchanged pair already ``done`` prints
     ``skipped 1``, exits 0 and closes the run ``finished``.
     """
+    if cloud and extractor_model:
+        typer.echo("error: --cloud and --extractor-model cannot be combined", err=True)
+        raise typer.Exit(2)
     settings = _load(scope)
     if skip_existing and not all_entities:
         typer.echo("error: --skip-existing requires --all", err=True)
         raise typer.Exit(2)
+    named: model_routing.NamedModel | None = None
+    if extractor_model:
+        if settings.llm_budget_usd <= 0:
+            typer.echo(
+                "error: attributes-extract --extractor-model needs DM_LLM_BUDGET_USD > 0"
+                " (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+        try:
+            named = model_routing.resolve(settings, model_routing.EXTRACTOR)
+            model_routing.require_explicit_provider(settings, [named])
+        except model_routing.ModelRoutingError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(2) from None
+        if named.rate_in <= 0 or named.rate_out <= 0:
+            typer.echo(
+                f"error: {named.setting} ({named.model}) needs DM_MODEL_RATES"
+                f" {named.model}=IN/OUT > 0 (the cap must be live)",
+                err=True,
+            )
+            raise typer.Exit(2)
+    named_extractor = None if named is None else f"{named.provider}/{named.model}"
     if dry_run:
         _print_plan("attributes-extract", scope, None, None, settings)
         if cloud:
             typer.echo(f"llm route: cloud ({settings.cloud_llm_model})")
+        elif named is not None:
+            typer.echo(f"llm route: {named.provider}/{named.model} ({named.setting})")
         return
     if all_entities and entity_id is not None:
         typer.echo("error: --all cannot be combined with --entity", err=True)
@@ -7693,11 +7751,20 @@ def run_attributes_extract(
     engine = _open_engine(settings)
     run_id: int | None = None
     try:
+        spend = RunSpend()
         try:
-            llm = _make_assess_llm(settings, engine, cloud=cloud)
+            if named is not None:
+                llm = _make_assess_llm(settings, engine, cloud=False, named=named, spend=spend)
+            else:
+                llm = _make_assess_llm(settings, engine, cloud=cloud)
         except (ValueError, LlmError) as exc:  # unbuildable backend: bad setup, exit 2
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(2) from None
+        if named is not None:  # ATTR-756: endpoint check before opening attributes_extract run
+            typer.echo(f"preflight: {named.setting} {named.model} on provider {named.provider}")
+            _preflight_named(
+                settings, engine, [named], budget_usd=settings.llm_budget_usd, spend=spend
+            )
         run_id = _open_run(engine, "attributes_extract")
 
         if all_entities:
@@ -7710,7 +7777,15 @@ def run_attributes_extract(
                 _echo_undecided(engine, pack.scope.id, "screen them again or use --entity")
                 pairs, stored, null, failed, errors, skipped, not_done = (
                     _run_attributes_extract_batch(
-                        engine, llm, run_id, pack, attributes, n, limit, skip_existing=skip_existing
+                        engine,
+                        llm,
+                        run_id,
+                        pack,
+                        attributes,
+                        n,
+                        limit,
+                        skip_existing=skip_existing,
+                        named_extractor=named_extractor,
                     )
                 )
             except SQLAlchemyError:
@@ -7738,7 +7813,9 @@ def run_attributes_extract(
         # single-entity mode (AT-07): unchanged output
         assert entity_id is not None and attribute is not None
         try:
-            pair = _run_attribute_unit(engine, llm, run_id, pack, entity_id, attribute, n)
+            pair = _run_attribute_unit(
+                engine, llm, run_id, pack, entity_id, attribute, n, named_extractor=named_extractor
+            )
         except _AttributeUnitFailed:
             _close_run(engine, run_id, FAILED)
             raise typer.Exit(1) from None
@@ -12234,6 +12311,17 @@ def attributes_extract(
         bool,
         typer.Option("--cloud", help="Extractor on the cloud model (DM_CLOUD_LLM_MODEL)."),
     ] = False,
+    extractor_model: Annotated[
+        bool,
+        typer.Option(
+            "--extractor-model",
+            help=(
+                "RD-00 opt-in: extractor on the named DM_EXTRACTOR_MODEL (else"
+                " DM_CLOUD_LLM_MODEL) at its provider endpoint, priced by DM_MODEL_RATES and"
+                " preflighted; not combined with --cloud."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Retrieve BM25 evidence and extract typed values; ``--all`` batches over in-scope entities."""
     run_attributes_extract(
@@ -12246,6 +12334,7 @@ def attributes_extract(
         limit=limit,
         skip_existing=skip_existing,
         cloud=cloud,
+        extractor_model=extractor_model,
     )
 
 
