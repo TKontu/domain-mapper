@@ -891,3 +891,184 @@ console.log(JSON.stringify(rows.map(r=>r.style.display)));
     )
     assert rf.returncode == 0, rf.stderr
     assert json.loads(rf.stdout) == ["", "none"]
+
+
+# --- COLUMNS-732B2: method banner, unverified_llm notices, clean operator receipt metadata ----
+
+
+def test_render_method_banner() -> None:
+    cols = _columns()
+    hostile = 'Preview <script>alert("m")</script> notice'
+    escaped = rs._e(hostile)
+
+    with_banner = rs.render_method(cols, PROVIDERS, {"rule": "r1"}, banner=hostile)
+    assert f'<div class="banner" role="note">{escaped}</div>' in with_banner
+    assert "<script>alert" not in with_banner
+
+    assert 'class="banner"' not in rs.render_method(cols, PROVIDERS, {"rule": "r1"})
+    assert 'class="banner"' not in rs.render_method(cols, PROVIDERS, {"rule": "r1"}, banner="")
+
+
+def test_unverified_llm_notice_in_entity_page_site_data_and_drawer(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    default_notice = "Read by an LLM; not through the answer check"
+    custom_note = 'Preview <script>alert("n")</script> note'
+    cols = [
+        cm.Column(
+            "topics",
+            "topics:a",
+            "Topic A",
+            {
+                1: cm.Cell(
+                    "yes",
+                    detail={
+                        "unverified_llm": True,
+                        "note": custom_note,
+                        "quotes": [{"quote": "We do A.", "url": "https://a.example/a"}],
+                    },
+                ),
+                2: cm.Cell("yes", detail={"unverified_llm": True}),
+                3: cm.Cell(
+                    "yes", detail={"quotes": [{"quote": "Verified.", "url": "https://c.example"}]}
+                ),
+            },
+            family="Topics",
+        )
+    ]
+
+    sec1 = rs.capabilities_section(cols, 1)
+    assert rs._e(custom_note) in sec1 and "<script>alert" not in sec1
+    sec2 = rs.capabilities_section(cols, 2)
+    assert default_notice in sec2
+    sec3 = rs.capabilities_section(cols, 3)
+    assert default_notice not in sec3 and "Preview" not in sec3
+
+    ent2 = rs.entity_page("<html><head></head><body><h1>B</h1></body></html>", cols, 2)
+    assert default_notice in ent2
+
+    data = rs.site_data(cols, PROVIDERS)
+    cells = data["cells"]
+    assert isinstance(cells, dict)
+    assert cells["1:0"]["d"]["unverified_llm"] is True
+    assert cells["1:0"]["d"]["note"] == custom_note
+    assert cells["2:0"]["d"]["unverified_llm"] is True
+    assert cells["2:0"]["d"]["note"] == default_notice
+    assert not cells["3:0"]["d"].get("unverified_llm")
+    assert "note" not in cells["3:0"]["d"]
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    for name, text in (
+        ("rs.js", rs.JS),
+        ("stub.js", _DOM_STUB),
+        ("data.json", json.dumps(data)),
+    ):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    r = subprocess.run(
+        [node, "stub.js", "rs.js", "data.json", json.dumps(["1:0", "2:0", "3:0"])],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert r.returncode == 0, r.stderr
+    res = json.loads(r.stdout)
+    assert rs._e(custom_note) in res["1:0"]["drawer"]
+    assert "<script>alert" not in res["1:0"]["drawer"]
+    assert default_notice in res["2:0"]["drawer"]
+    assert default_notice not in res["3:0"]["drawer"]
+    assert "Notice" not in res["3:0"]["drawer"]
+
+
+def test_operator_block_and_drawer_omit_empty_optional_fields(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    full_stmt = {
+        "verbatim": "Confirmed by desk.",
+        "date": "2026-03-04",
+        "detail": "methods: certified",
+        "receipt": "op-receipt.md",
+        "sha256": "deadbeef",
+    }
+    partial_stmt = {
+        "verbatim": "Partial receipt only.",
+        "date": "2026-03-05",
+        "detail": "",
+        "receipt": "op-partial.md",
+        "sha256": "",
+    }
+    receipt_only_stmt = {
+        "verbatim": "Receipt without date.",
+        "date": "",
+        "detail": "",
+        "receipt": "op-only.md",
+        "sha256": "",
+    }
+    bare_stmt = {
+        "verbatim": "Bare statement.",
+        "date": "",
+        "detail": "",
+        "receipt": "",
+        "sha256": "",
+    }
+
+    c_full = cm.Cell(
+        "yes", state=cm.OPERATOR, detail={cm.OPERATOR_DETAIL: {"statements": [full_stmt]}}
+    )
+    c_partial = cm.Cell(
+        "yes", state=cm.OPERATOR, detail={cm.OPERATOR_DETAIL: {"statements": [partial_stmt]}}
+    )
+    c_receipt = cm.Cell(
+        "yes", state=cm.OPERATOR, detail={cm.OPERATOR_DETAIL: {"statements": [receipt_only_stmt]}}
+    )
+    c_bare = cm.Cell(
+        "yes", state=cm.OPERATOR, detail={cm.OPERATOR_DETAIL: {"statements": [bare_stmt]}}
+    )
+
+    b_full = rs._operator_block(c_full)
+    assert "2026-03-04 · methods: certified · receipt op-receipt.md, sha256 deadbeef" in b_full
+
+    b_partial = rs._operator_block(c_partial)
+    assert '<span class="src">2026-03-05 · receipt op-partial.md</span>' in b_partial
+    assert "sha256" not in b_partial
+
+    b_receipt = rs._operator_block(c_receipt)
+    assert '<span class="src">receipt op-only.md</span>' in b_receipt
+    assert " · receipt" not in b_receipt and "sha256" not in b_receipt
+
+    b_bare = rs._operator_block(c_bare)
+    assert "<blockquote>\u201cBare statement.\u201d</blockquote>" in b_bare
+    assert "receipt" not in b_bare and "sha256" not in b_bare
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    cols = [
+        cm.Column("topics", "topics:op", "Op Topic", {1: c_full, 2: c_partial, 3: c_bare}),
+    ]
+    data = rs.site_data(cols, PROVIDERS)
+    for name, text in (
+        ("rs_op.js", rs.OPERATOR_JS),
+        ("stub.js", _DOM_STUB),
+        ("data.json", json.dumps(data)),
+    ):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    r = subprocess.run(
+        [node, "stub.js", "rs_op.js", "data.json", json.dumps(["1:0", "2:0", "3:0"])],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert r.returncode == 0, r.stderr
+    res = json.loads(r.stdout)
+    assert (
+        "2026-03-04 · methods: certified · receipt op-receipt.md, sha256 deadbeef"
+        in res["1:0"]["drawer"]
+    )
+    assert "<small>2026-03-05 · receipt op-partial.md</small>" in res["2:0"]["drawer"]
+    assert "sha256" not in res["2:0"]["drawer"]
+    assert "<blockquote>\u201cBare statement.\u201d</blockquote>" in res["3:0"]["drawer"]
+    assert "receipt" not in res["3:0"]["drawer"] and "sha256" not in res["3:0"]["drawer"]
