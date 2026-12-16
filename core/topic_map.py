@@ -26,6 +26,7 @@ from core.capability_map import (
 from core.scope_pack import ScopePack
 
 _BLANK_STATUSES: Final = frozenset({"", "silent", "not_stated", "na", "nothing found"})
+_WITHHELD_PUBLISH_VALUES: Final = frozenset({"unverified", "withheld"})
 _FILL_STATES: Final = frozenset({"known", "unclear", "operator", "nothing found"})
 _UNVERIFIED_LLM_NOTE: Final = "Read by an LLM; not through the answer check"
 
@@ -244,6 +245,17 @@ def _operator_record(row: Mapping[str, object]) -> tuple[dict[str, object], str]
     return record, first_verbatim
 
 
+def _is_withheld(row: Mapping[str, object]) -> bool:
+    """Return True if a gated export row is marked unverified or withheld."""
+    publish = row.get("publish")
+    if publish is False:
+        return True
+    if isinstance(publish, str) and publish.strip().casefold() in _WITHHELD_PUBLISH_VALUES:
+        return True
+    reason = row.get("withheld_reason")
+    return isinstance(reason, str) and bool(reason.strip())
+
+
 def rubric_topic_columns(
     topics: Sequence[TopicSpec],
     rows: Iterable[Mapping[str, object]],
@@ -252,7 +264,12 @@ def rubric_topic_columns(
 ) -> tuple[list[Column], dict[str, str]]:
     """Build topic :class:`Column` objects and ``group_labels`` from rubric assessment/export rows.
 
-    Streams ``rows`` without materializing the full input sequence.
+    Streams ``rows`` without materializing the full input sequence. Any row with
+    ``publish`` equal to ``False`` or (case-insensitively) ``"unverified"`` /
+    ``"withheld"``, or with a non-empty string ``withheld_reason``, is skipped
+    fail-closed regardless of ``status``. Published or un-gated non-blank rows
+    preserve non-empty string ``support`` and ``support_judge`` metadata in
+    ``cell.detail``.
     """
     columns, group_labels, exact, folded = _topic_lookup(topics)
 
@@ -267,6 +284,9 @@ def rubric_topic_columns(
                 raise ValueError(f"unknown topic/criterion: {topic_name!r}")
             continue
         topic, col = matched
+
+        if _is_withheld(row):
+            continue
 
         raw_status = row.get("status")
         if raw_status is None:
@@ -313,6 +333,12 @@ def rubric_topic_columns(
             detail["rule"] = topic.rule
         if row.get("note"):
             detail["note"] = str(row["note"]).strip()
+        raw_support = row.get("support")
+        if isinstance(raw_support, str) and raw_support.strip():
+            detail["support"] = raw_support.strip()
+        raw_support_judge = row.get("support_judge")
+        if isinstance(raw_support_judge, str) and raw_support_judge.strip():
+            detail["support_judge"] = raw_support_judge.strip()
 
         title = (
             quotes[0]["quote"] if quotes and quotes[0]["quote"] else f"{topic.label}: {cell_text}"
