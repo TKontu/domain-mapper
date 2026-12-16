@@ -58,14 +58,16 @@ address or final address is excluded before anything of it is stored. :class:`Fe
 page answer and :class:`RobotsPolicy`, when given the same object, in a robots.txt answer; nothing
 more is asked of such a host. A policy without it keeps the RFC 9309 reading of every ``4xx``.
 
-Thread safety is out of scope (residual): one policy and one limiter per crawl
-run.
+:class:`RobotsPolicy`, :class:`HostRateLimiter`, :class:`ExcludedDomains` and
+:class:`RefusedHosts` are thread-safe (CR-748): concurrent calls do not hold a
+global lock across ``fetch_robots`` I/O or ``sleep()``.
 """
 
 from __future__ import annotations
 
 import math
 import re
+import threading
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -138,6 +140,7 @@ class ExcludedDomains:
     def __init__(self, domains: Iterable[str] = ()) -> None:
         self._domains = frozenset(_ascii_host(d) for d in domains)
         self._refused: set[str] = set()
+        self._lock = threading.Lock()
 
     def __bool__(self) -> bool:
         """Whether any domain is excluded."""
@@ -146,7 +149,8 @@ class ExcludedDomains:
     @property
     def refused(self) -> int:
         """Distinct addresses refused so far."""
-        return len(self._refused)
+        with self._lock:
+            return len(self._refused)
 
     def matches(self, url: str) -> bool:
         """Whether the host of ``url`` is an excluded domain or below one."""
@@ -163,7 +167,8 @@ class ExcludedDomains:
         """:meth:`matches`, and count ``url`` when it does."""
         if not self.matches(url):
             return False
-        self._refused.add(url)
+        with self._lock:
+            self._refused.add(url)
         return True
 
     def why(self, url: str) -> str:
@@ -267,7 +272,14 @@ class RefusedHosts:
 
     def __init__(self) -> None:
         self._reasons: dict[str, str] = {}
-        self.not_asked = 0
+        self._not_asked = 0
+        self._lock = threading.Lock()
+
+    @property
+    def not_asked(self) -> int:
+        """Addresses left out because their host was already refused."""
+        with self._lock:
+            return self._not_asked
 
     @staticmethod
     def _key(url: str) -> str:
@@ -279,21 +291,29 @@ class RefusedHosts:
     def end(self, url: str, reason: str) -> None:
         """Ask nothing more of the host of ``url``; the first reason is kept."""
         if key := self._key(url):
-            self._reasons.setdefault(key, reason)
+            with self._lock:
+                self._reasons.setdefault(key, reason)
 
     def reason(self, url: str) -> str | None:
         """Why the host of ``url`` is asked nothing more; None while it may be asked."""
-        return self._reasons.get(self._key(url))
+        key = self._key(url)
+        with self._lock:
+            return self._reasons.get(key)
 
     def leave_out(self, url: str) -> str | None:
         """:meth:`reason`, and count ``url`` as not asked when there is one."""
-        reason = self.reason(url)
-        self.not_asked += reason is not None
-        return reason
+        key = self._key(url)
+        with self._lock:
+            reason = self._reasons.get(key)
+            if reason is not None:
+                self._not_asked += 1
+            return reason
 
     def reasons(self) -> dict[str, int]:
         """Hosts per reason."""
-        return dict(sorted(Counter(self._reasons.values()).items()))
+        with self._lock:
+            counts = Counter(self._reasons.values())
+        return dict(sorted(counts.items()))
 
 
 class RefusalFetcher:
@@ -645,11 +665,21 @@ def _merge_robots_groups(
     return merged
 
 
+@dataclass
+class _InFlight:
+    """Coordination record for one in-progress robots.txt fetch of an origin."""
+
+    event: threading.Event
+    rules: _HostRules | None = None
+
+
 class RobotsPolicy:
     """``robots.txt`` decisions for one user agent, cached per origin.
 
     At most ``max_origins`` origins are cached; the least recently used one is
-    evicted and its robots.txt is fetched again on its next use. Not thread-safe.
+    evicted and its robots.txt is fetched again on its next use. Thread-safe:
+    concurrent cold fetches for the same origin coalesce into one fetch, while
+    different origins fetch in parallel.
 
     Nothing is allowed on an ``excluded`` host and its robots.txt is not fetched; a robots.txt
     redirect to one is not followed and disallows the host that sent it.
@@ -679,7 +709,9 @@ class RobotsPolicy:
         self._refused = refused
         self._fetch_robots = fetch_robots
         self._user_agent = user_agent
+        self._lock = threading.Lock()
         self._cache: OrderedDict[tuple[str, str, int | None], _HostRules] = OrderedDict()
+        self._inflight: dict[tuple[str, str, int | None], _InFlight] = {}
 
     @property
     def user_agent(self) -> str:
@@ -698,15 +730,38 @@ class RobotsPolicy:
         if self._excluded.refuse(url) or self._ended(url):
             return _disallow_all()
         key = (scheme, host, port)
-        rules = self._cache.get(key)
-        if rules is None:
-            rules = self._load(robots_url)
-            self._cache[key] = rules
-            if len(self._cache) > self._max_origins:
-                self._cache.popitem(last=False)
-        else:
-            self._cache.move_to_end(key)
-        return rules
+        while True:
+            with self._lock:
+                rules = self._cache.get(key)
+                if rules is not None:
+                    self._cache.move_to_end(key)
+                    return rules
+                inflight = self._inflight.get(key)
+                if inflight is None:
+                    inflight = _InFlight(threading.Event())
+                    self._inflight[key] = inflight
+                    owner = True
+                else:
+                    owner = False
+            if not owner:
+                inflight.event.wait()
+                if inflight.rules is not None:
+                    return inflight.rules
+                continue
+            try:
+                rules = self._load(robots_url)
+                inflight.rules = rules
+                with self._lock:
+                    self._cache[key] = rules
+                    self._cache.move_to_end(key)
+                    while len(self._cache) > self._max_origins:
+                        self._cache.popitem(last=False)
+                return rules
+            finally:
+                with self._lock:
+                    if self._inflight.get(key) is inflight:
+                        del self._inflight[key]
+                inflight.event.set()
 
     def _ended(self, url: str) -> bool:
         return self._refused is not None and self._refused.reason(url) is not None
@@ -804,6 +859,8 @@ class HostRateLimiter:
             raise CrawlPolicyError("clock and sleep must be callable")
         self._clock = clock
         self._sleep = sleep
+        self._lock = threading.Lock()
+        self._host_locks: dict[str, threading.Lock] = {}
         self._last: dict[str, float] = {}
         self._overrides: dict[str, float] = {}
 
@@ -813,15 +870,26 @@ class HostRateLimiter:
 
     def set_interval(self, host: str, seconds: float) -> None:
         """Set the spacing for ``host`` (a bare hostname, as in ``urlsplit``)."""
-        self._overrides[_host_key(host)] = _check_interval(seconds, "seconds")
+        key = _host_key(host)
+        interval = _check_interval(seconds, "seconds")
+        with self._lock:
+            self._overrides[key] = interval
 
     def wait(self, url: str) -> None:
         """Sleep just long enough for this host's spacing, then record the call."""
         host = _origin(url)[1]
-        interval = max(self._min_interval, self._overrides.get(host, 0.0))
-        now = float(self._clock())
-        last = self._last.get(host)
-        if last is not None and now - last < interval:
-            self._sleep(interval - (now - last))
+        with self._lock:
+            host_lock = self._host_locks.get(host)
+            if host_lock is None:
+                host_lock = threading.Lock()
+                self._host_locks[host] = host_lock
+        with host_lock:
+            with self._lock:
+                interval = max(self._min_interval, self._overrides.get(host, 0.0))
+                last = self._last.get(host)
             now = float(self._clock())
-        self._last[host] = now
+            if last is not None and now - last < interval:
+                self._sleep(interval - (now - last))
+                now = float(self._clock())
+            with self._lock:
+                self._last[host] = now

@@ -8,13 +8,18 @@ example.org only (D-003).
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from adapters.crawl_policy import (
     MAX_ROBOTS_BYTES,
     MAX_ROBOTS_MERGED_RULES,
     CrawlPolicyError,
+    ExcludedDomains,
     HostRateLimiter,
+    RefusedHosts,
     RobotsPolicy,
     _merge_robots_groups,
     _robots_lines,
@@ -997,3 +1002,319 @@ def test_normal_multi_agent_robots_below_cap_unchanged() -> None:
     assert bot_one.allowed("https://example.com/private/open") is True
     assert bot_one.allowed("https://example.com/admin") is True
     assert bot_one.crawl_delay("https://example.com/private") == 2.0
+
+
+# --- CR-748: thread safety -------------------------------------------------------------------
+
+
+def test_robots_policy_coalesces_concurrent_cold_fetches_for_same_origin() -> None:
+    threads_count = 8
+    start_barrier = threading.Barrier(threads_count)
+    fetch_entered = threading.Event()
+    release_fetch = threading.Event()
+    fetch_lock = threading.Lock()
+    fetch_calls: list[str] = []
+
+    def fetch(url: str) -> tuple[int, bytes]:
+        with fetch_lock:
+            fetch_calls.append(url)
+        fetch_entered.set()
+        assert release_fetch.wait(timeout=5.0)
+        return (200, ALLOW_PRIVATE_ROBOTS)
+
+    policy = RobotsPolicy(fetch, USER_AGENT)
+    results: list[tuple[bool, bool]] = []
+    results_lock = threading.Lock()
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            start_barrier.wait(timeout=5.0)
+            allowed_public = policy.allowed(f"https://example.com/public/{idx}")
+            allowed_private = policy.allowed(f"https://example.com/private/{idx}")
+            with results_lock:
+                results.append((allowed_public, allowed_private))
+        except BaseException as exc:  # noqa: BLE001
+            with results_lock:
+                errors.append(exc)
+
+    workers = [threading.Thread(target=worker, args=(i,)) for i in range(threads_count)]
+    for t in workers:
+        t.start()
+
+    assert fetch_entered.wait(timeout=5.0)
+    # Give sibling threads a moment to reach _rules_for while the first fetch is in flight.
+    time.sleep(0.02)
+    release_fetch.set()
+
+    for t in workers:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    assert not errors
+    assert len(fetch_calls) == 1
+    assert results == [(True, False)] * threads_count
+
+
+def test_robots_policy_fetches_different_origins_in_parallel() -> None:
+    fetch_barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+    results: dict[str, bool] = {}
+    lock = threading.Lock()
+
+    def fetch(url: str) -> tuple[int, bytes]:
+        fetch_barrier.wait(timeout=5.0)
+        if "a.example" in url:
+            return (200, b"User-agent: *\nDisallow: /a-secret\n")
+        return (200, b"User-agent: *\nDisallow: /b-secret\n")
+
+    policy = RobotsPolicy(fetch, USER_AGENT)
+
+    def worker(host: str, path: str) -> None:
+        try:
+            verdict = policy.allowed(f"https://{host}{path}")
+            with lock:
+                results[host] = verdict
+        except BaseException as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=("a.example", "/a-secret"))
+    t2 = threading.Thread(target=worker, args=("b.example", "/ok"))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert not errors
+    assert results == {"a.example": False, "b.example": True}
+
+
+def test_robots_policy_concurrent_lru_eviction_stays_bounded() -> None:
+    max_origins = 8
+    threads_count = 8
+    origins_per_thread = 40
+    start_barrier = threading.Barrier(threads_count)
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+
+    def fetch(url: str) -> tuple[int, bytes]:
+        return (200, ALLOW_PRIVATE_ROBOTS)
+
+    policy = RobotsPolicy(fetch, USER_AGENT, max_origins=max_origins)
+
+    def worker(tid: int) -> None:
+        try:
+            start_barrier.wait(timeout=5.0)
+            for i in range(origins_per_thread):
+                host = f"h{(tid * 7 + i) % 32}.example"
+                assert policy.allowed(f"https://{host}/ok") is True
+                assert policy.allowed(f"https://{host}/private") is False
+                assert len(policy._cache) <= max_origins
+        except BaseException as exc:  # noqa: BLE001
+            with errors_lock:
+                errors.append(exc)
+
+    workers = [threading.Thread(target=worker, args=(i,)) for i in range(threads_count)]
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+
+    assert not errors
+    assert len(policy._cache) <= max_origins
+
+
+def test_rate_limiter_serializes_same_host_without_losing_spacing() -> None:
+    threads_count = 8
+    interval = 1.0
+    start_barrier = threading.Barrier(threads_count)
+    clock_lock = threading.Lock()
+    now = 0.0
+    sleeps: list[float] = []
+
+    def clock() -> float:
+        # Tiny real yield exposes any unsynchronized read-then-sleep race deterministically.
+        time.sleep(0.002)
+        with clock_lock:
+            return now
+
+    def sleep(dt: float) -> None:
+        nonlocal now
+        with clock_lock:
+            sleeps.append(dt)
+            now += dt
+
+    limiter = HostRateLimiter(interval, clock, sleep)
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+
+    def worker(idx: int) -> None:
+        try:
+            start_barrier.wait(timeout=5.0)
+            limiter.wait(f"https://example.com/p/{idx}")
+        except BaseException as exc:  # noqa: BLE001
+            with errors_lock:
+                errors.append(exc)
+
+    workers = [threading.Thread(target=worker, args=(i,)) for i in range(threads_count)]
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+
+    assert not errors
+    assert len(sleeps) == threads_count - 1
+    assert all(dt == pytest.approx(interval) for dt in sleeps)
+    assert now == pytest.approx((threads_count - 1) * interval)
+
+
+def test_rate_limiter_allows_different_hosts_to_sleep_in_parallel() -> None:
+    sleep_barrier = threading.Barrier(2)
+    clock_lock = threading.Lock()
+    now = 0.0
+    errors: list[BaseException] = []
+
+    def clock() -> float:
+        with clock_lock:
+            return now
+
+    def sleep(dt: float) -> None:
+        nonlocal now
+        sleep_barrier.wait(timeout=5.0)
+        with clock_lock:
+            now += dt
+
+    limiter = HostRateLimiter(1.0, clock, sleep)
+    # Prime both hosts so the next wait on each host must call sleep().
+    limiter.wait("https://a.example/1")
+    limiter.wait("https://b.example/1")
+
+    def worker(url: str) -> None:
+        try:
+            limiter.wait(url)
+        except BaseException as exc:  # noqa: BLE001
+            with clock_lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=("https://a.example/2",))
+    t2 = threading.Thread(target=worker, args=("https://b.example/2",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert not errors
+
+
+def test_rate_limiter_set_interval_concurrent_with_wait() -> None:
+    clock_lock = threading.Lock()
+    now = 0.0
+
+    def clock() -> float:
+        with clock_lock:
+            return now
+
+    def sleep(dt: float) -> None:
+        nonlocal now
+        with clock_lock:
+            now += dt
+
+    limiter = HostRateLimiter(0.5, clock, sleep)
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def updater() -> None:
+        try:
+            for i in range(200):
+                limiter.set_interval("example.com", 0.5 + (i % 5) * 0.25)
+        except BaseException as exc:  # noqa: BLE001
+            with clock_lock:
+                errors.append(exc)
+        finally:
+            stop.set()
+
+    def waiter() -> None:
+        try:
+            while not stop.is_set():
+                limiter.wait("https://example.com/page")
+        except BaseException as exc:  # noqa: BLE001
+            with clock_lock:
+                errors.append(exc)
+
+    t_up = threading.Thread(target=updater)
+    t_wait = threading.Thread(target=waiter)
+    t_up.start()
+    t_wait.start()
+    t_up.join(timeout=5.0)
+    t_wait.join(timeout=5.0)
+    assert not t_up.is_alive() and not t_wait.is_alive()
+    assert not errors
+
+
+def test_excluded_domains_concurrent_refuse_loses_zero_entries() -> None:
+    threads_count = 8
+    urls_per_thread = 100
+    start_barrier = threading.Barrier(threads_count)
+    excluded = ExcludedDomains(["blocked.example"])
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+
+    def worker(tid: int) -> None:
+        try:
+            start_barrier.wait(timeout=5.0)
+            for i in range(urls_per_thread):
+                assert excluded.refuse(f"https://sub.blocked.example/t{tid}/{i}") is True
+                assert excluded.refuse(f"https://allowed.example/t{tid}/{i}") is False
+        except BaseException as exc:  # noqa: BLE001
+            with errors_lock:
+                errors.append(exc)
+
+    workers = [threading.Thread(target=worker, args=(i,)) for i in range(threads_count)]
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+
+    assert not errors
+    assert excluded.refused == threads_count * urls_per_thread
+
+
+def test_refused_hosts_concurrent_end_leave_out_and_reasons() -> None:
+    threads_count = 8
+    hosts_per_thread = 50
+    start_barrier = threading.Barrier(threads_count)
+    refused = RefusedHosts()
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+
+    def worker(tid: int) -> None:
+        try:
+            start_barrier.wait(timeout=5.0)
+            for i in range(hosts_per_thread):
+                url = f"https://host-{tid}-{i}.example/page"
+                reason = "status=403" if i % 2 == 0 else "status=429"
+                refused.end(url, reason)
+                assert refused.reason(url) == reason
+                assert refused.leave_out(url) == reason
+                if i % 5 == 0:
+                    _ = refused.reasons()
+        except BaseException as exc:  # noqa: BLE001
+            with errors_lock:
+                errors.append(exc)
+
+    workers = [threading.Thread(target=worker, args=(i,)) for i in range(threads_count)]
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+
+    assert not errors
+    total = threads_count * hosts_per_thread
+    counts = refused.reasons()
+    assert counts == {"status=403": total // 2, "status=429": total // 2}
+    assert refused.not_asked == total
