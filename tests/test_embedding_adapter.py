@@ -9,22 +9,29 @@ from __future__ import annotations
 import json
 import math
 import unittest
+import urllib.error
 from dataclasses import dataclass
+from email.message import Message
 from typing import Any
+from unittest import mock
 
 from adapters.embedding import (
     DEFAULT_BATCH_SIZE,
+    DEFAULT_RETRY_DELAY_SECONDS,
     DEFAULT_TIMEOUT_SECONDS,
+    MAX_RESPONSE_BYTES,
+    TRANSIENT_STATUSES,
     Embedder,
     EmbeddingError,
     EmbeddingShapeError,
     HttpEmbedder,
     HttpReranker,
     HttpResponse,
-    RerankHit,
     Reranker,
+    RerankHit,
     build_embedder,
     build_reranker,
+    urllib_transport,
 )
 from core.config import Settings
 
@@ -289,9 +296,9 @@ class EmbedShapeTests(unittest.TestCase):
 
 class EmbedErrorTests(unittest.TestCase):
     def test_http_error_is_typed_and_does_not_echo_input(self) -> None:
-        transport = FakeTransport(HttpResponse(status=500))
+        transport = FakeTransport(HttpResponse(status=500), HttpResponse(status=500))
         with self.assertRaises(EmbeddingError) as caught:
-            embedder(transport).embed([SECRET_TEXT])
+            embedder(transport, sleep=lambda _: None).embed([SECRET_TEXT])
         self.assertEqual(caught.exception.status, 500)
         self.assertNotIn(SECRET_TEXT, str(caught.exception))
 
@@ -452,9 +459,9 @@ class RerankTests(unittest.TestCase):
             reranker(transport).rerank("q", ["d0"], 1)
 
     def test_rerank_http_error_is_typed_and_does_not_echo_input(self) -> None:
-        transport = FakeTransport(HttpResponse(status=503))
+        transport = FakeTransport(HttpResponse(status=503), HttpResponse(status=503))
         with self.assertRaises(EmbeddingError) as caught:
-            reranker(transport).rerank(SECRET_TEXT, [SECRET_TEXT], 1)
+            reranker(transport, sleep=lambda _: None).rerank(SECRET_TEXT, [SECRET_TEXT], 1)
         self.assertEqual(caught.exception.status, 503)
         self.assertNotIn(SECRET_TEXT, str(caught.exception))
 
@@ -509,6 +516,374 @@ class BuilderTests(unittest.TestCase):
             build_embedder(Settings(), "m", batch_size=0)
         with self.assertRaises(ValueError):
             build_reranker(Settings(), "m", timeout=math.inf)
+
+
+class _FakeUrlopenResponse:
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        self._body = body
+        self.status = status
+        self.read_args: list[int | None] = []
+
+    def read(self, n: int | None = None) -> bytes:
+        self.read_args.append(n)
+        return self._body if n is None else self._body[:n]
+
+    def __enter__(self) -> _FakeUrlopenResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+class UrllibTransportTests(unittest.TestCase):
+    def test_urllib_transport_accepts_exact_cap(self) -> None:
+        fake = _FakeUrlopenResponse(b"a" * 16)
+        with mock.patch("adapters.embedding.urllib.request.urlopen", return_value=fake):
+            resp = urllib_transport(
+                "http://gpu.test:8001/v1/embeddings",
+                headers={"Content-Type": "application/json"},
+                body=b"{}",
+                timeout=5.0,
+                max_bytes=16,
+            )
+        self.assertEqual(fake.read_args, [17])
+        self.assertEqual(resp, HttpResponse(status=200, body=b"a" * 16))
+
+    def test_urllib_transport_rejects_oversized_response(self) -> None:
+        fake = _FakeUrlopenResponse(b"x" * 16 + b"secret_body_token")
+        with mock.patch("adapters.embedding.urllib.request.urlopen", return_value=fake):
+            with self.assertRaises(EmbeddingError) as caught:
+                urllib_transport(
+                    "http://gpu.test:8001/v1/embeddings",
+                    headers={"Content-Type": "application/json"},
+                    body=b"{}",
+                    timeout=5.0,
+                    max_bytes=16,
+                )
+        self.assertEqual(fake.read_args, [17])
+        self.assertIn("response body exceeds 16 bytes", str(caught.exception))
+        self.assertNotIn("secret_body_token", str(caught.exception))
+
+    def test_urllib_transport_rejects_invalid_max_bytes(self) -> None:
+        for bad in (0, -1, True, 1.5):
+            with self.subTest(bad=bad):
+                with mock.patch(
+                    "adapters.embedding.urllib.request.urlopen",
+                    side_effect=AssertionError("network used"),
+                ):
+                    with self.assertRaises(ValueError):
+                        urllib_transport(
+                            "http://gpu.test:8001/v1/embeddings",
+                            headers={},
+                            body=b"{}",
+                            timeout=5.0,
+                            max_bytes=bad,  # type: ignore[arg-type]
+                        )
+
+    def test_urllib_transport_closes_http_error(self) -> None:
+        closed = False
+
+        class _TrackingHTTPError(urllib.error.HTTPError):
+            def close(self) -> None:
+                nonlocal closed
+                closed = True
+                super().close()
+
+        err = _TrackingHTTPError(
+            "http://gpu.test:8001/v1/embeddings", 503, "Service Unavailable", Message(), None
+        )
+        with mock.patch("adapters.embedding.urllib.request.urlopen", side_effect=err):
+            resp = urllib_transport(
+                "http://gpu.test:8001/v1/embeddings",
+                headers={},
+                body=b"{}",
+                timeout=5.0,
+            )
+        self.assertEqual(resp, HttpResponse(status=503, body=b""))
+        self.assertTrue(closed)
+
+    def test_default_transport_passes_max_response_bytes_without_double_wrap(self) -> None:
+        fake = _FakeUrlopenResponse(b"{" + b" " * 40 + b"}")
+        with mock.patch("adapters.embedding.urllib.request.urlopen", return_value=fake) as m:
+            with self.assertRaises(EmbeddingError) as caught:
+                HttpEmbedder("http://gpu.test:8001/v1", "fake-embed", max_response_bytes=16).embed(
+                    ["a"]
+                )
+        self.assertEqual(m.call_count, 1)
+        self.assertEqual(fake.read_args, [17])
+        self.assertIn("response body exceeds 16 bytes", str(caught.exception))
+        self.assertNotIn("transport failed", str(caught.exception))
+
+
+class HardeningTests(unittest.TestCase):
+    def test_hardening_constants(self) -> None:
+        self.assertEqual(MAX_RESPONSE_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(DEFAULT_RETRY_DELAY_SECONDS, 1.0)
+        self.assertEqual(TRANSIENT_STATUSES, frozenset({408, 429, 500, 502, 503, 504}))
+
+    def test_injected_transport_exact_max_response_bytes_passes(self) -> None:
+        emb_resp = embedding_response([(0, [1.0])])
+        t_emb = FakeTransport(emb_resp)
+        vectors = embedder(t_emb, max_response_bytes=len(emb_resp.body)).embed(["a"])
+        self.assertEqual(vectors, [[1.0]])
+
+        rr_resp = rerank_response([(0, 0.5)])
+        t_rr = FakeTransport(rr_resp)
+        hits = reranker(t_rr, max_response_bytes=len(rr_resp.body)).rerank("q", ["d0"], 1)
+        self.assertEqual(hits, [RerankHit(index=0, score=0.5)])
+
+    def test_injected_transport_oversized_response_raises_without_retry(self) -> None:
+        emb_resp = embedding_response([(0, [1.0])])
+        cap = len(emb_resp.body) - 1
+        t_emb = FakeTransport(emb_resp)
+        sleeps: list[float] = []
+        with self.assertRaises(EmbeddingError) as caught:
+            embedder(t_emb, max_response_bytes=cap, sleep=sleeps.append).embed([SECRET_TEXT])
+        self.assertIn(f"response body exceeds {cap} bytes", str(caught.exception))
+        self.assertNotIn(SECRET_TEXT, str(caught.exception))
+        self.assertEqual(len(t_emb.calls), 1)
+        self.assertEqual(sleeps, [])
+
+        rr_resp = rerank_response([(0, 0.5)])
+        rr_cap = len(rr_resp.body) - 1
+        t_rr = FakeTransport(rr_resp)
+        with self.assertRaises(EmbeddingError) as caught_rr:
+            reranker(t_rr, max_response_bytes=rr_cap, sleep=sleeps.append).rerank(
+                SECRET_TEXT, [SECRET_TEXT], 1
+            )
+        self.assertIn(f"response body exceeds {rr_cap} bytes", str(caught_rr.exception))
+        self.assertNotIn(SECRET_TEXT, str(caught_rr.exception))
+        self.assertEqual(len(t_rr.calls), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_deeply_nested_json_raises_embedding_error_without_retry(self) -> None:
+        bodies = (
+            b"[" * 100_000 + b"]" * 100_000,
+            b'{"a":' * 100_000 + b"1" + b"}" * 100_000,
+        )
+        for body in bodies:
+            with self.subTest(prefix=body[:10]):
+                sleeps: list[float] = []
+                t_emb = FakeTransport(HttpResponse(status=200, body=body))
+                with self.assertRaises(EmbeddingError) as caught:
+                    embedder(t_emb, sleep=sleeps.append).embed([SECRET_TEXT])
+                self.assertEqual(str(caught.exception), "response body is not valid JSON")
+                self.assertEqual(len(t_emb.calls), 1)
+                self.assertEqual(sleeps, [])
+
+                t_rr = FakeTransport(HttpResponse(status=200, body=body))
+                with self.assertRaises(EmbeddingError) as caught_rr:
+                    reranker(t_rr, sleep=sleeps.append).rerank(SECRET_TEXT, [SECRET_TEXT], 1)
+                self.assertEqual(str(caught_rr.exception), "response body is not valid JSON")
+                self.assertEqual(len(t_rr.calls), 1)
+                self.assertEqual(sleeps, [])
+
+    def test_validation_rejects_bad_max_response_bytes(self) -> None:
+        for bad in (0, -1, True, False, 1.5, "16"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    HttpEmbedder(
+                        "http://gpu.test:8001/v1",
+                        "fake-embed",
+                        max_response_bytes=bad,  # type: ignore[arg-type]
+                    )
+                with self.assertRaises(ValueError):
+                    HttpReranker(
+                        "http://gpu.test:8002/v1",
+                        "fake-rerank",
+                        max_response_bytes=bad,  # type: ignore[arg-type]
+                    )
+                with self.assertRaises(ValueError):
+                    build_embedder(
+                        Settings(),
+                        "m",
+                        max_response_bytes=bad,  # type: ignore[arg-type]
+                    )
+                with self.assertRaises(ValueError):
+                    build_reranker(
+                        Settings(),
+                        "m",
+                        max_response_bytes=bad,  # type: ignore[arg-type]
+                    )
+
+    def test_validation_rejects_bad_retry_delay(self) -> None:
+        for bad in (-1, -0.1, math.nan, math.inf, -math.inf, True, False, "1"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    HttpEmbedder(
+                        "http://gpu.test:8001/v1",
+                        "fake-embed",
+                        retry_delay=bad,  # type: ignore[arg-type]
+                    )
+                with self.assertRaises(ValueError):
+                    HttpReranker(
+                        "http://gpu.test:8002/v1",
+                        "fake-rerank",
+                        retry_delay=bad,  # type: ignore[arg-type]
+                    )
+                with self.assertRaises(ValueError):
+                    build_embedder(
+                        Settings(),
+                        "m",
+                        retry_delay=bad,  # type: ignore[arg-type]
+                    )
+                with self.assertRaises(ValueError):
+                    build_reranker(
+                        Settings(),
+                        "m",
+                        retry_delay=bad,  # type: ignore[arg-type]
+                    )
+
+    def test_builders_forward_max_response_bytes_and_retry_delay(self) -> None:
+        emb_resp = embedding_response([(0, [1.0])])
+        cap = len(emb_resp.body) - 1
+        with self.assertRaises(EmbeddingError):
+            build_embedder(
+                Settings(),
+                "m",
+                transport=FakeTransport(emb_resp),
+                max_response_bytes=cap,
+            ).embed(["a"])
+
+        rr_resp = rerank_response([(0, 0.5)])
+        rr_cap = len(rr_resp.body) - 1
+        with self.assertRaises(EmbeddingError):
+            build_reranker(
+                Settings(),
+                "m",
+                transport=FakeTransport(rr_resp),
+                max_response_bytes=rr_cap,
+            ).rerank("q", ["d0"], 1)
+
+        sleeps: list[float] = []
+        t_emb = FakeTransport(HttpResponse(status=503), emb_resp)
+        built_emb = build_embedder(
+            Settings(), "m", transport=t_emb, retry_delay=0.25, sleep=sleeps.append
+        )
+        self.assertEqual(built_emb.embed(["a"]), [[1.0]])
+        self.assertEqual(sleeps, [0.25])
+
+        sleeps.clear()
+        t_rr = FakeTransport(HttpResponse(status=429), rr_resp)
+        built_rr = build_reranker(
+            Settings(), "m", transport=t_rr, retry_delay=0.75, sleep=sleeps.append
+        )
+        self.assertEqual(built_rr.rerank("q", ["d0"], 1), [RerankHit(index=0, score=0.5)])
+        self.assertEqual(sleeps, [0.75])
+
+
+class RetryTests(unittest.TestCase):
+    def test_embedder_retries_once_on_transient_status_and_succeeds(self) -> None:
+        for status in sorted(TRANSIENT_STATUSES):
+            with self.subTest(status=status):
+                t = FakeTransport(HttpResponse(status=status), embedding_response([(0, [1.0])]))
+                sleeps: list[float] = []
+                vectors = embedder(t, retry_delay=0.25, sleep=sleeps.append).embed(["a"])
+                self.assertEqual(vectors, [[1.0]])
+                self.assertEqual(len(t.calls), 2)
+                self.assertEqual(sleeps, [0.25])
+
+    def test_reranker_retries_once_on_transient_status_and_succeeds(self) -> None:
+        for status in sorted(TRANSIENT_STATUSES):
+            with self.subTest(status=status):
+                t = FakeTransport(HttpResponse(status=status), rerank_response([(0, 0.9)]))
+                sleeps: list[float] = []
+                hits = reranker(t, retry_delay=0.25, sleep=sleeps.append).rerank("q", ["d0"], 1)
+                self.assertEqual(hits, [RerankHit(index=0, score=0.9)])
+                self.assertEqual(len(t.calls), 2)
+                self.assertEqual(sleeps, [0.25])
+
+    def test_two_transient_statuses_fail_after_two_attempts(self) -> None:
+        t_emb = FakeTransport(
+            HttpResponse(status=503),
+            HttpResponse(status=502),
+            embedding_response([(0, [1.0])]),
+        )
+        sleeps: list[float] = []
+        with self.assertRaises(EmbeddingError) as caught:
+            embedder(t_emb, retry_delay=0.5, sleep=sleeps.append).embed([SECRET_TEXT])
+        self.assertEqual(caught.exception.status, 502)
+        self.assertNotIn(SECRET_TEXT, str(caught.exception))
+        self.assertEqual(len(t_emb.calls), 2)
+        self.assertEqual(sleeps, [0.5])
+
+        sleeps.clear()
+        t_rr = FakeTransport(
+            HttpResponse(status=429),
+            HttpResponse(status=504),
+            rerank_response([(0, 0.9)]),
+        )
+        with self.assertRaises(EmbeddingError) as caught_rr:
+            reranker(t_rr, retry_delay=0.5, sleep=sleeps.append).rerank(
+                SECRET_TEXT, [SECRET_TEXT], 1
+            )
+        self.assertEqual(caught_rr.exception.status, 504)
+        self.assertNotIn(SECRET_TEXT, str(caught_rr.exception))
+        self.assertEqual(len(t_rr.calls), 2)
+        self.assertEqual(sleeps, [0.5])
+
+    def test_non_transient_4xx_does_not_retry(self) -> None:
+        for status in (400, 401, 403, 404, 422):
+            with self.subTest(status=status):
+                sleeps: list[float] = []
+                t_emb = FakeTransport(HttpResponse(status=status))
+                with self.assertRaises(EmbeddingError) as caught:
+                    embedder(t_emb, retry_delay=0.5, sleep=sleeps.append).embed(["a"])
+                self.assertEqual(caught.exception.status, status)
+                self.assertEqual(len(t_emb.calls), 1)
+                self.assertEqual(sleeps, [])
+
+                t_rr = FakeTransport(HttpResponse(status=status))
+                with self.assertRaises(EmbeddingError) as caught_rr:
+                    reranker(t_rr, retry_delay=0.5, sleep=sleeps.append).rerank("q", ["d0"], 1)
+                self.assertEqual(caught_rr.exception.status, status)
+                self.assertEqual(len(t_rr.calls), 1)
+                self.assertEqual(sleeps, [])
+
+    def test_transport_error_does_not_retry(self) -> None:
+        sleeps: list[float] = []
+        t_emb = FakeTransport(ConnectionResetError("boom"))
+        with self.assertRaises(EmbeddingError):
+            embedder(t_emb, retry_delay=0.5, sleep=sleeps.append).embed(["a"])
+        self.assertEqual(len(t_emb.calls), 1)
+        self.assertEqual(sleeps, [])
+
+        t_rr = FakeTransport(ConnectionResetError("boom"))
+        with self.assertRaises(EmbeddingError):
+            reranker(t_rr, retry_delay=0.5, sleep=sleeps.append).rerank("q", ["d0"], 1)
+        self.assertEqual(len(t_rr.calls), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_retry_transport_error_after_transient_status(self) -> None:
+        sleeps: list[float] = []
+        t = FakeTransport(HttpResponse(status=503), TimeoutError("timed out"))
+        with self.assertRaises(EmbeddingError) as caught:
+            embedder(t, retry_delay=0.5, sleep=sleeps.append).embed([SECRET_TEXT])
+        self.assertIn("TimeoutError", str(caught.exception))
+        self.assertNotIn(SECRET_TEXT, str(caught.exception))
+        self.assertEqual(len(t.calls), 2)
+        self.assertEqual(sleeps, [0.5])
+
+    def test_json_and_shape_errors_do_not_retry(self) -> None:
+        sleeps: list[float] = []
+        t_json = FakeTransport(HttpResponse(status=200, body=b"not json"))
+        with self.assertRaises(EmbeddingError):
+            embedder(t_json, retry_delay=0.5, sleep=sleeps.append).embed(["a"])
+        self.assertEqual(len(t_json.calls), 1)
+        self.assertEqual(sleeps, [])
+
+        t_shape = FakeTransport(json_response({"results": [{"index": 5, "relevance_score": 0.1}]}))
+        with self.assertRaises(EmbeddingShapeError):
+            reranker(t_shape, retry_delay=0.5, sleep=sleeps.append).rerank("q", ["d0"], 1)
+        self.assertEqual(len(t_shape.calls), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_retry_delay_accepts_zero(self) -> None:
+        sleeps: list[float] = []
+        t = FakeTransport(HttpResponse(status=429), embedding_response([(0, [1.0])]))
+        vectors = embedder(t, retry_delay=0, sleep=sleeps.append).embed(["a"])
+        self.assertEqual(vectors, [[1.0]])
+        self.assertEqual(sleeps, [0.0])
 
 
 if __name__ == "__main__":
