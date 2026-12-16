@@ -12,8 +12,9 @@ brackets and are wrapped in double quotes.
 ``transport`` is an injected :data:`adapters.firecrawl.Transport` (tests pass a fake; the CLI
 passes :func:`adapters.http_transport.make_post_transport`). Responses over ``max_bytes``, non-2xx
 statuses and malformed JSON raise :class:`RegisterError`. Requests are paced ``pace`` seconds
-apart across one instance, and HTTP 429 is retried up to ``max_retries`` times with doubling
-backoff (TEDM1-588: an unpaced burst over FI+Nordic queries was rate-limited after ~10 pages).
+apart across one instance, and transient HTTP statuses (:data:`TRANSIENT_STATUSES`: 408, 429, 500,
+502, 503, 504) are retried up to ``max_retries`` times with doubling backoff (TEDM1-588: an unpaced
+burst over FI+Nordic queries was rate-limited after ~10 pages).
 Paging stops at ``limit`` awards, a short page, or ``max_pages``. Field and query names were
 confirmed by a live run (docs/runs/TEDLIVE-581.md); TED repeats ``classification-cpv`` per lot,
 so codes are de-duplicated. ``winner-identifier`` (national registration numbers, de-duplicated)
@@ -31,6 +32,7 @@ Production callers: ``landscape tender-awards`` and ``landscape tender-match``
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -39,7 +41,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Final
 
 from adapters.firecrawl import Transport
-from adapters.registers import DEFAULT_LIMIT, RegisterError, TenderAward
+from adapters.registers import DEFAULT_LIMIT, RegisterError, TenderAward, _require_text
 
 API: Final = "https://api.ted.europa.eu/v3/notices/search"
 NOTICE_URL: Final = "https://ted.europa.eu/en/notice/-/detail/"
@@ -49,6 +51,7 @@ MAX_PAGES: Final = 20
 PACE_SECONDS: Final = 1.0
 MAX_RETRIES: Final = 3
 BACKOFF_SECONDS: Final = 5.0
+TRANSIENT_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504})
 LAST_WITHOUT_WINNER: Final = date(2023, 10, 31)
 FIELDS: Final = (
     "publication-number",
@@ -185,28 +188,54 @@ def _decimal(value: object) -> Decimal | None:
     return number if number.is_finite() else None
 
 
+def _require_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _require_non_negative_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _require_non_negative_seconds(value: object, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(f"{name} must be a finite number of seconds >= 0")
+    return float(value)
+
+
 def _award(notice: object) -> TenderAward | None:
     if not isinstance(notice, dict):
         return None
-    notice_id = _first(notice.get("publication-number"))
-    if notice_id is None:
-        return None
-    links = notice.get("links")
-    url = _first(links.get("html")) if isinstance(links, dict) else None
-    return TenderAward(
-        notice_id=notice_id,
-        title=_first(notice.get("notice-title")) or "",
-        buyer=_first(notice.get("buyer-name")),
-        supplier=_first(notice.get("winner-name")),
-        country=_first(notice.get("buyer-country")) or "",
-        classification_codes=tuple(dict.fromkeys(_all(notice.get("classification-cpv")))),
-        award_date=_date(notice.get("publication-date")),
-        value=_decimal(notice.get("total-value")),
-        currency=_first(notice.get("total-value-cur")),
-        source_url=url if url and url.startswith("https://") else NOTICE_URL + notice_id,
-        winner_ids=tuple(dict.fromkeys(_all(notice.get("winner-identifier")))),
-        winner_names=tuple(dict.fromkeys(_all(notice.get("winner-name")))),
-    )
+    try:
+        notice_id = _first(notice.get("publication-number"))
+        if notice_id is None:
+            return None
+        links = notice.get("links")
+        url = _first(links.get("html")) if isinstance(links, dict) else None
+        return TenderAward(
+            notice_id=notice_id,
+            title=_first(notice.get("notice-title")) or "",
+            buyer=_first(notice.get("buyer-name")),
+            supplier=_first(notice.get("winner-name")),
+            country=_first(notice.get("buyer-country")) or "",
+            classification_codes=tuple(dict.fromkeys(_all(notice.get("classification-cpv")))),
+            award_date=_date(notice.get("publication-date")),
+            value=_decimal(notice.get("total-value")),
+            currency=_first(notice.get("total-value-cur")),
+            source_url=url if url and url.startswith("https://") else NOTICE_URL + notice_id,
+            winner_ids=tuple(dict.fromkeys(_all(notice.get("winner-identifier")))),
+            winner_names=tuple(dict.fromkeys(_all(notice.get("winner-name")))),
+        )
+    except RecursionError as exc:
+        raise RegisterError("TED notice is nested too deeply") from exc
 
 
 class TedSearch:
@@ -225,17 +254,15 @@ class TedSearch:
         max_retries: int = MAX_RETRIES,
         backoff: float = BACKOFF_SECONDS,
     ) -> None:
-        if max_bytes < 1 or page_size < 1 or max_pages < 1:
-            raise ValueError("max_bytes, page_size and max_pages must be positive")
-        self.name = name
+        self.name = _require_text(name, "name")
         self._transport = transport
-        self._max_bytes = max_bytes
-        self._page_size = page_size
-        self._max_pages = max_pages
+        self._max_bytes = _require_positive_int(max_bytes, "max_bytes")
+        self._page_size = _require_positive_int(page_size, "page_size")
+        self._max_pages = _require_positive_int(max_pages, "max_pages")
         self._sleep = sleep if sleep is not None else time.sleep
-        self._pace = pace
-        self._max_retries = max_retries
-        self._backoff = backoff
+        self._pace = _require_non_negative_seconds(pace, "pace")
+        self._max_retries = _require_non_negative_int(max_retries, "max_retries")
+        self._backoff = _require_non_negative_seconds(backoff, "backoff")
         self._sent = False
         self.requests = 0
 
@@ -249,9 +276,11 @@ class TedSearch:
             self.requests += 1
             try:
                 status, raw = self._transport(API, body, headers)
+            except RegisterError:
+                raise
             except Exception as exc:  # transport errors surface as the adapter error
                 raise RegisterError(f"TED request failed: {exc}") from exc
-            if status != 429:
+            if status not in TRANSIENT_STATUSES:
                 return status, raw
         return status, raw
 
@@ -275,6 +304,8 @@ class TedSearch:
             data: object = json.loads(raw)
         except ValueError as exc:
             raise RegisterError("TED response is not JSON") from exc
+        except RecursionError as exc:
+            raise RegisterError("TED response is nested too deeply") from exc
         return data
 
     def _page(self, query: str, page: int, size: int) -> list[object]:
