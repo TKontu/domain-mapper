@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import Engine, create_engine, func, select
@@ -15,6 +16,7 @@ from app import cli
 from core.entity_identifier_store import (
     EntityIdentifierRow,
     Identifier,
+    check_identifier,
     checkable,
     identifiers_many,
     normalise_confidence,
@@ -202,3 +204,132 @@ def test_cli_rows_differing_only_in_key_load(engine: Engine, tmp_path: Path) -> 
     assert result.exit_code == 0, result.output
     assert "loaded 3 updated 0" in result.output
     assert count(engine) == 3
+
+
+class _UnreachableEngine:
+    """Sentinel engine that fails loudly if a store opens a DB session/connection."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"DB engine must not be touched (accessed {name!r})")
+
+
+@pytest.mark.parametrize("bad", [None, 123, True, ["high"], b"high"])
+def test_normalise_confidence_rejects_non_str(bad: Any) -> None:
+    with pytest.raises(ValueError):
+        normalise_confidence(bad)
+
+
+@pytest.mark.parametrize("bad_ident", [None, {}, "ident", 123])
+def test_check_and_record_reject_non_identifier_before_db(bad_ident: Any) -> None:
+    with pytest.raises(ValueError):
+        check_identifier(bad_ident)
+    with pytest.raises(ValueError):
+        record_identifier(_UnreachableEngine(), bad_ident)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"entity_id": 0},
+        {"entity_id": -5},
+        {"entity_id": True},
+        {"entity_id": False},
+        {"entity_id": "1"},
+        {"entity_id": 1.5},
+        {"entity_id": None},
+        {"country": None},
+        {"country": 123},
+        {"confidence": None},
+        {"confidence": 123},
+        {"scheme": None},
+        {"scheme": 123},
+        {"scheme": True},
+        {"scheme": "   "},
+        {"scheme": "bad\nscheme"},
+        {"scheme": "bad\rscheme"},
+        {"method": None},
+        {"method": 42},
+        {"method": ""},
+        {"method": "bad\nmethod"},
+        {"method": "bad\rmethod"},
+        {"source": None},
+        {"source": ["https://example.com"]},
+        {"source": "   "},
+        {"source": "https://example.com/\nx"},
+        {"source": "https://example.com/\rx"},
+        {"value": None},
+        {"value": 123},
+        {"value": True},
+        {"value": "000\n0"},
+        {"value": "000\r0"},
+        {"confidence": "name_matched_unconfirmed", "value": "bad\nval"},
+        {"confidence": "ambiguous", "value": "bad\rval"},
+        {"confidence": "name_matched_unconfirmed", "value": None},
+        {"legal_name": 123},
+        {"legal_name": True},
+        {"legal_name": "Acme\nOy"},
+        {"legal_name": "Acme\rOy"},
+        {"checked_utc": None},
+        {"checked_utc": "2026-12-01T12:00:00Z"},
+        {"checked_utc": 12345},
+        {"checked_utc": date(2026, 12, 1)},
+        {"receipt_sha256": 123},
+        {"receipt_sha256": True},
+        {"receipt_sha256": b"a" * 64},
+        {"receipt_sha256": "a" * 64 + "\n"},
+    ],
+)
+def test_check_and_record_identifier_reject_invalid_fields_before_db(
+    overrides: dict[str, Any],
+) -> None:
+    bad = Identifier(**{**ident(1).__dict__, **overrides})
+    with pytest.raises(ValueError):
+        check_identifier(bad)
+    with pytest.raises(ValueError):
+        record_identifier(_UnreachableEngine(), bad)  # type: ignore[arg-type]
+
+
+def test_check_identifier_accepts_naive_and_aware_datetime_and_empty_unconfirmed() -> None:
+    check_identifier(ident(1))
+    check_identifier(
+        Identifier(
+            **{
+                **ident(1, confidence="name_matched_unconfirmed", value="").__dict__,
+                "checked_utc": datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+                "legal_name": None,
+                "receipt_sha256": "a" * 64,
+            }
+        )
+    )
+    check_identifier(ident(1, confidence="ambiguous", value=""))
+
+
+@pytest.mark.parametrize(
+    "bad_ids",
+    [
+        "1",
+        "",
+        b"1",
+        bytearray(b"1"),
+        None,
+        123,
+        [0],
+        [-1],
+        [True],
+        [False],
+        ["1"],
+        [1, True],
+        [1, 0],
+        [1, None],
+        [1, 1.5],
+    ],
+)
+def test_identifiers_many_rejects_bad_entity_ids_before_db(bad_ids: Any) -> None:
+    with pytest.raises(ValueError):
+        identifiers_many(_UnreachableEngine(), bad_ids)  # type: ignore[arg-type]
+
+
+def test_identifiers_many_empty_returns_empty_without_db() -> None:
+    assert identifiers_many(_UnreachableEngine(), []) == {}
+    assert identifiers_many(_UnreachableEngine(), ()) == {}
+    assert identifiers_many(_UnreachableEngine(), (x for x in ())) == {}
