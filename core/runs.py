@@ -101,8 +101,30 @@ class RunSummary:
     failed: int = 0
 
 
+def _validate_positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_non_blank_str(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR/LF")
+    return value
+
+
+def _validate_catch(catch: object) -> None:
+    if not isinstance(catch, tuple) or not all(
+        isinstance(exc_type, type) and issubclass(exc_type, Exception) for exc_type in catch
+    ):
+        raise ValueError("catch must be a tuple of Exception subclasses")
+
+
 def create_db_engine(database_url: str) -> Engine:
     """Create an engine for ``database_url`` (PostgreSQL in production)."""
+    _validate_non_blank_str("database_url", database_url)
     return create_engine(database_url)
 
 
@@ -148,6 +170,12 @@ class StageRunner:
         run_id: int | None = None,
         catch: tuple[type[Exception], ...] = (Exception,),
     ) -> RunSummary:
+        _validate_non_blank_str("stage", stage)
+        if not callable(handler):
+            raise ValueError(f"handler must be callable, got {type(handler).__name__}")
+        if run_id is not None:
+            _validate_positive_int("run_id", run_id)
+        _validate_catch(catch)
         owns_run = run_id is None
         if run_id is None:
             run_id = self._open_run(stage)

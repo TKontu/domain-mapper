@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import unittest
 from collections.abc import Callable, Iterable, Iterator
+from typing import Any
+from unittest import mock
 
 import sqlalchemy as sa
 from sqlalchemy import Engine, create_engine
@@ -28,6 +30,7 @@ from core.runs import (
     StageRunner,
     WorkUnit,
     create_all,
+    create_db_engine,
 )
 
 POSTGRES_URL = os.environ.get("DM_TEST_DATABASE_URL")
@@ -314,7 +317,8 @@ class WorkUnitStatusConstraintTest(unittest.TestCase):
         with engine.begin() as conn:
             conn.execute(
                 sa.text(
-                    "INSERT INTO run (stage, status, started_at) VALUES ('s', 'running', '2026-01-01')"
+                    "INSERT INTO run (stage, status, started_at)"
+                    " VALUES ('s', 'running', '2026-01-01')"
                 )
             )
         with self.assertRaises(sa.exc.IntegrityError), engine.begin() as conn:
@@ -324,3 +328,96 @@ class WorkUnitStatusConstraintTest(unittest.TestCase):
                     " VALUES (1, 's', 'k', 'h', 'bogus', 0)"
                 )
             )
+
+
+class _ForbiddenUnits:
+    """Iterable that fails the test if iteration starts before upfront validation."""
+
+    def __iter__(self) -> Iterator[tuple[str, str]]:
+        raise AssertionError("units iterable should not be consumed before validation")
+
+
+class RunsValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.broken_engine: Any = mock.Mock(spec=Engine)
+        self.broken_engine.connect.side_effect = AssertionError(
+            "engine should not be touched before validation"
+        )
+        self.broken_engine.begin.side_effect = AssertionError(
+            "engine should not be touched before validation"
+        )
+        self.runner = StageRunner(self.broken_engine)
+
+    def test_create_db_engine_validates_database_url_upfront(self) -> None:
+        with mock.patch("core.runs.create_engine", side_effect=AssertionError("must not call")):
+            for bad in (
+                "",
+                "   ",
+                "sqlite:///:memory:\n",
+                "sqlite:///:memory:\r",
+                None,
+                123,
+                b"sqlite:///:memory:",
+            ):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    create_db_engine(bad)  # type: ignore[arg-type]
+
+        engine = create_db_engine("sqlite+pysqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        self.assertIsInstance(engine, Engine)
+
+    def test_stage_runner_run_validates_stage_upfront(self) -> None:
+        with mock.patch.object(
+            StageRunner, "_open_run", side_effect=AssertionError("must not open run")
+        ):
+            for bad in ("", "   ", "discover\n", "discover\r", None, 123):
+                with self.subTest(stage=bad), self.assertRaises(ValueError):
+                    self.runner.run(bad, _ForbiddenUnits(), _noop)  # type: ignore[arg-type]
+
+    def test_stage_runner_run_validates_handler_upfront(self) -> None:
+        with mock.patch.object(
+            StageRunner, "_open_run", side_effect=AssertionError("must not open run")
+        ):
+            for bad in (None, "not_callable", 123):
+                with self.subTest(handler=bad), self.assertRaises(ValueError):
+                    self.runner.run("discover", _ForbiddenUnits(), bad)  # type: ignore[arg-type]
+
+    def test_stage_runner_run_validates_run_id_upfront(self) -> None:
+        with mock.patch.object(
+            StageRunner, "_open_run", side_effect=AssertionError("must not open run")
+        ):
+            for bad in (0, -1, True, False, 1.5, "1"):
+                with self.subTest(run_id=bad), self.assertRaises(ValueError):
+                    self.runner.run("discover", _ForbiddenUnits(), _noop, run_id=bad)  # type: ignore[arg-type]
+
+    def test_stage_runner_run_validates_catch_upfront(self) -> None:
+        with mock.patch.object(
+            StageRunner, "_open_run", side_effect=AssertionError("must not open run")
+        ):
+            bad_catches: tuple[Any, ...] = (
+                [ValueError],
+                ValueError,
+                None,
+                "ValueError",
+                (ValueError(),),
+                (int,),
+                (BaseException,),
+                (KeyboardInterrupt,),
+                (ValueError, "bad"),
+            )
+            for bad in bad_catches:
+                with self.subTest(catch=bad), self.assertRaises(ValueError):
+                    self.runner.run("discover", _ForbiddenUnits(), _noop, catch=bad)
+
+    def test_stage_runner_run_accepts_empty_catch_tuple(self) -> None:
+        engine = memory_engine()
+        self.addCleanup(engine.dispose)
+        create_all(engine)
+        runner = StageRunner(engine)
+
+        def fail_handler(key: str) -> None:
+            raise ValueError("uncaught")
+
+        with self.assertRaises(ValueError):
+            runner.run("discover", [("a", "h1")], fail_handler, catch=())
+        self.assertEqual(unit_rows(engine)["a"].status, FAILED)

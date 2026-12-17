@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 import time
 from collections.abc import Iterator
@@ -96,14 +97,50 @@ class LlmCall(Base):
     created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), default=_utcnow)
 
 
+def _validate_positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_non_negative_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be an integer >= 0, got {value!r}")
+    return value
+
+
+def _validate_non_blank_str(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR/LF")
+    return value
+
+
+def _validate_non_negative_cost(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"cost must be a finite number >= 0, got {value!r}")
+    try:
+        cost = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"cost must be a finite number >= 0, got {value!r}") from exc
+    if not math.isfinite(cost) or cost < 0.0:
+        raise ValueError(f"cost must be a finite number >= 0, got {value!r}")
+    return cost
+
+
 def hash_prompt(prompt: str) -> str:
     """Return the SHA-256 hex digest stored in ``llm_call.prompt_hash``."""
+    if not isinstance(prompt, str):
+        raise ValueError(f"prompt must be a string, got {type(prompt).__name__}")
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
 
 def _resolve_prompt_hash(prompt: str | None, prompt_hash: str | None) -> str:
+    if prompt is not None and not isinstance(prompt, str):
+        raise ValueError(f"prompt must be a string or None, got {type(prompt).__name__}")
     if prompt_hash is not None:
-        if _HASH_RE.fullmatch(prompt_hash) is None:
+        if not isinstance(prompt_hash, str) or _HASH_RE.fullmatch(prompt_hash) is None:
             raise ValueError("prompt_hash must be a lowercase SHA-256 hex digest")
         return prompt_hash
     if prompt is None:
@@ -190,20 +227,36 @@ def record_llm_call(
     :class:`Session` the row joins the session's open transaction, or gets a short one
     when none is open.
     """
-    if status not in STATUSES:
+    _validate_positive_int("run_id", run_id)
+    _validate_non_blank_str("model", model)
+    _validate_non_blank_str("purpose", purpose)
+    resolved_prompt_hash = _resolve_prompt_hash(prompt, prompt_hash)
+    _validate_non_negative_int("tokens_in", tokens_in)
+    _validate_non_negative_int("tokens_out", tokens_out)
+    validated_cost = _validate_non_negative_cost(cost)
+    _validate_non_negative_int("latency_ms", latency_ms)
+    if not isinstance(cache_hit, bool):
+        raise ValueError(f"cache_hit must be a bool, got {cache_hit!r}")
+    if reasoning is not None:
+        _validate_non_blank_str("reasoning", reasoning)
+    if tokens_reasoning is not None:
+        _validate_non_negative_int("tokens_reasoning", tokens_reasoning)
+    if not isinstance(status, str) or status not in STATUSES:
         raise ValueError(f"status must be one of {STATUSES}, got {status!r}")
     if error is not None:
+        if not isinstance(error, str):
+            raise ValueError(f"error must be a string or None, got {type(error).__name__}")
         error = error if len(error) <= MAX_ERROR_CHARS else error[: MAX_ERROR_CHARS - 1] + "…"
 
     row = LlmCall(
         run_id=run_id,
         model=model,
         purpose=purpose,
-        prompt_hash=_resolve_prompt_hash(prompt, prompt_hash),
+        prompt_hash=resolved_prompt_hash,
         prompt_bytes=None if prompt is None else len(prompt.encode("utf-8")),
         tokens_in=tokens_in,
         tokens_out=tokens_out,
-        cost=cost,
+        cost=validated_cost,
         latency_ms=latency_ms,
         cache_hit=cache_hit,
         reasoning=reasoning,
@@ -331,6 +384,10 @@ def summarise_llm_calls(
     calls with ``created_at >= since`` (a value without offset means UTC); both filters
     intersect. Memory is bounded by the number of groups; individual call rows are never loaded.
     """
+    if run_id is not None:
+        _validate_positive_int("run_id", run_id)
+    if since is not None and not isinstance(since, datetime):
+        raise ValueError(f"since must be a datetime or None, got {type(since).__name__}")
     stmt = (
         sa.select(
             Run.stage,
