@@ -37,7 +37,7 @@ from core.chunk_store import ChunkRow, present_chunk
 from core.entity_store import STATUS_UNSCREENED, Entity, not_merged_entity
 from core.links import is_deferred_link
 from core.page_boilerplate import is_code_text, is_page_boilerplate
-from core.runs import DONE, PENDING, Base, WorkUnit
+from core.runs import DONE, FINISHED, PENDING, Base, Run, WorkUnit
 from core.screen import ScreenResult
 from core.site_notice import is_site_notice
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
@@ -154,6 +154,125 @@ def record_screen_result(
             )
         )
     return status
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenOverride:
+    """Result of one manual screening status override via :func:`set_screen_status`."""
+
+    entity_id: int
+    primary_domain: str
+    name: str
+    previous_status: str
+    status: str
+    segments: tuple[str, ...]
+    reason: str
+    run_id: int
+    screen_result_id: int
+
+
+def _validate_single_line_str(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip() or "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must be a single-line non-blank string, got {value!r}")
+    return value.strip()
+
+
+def set_screen_status(
+    engine: Engine,
+    *,
+    scope_id: str,
+    entity_id: int,
+    status: str,
+    reason: str,
+    segments: Sequence[str] | None = None,
+) -> ScreenOverride:
+    """Manually override an entity's screening status with an auditable verdict (TRIAGE-772).
+
+    Validates all arguments before opening a database session. Updates ``entity.status`` and
+    inserts a finished ``screen_set`` :class:`~core.runs.Run` and a matching
+    :class:`ScreenResultRow` in one transaction. When ``segments`` is ``None``, preserves the
+    entity's latest stored segments (or ``()`` if none exist). Raises :class:`ValueError` without
+    writing any rows if the entity is missing, belongs to another scope, or is merged.
+
+    Production caller: ``app.cli.run_screen_set`` (``landscape screen-set``).
+    """
+    _validate_single_line_str("scope_id", scope_id)
+    if isinstance(entity_id, bool) or not isinstance(entity_id, int) or entity_id < 1:
+        raise ValueError(f"entity_id must be a positive int, got {entity_id!r}")
+    if not isinstance(status, str) or status not in SCREENED_STATUSES:
+        valid = ", ".join(sorted(SCREENED_STATUSES))
+        raise ValueError(f"status must be one of {valid}, got {status!r}")
+    clean_reason = _validate_single_line_str("reason", reason)
+
+    explicit_segments: tuple[str, ...] | None = None
+    if segments is not None:
+        if isinstance(segments, (str, bytes, bytearray)) or not isinstance(segments, Sequence):
+            raise ValueError(
+                f"segments must be a sequence of strings, got {type(segments).__name__}"
+            )
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in segments:
+            stripped = _validate_single_line_str("segment", item)
+            if stripped not in seen:
+                seen.add(stripped)
+                cleaned.append(stripped)
+        explicit_segments = tuple(cleaned)
+
+    with Session(engine) as session, session.begin():
+        entity = session.get(Entity, entity_id)
+        if entity is None:
+            raise ValueError(f"entity {entity_id} not found")
+        if entity.scope_id != scope_id:
+            raise ValueError(
+                f"entity {entity_id} belongs to scope {entity.scope_id!r}, not {scope_id!r}"
+            )
+        if entity.merged_into is not None:
+            raise ValueError(
+                f"entity {entity_id} is merged into entity {entity.merged_into}"
+                " and cannot be overridden"
+            )
+        previous_status = entity.status
+        primary_domain = entity.primary_domain
+        name = entity.name
+        if explicit_segments is not None:
+            resolved_segments = explicit_segments
+        else:
+            latest = _latest_screen_rows(session, [entity_id]).get(entity_id)
+            resolved_segments = () if latest is None else tuple(latest.segments)
+
+        now = _utcnow()
+        run = Run(stage="screen_set", status=FINISHED, started_at=now, finished_at=now)
+        session.add(run)
+        session.flush()
+        row = ScreenResultRow(
+            entity_id=entity_id,
+            run_id=run.id,
+            in_scope=(status == STATUS_IN_SCOPE),
+            segments=list(resolved_segments),
+            confidence=1.0,
+            reason=clean_reason,
+            borderline=(status == STATUS_BORDERLINE),
+            enough_text=(status != STATUS_INSUFFICIENT_TEXT),
+            created_at=now,
+        )
+        session.add(row)
+        session.flush()
+        entity.status = status
+        run_id = run.id
+        screen_result_id = row.id
+
+    return ScreenOverride(
+        entity_id=entity_id,
+        primary_domain=primary_domain,
+        name=name,
+        previous_status=previous_status,
+        status=status,
+        segments=resolved_segments,
+        reason=clean_reason,
+        run_id=run_id,
+        screen_result_id=screen_result_id,
+    )
 
 
 def latest_screen_segments(engine: Engine, entity_id: int) -> tuple[str, ...] | None:

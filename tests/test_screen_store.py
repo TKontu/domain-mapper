@@ -18,6 +18,7 @@ from core.screen_store import (
     STATUS_IN_SCOPE,
     STATUS_INSUFFICIENT_TEXT,
     STATUS_OUT_OF_SCOPE,
+    ScreenOverride,
     ScreenResultRow,
     ScreenReview,
     iter_screen_reviews,
@@ -25,6 +26,7 @@ from core.screen_store import (
     latest_screen_segments_many,
     load_entity_text,
     record_screen_result,
+    set_screen_status,
     status_for_result,
 )
 from core.snapshot_store import SnapshotRow
@@ -787,4 +789,270 @@ def test_iter_screen_reviews_rejects_invalid_args_before_opening_db(
     sa.event.listen(engine, "before_cursor_execute", lambda *a: statements.append(a[2]))
     with pytest.raises(ValueError):
         iter_screen_reviews(engine, scope_id, **kwargs)  # type: ignore[arg-type]
+    assert statements == []
+
+
+def test_set_screen_status_overrides_borderline_and_preserves_segments(engine) -> None:
+    run_id = add_run(engine)
+    t0 = datetime(2026, 2, 1, 12, 0, tzinfo=UTC)
+    t1 = t0 + timedelta(hours=1)
+    entity_id = add_entity_full(engine, "BorderOrg", status=STATUS_BORDERLINE)
+    add_full_screen_row(
+        engine,
+        entity_id,
+        run_id,
+        segments=["old_seg"],
+        confidence=0.4,
+        reason="initial",
+        borderline=True,
+        created_at=t0,
+    )
+    add_full_screen_row(
+        engine,
+        entity_id,
+        run_id,
+        segments=["agency", "freelancer_network"],
+        confidence=0.55,
+        reason="still unsure",
+        borderline=True,
+        created_at=t1,
+    )
+
+    override = set_screen_status(
+        engine,
+        scope_id="example",
+        entity_id=entity_id,
+        status=STATUS_IN_SCOPE,
+        reason="  confirmed on homepage  ",
+    )
+
+    assert isinstance(override, ScreenOverride)
+    assert override.entity_id == entity_id
+    assert override.primary_domain == "borderorg.example"
+    assert override.name == "BorderOrg"
+    assert override.previous_status == STATUS_BORDERLINE
+    assert override.status == STATUS_IN_SCOPE
+    assert override.segments == ("agency", "freelancer_network")
+    assert override.reason == "confirmed on homepage"
+
+    with Session(engine) as session:
+        entity = session.get(Entity, entity_id)
+        assert entity is not None
+        assert entity.status == STATUS_IN_SCOPE
+        run = session.get(Run, override.run_id)
+        assert run is not None
+        assert run.stage == "screen_set"
+        assert run.status == "finished"
+        assert run.finished_at == run.started_at
+        row = session.get(ScreenResultRow, override.screen_result_id)
+        assert row is not None
+        assert row.entity_id == entity_id
+        assert row.run_id == override.run_id
+        assert row.in_scope is True
+        assert row.segments == ["agency", "freelancer_network"]
+        assert row.confidence == 1.0
+        assert row.reason == "confirmed on homepage"
+        assert row.borderline is False
+        assert row.enough_text is True
+
+    assert list(iter_screen_reviews(engine, "example", status=STATUS_BORDERLINE)) == []
+    in_scope = list(iter_screen_reviews(engine, "example", status=STATUS_IN_SCOPE))
+    assert len(in_scope) == 1
+    assert in_scope[0].entity_id == entity_id
+    assert in_scope[0].segments == ("agency", "freelancer_network")
+    assert in_scope[0].confidence == 1.0
+    assert in_scope[0].reason == "confirmed on homepage"
+
+
+def test_set_screen_status_flags_and_explicit_segments(engine) -> None:
+    entity_id = add_entity_full(engine, "FreshOrg", status=STATUS_UNSCREENED)
+
+    # No prior screen_result and segments=None -> empty segments tuple
+    ov1 = set_screen_status(
+        engine,
+        scope_id="example",
+        entity_id=entity_id,
+        status=STATUS_OUT_OF_SCOPE,
+        reason="unrelated business",
+    )
+    assert ov1.previous_status == STATUS_UNSCREENED
+    assert ov1.segments == ()
+    with Session(engine) as session:
+        row1 = session.get(ScreenResultRow, ov1.screen_result_id)
+        assert row1 is not None
+        assert row1.in_scope is False
+        assert row1.borderline is False
+        assert row1.enough_text is True
+
+    # Explicit segments stripped and deduplicated preserving order
+    ov2 = set_screen_status(
+        engine,
+        scope_id="example",
+        entity_id=entity_id,
+        status=STATUS_BORDERLINE,
+        reason="needs second look",
+        segments=[" freelancer_network ", "agency", "freelancer_network"],
+    )
+    assert ov2.previous_status == STATUS_OUT_OF_SCOPE
+    assert ov2.segments == ("freelancer_network", "agency")
+    with Session(engine) as session:
+        row2 = session.get(ScreenResultRow, ov2.screen_result_id)
+        assert row2 is not None
+        assert row2.in_scope is False
+        assert row2.borderline is True
+        assert row2.enough_text is True
+        assert row2.segments == ["freelancer_network", "agency"]
+
+    # Explicit empty segments clears previous segments, and insufficient_text sets enough_text=False
+    ov3 = set_screen_status(
+        engine,
+        scope_id="example",
+        entity_id=entity_id,
+        status=STATUS_INSUFFICIENT_TEXT,
+        reason="parked domain",
+        segments=[],
+    )
+    assert ov3.previous_status == STATUS_BORDERLINE
+    assert ov3.segments == ()
+    with Session(engine) as session:
+        row3 = session.get(ScreenResultRow, ov3.screen_result_id)
+        assert row3 is not None
+        assert row3.in_scope is False
+        assert row3.borderline is False
+        assert row3.enough_text is False
+        assert row3.segments == []
+
+
+def test_set_screen_status_rejects_missing_wrong_scope_and_merged_without_writing(engine) -> None:
+    target_id = add_entity_full(engine, "Target", status=STATUS_IN_SCOPE)
+    merged_id = add_entity_full(engine, "Merged", status=STATUS_BORDERLINE, merged_into=target_id)
+    other_scope_id = add_entity_full(engine, "Other", scope_id="other", status=STATUS_BORDERLINE)
+
+    with pytest.raises(ValueError, match="not found"):
+        set_screen_status(
+            engine,
+            scope_id="example",
+            entity_id=999999,
+            status=STATUS_IN_SCOPE,
+            reason="missing",
+        )
+    with pytest.raises(ValueError, match="scope"):
+        set_screen_status(
+            engine,
+            scope_id="example",
+            entity_id=other_scope_id,
+            status=STATUS_IN_SCOPE,
+            reason="wrong scope",
+        )
+    with pytest.raises(ValueError, match="merged"):
+        set_screen_status(
+            engine,
+            scope_id="example",
+            entity_id=merged_id,
+            status=STATUS_IN_SCOPE,
+            reason="merged entity",
+        )
+
+    with Session(engine) as session:
+        assert session.scalar(sa.select(sa.func.count()).select_from(Run)) == 0
+        assert session.scalar(sa.select(sa.func.count()).select_from(ScreenResultRow)) == 0
+        other = session.get(Entity, other_scope_id)
+        merged = session.get(Entity, merged_id)
+        assert other is not None and other.status == STATUS_BORDERLINE
+        assert merged is not None and merged.status == STATUS_BORDERLINE
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"scope_id": "", "entity_id": 1, "status": STATUS_IN_SCOPE, "reason": "ok"},
+        {"scope_id": "   ", "entity_id": 1, "status": STATUS_IN_SCOPE, "reason": "ok"},
+        {"scope_id": "a\nb", "entity_id": 1, "status": STATUS_IN_SCOPE, "reason": "ok"},
+        {"scope_id": "a\rb", "entity_id": 1, "status": STATUS_IN_SCOPE, "reason": "ok"},
+        {"scope_id": 123, "entity_id": 1, "status": STATUS_IN_SCOPE, "reason": "ok"},
+        {"scope_id": "example", "entity_id": 0, "status": STATUS_IN_SCOPE, "reason": "ok"},
+        {"scope_id": "example", "entity_id": -3, "status": STATUS_IN_SCOPE, "reason": "ok"},
+        {"scope_id": "example", "entity_id": True, "status": STATUS_IN_SCOPE, "reason": "ok"},
+        {"scope_id": "example", "entity_id": False, "status": STATUS_IN_SCOPE, "reason": "ok"},
+        {"scope_id": "example", "entity_id": "1", "status": STATUS_IN_SCOPE, "reason": "ok"},
+        {"scope_id": "example", "entity_id": 1, "status": "", "reason": "ok"},
+        {"scope_id": "example", "entity_id": 1, "status": STATUS_UNSCREENED, "reason": "ok"},
+        {"scope_id": "example", "entity_id": 1, "status": "bogus", "reason": "ok"},
+        {"scope_id": "example", "entity_id": 1, "status": STATUS_IN_SCOPE, "reason": ""},
+        {"scope_id": "example", "entity_id": 1, "status": STATUS_IN_SCOPE, "reason": "   "},
+        {"scope_id": "example", "entity_id": 1, "status": STATUS_IN_SCOPE, "reason": "a\nb"},
+        {"scope_id": "example", "entity_id": 1, "status": STATUS_IN_SCOPE, "reason": "a\rb"},
+        {"scope_id": "example", "entity_id": 1, "status": STATUS_IN_SCOPE, "reason": None},
+        {
+            "scope_id": "example",
+            "entity_id": 1,
+            "status": STATUS_IN_SCOPE,
+            "reason": "ok",
+            "segments": "agency",
+        },
+        {
+            "scope_id": "example",
+            "entity_id": 1,
+            "status": STATUS_IN_SCOPE,
+            "reason": "ok",
+            "segments": b"agency",
+        },
+        {
+            "scope_id": "example",
+            "entity_id": 1,
+            "status": STATUS_IN_SCOPE,
+            "reason": "ok",
+            "segments": bytearray(b"agency"),
+        },
+        {
+            "scope_id": "example",
+            "entity_id": 1,
+            "status": STATUS_IN_SCOPE,
+            "reason": "ok",
+            "segments": 123,
+        },
+        {
+            "scope_id": "example",
+            "entity_id": 1,
+            "status": STATUS_IN_SCOPE,
+            "reason": "ok",
+            "segments": [""],
+        },
+        {
+            "scope_id": "example",
+            "entity_id": 1,
+            "status": STATUS_IN_SCOPE,
+            "reason": "ok",
+            "segments": ["   "],
+        },
+        {
+            "scope_id": "example",
+            "entity_id": 1,
+            "status": STATUS_IN_SCOPE,
+            "reason": "ok",
+            "segments": ["seg\n1"],
+        },
+        {
+            "scope_id": "example",
+            "entity_id": 1,
+            "status": STATUS_IN_SCOPE,
+            "reason": "ok",
+            "segments": ["seg\r1"],
+        },
+        {
+            "scope_id": "example",
+            "entity_id": 1,
+            "status": STATUS_IN_SCOPE,
+            "reason": "ok",
+            "segments": [123],
+        },
+    ],
+)
+def test_set_screen_status_validates_inputs_before_opening_db(
+    engine, kwargs: dict[str, object]
+) -> None:
+    statements: list[str] = []
+    sa.event.listen(engine, "before_cursor_execute", lambda *a: statements.append(a[2]))
+    with pytest.raises(ValueError):
+        set_screen_status(engine, **kwargs)  # type: ignore[arg-type]
     assert statements == []

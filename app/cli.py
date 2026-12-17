@@ -414,6 +414,7 @@ from core.screen_store import (
     STATUS_BORDERLINE,
     STATUS_IN_SCOPE,
     STATUS_OUT_OF_SCOPE,
+    ScreenOverride,
     ScreenReview,
     is_screen_owed,
     iter_screen_reviews,
@@ -422,6 +423,7 @@ from core.screen_store import (
     load_entity_text,
     record_screen_result,
     reopen_owed_unit,
+    set_screen_status,
 )
 from core.search_receipt import Receipt, search_receipts
 from core.silent_breakdown import CAUSES, Breakdown, silent_breakdown
@@ -12046,6 +12048,112 @@ def screen_list(
     """List screened entities and their latest screening verdict."""
     resolved_status = None if status == "all" else status
     run_screen_list(scope, status=resolved_status, limit=limit, as_json=as_json)
+
+
+def run_screen_set(
+    scope: Path,
+    *,
+    entity_id: int,
+    status: str,
+    reason: str,
+    segments: Sequence[str] | None = None,
+) -> None:
+    """Manually override an entity's screening status with an auditable verdict (TRIAGE-772).
+
+    Validates ``entity_id``, ``status`` and ``reason`` before loading settings or opening the
+    database, and validates any ``--segment`` values against the scope pack before opening the
+    database. Exits 2 on invalid input or a missing, wrong-scope, or merged entity.
+    """
+    if isinstance(entity_id, bool) or entity_id < 1:
+        typer.echo(f"error: --entity must be >= 1, got {entity_id!r}", err=True)
+        raise typer.Exit(2)
+    if status not in SCREENED_STATUSES:
+        valid = ", ".join(sorted(SCREENED_STATUSES))
+        typer.echo(f"error: invalid --status {status!r}; expected one of: {valid}", err=True)
+        raise typer.Exit(2)
+    if not isinstance(reason, str) or not reason.strip() or "\r" in reason or "\n" in reason:
+        typer.echo("error: --reason must be a non-blank single-line string", err=True)
+        raise typer.Exit(2)
+
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    resolved_segments: list[str] | None = None
+    if segments is not None:
+        known_segments = {s.id for s in pack.scope.segments}
+        resolved_segments = []
+        for seg in segments:
+            if not isinstance(seg, str) or not seg.strip() or "\r" in seg or "\n" in seg:
+                typer.echo(f"error: invalid --segment {seg!r}; must be non-blank", err=True)
+                raise typer.Exit(2)
+            clean_seg = seg.strip()
+            if clean_seg not in known_segments:
+                valid_segs = ", ".join(sorted(known_segments))
+                typer.echo(
+                    f"error: unknown --segment {clean_seg!r}; expected one of: {valid_segs}",
+                    err=True,
+                )
+                raise typer.Exit(2)
+            resolved_segments.append(clean_seg)
+
+    engine = _open_engine(settings)
+    try:
+        override: ScreenOverride = set_screen_status(
+            engine,
+            scope_id=pack.scope.id,
+            entity_id=entity_id,
+            status=status,
+            reason=reason,
+            segments=resolved_segments,
+        )
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
+
+    typer.echo(
+        f"entity {override.entity_id} ({override.primary_domain}): "
+        f"{override.previous_status} -> {override.status} "
+        f"(result {override.screen_result_id}, run {override.run_id})"
+    )
+
+
+@app.command(
+    name="screen-set",
+    help="Manually override an entity's screening status with an auditable verdict.",
+)
+def screen_set(
+    scope: ScopeOpt,
+    entity_id: Annotated[int, typer.Option("--entity", help="Entity id to override.")],
+    status: Annotated[
+        str,
+        typer.Option(
+            "--status",
+            help="New screening status: in_scope, out_of_scope, borderline, or insufficient_text.",
+        ),
+    ],
+    reason: Annotated[
+        str,
+        typer.Option("--reason", help="Single-line operator rationale for the override."),
+    ],
+    segment: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--segment",
+            help="Override scope segments (repeatable). Omit to keep the entity's latest segments.",
+        ),
+    ] = None,
+) -> None:
+    """Manually override an entity's screening status with an auditable verdict."""
+    run_screen_set(
+        scope,
+        entity_id=entity_id,
+        status=status,
+        reason=reason,
+        segments=segment,
+    )
 
 
 @app.command(name="assess", help="Assess one entity against one rubric criterion.")
