@@ -104,11 +104,31 @@ class MergePlan:
         }
 
 
+def _validate_scope_id(scope_id: object) -> str:
+    if not isinstance(scope_id, str) or not scope_id.strip():
+        raise MergeError("scope_id must be a non-blank string")
+    if "\r" in scope_id or "\n" in scope_id:
+        raise MergeError("scope_id must not contain CR or LF characters")
+    return scope_id
+
+
+def _validate_entity_id(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise MergeError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
 def cell_rank(publish: str, status: str, reason: str | None = None) -> tuple[int, int, int, int]:
     """Order of two cells under the publish gate.
 
     Published first, then non-silent, then not refuted by the judges, then status strength.
     """
+    if not isinstance(publish, str):
+        raise ValueError(f"publish must be a string, got {type(publish).__name__}")
+    if not isinstance(status, str):
+        raise ValueError(f"status must be a string, got {type(status).__name__}")
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError(f"reason must be a string or None, got {type(reason).__name__}")
     non_silent = status not in (SILENT, NA, PRESENCE_NOT_STATED, "")  # PA-01
     return (
         publish == sc.PUBLISHED,
@@ -137,8 +157,6 @@ def _label(gate: tuple[str, str | None]) -> str:
 
 
 def _check(conn: Connection, scope_id: str, source: int, target: int) -> None:
-    if source == target:
-        raise MergeError("source and target are the same entity")
     found = {
         r.id: r
         for r in conn.execute(
@@ -175,6 +193,13 @@ def merge_entities(
     engine: Engine, scope_id: str, source: int, target: int, *, apply: bool = False
 ) -> MergePlan:
     """Plan (and with ``apply`` write) folding ``source`` into ``target``; see the module doc."""
+    _validate_scope_id(scope_id)
+    _validate_entity_id(source, "source")
+    _validate_entity_id(target, "target")
+    if source == target:
+        raise MergeError("source and target are the same entity")
+    if not isinstance(apply, bool):
+        raise MergeError(f"apply must be a bool, got {type(apply).__name__}")
     plan = MergePlan(source=source, target=target)
     with engine.begin() as conn:
         _check(conn, scope_id, source, target)

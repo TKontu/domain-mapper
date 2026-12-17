@@ -1,4 +1,4 @@
-"""Tests for RD-00 ``core.entity_merge`` and ``landscape entity-merge`` (fold one entity into another)."""
+"""Tests for RD-00 ``core.entity_merge`` and ``landscape entity-merge``."""
 
 from __future__ import annotations
 
@@ -164,3 +164,68 @@ def test_cli_dry_run_then_apply(monkeypatch, engine) -> None:  # noqa: F811
     assert "applied" in done.output
     again = CliRunner().invoke(cli.app, [*base, "--apply"])
     assert again.exit_code == 2
+
+
+class _UnreachableEngine:
+    """Stub engine that fails loudly if a transaction is opened."""
+
+    def begin(self) -> object:
+        raise AssertionError("DB transaction must not be opened for invalid inputs")
+
+
+@pytest.mark.parametrize(
+    "bad_scope",
+    [None, 123, "", "   ", "\t", "example\n", "example\r", "a\r\nb"],
+)
+def test_merge_entities_rejects_invalid_scope_id_before_db(bad_scope: object) -> None:
+    with pytest.raises(em.MergeError):
+        em.merge_entities(_UnreachableEngine(), bad_scope, 1, 2)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_id", [True, False, 0, -1, 1.5, "1", None])
+def test_merge_entities_rejects_invalid_source_before_db(bad_id: object) -> None:
+    with pytest.raises(em.MergeError):
+        em.merge_entities(_UnreachableEngine(), "example", bad_id, 2)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_id", [True, False, 0, -1, 1.5, "2", None])
+def test_merge_entities_rejects_invalid_target_before_db(bad_id: object) -> None:
+    with pytest.raises(em.MergeError):
+        em.merge_entities(_UnreachableEngine(), "example", 1, bad_id)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_merge_entities_rejects_same_source_and_target_before_db(apply: bool) -> None:
+    with pytest.raises(em.MergeError, match="source and target are the same entity"):
+        em.merge_entities(_UnreachableEngine(), "example", 5, 5, apply=apply)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_apply", [1, 0, "true", None, []])
+def test_merge_entities_rejects_invalid_apply_before_db(bad_apply: object) -> None:
+    with pytest.raises(em.MergeError):
+        em.merge_entities(_UnreachableEngine(), "example", 1, 2, apply=bad_apply)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_publish", [None, 1, True, ["published"]])
+def test_cell_rank_rejects_non_str_publish(bad_publish: object) -> None:
+    with pytest.raises(ValueError):
+        em.cell_rank(bad_publish, "strong")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_status", [None, 1, False, ["strong"]])
+def test_cell_rank_rejects_non_str_status(bad_status: object) -> None:
+    with pytest.raises(ValueError):
+        em.cell_rank("published", bad_status)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_reason", [1, True, False, ["unsure"]])
+def test_cell_rank_rejects_invalid_reason(bad_reason: object) -> None:
+    with pytest.raises(ValueError):
+        em.cell_rank("published", "strong", bad_reason)  # type: ignore[arg-type]
+
+
+def test_cell_rank_valid_tuple_semantics() -> None:
+    assert em.cell_rank("published", "strong") == (1, 1, 1, 3)
+    assert em.cell_rank("published", "standard", None) == (1, 1, 1, 2)
+    assert em.cell_rank("unverified", "weak", "refuted") == (0, 1, 0, 1)
+    assert em.cell_rank("n/a", "silent", "") == (0, 0, 1, 0)
