@@ -3381,7 +3381,13 @@ def run_tender_match(
     typer.echo(line if apply else f"dry run: {line}")
 
 
-def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> None:
+def run_attributes_from_register(
+    scope: Path,
+    source_id: str,
+    apply: bool,
+    *,
+    status: str | None = None,
+) -> None:
     """Fill register-declared attributes (SO-09) from a business register file; one count line.
 
     An entity with a checkable (high/medium) ``entity_identifier`` whose value is a register id
@@ -3394,14 +3400,22 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
     unchanged, otherwise it is stored via :func:`core.attribute_store.record_attribute_value`
     with ``source_tier`` ``registry`` and basis ``stated``, so a rerun stores nothing. Without
     ``--apply`` nothing is written (no run row). Entities are read in batches of
-    :data:`REGISTER_ATTRIBUTE_BATCH`, one transaction per batch, under one run row. A bad source,
-    file or ``register_field`` exits 2 before the database is opened. A live ``ytj_api``,
+    :data:`REGISTER_ATTRIBUTE_BATCH`, one transaction per batch, under one run row; when
+    ``status`` is given, only entities with that status are processed (validated before opening
+    the register or database). A bad status, source, file or ``register_field`` exits 2 before
+    the database is opened. A live ``ytj_api``,
     ``ch_api`` or ``scb_api`` register is not read in a dry run: identifier lookups are counted
     ``would_fetch`` instead; ``scb_api`` identifiers failing the offline organisationsnummer
     check make no request and are counted ``invalid_ids``. A fetch error for one entity prints
     ``skipped entity N: <reason>``, is counted ``fetch_errors``, writes nothing for that
     entity and the batch continues.
     """
+    if status is not None:
+        valid_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED}
+        if status not in valid_statuses:
+            valid = ", ".join(sorted(valid_statuses))
+            typer.echo(f"error: invalid --status {status!r}; valid statuses: {valid}", err=True)
+            raise typer.Exit(2)
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
     try:
@@ -3424,7 +3438,9 @@ def run_attributes_from_register(scope: Path, source_id: str, apply: bool) -> No
         if apply:
             run_id = _open_run(engine, "attributes-from-register")
         batch: list[EntityRef] = []
-        for ref in iter_entities(engine, pack.scope.id, batch=REGISTER_ATTRIBUTE_BATCH):
+        for ref in iter_entities(
+            engine, pack.scope.id, status=status, batch=REGISTER_ATTRIBUTE_BATCH
+        ):
             batch.append(ref)
             if len(batch) == REGISTER_ATTRIBUTE_BATCH:
                 _register_batch(engine, batch, register, attributes, run_id, counts, receipt)
@@ -12417,9 +12433,13 @@ def attributes_from_register(
         ),
     ],
     apply: Annotated[bool, typer.Option("--apply", help="Store the values.")] = False,
+    status: Annotated[
+        str | None,
+        typer.Option("--status", help="Only process entities with this status (default: all)."),
+    ] = None,
 ) -> None:
     """Print matched/unmatched/ambiguous counts; with --apply, store new values (tier registry)."""
-    run_attributes_from_register(scope, source, apply)
+    run_attributes_from_register(scope, source, apply, status=status)
 
 
 @app.command(
