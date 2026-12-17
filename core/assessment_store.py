@@ -140,6 +140,14 @@ def _validate_non_negative_int(name: str, value: object) -> int:
     return value
 
 
+def _validate_single_line_str(name: str, value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+    return value
+
+
 def _validate_non_blank_line(name: str, value: object) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-blank string")
@@ -154,10 +162,14 @@ def _validate_optional_non_blank_line(name: str, value: object) -> str | None:
     return _validate_non_blank_line(name, value)
 
 
-def _validate_id_sequence(name: str, item_name: str, values: object) -> list[int]:
+def _validate_id_sequence(
+    name: str, item_name: str, values: object, *, allow_zero: bool = False
+) -> list[int]:
+    min_value = 0 if allow_zero else 1
     if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Iterable):
-        raise ValueError(f"{name} must be a sequence of integers >= 1")
-    return [_validate_positive_int(item_name, item) for item in values]
+        raise ValueError(f"{name} must be a sequence of integers >= {min_value}")
+    validator = _validate_non_negative_int if allow_zero else _validate_positive_int
+    return [validator(item_name, item) for item in values]
 
 
 def _validate_vote_statuses(vote_statuses: object) -> list[str]:
@@ -222,12 +234,12 @@ def _validate_assessment_write(
     vote_statuses: Sequence[str],
     criterion_sha256: str | None,
 ) -> tuple[list[int], dict[int, tuple[str | None, str | None]], list[str]]:
-    _validate_positive_int("entity_id", entity_id)
+    _validate_non_negative_int("entity_id", entity_id)
     _validate_positive_int("run_id", run_id)
     _validate_non_blank_line("criterion_id", criterion_id)
     _validate_non_blank_line("rubric_version", rubric_version)
-    _validate_non_blank_line("extractor_model", extractor_model)
-    _validate_non_blank_line("verifier_model", verifier_model)
+    _validate_single_line_str("extractor_model", extractor_model)
+    _validate_single_line_str("verifier_model", verifier_model)
     if not isinstance(extraction, Extraction):
         raise ValueError(f"extraction must be an Extraction, got {type(extraction).__name__}")
     if not isinstance(route, Route):
@@ -753,9 +765,11 @@ def iter_current_assessments(
     """
     _validate_positive_int("batch_size", batch_size)
     if entity_id is not None:
-        _validate_positive_int("entity_id", entity_id)
+        _validate_non_negative_int("entity_id", entity_id)
     validated_entity_ids = (
-        None if entity_ids is None else _validate_id_sequence("entity_ids", "entity_id", entity_ids)
+        None
+        if entity_ids is None
+        else _validate_id_sequence("entity_ids", "entity_id", entity_ids, allow_zero=True)
     )
     _validate_optional_non_blank_line("criterion_id", criterion_id)
     _validate_optional_non_blank_line("rubric_version", rubric_version)
