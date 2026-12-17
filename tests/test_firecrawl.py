@@ -410,8 +410,14 @@ def test_no_network_used(monkeypatch: pytest.MonkeyPatch) -> None:
 )
 def test_hardened_request_url_rejected(url: str) -> None:
     transport = FakeTransport()
-    with pytest.raises(FetchError, match="http"):
+    with pytest.raises(FetchError, match="http") as info:
         FirecrawlFetcher(BASE, transport).fetch(url)
+    message = str(info.value)
+    assert "user" not in message
+    assert "pass" not in message
+    assert "X-Injected" not in message
+    assert "\r" not in message
+    assert "\n" not in message
     assert transport.calls == []
 
 

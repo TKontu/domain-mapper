@@ -176,7 +176,7 @@ class FirecrawlFetcher:
     def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
         """Scrape ``url``; ``render_js`` is accepted but changes nothing."""
         if not _is_http_url(url):
-            raise FetchError(f"not an http(s) URL: {url!r}")
+            raise FetchError("not an http(s) URL")
         request = {"url": url, "formats": ["rawHtml"], "timeout": self._timeout_ms}
         body = json.dumps(request).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
