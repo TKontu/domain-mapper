@@ -65,10 +65,32 @@ class FetchResult:
     fetched_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     def __post_init__(self) -> None:
+        if (
+            not isinstance(self.final_url, str)
+            or not self.final_url.strip()
+            or "\r" in self.final_url
+            or "\n" in self.final_url
+        ):
+            raise FetchError("final_url must be a non-blank string without CR or LF")
+        if isinstance(self.status, bool) or not isinstance(self.status, int):
+            raise FetchError("status must be an integer")
+        if not isinstance(self.content_type, str):
+            raise FetchError("content_type must be a string")
+        if not isinstance(self.body_bytes, bytes):
+            raise FetchError("body_bytes must be bytes")
+        if not isinstance(self.headers, Mapping):
+            raise FetchError("headers must be a mapping of string keys and values")
+        headers_copy: dict[str, str] = {}
+        for key, value in self.headers.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise FetchError("headers must contain only string keys and string values")
+            headers_copy[key] = value
+        if not isinstance(self.fetched_at, datetime):
+            raise FetchError(f"fetched_at must be a datetime: {self.fetched_at!r}")
         tzinfo = self.fetched_at.tzinfo
         if tzinfo is None or tzinfo.utcoffset(self.fetched_at) is None:
             raise FetchError(f"fetched_at must be timezone-aware: {self.fetched_at!r}")
-        object.__setattr__(self, "headers", MappingProxyType(dict(self.headers)))
+        object.__setattr__(self, "headers", MappingProxyType(headers_copy))
 
     @property
     def sha256(self) -> str:
@@ -84,7 +106,20 @@ class Fetcher(Protocol):
 
 
 def _check_url(url: str) -> None:
-    parts = urlsplit(url)
+    if not isinstance(url, str):
+        raise FetchError("url must be a string")
+    if "\r" in url or "\n" in url:
+        raise FetchError("url must not contain CR or LF characters")
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        raise FetchError("invalid URL") from exc
+    if parts.username is not None or parts.password is not None:
+        raise FetchError("url must not contain embedded credentials")
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise FetchError("url contains an invalid port") from exc
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise FetchError(f"not an http(s) URL: {url!r}")
 
@@ -106,12 +141,29 @@ class InMemoryFetcher:
     ) -> None:
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
             raise FetchError("max_bytes must be a positive integer")
-        self._results = dict(results)
-        self._redirects = dict(redirects or {})
+        if not isinstance(results, Mapping):
+            raise FetchError("results must be a mapping of URL strings to FetchResult")
+        validated_results: dict[str, FetchResult] = {}
+        for key, value in results.items():
+            if not isinstance(key, str) or not isinstance(value, FetchResult):
+                raise FetchError("results must map URL strings to FetchResult records")
+            validated_results[key] = value
+        validated_redirects: dict[str, str] = {}
+        if redirects is not None:
+            if not isinstance(redirects, Mapping):
+                raise FetchError("redirects must be a mapping of URL strings to URL strings")
+            for src, dst in redirects.items():
+                if not isinstance(src, str) or not isinstance(dst, str):
+                    raise FetchError("redirects must map string keys to string values")
+                validated_redirects[src] = dst
+        self._results = validated_results
+        self._redirects = validated_redirects
         self._max_bytes = max_bytes
         self.calls: list[tuple[str, bool]] = []
 
     def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
+        if not isinstance(render_js, bool):
+            raise FetchError("render_js must be a bool")
         _check_url(url)
         self.calls.append((url, render_js))
         target = self._redirects.get(url, url)

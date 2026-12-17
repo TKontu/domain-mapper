@@ -47,6 +47,14 @@ class SearchQuery:
             raise SearchError("query text must be a non-blank string")
         if isinstance(self.limit, bool) or not isinstance(self.limit, int) or self.limit <= 0:
             raise SearchError("limit must be a positive integer")
+        for field_name in ("language", "country", "site"):
+            value = getattr(self, field_name)
+            if value is not None and (
+                not isinstance(value, str) or not value.strip() or "\r" in value or "\n" in value
+            ):
+                raise SearchError(
+                    f"{field_name} must be None or a non-blank string without CR or LF"
+                )
 
 
 @dataclass(frozen=True)
@@ -62,6 +70,19 @@ class SearchResult:
     language: str | None = None
     country: str | None = None
 
+    def __post_init__(self) -> None:
+        for field_name in ("query", "url", "title", "snippet"):
+            if not isinstance(getattr(self, field_name), str):
+                raise SearchError(f"{field_name} must be a string")
+        if not isinstance(self.backend, str) or not self.backend.strip():
+            raise SearchError("backend must be a non-blank string")
+        if isinstance(self.rank, bool) or not isinstance(self.rank, int) or self.rank < 1:
+            raise SearchError("rank must be an integer >= 1")
+        if self.language is not None and not isinstance(self.language, str):
+            raise SearchError("language must be a string or None")
+        if self.country is not None and not isinstance(self.country, str):
+            raise SearchError("country must be a string or None")
+
 
 @runtime_checkable
 class Search(Protocol):
@@ -71,8 +92,13 @@ class Search(Protocol):
 
 
 def _host_matches(url: str, site: str) -> bool:
-    host = (urlsplit(url).hostname or "").lower()
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
     site = site.lower().strip(".")
+    if not site or not host:
+        return False
     return host == site or host.endswith("." + site)
 
 
@@ -87,10 +113,21 @@ class InMemorySearch:
     def __init__(
         self, documents: Iterable[Mapping[str, str | None]], *, backend: str = "memory"
     ) -> None:
-        self._docs = tuple(dict(d) for d in documents)
+        if not isinstance(backend, str) or not backend.strip():
+            raise SearchError("backend must be a non-blank string")
+        if isinstance(documents, (str, bytes)) or not isinstance(documents, Iterable):
+            raise SearchError("documents must be an iterable of mappings")
+        docs: list[dict[str, str | None]] = []
+        for doc in documents:
+            if not isinstance(doc, Mapping):
+                raise SearchError("each document must be a mapping")
+            docs.append(dict(doc))
+        self._docs = tuple(docs)
         self._backend = backend
 
     def search(self, query: SearchQuery) -> list[SearchResult]:
+        if not isinstance(query, SearchQuery):
+            raise SearchError("query must be a SearchQuery")
         needle = query.text.strip().lower()
         out: list[SearchResult] = []
         for doc in self._docs:

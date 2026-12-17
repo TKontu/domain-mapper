@@ -8,9 +8,9 @@ import pytest
 
 from adapters.parser import (
     InMemoryParser,
-    ParseError,
     ParsedDocument,
     ParsedPage,
+    ParseError,
     Parser,
 )
 
@@ -132,3 +132,73 @@ def test_tuple_pages_still_construct() -> None:
     assert ParsedDocument(markdown="", pages=(), title=None, parser="fake").pages == ()
     page = ParsedPage(number=1, markdown="a")
     assert ParsedDocument(markdown="a", pages=(page,), title=None, parser="fake").pages == (page,)
+
+
+@pytest.mark.parametrize(
+    "number,markdown",
+    [
+        pytest.param(True, "x", id="bool-true-number"),
+        pytest.param(False, "x", id="bool-false-number"),
+        pytest.param(0, "x", id="zero-number"),
+        pytest.param(-1, "x", id="negative-number"),
+        pytest.param("1", "x", id="str-number"),
+        pytest.param(1.0, "x", id="float-number"),
+        pytest.param(1, b"bytes", id="bytes-markdown"),
+        pytest.param(1, None, id="none-markdown"),
+    ],
+)
+def test_parsed_page_validation(number: object, markdown: object) -> None:
+    with pytest.raises(ParseError):
+        ParsedPage(number=number, markdown=markdown)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"markdown": 123}, id="non-str-markdown"),
+        pytest.param({"title": 123}, id="non-str-title"),
+        pytest.param({"parser": ""}, id="empty-parser"),
+        pytest.param({"parser": "   "}, id="blank-parser"),
+        pytest.param({"parser": 123}, id="non-str-parser"),
+        pytest.param({"pages": ("not-a-page",)}, id="non-page-element"),
+    ],
+)
+def test_parsed_document_validation(kwargs: dict[str, object]) -> None:
+    base: dict[str, object] = {
+        "markdown": "hello",
+        "pages": (),
+        "title": None,
+        "parser": "memory",
+    }
+    base.update(kwargs)
+    with pytest.raises(ParseError):
+        ParsedDocument(**base)  # type: ignore[arg-type]
+
+
+def test_parsed_document_rejects_bool_page_number_even_if_bypassed() -> None:
+    fake_page = object.__new__(ParsedPage)
+    object.__setattr__(fake_page, "number", True)
+    object.__setattr__(fake_page, "markdown", "x")
+    with pytest.raises(ParseError):
+        ParsedDocument(markdown="x", pages=(fake_page,), title=None, parser="memory")
+
+
+@pytest.mark.parametrize(
+    "documents",
+    [
+        pytest.param([("text/html", html_document())], id="non-mapping"),
+        pytest.param({"text/html": "not-a-doc"}, id="non-doc-value"),
+        pytest.param({123: html_document()}, id="non-str-content-type"),
+    ],
+)
+def test_in_memory_parser_init_validation(documents: object) -> None:
+    with pytest.raises(ParseError):
+        InMemoryParser(documents)  # type: ignore[arg-type]
+
+
+def test_in_memory_parser_parse_validates_body_and_url() -> None:
+    parser = make()
+    with pytest.raises(ParseError):
+        parser.parse("not-bytes", content_type="text/html", url="https://a.example/")  # type: ignore[arg-type]
+    with pytest.raises(ParseError):
+        parser.parse(b"ok", content_type="text/html", url=123)  # type: ignore[arg-type]
