@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import sqlalchemy as sa
 import yaml
@@ -21,7 +22,7 @@ from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.pool import StaticPool
 
 from core.runs import Base, create_all
-from core.scope_pack import load_scope_pack
+from core.scope_pack import Scope, load_scope_pack
 from core.source_catalogue import SeedSummary, Source, seed_sources
 
 POSTGRES_URL = os.environ.get("DM_TEST_DATABASE_URL")
@@ -249,6 +250,60 @@ class SeedTests(SourceCatalogueTestCase):
     def test_empty_pack_is_a_noop(self) -> None:
         self.assertEqual(self.seed([]), SeedSummary())
         self.assertEqual(rows_by_scope(self.engine), {})
+
+    def test_blank_params_fall_back_to_id_and_none(self) -> None:
+        blank_source = dict(
+            FIRST_SOURCE,
+            params={"name": "   ", "base_url": "   "},
+        )
+        summary = self.seed([blank_source])
+        self.assertEqual(summary, SeedSummary(inserted=1))
+        row = rows_by_scope(self.engine)[("fixture", "alpha_directory")]
+        self.assertEqual(row.name, "alpha_directory")
+        self.assertIsNone(row.base_url)
+
+
+class ValidationTests(SourceCatalogueTestCase):
+    def _assert_fails_before_session(self, pack: Any) -> None:
+        with mock.patch(
+            "core.source_catalogue.Session",
+            side_effect=AssertionError("DB session must not be opened for invalid input"),
+        ):
+            with self.assertRaises(ValueError):
+                seed_sources(self.engine, pack)
+
+    def test_rejects_non_scope_pack_before_session(self) -> None:
+        for bad_pack in (None, object(), {"scope": {"id": "fixture"}}):
+            with self.subTest(bad_pack=bad_pack):
+                self._assert_fails_before_session(bad_pack)
+
+    def test_rejects_invalid_scope_id_before_session(self) -> None:
+        valid_pack = load_scope_pack(write_pack(self.tmp, [FIRST_SOURCE]))
+        for bad_id in ("", "   ", "bad\nscope", "bad\rscope", 123, None):
+            with self.subTest(bad_id=bad_id):
+                bad_scope = Scope.model_construct(**{**valid_pack.scope.model_dump(), "id": bad_id})
+                bad_pack = valid_pack.model_copy(update={"scope": bad_scope})
+                self._assert_fails_before_session(bad_pack)
+
+    def test_rejects_invalid_params_name_and_base_url_before_session(self) -> None:
+        bad_values: tuple[Any, ...] = (
+            123,
+            True,
+            ["a"],
+            {"k": "v"},
+            "bad\nvalue",
+            "bad\rvalue",
+            "\n",
+        )
+        for field in ("name", "base_url"):
+            for bad_value in bad_values:
+                with self.subTest(field=field, bad_value=bad_value):
+                    bad_source = dict(SECOND_SOURCE, params={field: bad_value})
+                    pack = load_scope_pack(
+                        write_pack(self.tmp, [FIRST_SOURCE, bad_source], scope_id="fixture")
+                    )
+                    self._assert_fails_before_session(pack)
+                    self.assertEqual(rows_by_scope(self.engine), {})
 
 
 @unittest.skipUnless(POSTGRES_URL, "DM_TEST_DATABASE_URL is not set; PostgreSQL path not exercised")

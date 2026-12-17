@@ -43,6 +43,25 @@ class EmbedStoreError(RuntimeError):
     """The embedder's output cannot be stored; names chunk ids, never text."""
 
 
+def _validate_non_blank_line(value: str, name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+
+
+def _validate_positive_int(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1")
+
+
+def _validate_optional_non_negative_int(value: int | None, name: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be an integer >= 0 or None")
+
+
 def _of_other_scopes(scope_id: str) -> sa.ColumnElement[bool]:
     """Whether a chunk's page belongs to an entity of another scope than ``scope_id``."""
     return ChunkRow.snapshot_id.in_(
@@ -58,6 +77,11 @@ def pending_chunks(
     """Whether a chunk lacks a ``model`` embedding and is not of another scope than ``scope_id``;
     with ``other_scopes``, only those of another scope. An old chunk kept for a citation is never
     pending: no search reads it."""
+    _validate_non_blank_line(model, "model")
+    if scope_id is not None:
+        _validate_non_blank_line(scope_id, "scope_id")
+    if not isinstance(other_scopes, bool):
+        raise ValueError("other_scopes must be a bool")
     clauses = [
         sa.or_(ChunkRow.embedding_model.is_(None), ChunkRow.embedding_model != model),
         present_chunk(),
@@ -84,12 +108,13 @@ def embed_pending_chunks(
     scope_id: str | None = None,
 ) -> EmbedStats:
     """Embed chunks lacking a ``model`` embedding; return counts."""
-    if batch_size < 1:
-        raise ValueError("batch_size must be at least 1")
-    if limit is not None and limit < 0:
-        raise ValueError("limit must be non-negative")
-    if not model:
-        raise ValueError("model must be non-empty")
+    _validate_positive_int(batch_size, "batch_size")
+    _validate_optional_non_negative_int(limit, "limit")
+    _validate_non_blank_line(model, "model")
+    if scope_id is not None:
+        _validate_non_blank_line(scope_id, "scope_id")
+    if not callable(getattr(embedder, "embed", None)):
+        raise ValueError("embedder must provide a callable embed method")
 
     embedded = 0
     batches = 0
