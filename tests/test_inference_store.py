@@ -152,3 +152,160 @@ def test_inference_many_empty_and_presence_table(engine) -> None:
         )
         assert inference_many(session, "attribute_value", [pid]) == {}
         assert list(inference_many(session, "market_presence", [pid])) == [pid]
+
+
+class _BrokenSession:
+    def __getattr__(self, name: str):
+        raise AssertionError(f"session.{name} must not be touched")
+
+
+@pytest.mark.parametrize(
+    "bad_premises",
+    [
+        "",
+        "abc",
+        b"abc",
+        bytearray(b"abc"),
+        None,
+        123,
+        {1: 2},
+        [],
+        [object()],
+        [REGISTRY, "not_a_premise"],
+        [Premise("x", 123, source_ref="r")],  # type: ignore[arg-type]
+        [Premise("x", [], source_ref="r")],  # type: ignore[arg-type]
+        [Premise("x", "marketing_page", source_ref="r", page_kind=123)],  # type: ignore[arg-type]
+        [Premise("x", "marketing_page", source_ref="r", page_kind=[])],  # type: ignore[arg-type]
+    ],
+)
+def test_inferred_ceiling_rejects_invalid_inputs(bad_premises) -> None:
+    with pytest.raises(ValueError):
+        inferred_ceiling(bad_premises)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"value_table": ""},
+        {"value_table": "   "},
+        {"value_table": "attribute_value\n"},
+        {"value_table": "attribute_value\r"},
+        {"value_table": 123},
+        {"value_table": None},
+        {"write_value": None},
+        {"write_value": "not_callable"},
+        {"write_value": 123},
+        {"rule_or_model": ""},
+        {"rule_or_model": "   "},
+        {"rule_or_model": "r\n1"},
+        {"rule_or_model": "r\r1"},
+        {"rule_or_model": 123},
+        {"rule_or_model": None},
+        {"version": ""},
+        {"version": "   "},
+        {"version": "1\n2"},
+        {"version": "1\r2"},
+        {"version": 123},
+        {"version": None},
+        {"run_id": True},
+        {"run_id": False},
+        {"run_id": 0},
+        {"run_id": -1},
+        {"run_id": "1"},
+        {"run_id": 1.5},
+        {"premises": ""},
+        {"premises": "abc"},
+        {"premises": b"abc"},
+        {"premises": bytearray(b"abc")},
+        {"premises": None},
+        {"premises": 123},
+        {"premises": []},
+        {"premises": [object()]},
+        {"premises": [Premise("", "registry", source_ref="r")]},
+        {"premises": [Premise("   ", "registry", source_ref="r")]},
+        {"premises": [Premise("k\n1", "registry", source_ref="r")]},
+        {"premises": [Premise("k\r1", "registry", source_ref="r")]},
+        {"premises": [Premise(123, "registry", source_ref="r")]},  # type: ignore[arg-type]
+        {"premises": [Premise("k", "rumour", source_ref="r")]},
+        {"premises": [Premise("k", 123, source_ref="r")]},  # type: ignore[arg-type]
+        {"premises": [Premise("k", "registry")]},
+        {"premises": [Premise("k", "registry", evidence_id=True)]},  # type: ignore[arg-type]
+        {"premises": [Premise("k", "registry", evidence_id=False)]},  # type: ignore[arg-type]
+        {"premises": [Premise("k", "registry", evidence_id=0)]},
+        {"premises": [Premise("k", "registry", evidence_id=-1)]},
+        {"premises": [Premise("k", "registry", evidence_id="1")]},  # type: ignore[arg-type]
+        {"premises": [Premise("k", "registry", source_ref="")]},
+        {"premises": [Premise("k", "registry", source_ref="   ")]},
+        {"premises": [Premise("k", "registry", source_ref="ref\n1")]},
+        {"premises": [Premise("k", "registry", source_ref="ref\r1")]},
+        {"premises": [Premise("k", "registry", evidence_id=1, source_ref="")]},
+        {"premises": [Premise("k", "registry", evidence_id=1, source_ref="   ")]},
+        {"premises": [Premise("k", "registry", evidence_id=1, source_ref=123)]},  # type: ignore[arg-type]
+        {"premises": [Premise("k", "marketing_page", source_ref="r", page_kind="")]},
+        {"premises": [Premise("k", "marketing_page", source_ref="r", page_kind="   ")]},
+        {"premises": [Premise("k", "marketing_page", source_ref="r", page_kind="dedicated\n")]},
+        {"premises": [Premise("k", "marketing_page", source_ref="r", page_kind="dedicated\r")]},
+        {"premises": [Premise("k", "marketing_page", source_ref="r", page_kind="bogus")]},
+        {"premises": [Premise("k", "marketing_page", source_ref="r", page_kind=123)]},  # type: ignore[arg-type]
+    ],
+)
+def test_record_inferred_rejects_invalid_inputs_before_writer_or_session(kwargs) -> None:
+    called: list[str] = []
+
+    def writer(basis: str) -> int:
+        called.append(basis)
+        return 1
+
+    params: dict[str, object] = {
+        "value_table": "attribute_value",
+        "write_value": writer,
+        "rule_or_model": "r",
+        "version": "1",
+        "premises": [REGISTRY],
+        "run_id": None,
+    }
+    params.update(kwargs)
+    with pytest.raises(ValueError):
+        record_inferred(
+            _BrokenSession(),  # type: ignore[arg-type]
+            params["value_table"],  # type: ignore[arg-type]
+            params["write_value"],  # type: ignore[arg-type]
+            rule_or_model=params["rule_or_model"],  # type: ignore[arg-type]
+            version=params["version"],  # type: ignore[arg-type]
+            premises=params["premises"],  # type: ignore[arg-type]
+            run_id=params["run_id"],  # type: ignore[arg-type]
+        )
+    assert called == []
+
+
+@pytest.mark.parametrize(
+    ("value_table", "value_ids"),
+    [
+        ("", [1]),
+        ("   ", [1]),
+        ("attribute_value\n", [1]),
+        ("attribute_value\r", [1]),
+        (123, [1]),
+        (None, [1]),
+        ("attribute_value", "12"),
+        ("attribute_value", b"12"),
+        ("attribute_value", bytearray(b"12")),
+        ("attribute_value", None),
+        ("attribute_value", 123),
+        ("attribute_value", {1: 2}),
+        ("attribute_value", [True]),
+        ("attribute_value", [False]),
+        ("attribute_value", [0]),
+        ("attribute_value", [-1]),
+        ("attribute_value", ["1"]),
+        ("attribute_value", [1, True]),
+        ("attribute_value", [1, 0]),
+    ],
+)
+def test_inference_many_rejects_invalid_inputs_before_session(value_table, value_ids) -> None:
+    with pytest.raises(ValueError):
+        inference_many(_BrokenSession(), value_table, value_ids)  # type: ignore[arg-type]
+
+
+def test_inference_many_empty_ids_does_not_touch_session() -> None:
+    assert inference_many(_BrokenSession(), "attribute_value", []) == {}  # type: ignore[arg-type]

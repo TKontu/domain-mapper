@@ -59,20 +59,63 @@ class InferenceRecord:
     premises: tuple[Premise, ...]
 
 
+def _validate_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_non_blank_line(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+    return value
+
+
+def _validate_premises_seq(premises: object) -> list[Premise]:
+    if isinstance(premises, (str, bytes, bytearray)) or not isinstance(premises, Sequence):
+        raise ValueError("premises must be a sequence of Premise")
+    items = list(premises)
+    if not items:
+        raise ValueError("an inferred value needs at least one premise")
+    for item in items:
+        if not isinstance(item, Premise):
+            raise ValueError(f"premise must be a Premise, got {type(item).__name__}")
+    return items
+
+
+def _validate_value_ids(value_ids: object) -> list[int]:
+    if isinstance(value_ids, (str, bytes, bytearray)) or not isinstance(value_ids, Sequence):
+        raise ValueError("value_ids must be a sequence of integers >= 1")
+    return [_validate_positive_int(vid, "value_id") for vid in value_ids]
+
+
 def inferred_ceiling(premises: Sequence[Premise]) -> Ceiling:
     """Ruling Q1 A: one step below the lowest premise ceiling, floored at ``low``."""
-    if not premises:
-        raise ValueError("an inferred value needs at least one premise")
-    lowest = min(
-        CEILINGS.index(tier_ceiling(p.source_tier, p.page_kind) or "high") for p in premises
-    )
+    items = _validate_premises_seq(premises)
+    for p in items:
+        if not isinstance(p.source_tier, str):
+            raise ValueError(f"unknown source tier {p.source_tier!r}")
+        if p.page_kind is not None and not isinstance(p.page_kind, str):
+            raise ValueError(f"unknown page kind {p.page_kind!r}")
+    lowest = min(CEILINGS.index(tier_ceiling(p.source_tier, p.page_kind) or "high") for p in items)
     return CEILINGS[max(lowest - 1, 0)]
 
 
 def _check_premise(premise: Premise) -> None:
-    if not premise.kind:
-        raise ValueError("premise kind must be non-empty")
-    if premise.evidence_id is None and not premise.source_ref:
+    if not isinstance(premise, Premise):
+        raise ValueError(f"premise must be a Premise, got {type(premise).__name__}")
+    _validate_non_blank_line(premise.kind, "premise.kind")
+    if not isinstance(premise.source_tier, str):
+        raise ValueError(f"unknown source tier {premise.source_tier!r}")
+    if premise.evidence_id is not None:
+        _validate_positive_int(premise.evidence_id, "premise.evidence_id")
+    if premise.source_ref is not None:
+        _validate_non_blank_line(premise.source_ref, "premise.source_ref")
+    if premise.page_kind is not None:
+        _validate_non_blank_line(premise.page_kind, "premise.page_kind")
+    if premise.evidence_id is None and premise.source_ref is None:
         raise ValueError("a premise needs an evidence_id or a source_ref")
 
 
@@ -93,11 +136,17 @@ def record_inferred(
     Premises and the ceiling are checked before anything is written, so a refused call writes
     nothing. Flushes, does not commit.
     """
-    if not rule_or_model or not version:
-        raise ValueError("rule_or_model and version must be non-empty")
-    for premise in premises:
+    _validate_non_blank_line(value_table, "value_table")
+    if not callable(write_value):
+        raise ValueError("write_value must be callable")
+    _validate_non_blank_line(rule_or_model, "rule_or_model")
+    _validate_non_blank_line(version, "version")
+    if run_id is not None:
+        _validate_positive_int(run_id, "run_id")
+    items = _validate_premises_seq(premises)
+    for premise in items:
         _check_premise(premise)
-    ceiling = inferred_ceiling(premises)
+    ceiling = inferred_ceiling(items)
     token = _INFERENCE_WRITE.set(True)
     try:
         value_id = write_value(BASIS_INFERRED)
@@ -122,7 +171,7 @@ def record_inferred(
             source_tier=p.source_tier,
             page_kind=p.page_kind,
         )
-        for p in premises
+        for p in items
     )
     session.flush()
     return value_id, row.id
@@ -136,7 +185,10 @@ def inference_many(
     One query pair per <=500 ids; values without a record are absent; empty input returns ``{}``
     without querying. Read-only.
     """
-    ids = list(value_ids)
+    _validate_non_blank_line(value_table, "value_table")
+    ids = _validate_value_ids(value_ids)
+    if not ids:
+        return {}
     found: dict[int, list[InferenceRecord]] = {}
     for start in range(0, len(ids), INFERENCE_BATCH):
         rows = list(
