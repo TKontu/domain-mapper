@@ -100,6 +100,27 @@ class SnapshotRow(Base):
     parsed_chunks: Mapped[int | None] = mapped_column()
 
 
+def _validate_optional_positive_int(value: int | None, name: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1 or None")
+
+
+def _validate_non_blank_line(value: str, name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+
+
+def _validate_optional_aware_datetime(value: datetime | None, name: str) -> None:
+    if value is None:
+        return
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be a timezone-aware datetime or None")
+
+
 def record_snapshot(
     engine: Engine,
     *,
@@ -110,10 +131,12 @@ def record_snapshot(
     run_id: int | None = None,
 ) -> int:
     """Insert one ``snapshot`` row for ``result``; return its id."""
-    if not url:
-        raise ValueError("url must not be empty")
-    if not source_kind:
-        raise ValueError("source_kind must not be empty")
+    _validate_optional_positive_int(entity_id, "entity_id")
+    _validate_optional_positive_int(run_id, "run_id")
+    _validate_non_blank_line(url, "url")
+    _validate_non_blank_line(source_kind, "source_kind")
+    if not isinstance(result, FetchResult):
+        raise ValueError("result must be a FetchResult")
 
     snapshot = SnapshotRow(
         entity_id=entity_id,
@@ -177,6 +200,8 @@ def latest_snapshot_ids(
     later are ignored: what was current at that time. One portable SQL statement (NOT EXISTS),
     one id per page.
     """
+    _validate_optional_positive_int(entity_id, "entity_id")
+    _validate_optional_aware_datetime(as_of, "as_of")
     newer = aliased(SnapshotRow)
     beaten = sa.exists().where(
         newer.final_url == SnapshotRow.final_url,
