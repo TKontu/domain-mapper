@@ -146,6 +146,75 @@ class Item:
         return self.precap_status or self.status
 
 
+_VALID_VERDICTS: Final = (CONFIRMED, REFUTED, UNSURE, UNCHECKED)
+
+
+def _validate_positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_optional_non_negative_int(name: str, value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be an integer >= 0, got {value!r}")
+    return value
+
+
+def _validate_non_blank_str(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+    return value
+
+
+def _validate_optional_non_blank_str(name: str, value: object) -> str | None:
+    if value is None:
+        return None
+    return _validate_non_blank_str(name, value)
+
+
+def _validate_positive_int_collection(name: str, values: object) -> list[int]:
+    if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Collection):
+        raise ValueError(f"{name} must be a collection of integers >= 1")
+    return [_validate_positive_int(f"{name} element", item) for item in values]
+
+
+def _validate_optional_positive_int_collection(name: str, values: object) -> list[int] | None:
+    if values is None:
+        return None
+    return _validate_positive_int_collection(name, values)
+
+
+def _validate_optional_str_collection(name: str, values: object) -> list[str] | None:
+    if values is None:
+        return None
+    if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Collection):
+        raise ValueError(f"{name} must be a collection of strings")
+    out: list[str] = []
+    for item in values:
+        if not isinstance(item, str):
+            raise ValueError(f"{name} elements must be strings, got {item!r}")
+        out.append(item)
+    return out
+
+
+def _validate_exception_tuple(name: str, values: object) -> tuple[type[BaseException], ...]:
+    if not isinstance(values, tuple) or not all(
+        isinstance(exc_type, type) and issubclass(exc_type, BaseException) for exc_type in values
+    ):
+        raise ValueError(f"{name} must be a tuple of BaseException subclasses")
+    return values
+
+
+def _validate_optional_callable(name: str, value: object) -> None:
+    if value is not None and not callable(value):
+        raise ValueError(f"{name} must be callable or None")
+
+
 def defined_criteria(rubric: Rubric) -> frozenset[str]:
     """Ids of the criteria with ``requires``: their judge prompt shows the offering's definition.
 
@@ -158,6 +227,10 @@ def prompt_version_for(precap_status: str | None, defined: bool = False) -> str:
     """Prompt version of a cell's answers by whether it is capped and whether its criterion is in
     :func:`defined_criteria`. Caller: :func:`check` (write); :func:`_version_matches` is the same
     rule for every verdict read."""
+    if precap_status is not None and not isinstance(precap_status, str):
+        raise ValueError(f"precap_status must be a string or None, got {precap_status!r}")
+    if not isinstance(defined, bool):
+        raise ValueError(f"defined must be a bool, got {defined!r}")
     if defined:
         return PRECAP_DEFINED_PROMPT_VERSION if precap_status else DEFINED_PROMPT_VERSION
     return PRECAP_PROMPT_VERSION if precap_status else PROMPT_VERSION
@@ -221,10 +294,7 @@ class Counts:
         return " ".join(parts)
 
 
-def iter_items(
-    engine: Engine, *, rubric_version: str | None = None, batch_size: int = BATCH
-) -> Iterator[Item]:
-    """Yield grounded quotes of current evidenced cells, ``batch_size`` cells at a time."""
+def _iter_items(engine: Engine, *, rubric_version: str | None, batch_size: int) -> Iterator[Item]:
     cells = (
         c
         for c in iter_current_assessments(
@@ -249,6 +319,17 @@ def iter_items(
                 c.id, c.entity_id, c.criterion_id, c.status, eid, cid, quote, text, ctx,
                 c.extractor_model or "", c.precap_status,
             )  # fmt: skip
+
+
+def iter_items(
+    engine: Engine, *, rubric_version: str | None = None, batch_size: int = BATCH
+) -> Iterator[Item]:
+    """Yield grounded quotes of current evidenced cells, ``batch_size`` cells at a time."""
+    validated_rubric_version = _validate_optional_non_blank_str("rubric_version", rubric_version)
+    validated_batch_size = _validate_positive_int("batch_size", batch_size)
+    return _iter_items(
+        engine, rubric_version=validated_rubric_version, batch_size=validated_batch_size
+    )
 
 
 def _answered(
@@ -420,6 +501,28 @@ def _pending(
             return
 
 
+def _pending_prompts(
+    engine: Engine,
+    rubric: Rubric,
+    judge_model: str,
+    *,
+    rubric_version: str | None,
+    limit: int | None,
+    batch_size: int,
+    exclude_family: str | None,
+    counts: Counts,
+    family: Callable[[str], str] | None,
+    cells: Collection[int] | None,
+) -> Iterator[str]:
+    for batch in _pending(
+        engine, rubric, judge_model, rubric_version=rubric_version, limit=limit,
+        batch_size=batch_size, counts=counts, exclude_family=exclude_family,
+        family=family, cells=cells,
+    ):  # fmt: skip
+        for _, prompt in batch:
+            yield prompt
+
+
 def pending_prompts(
     engine: Engine,
     rubric: Rubric,
@@ -437,13 +540,29 @@ def pending_prompts(
 
     ``exclude_family``, ``family`` and ``cells`` as in :func:`check`; ``counts`` (optional)
     receives the skip counts."""
-    for batch in _pending(
-        engine, rubric, judge_model, rubric_version=rubric_version, limit=limit,
-        batch_size=batch_size, counts=counts if counts is not None else Counts(),
-        exclude_family=exclude_family, family=family, cells=cells,
-    ):  # fmt: skip
-        for _, prompt in batch:
-            yield prompt
+    if not isinstance(rubric, Rubric):
+        raise ValueError(f"rubric must be a Rubric, got {type(rubric).__name__}")
+    validated_judge_model = _validate_non_blank_str("judge_model", judge_model)
+    validated_rubric_version = _validate_optional_non_blank_str("rubric_version", rubric_version)
+    validated_limit = _validate_optional_non_negative_int("limit", limit)
+    validated_batch_size = _validate_positive_int("batch_size", batch_size)
+    validated_exclude_family = _validate_optional_non_blank_str("exclude_family", exclude_family)
+    if counts is not None and not isinstance(counts, Counts):
+        raise ValueError(f"counts must be a Counts or None, got {type(counts).__name__}")
+    _validate_optional_callable("family", family)
+    validated_cells = _validate_optional_positive_int_collection("cells", cells)
+    return _pending_prompts(
+        engine,
+        rubric,
+        validated_judge_model,
+        rubric_version=validated_rubric_version,
+        limit=validated_limit,
+        batch_size=validated_batch_size,
+        exclude_family=validated_exclude_family,
+        counts=counts if counts is not None else Counts(),
+        family=family,
+        cells=validated_cells,
+    )
 
 
 def check(
@@ -478,13 +597,27 @@ def check(
     ``exclude_family`` was resolved. ``cells`` (optional assessment ids) restricts judging to
     quotes of those cells; :func:`pending_prompts` filters identically.
     """
+    if not isinstance(rubric, Rubric):
+        raise ValueError(f"rubric must be a Rubric, got {type(rubric).__name__}")
+    validated_model = _validate_non_blank_str("llm.model", getattr(llm, "model", None))
+    validated_run_id = _validate_positive_int("run_id", run_id)
+    validated_rubric_version = _validate_optional_non_blank_str("rubric_version", rubric_version)
+    validated_limit = _validate_optional_non_negative_int("limit", limit)
+    validated_batch_size = _validate_positive_int("batch_size", batch_size)
+    _validate_optional_callable("on_item", on_item)
+    validated_catch = _validate_exception_tuple("catch", catch)
+    validated_stop = _validate_exception_tuple("stop", stop)
+    validated_decided_by = _validate_non_blank_str("decided_by", decided_by)
+    validated_exclude_family = _validate_optional_non_blank_str("exclude_family", exclude_family)
+    _validate_optional_callable("family", family)
+    validated_cells = _validate_optional_positive_int_collection("cells", cells)
     counts = Counts()
     defined = defined_criteria(rubric)
     stopped = False
     for batch in _pending(
-        engine, rubric, llm.model, rubric_version=rubric_version, limit=limit,
-        batch_size=batch_size, counts=counts, exclude_family=exclude_family,
-        family=family, cells=cells,
+        engine, rubric, validated_model, rubric_version=validated_rubric_version,
+        limit=validated_limit, batch_size=validated_batch_size, counts=counts,
+        exclude_family=validated_exclude_family, family=family, cells=validated_cells,
     ):  # fmt: skip
         rows: list[SupportCheckRow] = []
         for item, prompt in batch:
@@ -493,11 +626,14 @@ def check(
                     on_item(item)
                 try:
                     result = llm.complete(
-                        prompt, purpose=PURPOSE, run_id=run_id, json_schema=response_schema()
+                        prompt,
+                        purpose=PURPOSE,
+                        run_id=validated_run_id,
+                        json_schema=response_schema(),
                     )
-                except stop:
+                except validated_stop:
                     stopped = True
-                except catch:
+                except validated_catch:
                     counts.quotes += 1
                     counts.errors += 1
                     continue
@@ -522,12 +658,12 @@ def check(
                         evidence_id=item.evidence_id,
                         question=q,
                         answer=a,
-                        judge_model=llm.model,
+                        judge_model=validated_model,
                         prompt_version=prompt_version_for(
                             item.precap_status, item.criterion_id in defined
                         ),
-                        run_id=run_id,
-                        decided_by=decided_by,
+                        run_id=validated_run_id,
+                        decided_by=validated_decided_by,
                     )
                 )
         if rows:
@@ -570,8 +706,11 @@ def run_prompt_versions(engine: Engine, run_id: int) -> list[str]:
 
     A run judges each cell at its own version (:func:`prompt_version_for`), so a run record names
     each version it used."""
+    validated_run_id = _validate_positive_int("run_id", run_id)
     stmt = (
-        sa.select(SupportCheckRow.prompt_version).where(SupportCheckRow.run_id == run_id).distinct()
+        sa.select(SupportCheckRow.prompt_version)
+        .where(SupportCheckRow.run_id == validated_run_id)
+        .distinct()
     )
     with engine.connect() as conn:
         return sorted(conn.execute(stmt).scalars())
@@ -587,15 +726,19 @@ def summarise(
 ) -> Summary:
     """Verdicts of every current evidenced cell for one judge model at its cell's prompt version;
     ``defined`` as in :func:`_version_matches`."""
+    validated_judge_model = _validate_non_blank_str("judge_model", judge_model)
+    validated_rubric_version = _validate_optional_non_blank_str("rubric_version", rubric_version)
+    validated_batch_size = _validate_positive_int("batch_size", batch_size)
+    validated_defined = _validate_optional_str_collection("defined", defined)
     out = Summary()
     cells = (
         c
         for c in iter_current_assessments(
-            engine, rubric_version=rubric_version, batch_size=batch_size
+            engine, rubric_version=validated_rubric_version, batch_size=validated_batch_size
         )
         if any(e.grounded for e in c.evidence)
     )
-    for batch in batched(cells, batch_size):
+    for batch in batched(cells, validated_batch_size):
         ids = [c.id for c in batch]
         stmt = (
             sa.select(
@@ -608,8 +751,8 @@ def summarise(
             .where(
                 SupportCheckRow.value_table == VALUE_TABLE,
                 SupportCheckRow.value_id.in_(ids),
-                SupportCheckRow.judge_model == judge_model,
-                _version_matches(defined),
+                SupportCheckRow.judge_model == validated_judge_model,
+                _version_matches(validated_defined),
             )
             .order_by(SupportCheckRow.id)
         )
@@ -650,10 +793,12 @@ def cell_supports(
     ``confirmed`` (D-017 two-judge rule); interim judges are prefixed ``cloud_interim:``. Ids
     without answers are absent (``unchecked``).
     """
-    if not ids:
+    validated_ids = _validate_positive_int_collection("ids", ids)
+    validated_defined = _validate_optional_str_collection("defined", defined)
+    if not validated_ids:
         return {}
     out: dict[int, tuple[str, str, tuple[str, ...]]] = {}
-    for vid, (interim, rows) in _chosen(conn, ids, defined).items():
+    for vid, (interim, rows) in _chosen(conn, validated_ids, validated_defined).items():
         label = (lambda m: f"{CLOUD_INTERIM}:{m}") if interim else (lambda m: m)
         per_judge: dict[str, list[tuple[int, str, str]]] = {}
         for eid, q, a, model in rows:
@@ -681,6 +826,8 @@ def model_family(model: str) -> str:
     """Family prefix of a model name: after any ``cloud_interim:`` judge label and ``provider/``
     prefix, text before the first ``-`` or ``:``, lower-cased; ``""`` when the name is empty (not
     recorded). Shared by :func:`independence` and :func:`publish_decision`."""
+    if not isinstance(model, str):
+        raise ValueError(f"model must be a string, got {model!r}")
     name = model.strip()
     if name.startswith(f"{CLOUD_INTERIM}:"):
         name = name[len(CLOUD_INTERIM) + 1 :]
@@ -761,18 +908,14 @@ def _chosen(
     return out
 
 
-def iter_review(
+def _iter_review(
     engine: Engine,
-    verdict: str = REFUTED,
+    verdict: str,
     *,
-    rubric_version: str | None = None,
-    batch_size: int = BATCH,
-    defined: Collection[str] | None = None,
+    rubric_version: str | None,
+    batch_size: int,
+    defined: Collection[str] | None,
 ) -> Iterator[ReviewCell]:
-    """Current evidenced cells whose chosen verdict is ``verdict``, read-only, in bounded batches;
-    ``defined`` as in :func:`_version_matches`.
-
-    Every read uses ``engine.connect()`` and issues only SELECTs; nothing is written."""
     cells = (
         c
         for c in iter_current_assessments(
@@ -837,6 +980,32 @@ def iter_review(
                     for eid, quote, text in by_cell.get(c.id, [])
                 ),
             )
+
+
+def iter_review(
+    engine: Engine,
+    verdict: str = REFUTED,
+    *,
+    rubric_version: str | None = None,
+    batch_size: int = BATCH,
+    defined: Collection[str] | None = None,
+) -> Iterator[ReviewCell]:
+    """Current evidenced cells whose chosen verdict is ``verdict``, read-only, in bounded batches;
+    ``defined`` as in :func:`_version_matches`.
+
+    Every read uses ``engine.connect()`` and issues only SELECTs; nothing is written."""
+    if not isinstance(verdict, str) or verdict not in _VALID_VERDICTS:
+        raise ValueError(f"verdict must be one of {_VALID_VERDICTS}, got {verdict!r}")
+    validated_rubric_version = _validate_optional_non_blank_str("rubric_version", rubric_version)
+    validated_batch_size = _validate_positive_int("batch_size", batch_size)
+    validated_defined = _validate_optional_str_collection("defined", defined)
+    return _iter_review(
+        engine,
+        verdict,
+        rubric_version=validated_rubric_version,
+        batch_size=validated_batch_size,
+        defined=validated_defined,
+    )
 
 
 def _fence(text: str) -> str:
