@@ -55,6 +55,25 @@ class SeedSummary:
     unchanged: int = 0
 
 
+def _validate_non_blank_line(value: str, name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+
+
+def _validate_optional_param_line(value: object, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string or None")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+    if not value.strip():
+        return None
+    return value
+
+
 def _values(entry: PackSource) -> dict[str, Any]:
     """Map one pack source onto catalogue columns.
 
@@ -63,14 +82,14 @@ def _values(entry: PackSource) -> dict[str, Any]:
     persisted (ARCHITECTURE.md §5 has no column for it).
     """
     params = entry.params
-    name = params.get("name")
-    base_url = params.get("base_url")
+    name = _validate_optional_param_line(params.get("name"), "params.name")
+    base_url = _validate_optional_param_line(params.get("base_url"), "params.base_url")
     return {
-        "name": str(name) if name else entry.id,
+        "name": name if name is not None else entry.id,
         "roles": [entry.role],
         "access_class": entry.access,
         "licence": entry.licence,
-        "base_url": str(base_url) if base_url else None,
+        "base_url": base_url,
         "adapter": entry.adapter,
     }
 
@@ -84,18 +103,21 @@ def seed_sources(engine: Engine, pack: ScopePack) -> SeedSummary:
     pack issues no INSERT or UPDATE. An entry removed from the pack keeps its
     row: candidates may reference it, and retirement is a later decision.
     """
+    if not isinstance(pack, ScopePack):
+        raise ValueError("pack must be a ScopePack")
     scope_id = pack.scope.id
+    _validate_non_blank_line(scope_id, "pack.scope.id")
+    planned = [(entry.id, _values(entry)) for entry in pack.sources.sources]
     inserted = updated = unchanged = 0
     with Session(engine) as session, session.begin():
         existing = {
             row.id: row
             for row in session.scalars(sa.select(Source).where(Source.scope_id == scope_id))
         }
-        for entry in pack.sources.sources:
-            values = _values(entry)
-            row = existing.get(entry.id)
+        for entry_id, values in planned:
+            row = existing.get(entry_id)
             if row is None:
-                session.add(Source(scope_id=scope_id, id=entry.id, **values))
+                session.add(Source(scope_id=scope_id, id=entry_id, **values))
                 inserted += 1
             elif any(getattr(row, column) != value for column, value in values.items()):
                 for column, value in values.items():
