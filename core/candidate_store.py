@@ -71,13 +71,51 @@ class NewCandidate:
     search_meta: dict[str, Any] | None = None
 
 
+def _validate_candidate_row(i: int, row: object) -> None:
+    if not isinstance(row, NewCandidate):
+        raise ValueError(f"row {i}: expected NewCandidate, got {type(row).__name__}")
+    if not isinstance(row.name, str):
+        raise ValueError(f"row {i}: name must be a string, got {type(row.name).__name__}")
+    for field_name, val in (("url", row.url), ("channel", row.channel)):
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"row {i}: {field_name} must not be blank")
+        if "\r" in val or "\n" in val:
+            raise ValueError(f"row {i}: {field_name} must not contain CR/LF")
+    if (
+        not isinstance(row.found_at, datetime)
+        or row.found_at.tzinfo is None
+        or row.found_at.utcoffset() is None
+    ):
+        raise ValueError(f"row {i}: found_at must be a timezone-aware datetime")
+    if row.query is not None and not isinstance(row.query, str):
+        raise ValueError(f"row {i}: query must be a string or None, got {type(row.query).__name__}")
+    for field_name, hint in (
+        ("country_hint", row.country_hint),
+        ("segment_hint", row.segment_hint),
+    ):
+        if hint is not None:
+            if not isinstance(hint, str) or not hint.strip():
+                raise ValueError(f"row {i}: {field_name} must be a non-blank string or None")
+            if "\r" in hint or "\n" in hint:
+                raise ValueError(f"row {i}: {field_name} must not contain CR/LF")
+    if row.source_id is not None and (
+        isinstance(row.source_id, bool) or not isinstance(row.source_id, int) or row.source_id < 1
+    ):
+        raise ValueError(
+            f"row {i}: source_id must be an integer >= 1 or None, got {row.source_id!r}"
+        )
+    if row.search_meta is not None and not isinstance(row.search_meta, dict):
+        raise ValueError(
+            f"row {i}: search_meta must be a dict or None, got {type(row.search_meta).__name__}"
+        )
+
+
 def record_candidates(engine: Engine, rows: Sequence[NewCandidate]) -> int:
     """Insert ``rows`` in order, in one transaction; return the number written."""
+    if isinstance(rows, (str, bytes, bytearray)) or not isinstance(rows, Sequence):
+        raise ValueError("rows must be a sequence of NewCandidate")
     for i, row in enumerate(rows):
-        if not row.url.strip():
-            raise ValueError(f"row {i}: url must not be blank")
-        if not row.channel.strip():
-            raise ValueError(f"row {i}: channel must not be blank")
+        _validate_candidate_row(i, row)
     if not rows:
         return 0
     with Session(engine) as session, session.begin():
