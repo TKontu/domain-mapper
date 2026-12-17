@@ -662,3 +662,66 @@ def test_ch_api_reports_skipped_foreign(engine, tmp_path, monkeypatch) -> None:
     result = _invoke_ch(_ch_pack(tmp_path))
     assert result.exit_code == 0, result.output
     assert urls == [] and "skipped_foreign 1" in result.output
+
+
+def test_status_filters_entities_in_dry_run_and_apply(engine) -> None:
+    """SO-09: ``--status`` restricts matching and writes to entities with that status."""
+    with Session(engine) as session, session.begin():
+        session.execute(sa.update(Entity).where(Entity.id == 2).values(status="out_of_scope"))
+        session.execute(sa.update(Entity).where(Entity.id == 3).values(status="unscreened"))
+    dry = invoke("--status", "in_scope")
+    assert dry.exit_code == 0, dry.output
+    assert dry.output == (
+        "dry run: entities 4 matched 1 unmatched 2 ambiguous 1"
+        " values would_store 2 unchanged 0 empty 0 by_identifier 0\n"
+    )
+    assert values(engine) == []
+
+    applied = invoke("--status", "in_scope", "--apply")
+    assert applied.exit_code == 0, applied.output
+    assert applied.output == (
+        "entities 4 matched 1 unmatched 2 ambiguous 1"
+        " values stored 2 unchanged 0 empty 0 by_identifier 0\n"
+    )
+    assert values(engine) == [
+        (1, "owner_name", "Alpha Holdings (fictional)", "registry", "stated"),
+        (1, "ultimate_owner", "Omega Group (fictional)", "registry", "stated"),
+    ]
+
+
+def test_invalid_status_exits_2_before_opening_register_or_db(monkeypatch) -> None:
+    """SO-09: an unknown ``--status`` exits 2 before loading the register or opening the DB."""
+
+    def _fail(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("should not be called for invalid --status")
+
+    monkeypatch.setattr(cli, "_open_business_register", _fail)
+    monkeypatch.setattr(cli, "_open_engine", _fail)
+    result = invoke("--status", "not_a_status")
+    assert result.exit_code == 2
+    assert "error: invalid --status 'not_a_status'; valid statuses:" in result.output
+
+
+def test_status_filters_live_register_would_fetch(engine, tmp_path, monkeypatch) -> None:
+    """SO-09: with a live register adapter, ``--status`` counts only matching-status entities."""
+    urls = _fake_live(monkeypatch, {})
+    _identify(engine, 7, "0000001-9", "FI", "high")
+    _identify(engine, 8, "0000002-7", "FI", "high")
+    with Session(engine) as session, session.begin():
+        session.execute(sa.update(Entity).where(Entity.id == 8).values(status="out_of_scope"))
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "attributes-from-register",
+            "--scope",
+            str(_live_pack(tmp_path)),
+            "--source",
+            "live_register",
+            "--status",
+            "in_scope",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert urls == []
+    assert result.output.startswith("dry run: ") and "would_fetch 1" in result.output
+    assert "entities 7 " in result.output
