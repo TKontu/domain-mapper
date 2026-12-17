@@ -19,6 +19,8 @@ from core.screen_store import (
     STATUS_INSUFFICIENT_TEXT,
     STATUS_OUT_OF_SCOPE,
     ScreenResultRow,
+    ScreenReview,
+    iter_screen_reviews,
     latest_screen_segments,
     latest_screen_segments_many,
     load_entity_text,
@@ -584,4 +586,205 @@ def test_latest_screen_segments_many_empty_input_does_not_query(engine) -> None:
     statements: list[str] = []
     sa.event.listen(engine, "before_cursor_execute", lambda *a: statements.append(a[2]))
     assert latest_screen_segments_many(engine, []) == {}
+    assert statements == []
+
+
+def add_entity_full(
+    engine,
+    name: str,
+    *,
+    scope_id: str = "example",
+    domain: str | None = None,
+    status: str = STATUS_UNSCREENED,
+    merged_into: int | None = None,
+) -> int:
+    with Session(engine) as session, session.begin():
+        entity = Entity(
+            scope_id=scope_id,
+            name=name,
+            primary_domain=domain or f"{name.lower().replace(' ', '-')}.example",
+            status=status,
+            merged_into=merged_into,
+        )
+        session.add(entity)
+        session.flush()
+        return entity.id
+
+
+def add_full_screen_row(
+    engine,
+    entity_id: int,
+    run_id: int,
+    *,
+    in_scope: bool = True,
+    segments: list[str] | None = None,
+    confidence: float = 0.5,
+    reason: str = "unclear",
+    borderline: bool = True,
+    enough_text: bool | None = True,
+    created_at: datetime,
+) -> int:
+    with Session(engine) as session, session.begin():
+        row = ScreenResultRow(
+            entity_id=entity_id,
+            run_id=run_id,
+            in_scope=in_scope,
+            segments=[] if segments is None else segments,
+            confidence=confidence,
+            reason=reason,
+            borderline=borderline,
+            enough_text=enough_text,
+            created_at=created_at,
+        )
+        session.add(row)
+        session.flush()
+        return row.id
+
+
+def test_iter_screen_reviews_pages_across_batches_and_honors_limit(engine) -> None:
+    run_id = add_run(engine)
+    t0 = datetime(2026, 2, 1, 12, 0, tzinfo=UTC)
+    ids = [add_entity_full(engine, f"Org{i}", status=STATUS_BORDERLINE) for i in range(5)]
+    for idx, entity_id in enumerate(ids):
+        add_full_screen_row(
+            engine,
+            entity_id,
+            run_id,
+            in_scope=True,
+            segments=["agency"],
+            confidence=0.4 + idx * 0.05,
+            reason=f"reason-{idx}",
+            borderline=True,
+            enough_text=True,
+            created_at=t0 + timedelta(minutes=idx),
+        )
+
+    reviews = list(iter_screen_reviews(engine, "example", batch=2))
+    assert [r.entity_id for r in reviews] == ids
+    assert all(isinstance(r, ScreenReview) for r in reviews)
+    assert reviews[0] == ScreenReview(
+        entity_id=ids[0],
+        primary_domain="org0.example",
+        name="Org0",
+        status=STATUS_BORDERLINE,
+        in_scope=True,
+        segments=("agency",),
+        confidence=0.4,
+        reason="reason-0",
+        borderline=True,
+        enough_text=True,
+        screened_at=t0,
+    )
+
+    limited = list(iter_screen_reviews(engine, "example", limit=3, batch=2))
+    assert [r.entity_id for r in limited] == ids[:3]
+
+
+def test_iter_screen_reviews_filters_status_scope_and_merged(engine) -> None:
+    run_id = add_run(engine)
+    t0 = datetime(2026, 2, 1, 12, 0, tzinfo=UTC)
+    e_border = add_entity_full(engine, "Border", status=STATUS_BORDERLINE)
+    e_in = add_entity_full(engine, "InScope", status=STATUS_IN_SCOPE)
+    e_unscreened = add_entity_full(engine, "Unscreened", status=STATUS_UNSCREENED)
+    e_merged = add_entity_full(engine, "Merged", status=STATUS_BORDERLINE, merged_into=e_in)
+    e_other_scope = add_entity_full(
+        engine, "OtherScope", scope_id="other", status=STATUS_BORDERLINE
+    )
+
+    add_full_screen_row(engine, e_border, run_id, reason="b", borderline=True, created_at=t0)
+    add_full_screen_row(engine, e_in, run_id, reason="in", borderline=False, created_at=t0)
+    add_full_screen_row(engine, e_merged, run_id, reason="m", borderline=True, created_at=t0)
+    add_full_screen_row(engine, e_other_scope, run_id, reason="o", borderline=True, created_at=t0)
+
+    assert [r.entity_id for r in iter_screen_reviews(engine, "example")] == [e_border]
+    assert [
+        r.entity_id for r in iter_screen_reviews(engine, "example", status=STATUS_IN_SCOPE)
+    ] == [e_in]
+    unscreened_reviews = list(iter_screen_reviews(engine, "example", status=STATUS_UNSCREENED))
+    assert unscreened_reviews == [
+        ScreenReview(
+            entity_id=e_unscreened,
+            primary_domain="unscreened.example",
+            name="Unscreened",
+            status=STATUS_UNSCREENED,
+            in_scope=None,
+            segments=(),
+            confidence=None,
+            reason=None,
+            borderline=None,
+            enough_text=None,
+            screened_at=None,
+        )
+    ]
+    assert [r.entity_id for r in iter_screen_reviews(engine, "example", status=None)] == [
+        e_border,
+        e_in,
+        e_unscreened,
+    ]
+
+
+def test_iter_screen_reviews_picks_latest_by_created_at_then_id(engine) -> None:
+    run_id = add_run(engine)
+    t0 = datetime(2026, 2, 1, 12, 0, tzinfo=UTC)
+    t1 = t0 + timedelta(hours=1)
+    entity_id = add_entity_full(engine, "TieOrg", status=STATUS_BORDERLINE)
+
+    add_full_screen_row(
+        engine, entity_id, run_id, segments=["old"], confidence=0.2, reason="old", created_at=t0
+    )
+    add_full_screen_row(
+        engine,
+        entity_id,
+        run_id,
+        segments=["tie-first"],
+        confidence=0.4,
+        reason="tie-first",
+        created_at=t1,
+    )
+    add_full_screen_row(
+        engine,
+        entity_id,
+        run_id,
+        segments=["tie-second", "extra"],
+        confidence=0.6,
+        reason="tie-second",
+        enough_text=None,
+        created_at=t1,
+    )
+
+    reviews = list(iter_screen_reviews(engine, "example"))
+    assert len(reviews) == 1
+    assert reviews[0].segments == ("tie-second", "extra")
+    assert reviews[0].confidence == 0.6
+    assert reviews[0].reason == "tie-second"
+    assert reviews[0].enough_text is None
+    assert reviews[0].screened_at == t1
+
+
+@pytest.mark.parametrize(
+    ("scope_id", "kwargs"),
+    [
+        ("", {}),
+        ("   ", {}),
+        ("example", {"batch": 0}),
+        ("example", {"batch": -5}),
+        ("example", {"batch": True}),
+        ("example", {"batch": False}),
+        ("example", {"limit": 0}),
+        ("example", {"limit": -1}),
+        ("example", {"limit": True}),
+        ("example", {"limit": False}),
+        ("example", {"status": ""}),
+        ("example", {"status": "   "}),
+        ("example", {"status": "unknown_status"}),
+        ("example", {"status": "all"}),
+    ],
+)
+def test_iter_screen_reviews_rejects_invalid_args_before_opening_db(
+    engine, scope_id: str, kwargs: dict[str, object]
+) -> None:
+    statements: list[str] = []
+    sa.event.listen(engine, "before_cursor_execute", lambda *a: statements.append(a[2]))
+    with pytest.raises(ValueError):
+        iter_screen_reviews(engine, scope_id, **kwargs)  # type: ignore[arg-type]
     assert statements == []
