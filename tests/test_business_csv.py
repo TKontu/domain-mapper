@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from adapters.business_csv import COLUMNS, OPTIONAL_COLUMNS, CsvBusinessRegister
 
+from adapters.business_csv import COLUMNS, OPTIONAL_COLUMNS, CsvBusinessRegister
 from adapters.registers import BusinessRegister, RegisterError
 from core.claim_check import normalise_name
 
@@ -81,3 +81,76 @@ def test_new_header_rows_need_all_cells(tmp_path) -> None:
     header = ",".join(COLUMNS + OPTIONAL_COLUMNS)
     with pytest.raises(RegisterError, match="row 2"):
         CsvBusinessRegister(write(tmp_path, header, ROW), name="b", fold=normalise_name)
+
+
+@pytest.mark.parametrize("bad_path", ["b.csv", None, 123])
+def test_init_rejects_non_path(bad_path) -> None:
+    with pytest.raises(ValueError, match="path must be a Path"):
+        CsvBusinessRegister(bad_path, name="b", fold=normalise_name)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_fold", [None, "normalise", 123])
+def test_init_rejects_non_callable_fold(tmp_path, bad_fold) -> None:
+    path = write(tmp_path, HEADER, ROW)
+    with pytest.raises(ValueError, match="fold must be callable"):
+        CsvBusinessRegister(path, name="b", fold=bad_fold)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_max", [True, False, 0, -1, 1.5, "10"])
+def test_init_rejects_invalid_max_bytes(tmp_path, bad_max) -> None:
+    path = write(tmp_path, HEADER, ROW)
+    with pytest.raises(ValueError, match="max_bytes must be an integer >= 1"):
+        CsvBusinessRegister(path, name="b", fold=normalise_name, max_bytes=bad_max)  # type: ignore[arg-type]
+
+
+def test_max_bytes_exact_fit_and_exceeded_while_streaming(tmp_path) -> None:
+    path = write(tmp_path, HEADER, ROW)
+    size = path.stat().st_size
+    register = CsvBusinessRegister(path, name="b", fold=normalise_name, max_bytes=size)
+    assert register.lookup("R-1") is not None
+
+    with pytest.raises(RegisterError, match=f"register b: file exceeds {size - 1} bytes"):
+        CsvBusinessRegister(path, name="b", fold=normalise_name, max_bytes=size - 1)
+
+    # Streaming: fails on byte cap before reading/decoding later invalid UTF-8 lines.
+    streaming_path = tmp_path / "streaming.csv"
+    streaming_path.write_bytes(f"{HEADER}\n{ROW}\n".encode() + b"\xff\xfe\n")
+    cap = len(HEADER.encode()) + 1
+    with pytest.raises(RegisterError, match=f"register b: file exceeds {cap} bytes"):
+        CsvBusinessRegister(streaming_path, name="b", fold=normalise_name, max_bytes=cap)
+
+
+@pytest.mark.parametrize("bad_name", [None, 123, "", "   "])
+def test_search_rejects_invalid_name(tmp_path, bad_name) -> None:
+    register = CsvBusinessRegister(write(tmp_path, HEADER, ROW), name="b", fold=normalise_name)
+    with pytest.raises(ValueError, match="name"):
+        register.search(bad_name)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_name", [None, 123, "", "   "])
+def test_named_rejects_invalid_name(tmp_path, bad_name) -> None:
+    register = CsvBusinessRegister(write(tmp_path, HEADER, ROW), name="b", fold=normalise_name)
+    with pytest.raises(ValueError, match="name"):
+        register.named(bad_name, "XA")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_country", [None, 123, "", "   "])
+def test_named_rejects_invalid_country(tmp_path, bad_country) -> None:
+    register = CsvBusinessRegister(write(tmp_path, HEADER, ROW), name="b", fold=normalise_name)
+    with pytest.raises(ValueError, match="country"):
+        register.named("Alpha Ltd", bad_country)  # type: ignore[arg-type]
+
+
+def test_named_punctuation_only_and_country_normalisation(tmp_path) -> None:
+    register = CsvBusinessRegister(write(tmp_path, HEADER, ROW), name="b", fold=normalise_name)
+    assert register.named("--", "XA") == []
+    assert register.named("...", "xa") == []
+    assert [r.register_id for r in register.named("Alpha Ltd", " xa ")] == ["R-1"]
+    assert [r.register_id for r in register.named("Alpha Ltd", "xa")] == ["R-1"]
+
+
+def test_nul_byte_raises_register_error_with_row_number(tmp_path) -> None:
+    path = tmp_path / "nul.csv"
+    path.write_bytes(f"{HEADER}\n{ROW.replace('Alpha', 'Al\x00pha')}\n".encode())
+    with pytest.raises(RegisterError, match="row 2"):
+        CsvBusinessRegister(path, name="b", fold=normalise_name)

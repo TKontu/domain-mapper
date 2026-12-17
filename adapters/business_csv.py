@@ -63,8 +63,23 @@ class CsvBusinessRegister(BusinessRegister):
     query in one country. ``sha256`` is the hash of the bytes the index was built from.
     """
 
-    def __init__(self, path: Path, *, name: str, fold: Callable[[str], str]) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        name: str,
+        fold: Callable[[str], str],
+        max_bytes: int | None = None,
+    ) -> None:
+        if not isinstance(path, Path):
+            raise ValueError("path must be a Path")
         self.name = _require_text(name, "name")
+        if not callable(fold):
+            raise ValueError("fold must be callable")
+        if max_bytes is not None and (
+            isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1
+        ):
+            raise ValueError("max_bytes must be an integer >= 1")
         self._fold = fold
         self._by_id: dict[str, BusinessRecord] = {}
         self._by_name: dict[tuple[str, str], list[BusinessRecord]] = {}
@@ -72,7 +87,14 @@ class CsvBusinessRegister(BusinessRegister):
         digest = hashlib.sha256()
         try:
             with path.open("rb") as file:
-                self._read(_lines(file, digest.update))
+                self._read(
+                    _lines(
+                        file,
+                        digest.update,
+                        max_bytes=max_bytes,
+                        register_name=self.name,
+                    )
+                )
         except OSError as exc:
             raise RegisterError(
                 f"register {self.name}: file cannot be read ({type(exc).__name__})"
@@ -112,7 +134,7 @@ class CsvBusinessRegister(BusinessRegister):
     def search(
         self, name: str, *, country: str | None = None, limit: int = DEFAULT_LIMIT
     ) -> list[BusinessRecord]:
-        needle = _require_text(self._fold(name), "name")
+        needle = _require_text(self._fold(_require_text(name, "name")), "name")
         country_code = _require_country(country, "country")
         bound = _require_limit(limit)
         hits: list[BusinessRecord] = []
@@ -125,14 +147,33 @@ class CsvBusinessRegister(BusinessRegister):
 
     def named(self, name: str, country: str) -> list[BusinessRecord]:
         """Entries whose folded name equals ``name`` folded, in ``country``; file order."""
-        key = (self._fold(name), country.upper())
-        return list(self._by_name.get(key, ()))
+        raw_name = _require_text(name, "name")
+        country_code = _require_text(country, "country").strip().upper()
+        folded = self._fold(raw_name)
+        if not folded:
+            return []
+        return list(self._by_name.get((folded, country_code), ()))
 
 
-def _lines(file: BinaryIO, update: Callable[[bytes], None]) -> Iterator[str]:
+def _lines(
+    file: BinaryIO,
+    update: Callable[[bytes], None],
+    *,
+    max_bytes: int | None = None,
+    register_name: str = "",
+) -> Iterator[str]:
     """Yield decoded lines, passing every raw line to ``update``."""
     encoding = "utf-8-sig"
-    for line in file:
+    total = 0
+    while True:
+        line = file.readline() if max_bytes is None else file.readline(max_bytes - total + 1)
+        if not line:
+            break
+        total += len(line)
+        if max_bytes is not None and total > max_bytes:
+            raise RegisterError(f"register {register_name}: file exceeds {max_bytes} bytes")
+        if b"\x00" in line:
+            raise ValueError("line contains NUL")
         update(line)
         yield line.decode(encoding)
         encoding = "utf-8"
