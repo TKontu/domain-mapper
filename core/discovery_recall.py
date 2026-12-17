@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
 import sqlalchemy as sa
 from sqlalchemy import Engine
@@ -26,6 +27,7 @@ from core.candidate_store import Candidate
 from core.resolve import normalize_domain
 
 MAX_BATCH = 1000
+MAX_REFERENCE_BYTES: Final = 16 * 1024 * 1024
 
 
 class ReferenceFileError(ValueError):
@@ -50,11 +52,31 @@ def _normalize_line(line: str) -> str | None:
     return normalize_domain(line)
 
 
-def load_reference(path: Path) -> frozenset[str]:
-    """Read the reference file at ``path`` into a set of normalised domains."""
+def load_reference(path: Path, *, max_bytes: int = MAX_REFERENCE_BYTES) -> frozenset[str]:
+    """Read the reference file at ``path`` into a set of normalised domains.
+
+    Streams line-by-line in binary mode, raising :class:`ReferenceFileError` if the file
+    exceeds ``max_bytes`` or contains invalid UTF-8 or an unnormalisable line.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValueError(f"max_bytes must be an integer >= 1, got {max_bytes!r}")
     domains: set[str] = set()
-    with path.open(encoding="utf-8") as fh:
-        for lineno, raw in enumerate(fh, start=1):
+    total_bytes = 0
+    lineno = 0
+    with path.open("rb") as fh:
+        while True:
+            remaining = max_bytes - total_bytes
+            raw_bytes = fh.readline(remaining + 1)
+            if not raw_bytes:
+                break
+            total_bytes += len(raw_bytes)
+            if total_bytes > max_bytes:
+                raise ReferenceFileError(f"reference file exceeds {max_bytes} bytes limit")
+            lineno += 1
+            try:
+                raw = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ReferenceFileError(f"line {lineno}: invalid UTF-8: {exc.reason}") from exc
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
@@ -69,8 +91,14 @@ def iter_candidate_urls(
     engine: Engine, channels: Sequence[str] = (), batch_size: int = MAX_BATCH
 ) -> Iterator[tuple[str, str]]:
     """Yield ``(url, channel)`` for stored candidates in id order, ``batch_size`` rows a query."""
-    if not 1 <= batch_size <= MAX_BATCH:
-        raise ValueError(f"batch_size must be in 1..{MAX_BATCH}")
+    if (
+        isinstance(batch_size, bool)
+        or not isinstance(batch_size, int)
+        or not 1 <= batch_size <= MAX_BATCH
+    ):
+        raise ValueError(f"batch_size must be an integer in 1..{MAX_BATCH}")
+    if isinstance(channels, (str, bytes, bytearray)):
+        raise ValueError("channels must be a sequence of channel names, not a bare string/bytes")
     last_id = 0
     while True:
         stmt = (

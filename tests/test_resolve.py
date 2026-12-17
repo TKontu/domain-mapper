@@ -10,7 +10,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from core.candidate_store import Candidate
-from core.resolve import DomainGroup, group_candidates, normalize_domain
+from core.resolve import DomainGroup, apply_resolution, group_candidates, normalize_domain
 from core.runs import create_all
 
 FOUND_AT = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
@@ -73,10 +73,22 @@ def list_rows(engine: sa.Engine) -> list[Candidate]:
         ("http://WWW/", None),
         ("https://www.example.com:8443/a", "example.com"),
         ("http://example.com:0/", "example.com"),
+        # Reject carriage-return, newline, and horizontal-tab characters before urlsplit.
+        ("https://exam\nple.com/", None),
+        ("https://exam\rple.com/", None),
+        ("https://exam\tple.com/", None),
+        ("https://example.com/path\n", None),
+        ("\thttps://example.com/", None),
+        ("https://example.com/\r\n", None),
     ],
 )
 def test_normalize_domain(url: str, expected: str | None) -> None:
     assert normalize_domain(url) == expected
+
+
+@pytest.mark.parametrize("bad_url", [None, 123, b"https://example.com/", ["https://example.com/"]])
+def test_normalize_domain_rejects_non_str(bad_url: object) -> None:
+    assert normalize_domain(bad_url) is None  # type: ignore[arg-type]
 
 
 def test_groups_sorted_by_count_then_domain(engine: sa.Engine) -> None:
@@ -148,9 +160,22 @@ def test_every_row_seen_across_pages(engine: sa.Engine, batch: int) -> None:
     assert summary.skipped == 1
 
 
-def test_batch_below_one_rejected(engine: sa.Engine) -> None:
+@pytest.mark.parametrize("bad_batch", [0, -1, True, False, 1.5, "10", None])
+def test_group_candidates_rejects_invalid_batch(engine: sa.Engine, bad_batch: object) -> None:
     with pytest.raises(ValueError, match="batch"):
-        group_candidates(engine, batch=0)
+        group_candidates(engine, batch=bad_batch)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_batch", [0, -1, True, False, 1.5, "10", None])
+def test_apply_resolution_rejects_invalid_batch(engine: sa.Engine, bad_batch: object) -> None:
+    with pytest.raises(ValueError, match="batch"):
+        apply_resolution(engine, "example", batch=bad_batch)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_scope", ["", "   ", "\t\n", None, 123, b"example"])
+def test_apply_resolution_rejects_invalid_scope_id(engine: sa.Engine, bad_scope: object) -> None:
+    with pytest.raises(ValueError, match="scope_id"):
+        apply_resolution(engine, bad_scope)  # type: ignore[arg-type]
 
 
 def test_performs_no_insert_update_or_delete(engine: sa.Engine) -> None:
@@ -237,14 +262,17 @@ def test_group_candidates_filters_by_channel_country_segment(engine: sa.Engine) 
     [
         ({"channel": ""}, "channel"),
         ({"channel": "   "}, "channel"),
+        ({"channel": 123}, "channel"),
         ({"country": ""}, "country"),
         ({"country": "  "}, "country"),
+        ({"country": b"XA"}, "country"),
         ({"segment": ""}, "segment"),
         ({"segment": "\t"}, "segment"),
+        ({"segment": ["agency"]}, "segment"),
     ],
 )
-def test_group_candidates_rejects_blank_filters(
-    engine: sa.Engine, kwargs: dict[str, str], match: str
+def test_group_candidates_rejects_blank_or_non_str_filters(
+    engine: sa.Engine, kwargs: dict[str, object], match: str
 ) -> None:
     with pytest.raises(ValueError, match=match):
-        group_candidates(engine, **kwargs)
+        group_candidates(engine, **kwargs)  # type: ignore[arg-type]

@@ -44,6 +44,7 @@ DEFAULT_BATCH = 500
 
 _HTTP_SCHEMES = frozenset({"http", "https"})
 _WWW_PREFIX = "www."
+_CONTROL_CHARS = ("\r", "\n", "\t")
 # Post-IDNA host: letters/digits, dot, hyphen, underscore (internal names) and colon for IPv6.
 _HOST_RE = re.compile(r"^[a-z0-9._:-]+$")
 
@@ -79,9 +80,11 @@ def normalize_domain(url: str) -> str | None:
     """Return the normalised domain of an ``http(s)`` URL, or ``None``.
 
     ``HTTPS://WWW.Example.COM:8443/a?b`` → ``example.com``; ``http://[::1]/`` → ``::1``.
-    An invalid port (non-numeric or outside 0-65535) or a host that is exactly ``www`` gives
-    ``None``.
+    Non-``str`` inputs, URLs containing CR/LF/tab, an invalid port (non-numeric or outside
+    0-65535), or a host that is exactly ``www`` give ``None``.
     """
+    if not isinstance(url, str) or any(ch in url for ch in _CONTROL_CHARS):
+        return None
     try:
         parts = urlsplit(url.strip())
         scheme = parts.scheme.lower()
@@ -114,9 +117,16 @@ def _is_ip_literal(host: str) -> bool:
     return True
 
 
+def _validate_batch(batch: int) -> None:
+    if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1:
+        raise ValueError(f"batch must be an integer >= 1, got {batch!r}")
+
+
 def _normalize_filter(name: str, value: str | None) -> str | None:
     if value is None:
         return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string, got {type(value).__name__}")
     cleaned = value.strip()
     if not cleaned:
         raise ValueError(f"{name} must not be blank")
@@ -152,8 +162,7 @@ def group_candidates(
     does not normalise. Optional ``channel``, ``country``, and ``segment`` filter rows in SQL
     before grouping. Read-only: no INSERT/UPDATE/DELETE and no commit.
     """
-    if batch < 1:
-        raise ValueError(f"batch must be >= 1, got {batch}")
+    _validate_batch(batch)
     filters = _candidate_filters(channel, country, segment)
     counts: dict[str, int] = {}
     names: dict[str, str] = {}
@@ -195,8 +204,9 @@ def apply_resolution(
     Memory holds only the committed ``domain -> entity_id`` map (bounded by distinct domains).
     Newly created entities get ``created_run = run_id``; reused entities are not modified.
     """
-    if batch < 1:
-        raise ValueError(f"batch must be >= 1, got {batch}")
+    if not isinstance(scope_id, str) or not scope_id.strip():
+        raise ValueError("scope_id must be a non-blank string")
+    _validate_batch(batch)
     filters = _candidate_filters(channel, country, segment)
     known: dict[str, int] = {}
     created = linked = skipped = 0
