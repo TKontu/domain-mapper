@@ -176,6 +176,90 @@ class CurrentBrief:
     digest_cap: int | None = None
 
 
+def _validate_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_non_blank_line(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+    return value
+
+
+def _validate_str(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string, got {type(value).__name__}")
+    return value
+
+
+def _validate_optional_str(value: object, name: str) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{name} must be a string or None, got {type(value).__name__}")
+    return value
+
+
+def _validate_aware_datetime(value: object, name: str) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be a timezone-aware datetime or None")
+    return value
+
+
+def _validate_brief_input(brief: object) -> BriefInput:
+    if not isinstance(brief, BriefInput):
+        raise ValueError(f"brief must be a BriefInput, got {type(brief).__name__}")
+    _validate_positive_int(brief.entity_id, "brief.entity_id")
+    _validate_positive_int(brief.run_id, "brief.run_id")
+    _validate_non_blank_line(brief.digest_sha256, "brief.digest_sha256")
+    _validate_non_blank_line(brief.model, "brief.model")
+    _validate_non_blank_line(brief.prompt_version, "brief.prompt_version")
+    _validate_str(brief.summary, "brief.summary")
+    _validate_str(brief.roles_json, "brief.roles_json")
+    _validate_str(brief.coverage_json, "brief.coverage_json")
+    _validate_optional_str(brief.customers, "brief.customers")
+    _validate_optional_str(brief.site_kind, "brief.site_kind")
+    if brief.offering_hash is not None:
+        _validate_non_blank_line(brief.offering_hash, "brief.offering_hash")
+    if brief.digest_cap is not None:
+        _validate_positive_int(brief.digest_cap, "brief.digest_cap")
+    if not isinstance(brief.path, str) or brief.path not in PATHS:
+        raise ValueError(f"brief.path must be one of {', '.join(PATHS)}, got {brief.path!r}")
+    _validate_aware_datetime(brief.created_at, "brief.created_at")
+    return brief
+
+
+def _validate_offering_input(item: object) -> OfferingInput:
+    if not isinstance(item, OfferingInput):
+        raise ValueError(f"offering must be an OfferingInput, got {type(item).__name__}")
+    _validate_non_blank_line(item.offering_id, "offering.offering_id")
+    _validate_non_blank_line(item.confidence, "offering.confidence")
+    _validate_str(item.label, "offering.label")
+    _validate_str(item.markers_json, "offering.markers_json")
+    _validate_str(item.verifier_json, "offering.verifier_json")
+    if not isinstance(item.relation, str) or item.relation not in RELATIONS:
+        raise ValueError(
+            f"offering.relation must be one of {', '.join(RELATIONS)}, got {item.relation!r}"
+        )
+    return item
+
+
+def _validate_offerings(offerings: object) -> list[OfferingInput]:
+    if isinstance(offerings, (str, bytes, bytearray)) or not isinstance(offerings, Sequence):
+        raise ValueError("offerings must be a sequence of OfferingInput")
+    return [_validate_offering_input(item) for item in offerings]
+
+
+def _validate_entity_ids(entity_ids: object) -> list[int]:
+    if isinstance(entity_ids, (str, bytes, bytearray)) or not isinstance(entity_ids, Sequence):
+        raise ValueError("entity_ids must be a sequence of integers >= 1")
+    return [_validate_positive_int(eid, "entity_id") for eid in entity_ids]
+
+
 def record_entity_brief(
     session: Session, brief: BriefInput, offerings: Sequence[OfferingInput]
 ) -> int:
@@ -183,32 +267,34 @@ def record_entity_brief(
 
     Any database error rolls the whole write back, so no brief is stored without its offerings.
     """
-    created_at = brief.created_at or _utcnow()
+    valid_brief = _validate_brief_input(brief)
+    valid_offerings = _validate_offerings(offerings)
+    created_at = valid_brief.created_at or _utcnow()
     with session.begin():
         row = EntityBriefRow(
-            entity_id=brief.entity_id,
-            digest_sha256=brief.digest_sha256,
-            summary=brief.summary,
-            roles_json=brief.roles_json,
-            customers=brief.customers,
-            site_kind=brief.site_kind,
-            coverage_json=brief.coverage_json,
-            path=brief.path,
-            model=brief.model,
-            prompt_version=brief.prompt_version,
-            run_id=brief.run_id,
+            entity_id=valid_brief.entity_id,
+            digest_sha256=valid_brief.digest_sha256,
+            summary=valid_brief.summary,
+            roles_json=valid_brief.roles_json,
+            customers=valid_brief.customers,
+            site_kind=valid_brief.site_kind,
+            coverage_json=valid_brief.coverage_json,
+            path=valid_brief.path,
+            model=valid_brief.model,
+            prompt_version=valid_brief.prompt_version,
+            run_id=valid_brief.run_id,
             created_at=created_at,
-            offering_hash=brief.offering_hash,
-            digest_cap=brief.digest_cap,
+            offering_hash=valid_brief.offering_hash,
+            digest_cap=valid_brief.digest_cap,
         )
         session.add(row)
         session.flush()
         brief_id: int = row.id
-        for item in offerings:
+        for item in valid_offerings:
             session.add(
                 OfferingRow(
                     entity_brief_id=brief_id,
-                    entity_id=brief.entity_id,
+                    entity_id=valid_brief.entity_id,
                     offering_id=item.offering_id,
                     label=item.label,
                     relation=item.relation,
@@ -230,11 +316,13 @@ def current_briefs(
     ``batch`` at a time with each batch's offerings, so at most one batch is held. An empty
     ``entity_ids`` yields nothing without querying.
     """
-    if batch < 1:
-        raise ValueError(f"batch must be >= 1, got {batch}")
-    if entity_ids is not None and not entity_ids:
-        return iter(())
-    return _iter_current(engine, entity_ids, batch)
+    _validate_positive_int(batch, "batch")
+    ids: list[int] | None = None
+    if entity_ids is not None:
+        ids = _validate_entity_ids(entity_ids)
+        if not ids:
+            return iter(())
+    return _iter_current(engine, ids, batch)
 
 
 def _iter_current(

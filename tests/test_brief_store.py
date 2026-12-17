@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import os
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -154,8 +155,15 @@ def test_entity_ids_filter_and_empty(engine):
 
 def test_writer_is_one_transaction(engine):
     run_id = add_run(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "CREATE TRIGGER fail_offering BEFORE INSERT ON offering "
+                "BEGIN SELECT RAISE(ABORT, 'boom'); END;"
+            )
+        )
     with pytest.raises(IntegrityError), Session(engine) as session:
-        record_entity_brief(session, brief(7, run_id), [offering("a", relation="bogus")])
+        record_entity_brief(session, brief(7, run_id), [offering("a")])
     with Session(engine) as session:
         assert session.scalar(sa.select(sa.func.count()).select_from(EntityBriefRow)) == 0
         assert session.scalar(sa.select(sa.func.count()).select_from(OfferingRow)) == 0
@@ -163,8 +171,22 @@ def test_writer_is_one_transaction(engine):
 
 def test_path_is_constrained(engine):
     run_id = add_run(engine)
-    with pytest.raises(IntegrityError):
-        write(engine, brief(7, run_id, path="other"), [])
+    with pytest.raises(IntegrityError), Session(engine) as session, session.begin():
+        session.add(
+            EntityBriefRow(
+                entity_id=7,
+                digest_sha256="a" * 64,
+                summary="s",
+                roles_json="[]",
+                customers=None,
+                site_kind=None,
+                coverage_json="{}",
+                path="other",
+                model="m1",
+                prompt_version="p1",
+                run_id=run_id,
+            )
+        )
 
 
 def test_module_has_no_update_or_delete_path():
@@ -270,3 +292,170 @@ def test_digest_cap_round_trip_and_null_default(engine):
     write(engine, brief(8, run_id), [])
     caps = {b.entity_id: b.digest_cap for b in current_briefs(engine)}
     assert caps == {7: 1234, 8: None}
+
+
+class _BrokenSession:
+    def __getattr__(self, name: str):
+        raise AssertionError(f"session.{name} must not be touched on invalid input")
+
+
+class _BrokenEngine:
+    def __getattr__(self, name: str):
+        raise AssertionError(f"engine.{name} must not be touched")
+
+
+@pytest.mark.parametrize("bad_brief", [None, {}, "brief", 123])
+def test_record_entity_brief_rejects_non_brief_input_before_session(bad_brief):
+    with pytest.raises(ValueError, match="BriefInput"):
+        record_entity_brief(_BrokenSession(), bad_brief, [])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"entity_id": True},
+        {"entity_id": False},
+        {"entity_id": 0},
+        {"entity_id": -1},
+        {"entity_id": "1"},
+        {"run_id": True},
+        {"run_id": False},
+        {"run_id": 0},
+        {"run_id": -5},
+        {"run_id": "1"},
+        {"digest_sha256": ""},
+        {"digest_sha256": "   "},
+        {"digest_sha256": "a\nb"},
+        {"digest_sha256": "a\rb"},
+        {"digest_sha256": 123},
+        {"model": ""},
+        {"model": " \t "},
+        {"model": "m\n1"},
+        {"model": "m\r1"},
+        {"model": None},
+        {"prompt_version": ""},
+        {"prompt_version": "   "},
+        {"prompt_version": "p\n1"},
+        {"prompt_version": "p\r1"},
+        {"prompt_version": 1},
+        {"summary": None},
+        {"summary": 123},
+        {"roles_json": None},
+        {"roles_json": ["provider"]},
+        {"coverage_json": None},
+        {"coverage_json": {}},
+        {"customers": 123},
+        {"site_kind": 123},
+        {"offering_hash": ""},
+        {"offering_hash": "   "},
+        {"offering_hash": "h\n1"},
+        {"offering_hash": "h\r1"},
+        {"offering_hash": 123},
+        {"digest_cap": True},
+        {"digest_cap": False},
+        {"digest_cap": 0},
+        {"digest_cap": -1},
+        {"digest_cap": "100"},
+        {"path": "other"},
+        {"path": ""},
+        {"path": None},
+        {"path": 123},
+        {"created_at": datetime(2026, 1, 1)},
+        {"created_at": "2026-01-01T00:00:00Z"},
+        {"created_at": 123},
+    ],
+)
+def test_record_entity_brief_rejects_invalid_brief_fields_before_session(overrides):
+    bad = replace(brief(7, 1), **overrides)
+    with pytest.raises(ValueError):
+        record_entity_brief(_BrokenSession(), bad, [])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_offerings",
+    [
+        "abc",
+        b"abc",
+        bytearray(b"abc"),
+        None,
+        123,
+        {"offering_id": "a"},
+        [object()],
+        [{"offering_id": "a"}],
+    ],
+)
+def test_record_entity_brief_rejects_invalid_offerings_container_before_session(bad_offerings):
+    with pytest.raises(ValueError):
+        record_entity_brief(_BrokenSession(), brief(7, 1), bad_offerings)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"offering_id": ""},
+        {"offering_id": "   "},
+        {"offering_id": "a\nb"},
+        {"offering_id": "a\rb"},
+        {"offering_id": 123},
+        {"confidence": ""},
+        {"confidence": "   "},
+        {"confidence": "high\n"},
+        {"confidence": "high\r"},
+        {"confidence": None},
+        {"label": None},
+        {"label": 123},
+        {"markers_json": None},
+        {"markers_json": []},
+        {"verifier_json": None},
+        {"verifier_json": {}},
+        {"relation": "bogus"},
+        {"relation": ""},
+        {"relation": None},
+        {"relation": 123},
+    ],
+)
+def test_record_entity_brief_rejects_invalid_offering_fields_before_session(kwargs):
+    base = dict(
+        offering_id="certified_translation",
+        label="certified translation",
+        relation="self_delivered",
+        confidence="high",
+        markers_json="[]",
+        verifier_json="{}",
+    )
+    base.update(kwargs)
+    bad_item = OfferingInput(**base)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        record_entity_brief(_BrokenSession(), brief(7, 1), [bad_item])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_batch", [True, False, 0, -1, "1", 1.5, None])
+def test_current_briefs_rejects_invalid_batch_before_engine(bad_batch):
+    with pytest.raises(ValueError, match="batch"):
+        current_briefs(_BrokenEngine(), batch=bad_batch)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_ids",
+    [
+        "12",
+        b"12",
+        bytearray(b"12"),
+        123,
+        {1: 2},
+        [True],
+        [False],
+        [0],
+        [-1],
+        ["1"],
+        [1, True],
+        [1, 0],
+    ],
+)
+def test_current_briefs_rejects_invalid_entity_ids_before_engine(bad_ids):
+    with pytest.raises(ValueError):
+        current_briefs(_BrokenEngine(), entity_ids=bad_ids)  # type: ignore[arg-type]
+
+
+def test_current_briefs_empty_entity_ids_does_not_touch_engine():
+    assert list(current_briefs(_BrokenEngine(), entity_ids=[])) == []  # type: ignore[arg-type]
