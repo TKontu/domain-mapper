@@ -567,11 +567,15 @@ class HtmlParser:
     """Convert one HTML body to Markdown without external dependencies."""
 
     def __init__(self, *, max_bytes: int = DEFAULT_MAX_BYTES) -> None:
-        if max_bytes < 1:
-            raise ValueError("max_bytes must be positive")
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive integer")
         self._max_bytes = max_bytes
 
     def parse(self, body: bytes, *, content_type: str, url: str) -> ParsedDocument:
+        if not isinstance(body, bytes):
+            raise ParseError("body must be bytes")
+        if not isinstance(url, str):
+            raise ParseError("url must be a string")
         media_type, charset = _split_content_type(content_type)
         if media_type not in _HTML_TYPES:
             raise ParseError(f"unsupported content type: {content_type!r}")
@@ -580,8 +584,10 @@ class HtmlParser:
         codec = charset or "utf-8"
         try:
             text = body.decode(codec, errors="replace")
-        except LookupError:
-            raise ParseError(f"unknown charset: {charset!r}") from None
+        except (LookupError, TypeError, ValueError):
+            raise ParseError(f"unknown charset: {codec!r}") from None
+        if not isinstance(text, str):
+            raise ParseError(f"unsupported charset: {codec!r}")
         builder = _MarkdownBuilder(_content_forms(text))
         builder.feed(text)
         builder.close()
