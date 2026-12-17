@@ -61,15 +61,30 @@ class CsvAccreditationRegister(AccreditationRegister):
     ``sha256`` is the hash of the bytes the index was built from.
     """
 
-    def __init__(self, path: Path, *, name: str, fold: Callable[[str], str]) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        name: str,
+        fold: Callable[[str], str],
+        max_bytes: int | None = None,
+    ) -> None:
+        if not isinstance(path, Path):
+            raise ValueError("path must be a Path")
         self.name = _require_text(name, "name")
+        if not callable(fold):
+            raise ValueError("fold must be callable")
+        if max_bytes is not None and (
+            isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1
+        ):
+            raise ValueError("max_bytes must be an integer >= 1")
         self._fold = fold
         self._by_id: dict[str, AccreditationRecord] = {}
         self._folded: list[tuple[str, AccreditationRecord]] = []
         digest = hashlib.sha256()
         try:
             with path.open("rb") as file:
-                self._read(_lines(file, digest.update))
+                self._read(_lines(file, digest.update, name=self.name, max_bytes=max_bytes))
         except OSError as exc:
             raise RegisterError(
                 f"register {self.name}: file cannot be read ({type(exc).__name__})"
@@ -109,7 +124,8 @@ class CsvAccreditationRegister(AccreditationRegister):
         status: AccreditationStatus | None = None,
         limit: int = DEFAULT_LIMIT,
     ) -> list[AccreditationRecord]:
-        needle = _require_text(self._fold(organisation), "organisation")
+        query = _require_text(organisation, "organisation")
+        needle = _require_text(self._fold(query), "organisation")
         country_code = _require_country(country, "country")
         wanted_status = None if status is None else _require_status(status)
         bound = _require_limit(limit)
@@ -126,10 +142,25 @@ class CsvAccreditationRegister(AccreditationRegister):
         return hits
 
 
-def _lines(file: BinaryIO, update: Callable[[bytes], None]) -> Iterator[str]:
+def _lines(
+    file: BinaryIO,
+    update: Callable[[bytes], None],
+    *,
+    name: str = "",
+    max_bytes: int | None = None,
+) -> Iterator[str]:
     """Yield decoded lines, passing every raw line to ``update``."""
     encoding = "utf-8-sig"
-    for line in file:
+    total = 0
+    while True:
+        line = file.readline() if max_bytes is None else file.readline(max_bytes - total + 1)
+        if not line:
+            break
+        total += len(line)
+        if max_bytes is not None and total > max_bytes:
+            raise RegisterError(f"register {name}: file exceeds {max_bytes} bytes")
+        if b"\x00" in line:
+            raise ValueError("line contains NUL")
         update(line)
         yield line.decode(encoding)
         encoding = "utf-8"
