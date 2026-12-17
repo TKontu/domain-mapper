@@ -141,7 +141,7 @@ def _scrape_body(url: str) -> bytes:
     links = ""
     if path == "/":
         links = " ".join(
-            f'<a href="{origin}{target}">{label}</a>'
+            f'<a href="{html.escape(f"{origin}{target}", quote=True)}">{label}</a>'
             for target, label in (("/a", "a"), ("/a/", "a slash"), ("/b", "b"))
         )
     raw_html = (
@@ -231,10 +231,19 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             return None
         url = payload.get("url")
-        if not isinstance(url, str):
+        if not isinstance(url, str) or any(ch in url for ch in ("\r", "\n", "\t")):
             return None
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
+        try:
+            parts = urlsplit(url)
+            _ = parts.port
+        except ValueError:
+            return None
+        if (
+            parts.scheme not in ("http", "https")
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+        ):
             return None
         return url
 
@@ -289,7 +298,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except ValueError as exc:
         parser.error(str(exc))
-    host, port = server.server_address[:2]
+    host_raw, port = server.server_address[:2]
+    host = host_raw.decode("ascii") if isinstance(host_raw, (bytes, bytearray)) else str(host_raw)
     print(f"fake firecrawl on http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
