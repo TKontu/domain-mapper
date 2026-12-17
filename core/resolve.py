@@ -122,11 +122,20 @@ def _validate_batch(batch: int) -> None:
         raise ValueError(f"batch must be an integer >= 1, got {batch!r}")
 
 
+def _validate_run_id(run_id: int | None) -> None:
+    if run_id is not None and (
+        isinstance(run_id, bool) or not isinstance(run_id, int) or run_id < 1
+    ):
+        raise ValueError(f"run_id must be an integer >= 1, got {run_id!r}")
+
+
 def _normalize_filter(name: str, value: str | None) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
         raise ValueError(f"{name} must be a string, got {type(value).__name__}")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF")
     cleaned = value.strip()
     if not cleaned:
         raise ValueError(f"{name} must not be blank")
@@ -206,7 +215,10 @@ def apply_resolution(
     """
     if not isinstance(scope_id, str) or not scope_id.strip():
         raise ValueError("scope_id must be a non-blank string")
+    if "\r" in scope_id or "\n" in scope_id:
+        raise ValueError("scope_id must not contain CR or LF")
     _validate_batch(batch)
+    _validate_run_id(run_id)
     filters = _candidate_filters(channel, country, segment)
     known: dict[str, int] = {}
     created = linked = skipped = 0

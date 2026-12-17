@@ -291,6 +291,32 @@ class ApplyResolutionTest(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 apply_resolution(self.engine, "example", **kwargs)
 
+    def test_rejects_crlf_in_scope_id_and_filters_before_session(self) -> None:
+        class _BrokenEngine:
+            def __getattr__(self, name: str) -> object:
+                raise AssertionError(f"engine.{name} must not be accessed")
+
+        for scope_id in ("example\n", "example\r", "ex\r\nample"):
+            with self.subTest(scope_id=scope_id), self.assertRaisesRegex(ValueError, "scope_id"):
+                apply_resolution(_BrokenEngine(), scope_id)  # type: ignore[arg-type]
+        for kwargs, match in (
+            ({"channel": "search\n"}, "channel"),
+            ({"channel": "sea\rrch"}, "channel"),
+            ({"country": "XA\r\n"}, "country"),
+            ({"segment": "agen\ncy"}, "segment"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, match):
+                apply_resolution(_BrokenEngine(), "example", **kwargs)  # type: ignore[arg-type]
+
+    def test_rejects_invalid_run_id_before_session(self) -> None:
+        class _BrokenEngine:
+            def __getattr__(self, name: str) -> object:
+                raise AssertionError(f"engine.{name} must not be accessed")
+
+        for bad_run_id in (0, -1, True, False, 1.5, "1"):
+            with self.subTest(run_id=bad_run_id), self.assertRaisesRegex(ValueError, "run_id"):
+                apply_resolution(_BrokenEngine(), "example", run_id=bad_run_id)  # type: ignore[arg-type]
+
 
 class ResolveApplyCliTest(unittest.TestCase):
     def setUp(self) -> None:

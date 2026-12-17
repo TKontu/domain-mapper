@@ -263,12 +263,18 @@ def test_group_candidates_filters_by_channel_country_segment(engine: sa.Engine) 
         ({"channel": ""}, "channel"),
         ({"channel": "   "}, "channel"),
         ({"channel": 123}, "channel"),
+        ({"channel": "search\n"}, "channel"),
+        ({"channel": "sea\rrch"}, "channel"),
         ({"country": ""}, "country"),
         ({"country": "  "}, "country"),
         ({"country": b"XA"}, "country"),
+        ({"country": "XA\r\n"}, "country"),
+        ({"country": "\nXA"}, "country"),
         ({"segment": ""}, "segment"),
         ({"segment": "\t"}, "segment"),
         ({"segment": ["agency"]}, "segment"),
+        ({"segment": "agen\ncy"}, "segment"),
+        ({"segment": "agency\r"}, "segment"),
     ],
 )
 def test_group_candidates_rejects_blank_or_non_str_filters(
@@ -276,3 +282,62 @@ def test_group_candidates_rejects_blank_or_non_str_filters(
 ) -> None:
     with pytest.raises(ValueError, match=match):
         group_candidates(engine, **kwargs)  # type: ignore[arg-type]
+
+
+class _BrokenEngine:
+    """Stub engine that fails loudly if any DB access is attempted."""
+
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(f"engine.{name} must not be accessed before validation")
+
+
+@pytest.mark.parametrize(
+    "bad_scope",
+    ["example\n", "example\r", "ex\nample", "ex\rample", "\nexample", "example\r\n"],
+)
+def test_apply_resolution_rejects_crlf_scope_id_before_engine(bad_scope: str) -> None:
+    with pytest.raises(ValueError, match="scope_id"):
+        apply_resolution(_BrokenEngine(), bad_scope)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_run_id", [0, -1, -99, True, False, 1.5, "1", b"1", []])
+def test_apply_resolution_rejects_invalid_run_id_before_engine(bad_run_id: object) -> None:
+    with pytest.raises(ValueError, match="run_id"):
+        apply_resolution(_BrokenEngine(), "example", run_id=bad_run_id)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"batch": 0}, "batch"),
+        ({"batch": True}, "batch"),
+        ({"channel": "search\n"}, "channel"),
+        ({"country": "XA\r"}, "country"),
+        ({"segment": "ag\r\nency"}, "segment"),
+    ],
+)
+def test_group_candidates_validates_before_touching_engine(
+    kwargs: dict[str, object], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        group_candidates(_BrokenEngine(), **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("scope_id", "kwargs", "match"),
+    [
+        ("", {}, "scope_id"),
+        ("example\n", {}, "scope_id"),
+        ("example", {"batch": 0}, "batch"),
+        ("example", {"run_id": 0}, "run_id"),
+        ("example", {"run_id": True}, "run_id"),
+        ("example", {"channel": "search\r"}, "channel"),
+        ("example", {"country": "XA\n"}, "country"),
+        ("example", {"segment": "agency\r\n"}, "segment"),
+    ],
+)
+def test_apply_resolution_validates_before_touching_engine(
+    scope_id: str, kwargs: dict[str, object], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        apply_resolution(_BrokenEngine(), scope_id, **kwargs)  # type: ignore[arg-type]
