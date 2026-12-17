@@ -10,20 +10,26 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Any, SupportsIndex, overload
 
 import pytest
 
 from adapters.crawl_policy import (
+    _MAX_CHALLENGE_BYTES,
     MAX_ROBOTS_BYTES,
     MAX_ROBOTS_MERGED_RULES,
     CrawlPolicyError,
     ExcludedDomains,
+    ExcludingFetcher,
     HostRateLimiter,
     RefusedHosts,
     RobotsPolicy,
     _merge_robots_groups,
+    _redirect_target,
     _robots_lines,
+    _split_http,
 )
+from adapters.fetcher import FetchResult
 
 ROBOTS_URL = "https://example.com/robots.txt"
 USER_AGENT = "PoliteBot/1.0"
@@ -703,7 +709,7 @@ def test_non_redirect_3xx_disallows_all() -> None:
 
 
 def _parsed_entries(policy: RobotsPolicy, url: str = "https://example.com/page") -> list[object]:
-    parser = policy._rules_for(url).parser
+    parser: Any = policy._rules_for(url).parser
     assert parser is not None
     entries = list(parser.entries)
     if parser.default_entry is not None and parser.default_entry not in entries:
@@ -1318,3 +1324,184 @@ def test_refused_hosts_concurrent_end_leave_out_and_reasons() -> None:
     counts = refused.reasons()
     assert counts == {"status=403": total // 2, "status=429": total // 2}
     assert refused.not_asked == total
+
+
+# --- AD-767C hardening ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://example.com/a\r\nb",
+        "https://example.com/a\nb",
+        "https://example.com/a\rb",
+        "http://[::1/path",
+        "https://[bad",
+        "https://example.com:99999/path",
+        "https://example.com:abc/path",
+        "https://example.com:-1/path",
+    ],
+)
+def test_split_http_rejects_crlf_malformed_url_and_bad_port(bad_url: str) -> None:
+    with pytest.raises(CrawlPolicyError):
+        _split_http(bad_url)
+
+
+@pytest.mark.parametrize(
+    "bad_location",
+    [
+        "https://example.com/robots2.txt\r\n",
+        "\r\nhttps://example.com/robots2.txt",
+        "/robots2.txt\r\nX-Injected: 1",
+        "/robots2.txt\n",
+        "/robots2.txt\r",
+        "https://example.com:99999/robots2.txt",
+        "https://example.com:abc/robots2.txt",
+        "http://[::1/robots2.txt",
+    ],
+)
+def test_redirect_target_rejects_crlf_and_invalid_port(bad_location: str) -> None:
+    assert _redirect_target(ROBOTS_URL, bad_location) is None
+
+
+@pytest.mark.parametrize(
+    "bad_location",
+    [
+        "https://example.com/robots2.txt\r\n",
+        "/robots2.txt\nX-Injected: 1",
+        "https://example.com:99999/robots2.txt",
+    ],
+)
+def test_robots_policy_disallows_on_crlf_or_bad_port_redirect(bad_location: str) -> None:
+    fetch = FakeRobots(
+        {
+            ROBOTS_URL: (301, b"", bad_location),
+            "https://example.com/robots2.txt": (200, b"User-agent: *\nDisallow:\n"),
+        }
+    )
+    policy = RobotsPolicy(fetch, USER_AGENT)
+    assert policy.allowed("https://example.com/page") is False
+    assert fetch.calls == [ROBOTS_URL]
+
+
+@pytest.mark.parametrize(
+    "bad_ua",
+    [
+        "PoliteBot/1.0\r\nX-Injected: 1",
+        "PoliteBot/1.0\n",
+        "PoliteBot/1.0\r",
+        "\rPoliteBot/1.0",
+    ],
+)
+def test_robots_policy_rejects_crlf_in_user_agent(bad_ua: str) -> None:
+    with pytest.raises(CrawlPolicyError):
+        RobotsPolicy(FakeRobots(), bad_ua)
+
+
+def test_robots_load_slices_large_body_before_refusal_check() -> None:
+    class TrackingBytearray(bytearray):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.slice_stops: list[int | None] = []
+
+        @overload
+        def __getitem__(self, key: SupportsIndex, /) -> int: ...
+
+        @overload
+        def __getitem__(self, key: slice, /) -> bytearray: ...
+
+        def __getitem__(self, key: SupportsIndex | slice, /) -> int | bytearray:
+            if isinstance(key, slice):
+                self.slice_stops.append(key.stop)
+                return super().__getitem__(key)
+            return super().__getitem__(key)
+
+    challenge_prefix = b"<html><script>window._cf_chl_opt = {};</script></html>"
+    oversized = TrackingBytearray(challenge_prefix + b" " * (_MAX_CHALLENGE_BYTES + 1024))
+    refused = RefusedHosts()
+    fetch = FakeRobots({ROBOTS_URL: (404, oversized)})
+    policy = RobotsPolicy(fetch, USER_AGENT, refused=refused)
+    assert policy.allowed("https://example.com/page") is True
+    assert refused.reason("https://example.com/page") is None
+    assert _MAX_CHALLENGE_BYTES + 1 in oversized.slice_stops
+
+
+def test_robots_load_detects_challenge_in_small_bytearray() -> None:
+    challenge = bytearray(b"<html><script>window._cf_chl_opt = {};</script></html>")
+    refused = RefusedHosts()
+    fetch = FakeRobots({ROBOTS_URL: (200, challenge)})
+    policy = RobotsPolicy(fetch, USER_AGENT, refused=refused)
+    assert policy.allowed("https://example.com/page") is False
+    assert refused.reason("https://example.com/page") == "robots.txt challenge=cloudflare"
+
+
+class _StubFetcher:
+    def __init__(self, final_url: str = "https://example.com/ok") -> None:
+        self.final_url = final_url
+        self.calls: list[str] = []
+
+    def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
+        self.calls.append(url)
+        return FetchResult(
+            final_url=self.final_url,
+            status=200,
+            content_type="text/html",
+            body_bytes=b"ok",
+        )
+
+
+@pytest.mark.parametrize("bad_probe", ["not-callable", 123, True, object()])
+def test_excluding_fetcher_rejects_non_callable_probe_redirect(bad_probe: object) -> None:
+    with pytest.raises(CrawlPolicyError):
+        ExcludingFetcher(
+            _StubFetcher(),
+            ExcludedDomains(["blocked.example"]),
+            probe_redirect=bad_probe,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("bad_max", [True, False, 0, -1, 1.5, "2", None])
+def test_excluding_fetcher_rejects_invalid_max_redirects(bad_max: object) -> None:
+    with pytest.raises(CrawlPolicyError):
+        ExcludingFetcher(
+            _StubFetcher(),
+            ExcludedDomains(["blocked.example"]),
+            max_redirects=bad_max,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "probe_result",
+    [
+        (True, "https://blocked.example/x"),
+        (False, "https://blocked.example/x"),
+        ("301", "https://blocked.example/x"),
+        (301.0, "https://blocked.example/x"),
+        (None, "https://blocked.example/x"),
+        (301, 123),
+        (301, b"https://blocked.example/x"),
+        (301, "https://blocked.example/x\r\n"),
+        (301, "\nhttps://blocked.example/x"),
+        (301, "/next\r\nX-Injected: 1"),
+        (301, "http://[::1/bad"),
+    ],
+)
+def test_excluding_fetcher_probe_guards_bad_status_and_location(
+    probe_result: tuple[object, object],
+) -> None:
+    inner = _StubFetcher()
+    probe_calls: list[str] = []
+
+    def probe(url: str) -> tuple[int, str | None]:
+        probe_calls.append(url)
+        return probe_result  # type: ignore[return-value]
+
+    fetcher = ExcludingFetcher(
+        inner,
+        ExcludedDomains(["blocked.example"]),
+        probe_redirect=probe,
+    )
+    result = fetcher.fetch("https://example.com/start")
+    assert result.status == 200
+    assert probe_calls == ["https://example.com/start"]
+    assert inner.calls == ["https://example.com/start"]

@@ -380,6 +380,14 @@ class ExcludingFetcher:
         probe_redirect: RedirectProbe | None = None,
         max_redirects: int = MAX_PAGE_REDIRECTS,
     ) -> None:
+        if probe_redirect is not None and not callable(probe_redirect):
+            raise CrawlPolicyError("probe_redirect must be callable or None")
+        if (
+            isinstance(max_redirects, bool)
+            or not isinstance(max_redirects, int)
+            or max_redirects < 1
+        ):
+            raise CrawlPolicyError(f"max_redirects must be an int >= 1: {max_redirects!r}")
         self._inner = inner
         self._excluded = excluded
         self._probe_redirect = probe_redirect
@@ -394,9 +402,23 @@ class ExcludingFetcher:
                 status, location = self._probe_redirect(current)
             except Exception:  # noqa: BLE001 - fall through to inner fetcher on probe errors
                 return
-            if status not in _REDIRECT_STATUSES or not location or not location.strip():
+            if (
+                isinstance(status, bool)
+                or not isinstance(status, int)
+                or status not in _REDIRECT_STATUSES
+            ):
                 return
-            next_url = urljoin(current, location.strip())
+            if (
+                not isinstance(location, str)
+                or "\r" in location
+                or "\n" in location
+                or not location.strip()
+            ):
+                return
+            try:
+                next_url = urljoin(current, location.strip())
+            except ValueError:
+                return
             if self._excluded.refuse(next_url):
                 raise SiteExcludedError(self._excluded.why(next_url))
             try:
@@ -421,11 +443,15 @@ class ExcludingFetcher:
 
 def _split_http(url: str) -> SplitResult:
     """Parse an http(s) URL, rejecting anything else."""
-    if not isinstance(url, str):
+    if not isinstance(url, str) or "\r" in url or "\n" in url:
         raise CrawlPolicyError(f"not an http(s) URL: {url!r}")
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        raise CrawlPolicyError(f"not an http(s) URL: {url!r}") from exc
     if parts.scheme not in _HTTP_SCHEMES or not parts.hostname:
         raise CrawlPolicyError(f"not an http(s) URL: {url!r}")
+    _port(parts, url)
     return parts
 
 
@@ -698,8 +724,13 @@ class RobotsPolicy:
         excluded: ExcludedDomains | None = None,
         refused: RefusedHosts | None = None,
     ) -> None:
-        if not isinstance(user_agent, str) or not user_agent.strip():
-            raise CrawlPolicyError("user_agent must be a non-empty string")
+        if (
+            not isinstance(user_agent, str)
+            or not user_agent.strip()
+            or "\r" in user_agent
+            or "\n" in user_agent
+        ):
+            raise CrawlPolicyError("user_agent must be a non-empty string without CR/LF")
         if not callable(fetch_robots):
             raise CrawlPolicyError("fetch_robots must be callable")
         if isinstance(max_origins, bool) or not isinstance(max_origins, int) or max_origins < 1:
@@ -790,7 +821,11 @@ class RobotsPolicy:
         else:
             return _disallow_all()  # more than MAX_ROBOTS_REDIRECTS hops
         if self._refused is not None:
-            page = bytes(body) if isinstance(body, (bytes, bytearray, memoryview)) else b""
+            page = (
+                bytes(body[: _MAX_CHALLENGE_BYTES + 1])
+                if isinstance(body, (bytes, bytearray, memoryview))
+                else b""
+            )
             if reason := refusal(status, page):
                 self._refused.end(current, f"robots.txt {reason}")
                 return _disallow_all()
@@ -810,7 +845,12 @@ class RobotsPolicy:
 
 def _redirect_target(current: str, location: object) -> str | None:
     """The absolute http(s) URL ``location`` points to from ``current``, or None."""
-    if not isinstance(location, str) or not location.strip():
+    if (
+        not isinstance(location, str)
+        or "\r" in location
+        or "\n" in location
+        or not location.strip()
+    ):
         return None
     try:
         target = urljoin(current, location.strip())
