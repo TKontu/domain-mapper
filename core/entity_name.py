@@ -44,8 +44,24 @@ _ORG_TYPES = frozenset({"Organization", "Corporation", "LocalBusiness", "Company
 _TITLE_SEP = re.compile(r"\S\s+(?:[|–—·»]|-)\s+\S|\S\|\S")
 
 
+def _validate_positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_non_blank_str(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+    return value
+
+
 def is_title_form(name: str) -> bool:
     """True when ``name`` reads as a page title: segments joined by a title separator."""
+    if not isinstance(name, str):
+        raise ValueError(f"name must be a str, got {type(name).__name__}")
     return bool(_TITLE_SEP.search(name))
 
 
@@ -107,6 +123,8 @@ class PageNames:
 
 def page_names(body: bytes) -> PageNames:
     """The schema.org Organization names and og:site_name values of one HTML body."""
+    if not isinstance(body, bytes):
+        raise ValueError(f"body must be bytes, got {type(body).__name__}")
     collector = _Collector()
     collector.feed(body.decode("utf-8", errors="replace"))
     collector.close()
@@ -133,8 +151,18 @@ class NameResolution:
 
 def resolve_name(pages: Iterable[tuple[int, bytes]]) -> NameResolution:
     """Derive an organisation name from ``(snapshot_id, body)`` pages; see the module rules."""
+    if isinstance(pages, (str, bytes, bytearray)) or not isinstance(pages, Iterable):
+        raise ValueError("pages must be an iterable of (snapshot_id, body) pairs")
     found: dict[str, dict[str, int]] = {ORIGIN_SCHEMA_ORG: {}, ORIGIN_OG_SITE_NAME: {}}
-    for snapshot_id, body in pages:
+    # Pairs are validated one at a time as they stream in (a whole layer is never held), so a
+    # bad pair raises before its body is parsed.
+    for pair in pages:
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise ValueError("pages must yield (snapshot_id, body) pairs")
+        snapshot_id = _validate_positive_int("snapshot_id", pair[0])
+        body = pair[1]
+        if not isinstance(body, bytes):
+            raise ValueError(f"body must be bytes, got {type(body).__name__}")
         names = page_names(body)
         for origin, values in (
             (ORIGIN_SCHEMA_ORG, names.schema_org),
@@ -175,6 +203,19 @@ def record_name_origin(
     run_id: int | None,
 ) -> None:
     """Add the origin row for one entity (the caller updates ``entity.name`` and commits)."""
+    if not isinstance(session, Session):
+        raise ValueError(f"session must be a Session, got {type(session).__name__}")
+    _validate_positive_int("entity_id", entity_id)
+    _validate_non_blank_str("old_name", old_name)
+    if not isinstance(resolution, NameResolution):
+        raise ValueError(f"resolution must be a NameResolution, got {type(resolution).__name__}")
+    if resolution.name is not None:
+        _validate_non_blank_str("resolution.name", resolution.name)
+    _validate_non_blank_str("resolution.origin", resolution.origin)
+    if resolution.snapshot_id is not None:
+        _validate_positive_int("resolution.snapshot_id", resolution.snapshot_id)
+    if run_id is not None:
+        _validate_positive_int("run_id", run_id)
     session.add(
         EntityNameOrigin(
             entity_id=entity_id,

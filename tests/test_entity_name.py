@@ -21,6 +21,7 @@ from core.entity_name import (
     ORIGIN_OG_SITE_NAME,
     ORIGIN_SCHEMA_ORG,
     EntityNameOrigin,
+    NameResolution,
     is_title_form,
     page_names,
     resolve_name,
@@ -182,3 +183,148 @@ def test_cli_apply_renames_and_records_origin(env) -> None:
         (1, "Widgets | Acme Tools", "Acme Tools Ltd", ORIGIN_SCHEMA_ORG, 1),
         (3, "Home | Mystery", None, FLAG_NO_STRUCTURED_NAME, None),
     ]
+
+
+# --- CORE-777C: upfront input validation -------------------------------------------------------
+
+
+def _broken_session() -> Session:
+    """A session on an engine that cannot connect: any DB use raises OperationalError."""
+    return Session(create_engine("sqlite:////nonexistent-dir/none.db"))
+
+
+@pytest.mark.parametrize("bad", [None, 1, b"x", ["a"]])
+def test_is_title_form_rejects_non_str(bad: Any) -> None:
+    with pytest.raises(ValueError, match="str"):
+        is_title_form(bad)
+
+
+@pytest.mark.parametrize("bad", [None, "x", bytearray(b"x"), 1, ["a"]])
+def test_page_names_rejects_non_bytes(bad: Any) -> None:
+    with pytest.raises(ValueError, match="bytes"):
+        page_names(bad)
+
+
+def test_page_names_accepts_empty_bytes() -> None:
+    assert page_names(b"") == page_names(b"<html></html>")
+
+
+@pytest.mark.parametrize("bad", [None, 5, "abc", b"abc", bytearray(b"a")])
+def test_resolve_name_rejects_non_iterable_pages(bad: Any) -> None:
+    with pytest.raises(ValueError, match="pages"):
+        resolve_name(bad)
+
+
+@pytest.mark.parametrize(
+    "bad_pair",
+    [
+        None,
+        (1,),
+        (1, b"x", 2),
+        [1, b"x"],
+        (True, b"x"),
+        (0, b"x"),
+        (-1, b"x"),
+        (1.0, b"x"),
+        (float("nan"), b"x"),
+        (float("inf"), b"x"),
+        ("1", b"x"),
+        (1, "x"),
+        (1, None),
+        (1, bytearray(b"x")),
+    ],
+)
+def test_resolve_name_rejects_bad_pairs(bad_pair: Any) -> None:
+    with pytest.raises(ValueError):
+        resolve_name([bad_pair])
+
+
+def test_resolve_name_rejects_bad_pair_after_valid_one() -> None:
+    with pytest.raises(ValueError, match="snapshot_id"):
+        resolve_name([(1, page(og="Acme")), (False, b"x")])
+
+
+def test_resolve_name_accepts_generator() -> None:
+    r = resolve_name((i, page(og="Acme")) for i in (3,))
+    assert (r.name, r.snapshot_id) == ("Acme", 3)
+
+
+def _res() -> Any:
+    return resolve_name([(1, page(og="Acme"))])
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"entity_id": True}, "entity_id"),
+        ({"entity_id": 0}, "entity_id"),
+        ({"entity_id": -3}, "entity_id"),
+        ({"entity_id": 1.5}, "entity_id"),
+        ({"entity_id": float("nan")}, "entity_id"),
+        ({"entity_id": "1"}, "entity_id"),
+        ({"old_name": ""}, "old_name"),
+        ({"old_name": "   "}, "old_name"),
+        ({"old_name": None}, "old_name"),
+        ({"old_name": b"x"}, "old_name"),
+        ({"old_name": "a\nb"}, "old_name"),
+        ({"old_name": "a\rb"}, "old_name"),
+        ({"resolution": None}, "resolution"),
+        ({"resolution": ("Acme", "schema.org", 1)}, "resolution"),
+        ({"run_id": True}, "run_id"),
+        ({"run_id": 0}, "run_id"),
+        ({"run_id": "2"}, "run_id"),
+        ({"run_id": float("inf")}, "run_id"),
+    ],
+)
+def test_record_name_origin_rejects_bad_args_before_db(kwargs: dict[str, Any], match: str) -> None:
+    args: dict[str, Any] = {
+        "entity_id": 1,
+        "old_name": "Widgets | Acme",
+        "resolution": _res(),
+        "run_id": 2,
+    }
+    args.update(kwargs)
+    args["session"] = _broken_session()
+    with pytest.raises(ValueError, match=match):
+        cli_record(**args)
+
+
+def cli_record(**args: Any) -> None:
+    from core.entity_name import record_name_origin
+
+    record_name_origin(**args)
+
+
+@pytest.mark.parametrize(
+    "resolution",
+    [
+        NameResolution("", "schema.org", 1),
+        NameResolution("a\nb", "schema.org", 1),
+        NameResolution("Acme", "", 1),
+        NameResolution("Acme", "x\ny", 1),
+        NameResolution("Acme", "schema.org", 0),
+        NameResolution("Acme", "schema.org", True),
+        NameResolution(5, "schema.org", 1),  # type: ignore[arg-type]
+    ],
+)
+def test_record_name_origin_rejects_bad_resolution_fields(resolution: NameResolution) -> None:
+    with pytest.raises(ValueError):
+        cli_record(
+            session=_broken_session(), entity_id=1, old_name="W | A", resolution=resolution, run_id=None
+        )
+
+
+@pytest.mark.parametrize("bad", [None, object(), "session"])
+def test_record_name_origin_rejects_non_session(bad: Any) -> None:
+    with pytest.raises(ValueError, match="session"):
+        cli_record(session=bad, entity_id=1, old_name="W | A", resolution=_res(), run_id=None)
+
+
+def test_record_name_origin_valid_input_adds_row() -> None:
+    engine = create_engine("sqlite://")
+    create_all(engine)
+    with Session(engine) as session, session.begin():
+        cli_record(session=session, entity_id=1, old_name="W | A", resolution=_res(), run_id=None)
+    with Session(engine) as session:
+        row = session.scalars(select(EntityNameOrigin)).one()
+        assert (row.entity_id, row.new_name, row.run_id) == (1, "Acme", None)
