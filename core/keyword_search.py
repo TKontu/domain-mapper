@@ -79,6 +79,8 @@ class KeywordHit:
 
 def tokenize(text: str) -> list[str]:
     """Casefold ``text`` and return maximal runs of alphanumeric characters."""
+    if not isinstance(text, str):
+        raise ValueError("text must be a str")
     tokens: list[str] = []
     current: list[str] = []
     for ch in text.casefold():
@@ -117,10 +119,20 @@ def search_chunks(
     With ``function_words_last``, chunks that match only function words of the query follow
     chunks that match a content term, which are scored on content terms only (IX-06); score
     order then holds within each group."""
-    if limit < 1:
+    if not isinstance(query, str):
+        raise ValueError("query must be a str")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError("limit must be at least 1")
-    if batch_size < 1:
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("batch_size must be at least 1")
+    if entity_id is not None and (
+        isinstance(entity_id, bool) or not isinstance(entity_id, int) or entity_id < 1
+    ):
+        raise ValueError("entity_id must be None or an integer >= 1")
+    if not isinstance(furniture_last, bool):
+        raise ValueError("furniture_last must be a bool")
+    if not isinstance(function_words_last, bool):
+        raise ValueError("function_words_last must be a bool")
     terms = set(tokenize(query))
     if not terms:
         return []
