@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -10,8 +11,6 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-
-import re
 
 from adapters.crawl_policy import RobotsPolicy
 from adapters.fake_firecrawl_server import FakeFirecrawlServer, main, make_server
@@ -249,3 +248,45 @@ def test_main_rejects_an_unknown_robots_redirect(capsys: pytest.CaptureFixture[s
     with pytest.raises(SystemExit) as exc:
         main(["--robots-redirect", "bogus"])
     assert exc.value.code == 2
+
+
+# --- AD-770A: URL hardening, href escaping, and main() startup line -----------------------
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://example.invalid/\r\nX-Injected: 1",
+        "http://example.invalid/\n",
+        "http://example.invalid/\t",
+        "http://example.invalid:abc/",
+        "http://example.invalid:65536/",
+        "http://example.invalid:-1/",
+        "http://user@example.invalid/",
+        "http://user:pass@example.invalid/",
+    ],
+)
+def test_malformed_url_answers_400(start: StartServer, bad_url: str) -> None:
+    _, base = start()
+    status, body = post(base, bad_url)
+    assert (status, body) == (400, b"")
+
+
+def test_scrape_root_escapes_href_attribute(start: StartServer) -> None:
+    _, base = start()
+    result = fetcher(base).fetch('http://a"b.invalid/')
+    assert result.status == 200
+    assert b'href="http://a&quot;b.invalid/a"' in result.body_bytes
+    assert b'href="http://a"b.invalid/a"' not in result.body_bytes
+
+
+def test_main_prints_bound_url_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _stop_immediately(self: FakeFirecrawlServer, poll_interval: float = 0.5) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(FakeFirecrawlServer, "serve_forever", _stop_immediately)
+    assert main(["--port", "0"]) == 0
+    out = capsys.readouterr().out
+    assert re.fullmatch(r"fake firecrawl on http://127\.0\.0\.1:\d+\n", out) is not None
