@@ -40,6 +40,18 @@ class MigrationPlan:
     indexes: list[sa.Index] = field(default_factory=list)
 
 
+def _validate_engine_and_metadata(engine: object, metadata: object) -> tuple[Engine, sa.MetaData]:
+    if not isinstance(engine, Engine):
+        raise ValueError(f"engine must be a SQLAlchemy Engine, got {type(engine).__name__}")
+    if metadata is None:
+        return engine, Base.metadata
+    if not isinstance(metadata, sa.MetaData):
+        raise ValueError(
+            f"metadata must be a SQLAlchemy MetaData or None, got {type(metadata).__name__}"
+        )
+    return engine, metadata
+
+
 def widen_statements(
     dialect: sa.engine.Dialect, table: sa.Table, reflected: Mapping[str, Any]
 ) -> list[str]:
@@ -48,6 +60,12 @@ def widen_statements(
     Widening a VARCHAR keeps every stored value, so it is additive. SQLite does not enforce
     VARCHAR lengths and cannot alter a column type, so it gets no statement.
     """
+    if not isinstance(dialect, sa.engine.Dialect):
+        raise ValueError(f"dialect must be a SQLAlchemy Dialect, got {type(dialect).__name__}")
+    if not isinstance(table, sa.Table):
+        raise ValueError(f"table must be a SQLAlchemy Table, got {type(table).__name__}")
+    if not isinstance(reflected, Mapping):
+        raise ValueError(f"reflected must be a Mapping, got {type(reflected).__name__}")
     if dialect.name == "sqlite":
         return []
     preparer = dialect.identifier_preparer
@@ -71,12 +89,12 @@ def plan_additive(engine: Engine, metadata: sa.MetaData | None = None) -> Migrat
 
     Tables that do not exist yet are left to ``create_all`` and contribute nothing here.
     """
-    metadata = Base.metadata if metadata is None else metadata
+    engine, resolved_metadata = _validate_engine_and_metadata(engine, metadata)
     inspector = sa.inspect(engine)
     existing = set(inspector.get_table_names())
     plan = MigrationPlan()
     preparer = engine.dialect.identifier_preparer
-    for table in metadata.sorted_tables:
+    for table in resolved_metadata.sorted_tables:
         if table.name not in existing:
             continue
         reflected = {c["name"]: c for c in inspector.get_columns(table.name)}
@@ -102,9 +120,9 @@ def migrate_additive(engine: Engine, metadata: sa.MetaData | None = None) -> Mig
     Raises :class:`MigrationRefused` (before any ``ALTER``) when a missing column is
     ``NOT NULL`` without a server default. Idempotent: a second run issues nothing.
     """
-    metadata = Base.metadata if metadata is None else metadata
-    metadata.create_all(engine)
-    plan = plan_additive(engine, metadata)
+    engine, resolved_metadata = _validate_engine_and_metadata(engine, metadata)
+    resolved_metadata.create_all(engine)
+    plan = plan_additive(engine, resolved_metadata)
     if plan.refused:
         raise MigrationRefused(
             "cannot add NOT NULL column(s) without a default: " + ", ".join(plan.refused)
