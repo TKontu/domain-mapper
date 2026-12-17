@@ -360,3 +360,98 @@ def test_function_words_last_adds_no_query(tmp_path: Path) -> None:
     default = len(statements)
     search_chunks(engine, QUERY, entity_id=1, function_words_last=True)
     assert len(statements) == 2 * default
+
+
+class _UntouchedEngine:
+    """Sentinel engine that fails if any attribute is accessed."""
+
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(f"engine should not be touched before validation ({name})")
+
+
+@pytest.mark.parametrize("bad_text", [None, 123, 1.5, True, False, b"abc", ["a"]])
+def test_tokenize_rejects_non_str(bad_text: object) -> None:
+    with pytest.raises(ValueError):
+        tokenize(bad_text)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("query", "kwargs"),
+    [
+        (None, {}),
+        (123, {}),
+        (True, {}),
+        (b"widget", {}),
+        (["widget"], {}),
+        ("x", {"limit": 0}),
+        ("x", {"limit": -1}),
+        ("x", {"limit": True}),
+        ("x", {"limit": False}),
+        ("x", {"limit": 1.5}),
+        ("x", {"limit": "1"}),
+        ("x", {"limit": None}),
+        ("x", {"batch_size": 0}),
+        ("x", {"batch_size": -5}),
+        ("x", {"batch_size": True}),
+        ("x", {"batch_size": False}),
+        ("x", {"batch_size": 2.0}),
+        ("x", {"batch_size": "10"}),
+        ("x", {"batch_size": None}),
+        ("x", {"entity_id": 0}),
+        ("x", {"entity_id": -1}),
+        ("x", {"entity_id": True}),
+        ("x", {"entity_id": False}),
+        ("x", {"entity_id": 1.5}),
+        ("x", {"entity_id": "1"}),
+        ("x", {"furniture_last": 0}),
+        ("x", {"furniture_last": 1}),
+        ("x", {"furniture_last": "true"}),
+        ("x", {"furniture_last": None}),
+        ("x", {"function_words_last": 0}),
+        ("x", {"function_words_last": 1}),
+        ("x", {"function_words_last": "false"}),
+        ("x", {"function_words_last": None}),
+    ],
+)
+def test_search_chunks_validates_upfront_before_touching_engine(
+    monkeypatch: pytest.MonkeyPatch, query: object, kwargs: dict[str, object]
+) -> None:
+    import core.keyword_search as keyword_search
+
+    def _forbid_session(*args: object, **kw: object) -> object:
+        raise AssertionError("Session should not be opened before validation")
+
+    monkeypatch.setattr(keyword_search, "Session", _forbid_session)
+    with pytest.raises(ValueError):
+        search_chunks(_UntouchedEngine(), query, **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("empty_query", ["", "   ", "!!! ---"])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"limit": 0},
+        {"limit": True},
+        {"batch_size": 0},
+        {"batch_size": False},
+        {"entity_id": 0},
+        {"entity_id": -2},
+        {"entity_id": True},
+        {"entity_id": "1"},
+        {"furniture_last": 1},
+        {"furniture_last": None},
+        {"function_words_last": 0},
+        {"function_words_last": "yes"},
+    ],
+)
+def test_search_chunks_validates_before_empty_query_early_return(
+    monkeypatch: pytest.MonkeyPatch, empty_query: str, kwargs: dict[str, object]
+) -> None:
+    import core.keyword_search as keyword_search
+
+    def _forbid_session(*args: object, **kw: object) -> object:
+        raise AssertionError("Session should not be opened before validation")
+
+    monkeypatch.setattr(keyword_search, "Session", _forbid_session)
+    with pytest.raises(ValueError):
+        search_chunks(_UntouchedEngine(), empty_query, **kwargs)  # type: ignore[arg-type]
