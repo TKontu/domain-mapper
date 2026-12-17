@@ -282,3 +282,111 @@ def test_rubric_score_inferred_defaults_false_and_loads_when_set(tmp_path: Path)
     with (pack / "rubric.yaml").open("a") as fh:
         fh.write("\nscore_inferred: true\n")
     assert load_scope_pack(pack).rubric.score_inferred is True
+
+
+# --- Upfront input validation (CORE-775C) ---------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_topic", [None, "quality", {}, criterion("c1")])
+def test_criterion_applies_rejects_invalid_topic(bad_topic: object) -> None:
+    with pytest.raises(ValueError, match="topic"):
+        criterion_applies(bad_topic, criterion("c1"), ["agency"])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_criterion", [None, "c1", {}, topic("quality", criterion("c1"))])
+def test_criterion_applies_rejects_invalid_criterion(bad_criterion: object) -> None:
+    with pytest.raises(ValueError, match="criterion"):
+        criterion_applies(topic("quality", criterion("c1")), bad_criterion, ["agency"])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_segments",
+    [
+        "agency",
+        "",
+        b"agency",
+        b"",
+        bytearray(b"agency"),
+        None,
+        123,
+        (s for s in ["agency"]),
+        ["agency", 1],
+        [None],
+    ],
+)
+def test_criterion_applies_rejects_invalid_segments(bad_segments: object) -> None:
+    t = topic("quality", criterion("c1"))
+    with pytest.raises(ValueError, match="segments"):
+        criterion_applies(t, t.criteria[0], bad_segments)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_rubric", [None, "rubric", {}, topic("quality", criterion("c1"))])
+def test_score_topics_rejects_invalid_rubric(bad_rubric: object) -> None:
+    with pytest.raises(ValueError, match="rubric"):
+        score_topics(bad_rubric, [], ["agency"])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_segments",
+    [
+        "agency",
+        "",
+        b"agency",
+        b"",
+        bytearray(b"agency"),
+        None,
+        123,
+        (s for s in ["agency"]),
+        ["agency", 1],
+        [None],
+    ],
+)
+def test_score_topics_rejects_invalid_entity_segments(bad_segments: object) -> None:
+    r = rubric(topic("quality", criterion("c1")))
+    with pytest.raises(ValueError, match="entity_segments"):
+        score_topics(r, [], bad_segments)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_flag", [0, 1, None, "true", "false", []])
+def test_score_topics_rejects_non_bool_score_inferred(bad_flag: object) -> None:
+    r = rubric(topic("quality", criterion("c1")))
+    with pytest.raises(ValueError, match="score_inferred"):
+        score_topics(r, [], ["agency"], score_inferred=bad_flag)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_assessments", ["c1", "", b"c1", b"", bytearray(b"c1"), None, 123])
+def test_score_topics_rejects_invalid_assessments_container(bad_assessments: object) -> None:
+    r = rubric(topic("quality", criterion("c1")))
+    with pytest.raises(ValueError, match="assessments"):
+        score_topics(r, bad_assessments, ["agency"])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_items",
+    [
+        [None],
+        ["c1"],
+        [123],
+        [{"criterion_id": "c1", "status": "strong"}],
+        [assessment("c1", "strong"), "bad"],
+    ],
+)
+def test_score_topics_rejects_non_current_assessment_element(bad_items: list[object]) -> None:
+    r = rubric(topic("quality", criterion("c1")))
+    with pytest.raises(ValueError, match="CurrentAssessment"):
+        score_topics(r, bad_items, ["agency"])  # type: ignore[arg-type]
+
+
+def test_score_topics_validates_upfront_before_consuming_assessments() -> None:
+    r = rubric(topic("quality", criterion("c1")))
+
+    def _boom() -> object:
+        raise AssertionError("assessments iterable must not be consumed before validation")
+        yield  # pragma: no cover
+
+    with pytest.raises(ValueError, match="rubric"):
+        score_topics("bad", _boom(), ["agency"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="entity_segments"):
+        score_topics(r, _boom(), "agency")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="score_inferred"):
+        score_topics(r, _boom(), ["agency"], score_inferred=1)  # type: ignore[arg-type]

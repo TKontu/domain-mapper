@@ -53,12 +53,25 @@ class TopicScore:
     evidenced: int
 
 
+def _validate_segments(name: str, segments: object) -> None:
+    if isinstance(segments, (str, bytes, bytearray)) or not isinstance(segments, Collection):
+        raise ValueError(f"{name} must be a collection of strings, got {type(segments).__name__}")
+    for seg in segments:
+        if not isinstance(seg, str):
+            raise ValueError(f"{name} elements must be strings, got {type(seg).__name__}")
+
+
 def criterion_applies(topic: Topic, criterion: Criterion, segments: Collection[str]) -> bool:
     """Whether ``criterion`` of ``topic`` applies to an entity in ``segments``.
 
     The segment part of *applicable* (module docstring), without the "does not apply" status.
     Callers: :func:`score_topics` and the pages of ``landscape mosaic`` (XP-307).
     """
+    if not isinstance(topic, Topic):
+        raise ValueError(f"topic must be a Topic, got {type(topic).__name__}")
+    if not isinstance(criterion, Criterion):
+        raise ValueError(f"criterion must be a Criterion, got {type(criterion).__name__}")
+    _validate_segments("segments", segments)
     if topic.segments and not any(s in topic.segments for s in segments):
         return False
     return any(s in criterion.applies_to for s in segments)
@@ -72,10 +85,24 @@ def score_topics(
     score_inferred: bool = False,
 ) -> list[TopicScore]:
     """Return one :class:`TopicScore` per rubric topic, in rubric order."""
+    if not isinstance(rubric, Rubric):
+        raise ValueError(f"rubric must be a Rubric, got {type(rubric).__name__}")
+    _validate_segments("entity_segments", entity_segments)
+    if not isinstance(score_inferred, bool):
+        raise ValueError(f"score_inferred must be a bool, got {type(score_inferred).__name__}")
+    if isinstance(assessments, (str, bytes, bytearray)) or not isinstance(assessments, Iterable):
+        raise ValueError(
+            "assessments must be an iterable of CurrentAssessment, "
+            f"got {type(assessments).__name__}"
+        )
     values = {status.id: status.value for status in rubric.status_scale}
     criteria = {criterion.id for topic in rubric.topics for criterion in topic.criteria}
     current: dict[str, CurrentAssessment] = {}
     for item in assessments:
+        if not isinstance(item, CurrentAssessment):
+            raise ValueError(
+                f"assessments elements must be CurrentAssessment, got {type(item).__name__}"
+            )
         if item.criterion_id not in criteria:
             continue
         if item.criterion_id in current:
