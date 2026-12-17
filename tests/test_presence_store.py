@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 from core.entity_store import Entity
 from core.presence_store import (
     MarketPresenceRow,
+    check_presence,
     layer_ids_for,
     presence_evidence_many,
     presences_many,
@@ -122,3 +124,105 @@ def test_presence_evidence_many_multi_entity_and_empty(engine):
         2: [("XA", "site", 3)],
     }
     assert presence_evidence_many(engine, []) == {}
+
+
+class _UnreachableEngine:
+    """Sentinel engine that fails loudly if a store opens a DB session/connection."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"DB engine must not be touched (accessed {name!r})")
+
+
+class _EqHq:
+    """Non-str object that compares equal to 'hq'."""
+
+    def __eq__(self, other: object) -> bool:
+        return other == "hq"
+
+
+@pytest.mark.parametrize("bad_type", [None, 123, True, ["hq"], _EqHq()])
+def test_check_presence_rejects_non_str_type(bad_type: Any) -> None:
+    with pytest.raises(ValueError):
+        check_presence("XA", bad_type)
+
+
+@pytest.mark.parametrize("bad_id", [0, -1, True, False, "1", 1.5, None])
+def test_record_presence_rejects_bad_entity_id_before_db(bad_id: Any) -> None:
+    with pytest.raises(ValueError):
+        record_presence(_UnreachableEngine(), bad_id, "XA", "hq")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_ev", [0, -1, True, False, "7", 1.5])
+def test_record_presence_rejects_bad_evidence_id_before_db(bad_ev: Any) -> None:
+    with pytest.raises(ValueError):
+        record_presence(
+            _UnreachableEngine(),  # type: ignore[arg-type]
+            1,
+            "XA",
+            "hq",
+            evidence_id=bad_ev,
+        )
+
+
+@pytest.mark.parametrize(
+    ("country", "presence_type", "basis"),
+    [
+        (None, "hq", None),
+        ("XA", None, None),
+        ("XA", _EqHq(), None),
+        ("XA", "hq", "guessed"),
+    ],
+)
+def test_record_presence_rejects_bad_fields_before_db(
+    country: Any, presence_type: Any, basis: Any
+) -> None:
+    with pytest.raises(ValueError):
+        record_presence(
+            _UnreachableEngine(),  # type: ignore[arg-type]
+            1,
+            country,
+            presence_type,
+            basis=basis,
+        )
+
+
+@pytest.mark.parametrize("fn", [presences_many, presence_evidence_many])
+@pytest.mark.parametrize(
+    "bad_ids",
+    [
+        "1",
+        "",
+        b"1",
+        bytearray(b"1"),
+        None,
+        123,
+        [0],
+        [-1],
+        [True],
+        [False],
+        ["1"],
+        [1, True],
+        [1, 0],
+        [1, None],
+        [1, 1.5],
+    ],
+)
+def test_many_readers_reject_bad_entity_ids_before_db(fn: Any, bad_ids: Any) -> None:
+    with pytest.raises(ValueError):
+        fn(_UnreachableEngine(), bad_ids)
+
+
+@pytest.mark.parametrize("fn", [presences_many, presence_evidence_many])
+def test_many_readers_empty_returns_empty_without_db(fn: Any) -> None:
+    assert fn(_UnreachableEngine(), []) == {}
+    assert fn(_UnreachableEngine(), ()) == {}
+
+
+@pytest.mark.parametrize(
+    "bad_countries",
+    ["XA", "", b"XA", bytearray(b"XA"), None, 123, [123], ["XA", None], [True], [b"XA"]],
+)
+def test_layer_ids_for_rejects_invalid_countries(bad_countries: Any) -> None:
+    layers = load_scope_pack(EXAMPLE_SCOPE).scope.layers
+    with pytest.raises(ValueError):
+        layer_ids_for(layers, bad_countries)

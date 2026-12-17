@@ -80,12 +80,28 @@ def checkable(confidence: str) -> bool:
     return confidence in _CHECKABLE
 
 
+def _validate_positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_entity_ids(entity_ids: object) -> list[int]:
+    if isinstance(entity_ids, (str, bytes, bytearray)) or not isinstance(entity_ids, Iterable):
+        raise ValueError("entity_ids must be an iterable of integers >= 1")
+    return sorted({_validate_positive_int("entity_id", eid) for eid in entity_ids})
+
+
 def normalise_confidence(text: str) -> str:
     """Map an input confidence (case-insensitive, outer space stripped) to a stored one.
 
     ``not found`` and ``name-only`` become ``name_matched_unconfirmed``; any value outside the
     vocabulary raises ``ValueError`` without echoing it.
     """
+    if not isinstance(text, str):
+        raise ValueError(
+            "confidence must be one of high, medium, low, not found, name-only, ambiguous"
+        )
     stored = _INPUT_CONFIDENCE.get(text.strip().casefold())
     if stored is None:
         raise ValueError(
@@ -96,15 +112,25 @@ def normalise_confidence(text: str) -> str:
 
 def check_identifier(ident: Identifier) -> None:
     """Raise ``ValueError`` on a bad country, confidence, receipt or an empty required field."""
+    if not isinstance(ident, Identifier):
+        raise ValueError(f"ident must be an Identifier, got {type(ident).__name__}")
+    _validate_positive_int("entity_id", ident.entity_id)
     if not isinstance(ident.country, str) or not _COUNTRY.fullmatch(ident.country):
         raise ValueError(f"country must be an uppercase alpha-2 code, got {ident.country!r}")
-    if ident.confidence not in CONFIDENCES:
+    if not isinstance(ident.confidence, str) or ident.confidence not in CONFIDENCES:
         raise ValueError(
             f"confidence must be one of {', '.join(CONFIDENCES)}, got {ident.confidence!r}"
         )
     for name in ("scheme", "method", "source"):
-        if not str(getattr(ident, name) or "").strip():
-            raise ValueError(f"{name} must not be empty")
+        val = getattr(ident, name)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{name} must be a non-blank string")
+        if "\r" in val or "\n" in val:
+            raise ValueError(f"{name} must not contain CR/LF")
+    if not isinstance(ident.value, str):
+        raise ValueError(f"value must be a string, got {type(ident.value).__name__}")
+    if "\r" in ident.value or "\n" in ident.value:
+        raise ValueError("value must not contain CR/LF")
     # Not found in the register (or not told apart yet): possibly with no value.
     if not ident.value.strip() and ident.confidence not in (
         "name_matched_unconfirmed",
@@ -113,7 +139,19 @@ def check_identifier(ident: Identifier) -> None:
         raise ValueError(
             "value must not be empty unless confidence is name_matched_unconfirmed or ambiguous"
         )
-    if ident.receipt_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", ident.receipt_sha256):
+    if ident.legal_name is not None:
+        if not isinstance(ident.legal_name, str):
+            raise ValueError(
+                f"legal_name must be a string or None, got {type(ident.legal_name).__name__}"
+            )
+        if "\r" in ident.legal_name or "\n" in ident.legal_name:
+            raise ValueError("legal_name must not contain CR/LF")
+    if not isinstance(ident.checked_utc, datetime):
+        raise ValueError(f"checked_utc must be a datetime, got {type(ident.checked_utc).__name__}")
+    if ident.receipt_sha256 is not None and (
+        not isinstance(ident.receipt_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", ident.receipt_sha256)
+    ):
         raise ValueError("receipt_sha256 must be 64 lowercase hex characters")
 
 
@@ -160,7 +198,7 @@ def identifiers_many(
     engine: Engine, entity_ids: Iterable[int]
 ) -> dict[int, Sequence[EntityIdentifierRow]]:
     """Return each requested entity's identifier rows (ordered by scheme, country) in one query."""
-    ids = sorted(set(entity_ids))
+    ids = _validate_entity_ids(entity_ids)
     out: dict[int, list[EntityIdentifierRow]] = {i: [] for i in ids}
     if not ids:
         return dict(out)

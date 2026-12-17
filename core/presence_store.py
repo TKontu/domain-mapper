@@ -41,11 +41,23 @@ class MarketPresenceRow(Base):
     basis: Mapped[str | None] = mapped_column(sa.String(16))
 
 
+def _validate_positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_entity_ids(entity_ids: object) -> list[int]:
+    if isinstance(entity_ids, (str, bytes, bytearray)) or not isinstance(entity_ids, Iterable):
+        raise ValueError("entity_ids must be an iterable of integers >= 1")
+    return [_validate_positive_int("entity_id", eid) for eid in entity_ids]
+
+
 def check_presence(country: str, presence_type: str) -> None:
     """Raise ``ValueError`` unless ``country`` is uppercase alpha-2 and the type is known."""
     if not isinstance(country, str) or not _COUNTRY.fullmatch(country):
         raise ValueError(f"country must be an uppercase ISO-3166 alpha-2 code, got {country!r}")
-    if presence_type not in PRESENCE_TYPES:
+    if not isinstance(presence_type, str) or presence_type not in PRESENCE_TYPES:
         raise ValueError(
             f"presence type must be one of {', '.join(PRESENCE_TYPES)}, got {presence_type!r}"
         )
@@ -68,6 +80,9 @@ def record_presence(
     Validation runs first, so an invalid value writes nothing. Given a ``Session`` the caller owns
     the transaction (this flushes, does not commit); given an ``Engine`` it commits its own.
     """
+    _validate_positive_int("entity_id", entity_id)
+    if evidence_id is not None:
+        _validate_positive_int("evidence_id", evidence_id)
     check_presence(country, presence_type)
     check_basis(basis)
     if isinstance(engine_or_session, Session):
@@ -118,13 +133,14 @@ def presences_many(
     Callers bound the ``IN`` list (<=500 ids, not enforced). Entities without rows are absent;
     empty input returns ``{}`` without querying.
     """
-    if not entity_ids:
+    ids = _validate_entity_ids(entity_ids)
+    if not ids:
         return {}
     stmt = (
         sa.select(
             MarketPresenceRow.entity_id, MarketPresenceRow.country, MarketPresenceRow.presence_type
         )
-        .where(MarketPresenceRow.entity_id.in_(list(entity_ids)))
+        .where(MarketPresenceRow.entity_id.in_(ids))
         .order_by(
             MarketPresenceRow.entity_id, MarketPresenceRow.country, MarketPresenceRow.presence_type
         )
@@ -147,7 +163,8 @@ def presence_evidence_many(
 
     Same ordering, absence and empty-input rules; callers bound the ``IN`` list (<=500 ids).
     """
-    if not entity_ids:
+    ids = _validate_entity_ids(entity_ids)
+    if not ids:
         return {}
     stmt = (
         sa.select(
@@ -156,7 +173,7 @@ def presence_evidence_many(
             MarketPresenceRow.presence_type,
             MarketPresenceRow.evidence_id,
         )
-        .where(MarketPresenceRow.entity_id.in_(list(entity_ids)))
+        .where(MarketPresenceRow.entity_id.in_(ids))
         .order_by(
             MarketPresenceRow.entity_id, MarketPresenceRow.country, MarketPresenceRow.presence_type
         )
@@ -178,7 +195,13 @@ def layer_ids_for(layers: Iterable[Layer], countries: Iterable[str]) -> list[str
     Any presence type counts. Empty ``countries`` yields ``[]`` (a wildcard layer needs at least
     one country).
     """
-    wanted = set(countries)
+    if isinstance(countries, (str, bytes, bytearray)) or not isinstance(countries, Iterable):
+        raise ValueError("countries must be an iterable of strings")
+    wanted: set[str] = set()
+    for country in countries:
+        if not isinstance(country, str):
+            raise ValueError(f"country must be a string, got {type(country).__name__}")
+        wanted.add(country)
     if not wanted:
         return []
     return [la.id for la in layers if "*" in la.countries or wanted & set(la.countries)]
