@@ -73,7 +73,10 @@ def _checked_value(attribute: Attribute, value: object) -> Any:
             raise ValueError(
                 f"attribute {attribute.id!r} expects a float value, got {type(value).__name__}"
             )
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            raise ValueError(f"attribute {attribute.id!r} expects a finite float value") from None
         if not math.isfinite(number):
             raise ValueError(f"attribute {attribute.id!r} expects a finite float value")
         return number
@@ -137,7 +140,12 @@ def _validate_confidence(confidence: object) -> float | None:
         raise ValueError(
             f"confidence must be a finite number in [0.0, 1.0] or None, got {confidence!r}"
         )
-    value = float(confidence)
+    try:
+        value = float(confidence)
+    except OverflowError:
+        raise ValueError(
+            f"confidence must be a finite number in [0.0, 1.0] or None, got {confidence!r}"
+        ) from None
     if not math.isfinite(value) or value < 0.0 or value > 1.0:
         raise ValueError(
             f"confidence must be a finite number in [0.0, 1.0] or None, got {confidence!r}"

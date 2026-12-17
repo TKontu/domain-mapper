@@ -93,6 +93,8 @@ def test_each_type_round_trips(engine, attribute, value, expected) -> None:
         (INT_ATTR, 4.2),
         (FLOAT_ATTR, "2.5"),
         (FLOAT_ATTR, True),
+        (FLOAT_ATTR, 10**400),
+        (FLOAT_ATTR, -(10**400)),
         (ENUM_ATTR, "hourly"),
         (ENUM_ATTR, 2),
         (BOOL_ATTR, 1),
@@ -283,7 +285,19 @@ def test_record_attribute_value_rejects_non_attribute_before_db(bad_attr: Any) -
 
 @pytest.mark.parametrize(
     "bad_confidence",
-    [True, False, -0.01, 1.01, float("nan"), float("inf"), float("-inf"), "0.5", []],
+    [
+        True,
+        False,
+        -0.01,
+        1.01,
+        10**400,
+        -(10**400),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "0.5",
+        [],
+    ],
 )
 def test_record_attribute_value_rejects_bad_confidence_before_db(bad_confidence: Any) -> None:
     with pytest.raises(ValueError):
