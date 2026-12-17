@@ -11,7 +11,13 @@ from typing import Any
 
 import pytest
 
-from adapters.fetcher import DEFAULT_MAX_BYTES, Fetcher, FetchError, TransientFetchError
+from adapters.fetcher import (
+    DEFAULT_MAX_BYTES,
+    Fetcher,
+    FetchError,
+    FetchResult,
+    TransientFetchError,
+)
 from adapters.firecrawl import DEFAULT_TIMEOUT_MS, FirecrawlFetcher
 
 BASE = "http://firecrawl.invalid"
@@ -385,3 +391,123 @@ def test_no_network_used(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(urllib.request, "urlopen", boom)
     result, _ = run()
     assert result.status == 200
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.example.com/page\r\nX-Injected: 1",
+        "https://www.example.com/page\n",
+        "https://www.example.com/page\r",
+        "https://user:pass@www.example.com/page",
+        "https://user@www.example.com/page",
+        "https://:pass@www.example.com/page",
+        "https://www.example.com:99999/page",
+        "https://www.example.com:abc/page",
+        "https://www.example.com:0/page",
+        "https://www.example.com:-1/page",
+    ],
+)
+def test_hardened_request_url_rejected(url: str) -> None:
+    transport = FakeTransport()
+    with pytest.raises(FetchError, match="http") as info:
+        FirecrawlFetcher(BASE, transport).fetch(url)
+    message = str(info.value)
+    assert "user" not in message
+    assert "pass" not in message
+    assert "X-Injected" not in message
+    assert "\r" not in message
+    assert "\n" not in message
+    assert transport.calls == []
+
+
+def test_request_url_with_valid_port_accepted() -> None:
+    result, transport = run(url="https://www.example.com:8443/page")
+    assert result.final_url == "https://www.example.com:8443/page"
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "http://firecrawl.invalid\r\n",
+        "http://firecrawl.invalid/a\nb",
+        "http://user:pass@firecrawl.invalid",
+        "http://user@firecrawl.invalid",
+        "http://firecrawl.invalid:99999",
+        "http://firecrawl.invalid:abc",
+        "http://firecrawl.invalid:0",
+        "http://firecrawl.invalid?foo=bar",
+        "http://firecrawl.invalid#frag",
+        "http://firecrawl.invalid/prefix?x=1#y",
+    ],
+)
+def test_hardened_base_url_rejected(base: str) -> None:
+    with pytest.raises(ValueError):
+        FirecrawlFetcher(base, FakeTransport())
+
+
+def test_base_url_with_valid_port_accepted() -> None:
+    transport = FakeTransport()
+    FirecrawlFetcher("http://firecrawl.invalid:3002", transport).fetch(TARGET)
+    assert transport.calls[0][0] == "http://firecrawl.invalid:3002/v1/scrape"
+
+
+@pytest.mark.parametrize("transport", [None, "not-callable", 123])
+def test_non_callable_transport_rejected(transport: Any) -> None:
+    with pytest.raises(ValueError, match="transport"):
+        FirecrawlFetcher(BASE, transport)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "ftp://www.example.com/file",
+        "javascript:alert(1)",
+        "https://www.example.com/a\r\nb",
+        "https://user:pass@www.example.com/secret",
+        "https://www.example.com:99999/bad",
+    ],
+)
+def test_invalid_metadata_url_falls_back_to_valid_source_url(bad_url: str) -> None:
+    result, _ = run(envelope(url=bad_url, source_url="https://www.example.com/safe"))
+    assert result.final_url == "https://www.example.com/safe"
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "ftp://www.example.com/file",
+        "https://www.example.com/a\nb",
+        "https://user:pass@www.example.com/secret",
+        "https://www.example.com:99999/bad",
+    ],
+)
+def test_invalid_metadata_url_and_source_url_fall_back_to_request_url(bad_url: str) -> None:
+    result, _ = run(envelope(url=bad_url, source_url=bad_url))
+    assert result.final_url == TARGET
+
+
+@pytest.mark.parametrize(
+    "bad_ct",
+    [
+        "text/html\r\nX-Injected: 1",
+        "text/html\n",
+        "text/html\r",
+    ],
+)
+def test_crlf_metadata_content_type_falls_back_to_default(bad_ct: str) -> None:
+    result, _ = run(envelope(content_type=bad_ct))
+    assert result.content_type == "text/html; charset=utf-8"
+
+
+@pytest.mark.parametrize("bad_status", [0, -1, 99, 600, 99999, True, False, "200", None])
+def test_out_of_range_metadata_status_code_falls_back_to_transport_status(bad_status: Any) -> None:
+    result, _ = run(envelope(status_code=bad_status), status=202)
+    assert result.status == 202
+
+
+@pytest.mark.parametrize("valid_status", [100, 200, 404, 599])
+def test_in_range_metadata_status_code_accepted(valid_status: int) -> None:
+    result, _ = run(envelope(status_code=valid_status), status=202)
+    assert result.status == valid_status

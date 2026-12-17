@@ -83,10 +83,18 @@ _TRANSIENT_STATUSES: Final = frozenset({408, 429})
 
 
 def _is_http_url(value: object) -> bool:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or "\r" in value or "\n" in value:
         return False
-    parts = urlsplit(value)
-    return parts.scheme in ("http", "https") and bool(parts.hostname)
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    return port is None or 1 <= port <= 65535
 
 
 def _positive_int(name: str, value: object) -> int:
@@ -97,8 +105,15 @@ def _positive_int(name: str, value: object) -> int:
 
 def _metadata_text(metadata: Mapping[str, Any], key: str) -> str | None:
     value = metadata.get(key)
-    if isinstance(value, str) and value.strip():
+    if isinstance(value, str) and "\r" not in value and "\n" not in value and value.strip():
         return value.strip()
+    return None
+
+
+def _metadata_url(metadata: Mapping[str, Any], key: str) -> str | None:
+    candidate = _metadata_text(metadata, key)
+    if candidate is not None and _is_http_url(candidate):
+        return candidate
     return None
 
 
@@ -130,6 +145,11 @@ class FirecrawlFetcher:
     ) -> None:
         if not _is_http_url(base_url):
             raise ValueError("base_url must be an http(s) URL")
+        parts = urlsplit(base_url)
+        if parts.query or parts.fragment:
+            raise ValueError("base_url must not contain a query or fragment")
+        if not callable(transport):
+            raise ValueError("transport must be callable")
         self._base = base_url.rstrip("/")
         self._transport = transport
         self._max_bytes = _positive_int("max_bytes", max_bytes)
@@ -156,7 +176,7 @@ class FirecrawlFetcher:
     def fetch(self, url: str, *, render_js: bool = False) -> FetchResult:
         """Scrape ``url``; ``render_js`` is accepted but changes nothing."""
         if not _is_http_url(url):
-            raise FetchError(f"not an http(s) URL: {url!r}")
+            raise FetchError("not an http(s) URL")
         request = {"url": url, "formats": ["rawHtml"], "timeout": self._timeout_ms}
         body = json.dumps(request).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -182,10 +202,14 @@ class FirecrawlFetcher:
         metadata = data.get("metadata")
         if not isinstance(metadata, Mapping):
             metadata = {}
-        final_url = _metadata_text(metadata, "url") or _metadata_text(metadata, "sourceURL") or url
+        final_url = _metadata_url(metadata, "url") or _metadata_url(metadata, "sourceURL") or url
         content_type = _metadata_text(metadata, "contentType") or _DEFAULT_CONTENT_TYPE
         code = metadata.get("statusCode")
-        status_code = code if isinstance(code, int) and not isinstance(code, bool) else status
+        status_code = (
+            code
+            if isinstance(code, int) and not isinstance(code, bool) and 100 <= code <= 599
+            else status
+        )
         return FetchResult(
             final_url=final_url,
             status=status_code,
