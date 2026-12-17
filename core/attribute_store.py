@@ -17,7 +17,7 @@ caller.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -73,7 +73,10 @@ def _checked_value(attribute: Attribute, value: object) -> Any:
             raise ValueError(
                 f"attribute {attribute.id!r} expects a float value, got {type(value).__name__}"
             )
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            raise ValueError(f"attribute {attribute.id!r} expects a finite float value") from None
         if not math.isfinite(number):
             raise ValueError(f"attribute {attribute.id!r} expects a finite float value")
         return number
@@ -118,6 +121,111 @@ def _checked_value(attribute: Attribute, value: object) -> Any:
     )
 
 
+def _validate_positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_id_sequence(name: str, item_name: str, ids: object) -> list[int]:
+    if isinstance(ids, (str, bytes, bytearray)) or not isinstance(ids, Iterable):
+        raise ValueError(f"{name} must be an iterable of integers >= 1")
+    return [_validate_positive_int(item_name, item) for item in ids]
+
+
+def _validate_confidence(confidence: object) -> float | None:
+    if confidence is None:
+        return None
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        raise ValueError(
+            f"confidence must be a finite number in [0.0, 1.0] or None, got {confidence!r}"
+        )
+    try:
+        value = float(confidence)
+    except OverflowError:
+        raise ValueError(
+            f"confidence must be a finite number in [0.0, 1.0] or None, got {confidence!r}"
+        ) from None
+    if not math.isfinite(value) or value < 0.0 or value > 1.0:
+        raise ValueError(
+            f"confidence must be a finite number in [0.0, 1.0] or None, got {confidence!r}"
+        )
+    return value
+
+
+def _validate_evidence(evidence: object) -> list[tuple[int, str, bool]]:
+    if isinstance(evidence, (str, bytes, bytearray)) or not isinstance(evidence, Iterable):
+        raise ValueError("evidence must be an iterable of (chunk_id, quote, grounded) 3-tuples")
+    items: list[tuple[int, str, bool]] = []
+    for item in evidence:
+        if not isinstance(item, tuple) or len(item) != 3:
+            raise ValueError(
+                f"evidence entries must be (chunk_id, quote, grounded) 3-tuples, got {item!r}"
+            )
+        chunk_id, quote, grounded = item
+        _validate_positive_int("chunk_id", chunk_id)
+        if not isinstance(quote, str):
+            raise ValueError(f"evidence quote must be a str, got {type(quote).__name__}")
+        if not isinstance(grounded, bool):
+            raise ValueError(f"evidence grounded must be a bool, got {type(grounded).__name__}")
+        items.append((chunk_id, quote, grounded))
+    return items
+
+
+def _validate_evidence_sources(
+    evidence_sources: object,
+) -> dict[int, tuple[str | None, str | None]]:
+    if evidence_sources is None:
+        return {}
+    if not isinstance(evidence_sources, Mapping):
+        raise ValueError(
+            f"evidence_sources must be a mapping or None, got {type(evidence_sources).__name__}"
+        )
+    validated: dict[int, tuple[str | None, str | None]] = {}
+    for chunk_id, value in evidence_sources.items():
+        _validate_positive_int("evidence_sources key", chunk_id)
+        if not isinstance(value, tuple) or len(value) != 2:
+            raise ValueError(
+                f"evidence_sources values must be (tier, kind) 2-tuples, got {value!r}"
+            )
+        tier, kind = value
+        if tier is not None and not isinstance(tier, str):
+            raise ValueError(
+                f"evidence_sources tier must be str or None, got {type(tier).__name__}"
+            )
+        if kind is not None and not isinstance(kind, str):
+            raise ValueError(
+                f"evidence_sources kind must be str or None, got {type(kind).__name__}"
+            )
+        validated[chunk_id] = (tier, kind)
+    return validated
+
+
+def _validate_non_blank_single_line(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR/LF")
+    return value
+
+
+def _validate_register_receipt(
+    register_receipt: object,
+) -> tuple[str, datetime, str] | None:
+    if register_receipt is None:
+        return None
+    if not isinstance(register_receipt, tuple) or len(register_receipt) != 3:
+        raise ValueError("register_receipt must be a (source, fetched_utc, sha256) 3-tuple or None")
+    source, fetched_utc, sha256 = register_receipt
+    checked_source = _validate_non_blank_single_line("register_receipt source", source)
+    if not isinstance(fetched_utc, datetime):
+        raise ValueError(
+            f"register_receipt fetched_utc must be a datetime, got {type(fetched_utc).__name__}"
+        )
+    checked_sha256 = _validate_non_blank_single_line("register_receipt sha256", sha256)
+    return (checked_source, fetched_utc, checked_sha256)
+
+
 def record_attribute_value(
     session: Session,
     entity_id: int,
@@ -134,8 +242,8 @@ def record_attribute_value(
 ) -> int:
     """Validate ``value`` and append one ``attribute_value`` row; return its id.
 
-    The value is checked against ``attribute`` before the session is touched, so an invalid value
-    writes nothing. The row stores the validated ``value_json`` and the attribute's ``unit``. The
+    All arguments are validated before the session is touched, so an invalid call writes nothing.
+    The row stores the validated ``value_json`` and the attribute's ``unit``. The
     caller owns the transaction; this function flushes but does not commit. Each
     ``(chunk_id, quote, grounded)`` in ``evidence`` appends one ``evidence`` row linked by
     ``attribute_value_id`` (``assessment_id`` NULL) in the same session. ``evidence_sources``
@@ -146,26 +254,38 @@ def record_attribute_value(
     value; it must be one of :data:`core.source_tier.SOURCE_TIERS`. ``register_receipt``
     (REGTIER-02) is ``(source id or URL, fetch UTC, response sha256)`` of a register value.
     """
+    _validate_positive_int("entity_id", entity_id)
+    if not isinstance(attribute, Attribute):
+        raise ValueError(f"attribute must be an Attribute, got {type(attribute).__name__}")
+    checked_confidence = _validate_confidence(confidence)
+    if run_id is not None:
+        _validate_positive_int("run_id", run_id)
+    if basis is not None and not isinstance(basis, str):
+        raise ValueError(f"basis must be a string or None, got {type(basis).__name__}")
     check_basis(basis)
-    if source_tier is not None and source_tier not in SOURCE_TIERS:
+    if source_tier is not None and (
+        not isinstance(source_tier, str) or source_tier not in SOURCE_TIERS
+    ):
         raise ValueError(f"unknown source tier {source_tier!r}")
+    evidence_items = _validate_evidence(evidence)
+    sources = _validate_evidence_sources(evidence_sources)
+    checked_receipt = _validate_register_receipt(register_receipt)
     stored = _checked_value(attribute, value)
     row = AttributeValueRow(
         entity_id=entity_id,
         attribute_id=attribute.id,
         value_json=stored,
         unit=attribute.unit,
-        confidence=confidence,
+        confidence=checked_confidence,
         run_id=run_id,
         basis=basis,
         source_tier=source_tier,
     )
-    if register_receipt is not None:
-        row.register_source, row.register_fetched_utc, row.register_sha256 = register_receipt
+    if checked_receipt is not None:
+        row.register_source, row.register_fetched_utc, row.register_sha256 = checked_receipt
     session.add(row)
     session.flush()
-    sources = evidence_sources or {}
-    for chunk_id, quote, grounded in evidence:
+    for chunk_id, quote, grounded in evidence_items:
         tier, kind = sources.get(chunk_id, (None, None))
         session.add(
             EvidenceRow(
@@ -177,7 +297,7 @@ def record_attribute_value(
                 page_kind=kind,
             )
         )
-    if evidence:
+    if evidence_items:
         session.flush()
     return row.id
 
@@ -193,7 +313,9 @@ def attribute_evidence_many(
     One query per <=500 ids; values without evidence are absent; empty input returns ``{}``
     without querying. Source tier and page kind are as stored (SO-04).
     """
-    ids = list(attribute_value_ids)
+    ids = _validate_id_sequence("attribute_value_ids", "attribute_value_id", attribute_value_ids)
+    if not ids:
+        return {}
     found: dict[int, list[CurrentEvidence]] = {}
     for start in range(0, len(ids), ATTRIBUTE_EVIDENCE_BATCH):
         stmt = (
@@ -224,6 +346,7 @@ def current_attribute_values(session: Session, entity_id: int) -> dict[str, Any]
     Latest is the highest ``id``. Only one entity's rows are read, and the query returns just the
     newest row per attribute rather than every version. An entity with no values yields ``{}``.
     """
+    _validate_positive_int("entity_id", entity_id)
     latest_ids = (
         sa.select(sa.func.max(AttributeValueRow.id).label("id"))
         .where(AttributeValueRow.entity_id == entity_id)
@@ -251,11 +374,12 @@ def current_attribute_value_rows_many(
     Production caller: ``app.cli.run_attributes_export`` (to look up current-value evidence
     and unit).
     """
-    if not entity_ids:
+    ids = _validate_id_sequence("entity_ids", "entity_id", entity_ids)
+    if not ids:
         return {}
     latest_ids = (
         sa.select(sa.func.max(AttributeValueRow.id).label("id"))
-        .where(AttributeValueRow.entity_id.in_(list(entity_ids)))
+        .where(AttributeValueRow.entity_id.in_(ids))
         .group_by(AttributeValueRow.entity_id, AttributeValueRow.attribute_id)
         .subquery()
     )
@@ -289,7 +413,8 @@ def attribute_value_receipts_many(
     for a tiered row without a run. ``recorded_utc`` is the run's start (ISO 8601, UTC).
     Production caller: ``app.cli._entity_facts`` (export ``facts``).
     """
-    if not row_ids:
+    ids = _validate_id_sequence("row_ids", "row_id", row_ids)
+    if not ids:
         return {}
     stmt = (
         sa.select(
@@ -303,7 +428,7 @@ def attribute_value_receipts_many(
             AttributeValueRow.register_sha256,
         )
         .outerjoin(Run, AttributeValueRow.run_id == Run.id)
-        .where(AttributeValueRow.id.in_(list(row_ids)), AttributeValueRow.source_tier.is_not(None))
+        .where(AttributeValueRow.id.in_(ids), AttributeValueRow.source_tier.is_not(None))
     )
     result: dict[int, dict[str, Any]] = {}
     for row_id, tier, run_id, stage, started, reg_source, reg_utc, reg_sha in session.execute(stmt):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -11,7 +12,11 @@ from sqlalchemy.orm import Session
 
 from core.attribute_store import (
     AttributeValueRow,
+    attribute_evidence_many,
+    attribute_value_receipts_many,
+    current_attribute_value_rows_many,
     current_attribute_values,
+    current_attribute_values_many,
     record_attribute_value,
 )
 from core.runs import Run, create_all
@@ -88,6 +93,8 @@ def test_each_type_round_trips(engine, attribute, value, expected) -> None:
         (INT_ATTR, 4.2),
         (FLOAT_ATTR, "2.5"),
         (FLOAT_ATTR, True),
+        (FLOAT_ATTR, 10**400),
+        (FLOAT_ATTR, -(10**400)),
         (ENUM_ATTR, "hourly"),
         (ENUM_ATTR, 2),
         (BOOL_ATTR, 1),
@@ -160,7 +167,6 @@ def test_example_pack_attribute_stores_its_unit(engine) -> None:
 
 
 def test_current_values_many_matches_per_entity_and_omits_empty(engine) -> None:
-    from core.attribute_store import current_attribute_values_many
 
     with Session(engine) as session, session.begin():
         record_attribute_value(session, 1, INT_ATTR, 1)
@@ -182,7 +188,6 @@ def test_current_values_many_matches_per_entity_and_omits_empty(engine) -> None:
 
 
 def test_current_values_many_empty_input_does_not_query(engine) -> None:
-    from core.attribute_store import current_attribute_values_many
 
     statements: list[str] = []
     sa.event.listen(engine, "before_cursor_execute", lambda *a: statements.append(a[2]))
@@ -193,7 +198,6 @@ def test_current_values_many_empty_input_does_not_query(engine) -> None:
 
 def test_value_with_evidence_stores_rows_returned_in_id_order(engine) -> None:
     from core.assessment_store import EvidenceRow
-    from core.attribute_store import attribute_evidence_many
 
     with Session(engine) as session, session.begin():
         with_ev = record_attribute_value(
@@ -230,7 +234,6 @@ def test_invalid_value_writes_no_value_and_no_evidence(engine) -> None:
 
 
 def test_attribute_evidence_many_empty_input_does_not_query(engine) -> None:
-    from core.attribute_store import attribute_evidence_many
 
     statements: list[str] = []
     sa.event.listen(engine, "before_cursor_execute", lambda *a: statements.append(a[2]))
@@ -240,8 +243,6 @@ def test_attribute_evidence_many_empty_input_does_not_query(engine) -> None:
 
 
 def test_current_attribute_value_rows_many_returns_row_unit(engine) -> None:
-    from core.attribute_store import current_attribute_value_rows_many
-
     with Session(engine) as session, session.begin():
         hc_id = record_attribute_value(session, 1, INT_ATTR, 1)  # no unit
         record_attribute_value(session, 1, FLOAT_ATTR, 2.5)  # superseded, unit points
@@ -251,3 +252,348 @@ def test_current_attribute_value_rows_many_returns_row_unit(engine) -> None:
     assert many == {
         1: {"headcount": (hc_id, 1, None, None), "rating": (rating_id, 3.5, "points", None)}
     }
+
+
+class _UnreachableSession:
+    """Sentinel session that fails loudly if a store touches the DB before validating."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"DB session must not be touched (accessed {name!r})")
+
+
+class _EqValue:
+    """Non-str object that compares equal to a target string."""
+
+    def __init__(self, target: str) -> None:
+        self._target = target
+
+    def __eq__(self, other: object) -> bool:
+        return other == self._target
+
+
+@pytest.mark.parametrize("bad_id", [0, -1, True, False, "1", 1.5, None])
+def test_record_attribute_value_rejects_bad_entity_id_before_db(bad_id: Any) -> None:
+    with pytest.raises(ValueError):
+        record_attribute_value(_UnreachableSession(), bad_id, INT_ATTR, 1)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_attr", [None, "headcount", {"id": "headcount", "type": "int"}, 123])
+def test_record_attribute_value_rejects_non_attribute_before_db(bad_attr: Any) -> None:
+    with pytest.raises(ValueError):
+        record_attribute_value(_UnreachableSession(), 1, bad_attr, 1)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_confidence",
+    [
+        True,
+        False,
+        -0.01,
+        1.01,
+        10**400,
+        -(10**400),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "0.5",
+        [],
+    ],
+)
+def test_record_attribute_value_rejects_bad_confidence_before_db(bad_confidence: Any) -> None:
+    with pytest.raises(ValueError):
+        record_attribute_value(
+            _UnreachableSession(),  # type: ignore[arg-type]
+            1,
+            INT_ATTR,
+            1,
+            confidence=bad_confidence,
+        )
+
+
+@pytest.mark.parametrize(
+    ("confidence", "expected"),
+    [(0, 0.0), (1, 1.0), (0.0, 0.0), (0.5, 0.5), (1.0, 1.0), (None, None)],
+)
+def test_record_attribute_value_accepts_valid_confidence_bounds(
+    engine, confidence: float | int | None, expected: float | None
+) -> None:
+    with Session(engine) as session, session.begin():
+        row_id = record_attribute_value(session, 1, INT_ATTR, 5, confidence=confidence)
+    with Session(engine) as session:
+        row = session.get(AttributeValueRow, row_id)
+        assert row is not None
+        assert row.confidence == expected
+
+
+@pytest.mark.parametrize("bad_run_id", [0, -1, True, False, "1", 1.5])
+def test_record_attribute_value_rejects_bad_run_id_before_db(bad_run_id: Any) -> None:
+    with pytest.raises(ValueError):
+        record_attribute_value(
+            _UnreachableSession(),  # type: ignore[arg-type]
+            1,
+            INT_ATTR,
+            1,
+            run_id=bad_run_id,
+        )
+
+
+@pytest.mark.parametrize("bad_basis", [123, True, ["stated"], _EqValue("stated"), "guessed"])
+def test_record_attribute_value_rejects_bad_basis_before_db(bad_basis: Any) -> None:
+    with pytest.raises(ValueError):
+        record_attribute_value(
+            _UnreachableSession(),  # type: ignore[arg-type]
+            1,
+            INT_ATTR,
+            1,
+            basis=bad_basis,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_tier", [123, True, ["registry"], _EqValue("registry"), "unknown_tier", ""]
+)
+def test_record_attribute_value_rejects_bad_source_tier_before_db(bad_tier: Any) -> None:
+    with pytest.raises(ValueError):
+        record_attribute_value(
+            _UnreachableSession(),  # type: ignore[arg-type]
+            1,
+            INT_ATTR,
+            1,
+            source_tier=bad_tier,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_evidence",
+    [
+        "abc",
+        "",
+        b"abc",
+        bytearray(b"abc"),
+        123,
+        None,
+        [(1, "q")],
+        [(1, "q", True, "extra")],
+        [[1, "q", True]],
+        ["not-a-tuple"],
+        [(0, "q", True)],
+        [(-1, "q", True)],
+        [(True, "q", True)],
+        [(False, "q", True)],
+        [("1", "q", True)],
+        [(1.5, "q", True)],
+        [(None, "q", True)],
+        [(1, 123, True)],
+        [(1, None, True)],
+        [(1, b"q", True)],
+        [(1, "q", 1)],
+        [(1, "q", 0)],
+        [(1, "q", "true")],
+        [(1, "q", None)],
+        [(1, "ok", True), (0, "bad", True)],
+    ],
+)
+def test_record_attribute_value_rejects_bad_evidence_before_db(bad_evidence: Any) -> None:
+    with pytest.raises(ValueError):
+        record_attribute_value(
+            _UnreachableSession(),  # type: ignore[arg-type]
+            1,
+            INT_ATTR,
+            1,
+            evidence=bad_evidence,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_sources",
+    [
+        [],
+        [(1, ("registry", "dedicated"))],
+        "abc",
+        123,
+        {0: ("registry", "dedicated")},
+        {-1: ("registry", "dedicated")},
+        {True: ("registry", "dedicated")},
+        {False: ("registry", "dedicated")},
+        {"1": ("registry", "dedicated")},
+        {1.5: ("registry", "dedicated")},
+        {1: ("registry",)},
+        {1: ("registry", "dedicated", "extra")},
+        {1: ["registry", "dedicated"]},
+        {1: "registry"},
+        {1: None},
+        {1: (123, "dedicated")},
+        {1: (True, "dedicated")},
+        {1: ("registry", 123)},
+        {1: ("registry", False)},
+    ],
+)
+def test_record_attribute_value_rejects_bad_evidence_sources_before_db(bad_sources: Any) -> None:
+    with pytest.raises(ValueError):
+        record_attribute_value(
+            _UnreachableSession(),  # type: ignore[arg-type]
+            1,
+            INT_ATTR,
+            1,
+            evidence_sources=bad_sources,
+        )
+
+
+_DT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "bad_receipt",
+    [
+        "src",
+        ("src", _DT),
+        ("src", _DT, "abc", "extra"),
+        ["src", _DT, "abc"],
+        123,
+        ("", _DT, "abc"),
+        ("   ", _DT, "abc"),
+        ("a\nb", _DT, "abc"),
+        ("a\rb", _DT, "abc"),
+        (None, _DT, "abc"),
+        (123, _DT, "abc"),
+        ("src", date(2026, 1, 2), "abc"),
+        ("src", "2026-01-02T03:04:05+00:00", "abc"),
+        ("src", 123, "abc"),
+        ("src", None, "abc"),
+        ("src", _DT, ""),
+        ("src", _DT, "   "),
+        ("src", _DT, "ab\ncd"),
+        ("src", _DT, "ab\rcd"),
+        ("src", _DT, None),
+        ("src", _DT, 123),
+    ],
+)
+def test_record_attribute_value_rejects_bad_register_receipt_before_db(bad_receipt: Any) -> None:
+    with pytest.raises(ValueError):
+        record_attribute_value(
+            _UnreachableSession(),  # type: ignore[arg-type]
+            1,
+            INT_ATTR,
+            1,
+            source_tier="registry",
+            register_receipt=bad_receipt,
+        )
+
+
+@pytest.mark.parametrize(
+    "fetched_utc",
+    [datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC), datetime(2026, 1, 2, 3, 4, 5)],
+)
+def test_record_attribute_value_accepts_aware_and_naive_receipt_datetime(
+    engine, fetched_utc: datetime
+) -> None:
+    with Session(engine) as session, session.begin():
+        row_id = record_attribute_value(
+            session,
+            1,
+            INT_ATTR,
+            10,
+            source_tier="registry",
+            register_receipt=("business_register", fetched_utc, "deadbeef"),
+        )
+    with Session(engine) as session:
+        receipts = attribute_value_receipts_many(session, [row_id])
+    assert receipts[row_id]["receipt"]["register_source"] == "business_register"
+    assert receipts[row_id]["receipt"]["register_sha256"] == "deadbeef"
+    assert receipts[row_id]["receipt"]["register_fetched_utc"] == "2026-01-02T03:04:05+00:00"
+
+
+def test_record_attribute_value_accepts_evidence_generator(engine) -> None:
+    gen = (item for item in [(7, "twelve", True), (9, "about 12", False)])
+    with Session(engine) as session, session.begin():
+        row_id = record_attribute_value(
+            session,
+            1,
+            INT_ATTR,
+            12,
+            evidence=gen,  # type: ignore[arg-type]
+            evidence_sources={7: ("marketing_page", "dedicated"), 9: (None, None)},
+        )
+    with Session(engine) as session:
+        found = attribute_evidence_many(session, [row_id])
+    assert [
+        (e.chunk_id, e.quote, e.grounded, e.source_tier, e.page_kind) for e in found[row_id]
+    ] == [
+        (7, "twelve", True, "marketing_page", "dedicated"),
+        (9, "about 12", False, None, None),
+    ]
+
+
+@pytest.mark.parametrize("bad_id", [0, -1, True, False, "1", 1.5, None])
+def test_current_attribute_values_rejects_bad_entity_id_before_db(bad_id: Any) -> None:
+    with pytest.raises(ValueError):
+        current_attribute_values(_UnreachableSession(), bad_id)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        attribute_evidence_many,
+        current_attribute_value_rows_many,
+        attribute_value_receipts_many,
+        current_attribute_values_many,
+    ],
+)
+@pytest.mark.parametrize(
+    "bad_ids",
+    [
+        "1",
+        "",
+        b"1",
+        bytearray(b"1"),
+        None,
+        123,
+        [0],
+        [-1],
+        [True],
+        [False],
+        ["1"],
+        [1, True],
+        [1, 0],
+        [1, None],
+        [1, 1.5],
+    ],
+)
+def test_many_readers_reject_bad_ids_before_db(fn: Any, bad_ids: Any) -> None:
+    with pytest.raises(ValueError):
+        fn(_UnreachableSession(), bad_ids)
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        attribute_evidence_many,
+        current_attribute_value_rows_many,
+        attribute_value_receipts_many,
+        current_attribute_values_many,
+    ],
+)
+def test_many_readers_empty_returns_empty_without_db(fn: Any) -> None:
+    assert fn(_UnreachableSession(), []) == {}
+    assert fn(_UnreachableSession(), ()) == {}
+    assert fn(_UnreachableSession(), (x for x in ())) == {}
+
+
+def test_many_readers_accept_generator_ids(engine) -> None:
+    with Session(engine) as session, session.begin():
+        row_id = record_attribute_value(
+            session,
+            1,
+            INT_ATTR,
+            42,
+            evidence=[(5, "forty-two", True)],
+            source_tier="registry",
+            register_receipt=("reg", _DT, "abc123"),
+        )
+    with Session(engine) as session:
+        assert current_attribute_values_many(session, (i for i in [1])) == {1: {"headcount": 42}}  # type: ignore[arg-type]
+        assert current_attribute_value_rows_many(session, (i for i in [1])) == {  # type: ignore[arg-type]
+            1: {"headcount": (row_id, 42, None, None)}
+        }
+        assert list(attribute_evidence_many(session, (i for i in [row_id]))) == [row_id]  # type: ignore[arg-type]
+        assert list(attribute_value_receipts_many(session, (i for i in [row_id]))) == [row_id]  # type: ignore[arg-type]
