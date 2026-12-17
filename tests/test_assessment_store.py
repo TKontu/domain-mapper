@@ -563,7 +563,6 @@ def test_check_basis_rejects_invalid_and_non_str(bad_basis: Any) -> None:
 
 
 _BAD_WRITE_KWARGS: list[dict[str, Any]] = [
-    {"entity_id": 0},
     {"entity_id": -1},
     {"entity_id": True},
     {"entity_id": False},
@@ -589,14 +588,10 @@ _BAD_WRITE_KWARGS: list[dict[str, Any]] = [
     {"rubric_version": "1\r2"},
     {"rubric_version": 1},
     {"rubric_version": None},
-    {"extractor_model": ""},
-    {"extractor_model": "   "},
     {"extractor_model": "m\nx"},
     {"extractor_model": "m\rx"},
     {"extractor_model": 123},
     {"extractor_model": None},
-    {"verifier_model": ""},
-    {"verifier_model": "   "},
     {"verifier_model": "v\nx"},
     {"verifier_model": "v\rx"},
     {"verifier_model": 123},
@@ -760,7 +755,6 @@ def test_record_assessment_accepts_generators_and_zero_evidence_source_key(engin
 @pytest.mark.parametrize(
     "bad_kwargs",
     [
-        {"entity_id": 0},
         {"entity_id": -1},
         {"entity_id": True},
         {"entity_id": False},
@@ -795,7 +789,6 @@ def test_current_assessments_rejects_invalid_inputs_before_engine(
         {"batch_size": "10"},
         {"batch_size": 1.5},
         {"batch_size": None},
-        {"entity_id": 0},
         {"entity_id": -1},
         {"entity_id": True},
         {"entity_id": False},
@@ -806,12 +799,11 @@ def test_current_assessments_rejects_invalid_inputs_before_engine(
         {"entity_ids": bytearray(b"12")},
         {"entity_ids": 123},
         {"entity_ids": {1: 2}},
-        {"entity_ids": [0]},
         {"entity_ids": [-1]},
         {"entity_ids": [True]},
         {"entity_ids": [False]},
         {"entity_ids": ["1"]},
-        {"entity_ids": [1, 0]},
+        {"entity_ids": [1, -1]},
         {"entity_ids": [1, True]},
         {"criterion_id": ""},
         {"criterion_id": "   "},
@@ -847,3 +839,38 @@ def test_iter_current_accepts_generator_entity_ids(engine) -> None:
     record_v(engine, b, rid, criterion_id="c1")
     got = list(iter_current_assessments(engine, entity_ids=(x for x in (a,))))  # type: ignore[arg-type]
     assert [r.id for r in got] == [aid]
+
+
+def test_accepts_zero_entity_id_and_empty_model_names(engine) -> None:
+    rid = add_run(engine)
+    aid_record = record_assessment(
+        engine,
+        entity_id=0,
+        criterion_id=CRIT,
+        extraction=extraction(),
+        route=Route("accept", "high", "ok"),
+        rubric_version=RUBRIC_VERSION,
+        extractor_model="",
+        verifier_model="",
+        run_id=rid,
+    )
+    with Session(engine) as session, session.begin():
+        aid_write = write_assessment(
+            session,
+            entity_id=0,
+            criterion_id="other_crit",
+            extraction=extraction(),
+            route=Route("accept", "high", "ok"),
+            rubric_version=RUBRIC_VERSION,
+            extractor_model="",
+            verifier_model="",
+            run_id=rid,
+        )
+
+    rows_by_id = current_assessments(engine, entity_id=0)
+    assert [r.id for r in rows_by_id] == [aid_write, aid_record]
+    assert all(r.entity_id == 0 for r in rows_by_id)
+    assert all(r.extractor_model == "" and r.verifier_model == "" for r in rows_by_id)
+
+    rows_by_ids = list(iter_current_assessments(engine, entity_ids=[0]))
+    assert rows_by_ids == rows_by_id
