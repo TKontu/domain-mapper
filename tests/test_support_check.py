@@ -29,7 +29,7 @@ TEXT = "Our general terms are published on the terms page of this site."
 YES = {sc.SUPPORTS: "yes", sc.ABOUT: "yes"}
 
 
-def _run(engine, stage: str = "assess") -> int:
+def _run(engine, stage: str = "assess") -> int:  # noqa: F811
     with Session(engine) as session, session.begin():
         run = Run(stage=stage, status="finished")
         session.add(run)
@@ -37,7 +37,7 @@ def _run(engine, stage: str = "assess") -> int:
         return run.id
 
 
-def _cell(engine, run_id: int, eid: int, chunk_id: int | None, grounded: bool = True) -> int:
+def _cell(engine, run_id: int, eid: int, chunk_id: int | None, grounded: bool = True) -> int:  # noqa: F811
     with Session(engine) as session, session.begin():
         row = AssessmentRow(
             entity_id=eid,
@@ -59,7 +59,7 @@ def _cell(engine, run_id: int, eid: int, chunk_id: int | None, grounded: bool = 
         return row.id
 
 
-def _fixture(engine, cells: int = 3) -> list[int]:
+def _fixture(engine, cells: int = 3) -> list[int]:  # noqa: F811
     """``cells`` evidenced cells plus one ungrounded and one bare cell that are never judged."""
     run_id = _run(engine)
     ids = []
@@ -73,13 +73,13 @@ def _fixture(engine, cells: int = 3) -> list[int]:
     return ids
 
 
-def _assessments(engine) -> str:
+def _assessments(engine) -> str:  # noqa: F811
     with engine.connect() as conn:
         rows = conn.execute(sa.text("SELECT * FROM assessment ORDER BY id")).fetchall()
     return hashlib.sha256(repr(rows).encode()).hexdigest()
 
 
-def _answers(engine) -> list[tuple[Any, ...]]:
+def _answers(engine) -> list[tuple[Any, ...]]:  # noqa: F811
     with engine.connect() as conn:
         return [
             tuple(r)
@@ -364,7 +364,7 @@ def test_cli_rejects_unknown_judge(monkeypatch, tmp_path: Path, engine) -> None:
 # --- D-018 (round 513): judge the pre-cap fact ------------------------------------------------
 
 
-def _capped(engine, aid: int, precap: str = "strong", status: str = "weak") -> None:
+def _capped(engine, aid: int, precap: str = "strong", status: str = "weak") -> None:  # noqa: F811
     with Session(engine) as session, session.begin():
         row = session.get(AssessmentRow, aid)
         assert row is not None
@@ -467,7 +467,7 @@ UNSURE = {sc.SUPPORTS: "unsure", sc.ABOUT: "yes"}
 KNOWN = sc.defined_criteria(RUBRIC)
 
 
-def _defined(engine, *aids: int) -> None:
+def _defined(engine, *aids: int) -> None:  # noqa: F811
     """Make the cells answers to the criterion with ``requires``."""
     with Session(engine) as s, s.begin():
         s.execute(
@@ -477,7 +477,7 @@ def _defined(engine, *aids: int) -> None:
         )
 
 
-def _old(engine, aid: int, answers: dict[str, str], version: str, model: str = "judge-model"):
+def _old(engine, aid: int, answers: dict[str, str], version: str, model: str = "judge-model"):  # noqa: F811
     """Verdicts stored before the definition was shown, on every quote of the cell."""
     with Session(engine) as s, s.begin():
         for eid in s.scalars(sa.select(EvidenceRow.id).where(EvidenceRow.assessment_id == aid)):
@@ -490,7 +490,7 @@ def _old(engine, aid: int, answers: dict[str, str], version: str, model: str = "
             )  # fmt: skip
 
 
-def _supports(engine, aid: int, defined=KNOWN):
+def _supports(engine, aid: int, defined=KNOWN):  # noqa: F811
     with engine.connect() as conn:
         return sc.cell_supports(conn, [aid], defined)
 
@@ -715,3 +715,290 @@ def test_cli_support_check_rejects_nonpositive_max_tokens(
     )
     assert res.exit_code == 2
     assert "--max-tokens" in res.output and "No such option" not in res.output
+
+
+class _BrokenEngine:
+    def connect(self) -> Any:
+        raise AssertionError("engine.connect() must not be called on invalid input")
+
+
+class _BrokenConn:
+    def execute(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("conn.execute() must not be called on invalid input")
+
+
+class _ModelLLM:
+    def __init__(self, model: Any) -> None:
+        self.model = model
+
+    def complete(self, prompt: str, **kwargs: Any) -> Any:
+        raise AssertionError("llm.complete() must not be called on invalid input")
+
+
+@pytest.mark.parametrize("bad_batch", [0, -1, True, False, "2", 1.5, None])
+def test_iter_items_validates_batch_size_eagerly(bad_batch: Any) -> None:
+    with pytest.raises(ValueError, match="batch_size"):
+        sc.iter_items(_BrokenEngine(), batch_size=bad_batch)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_rv", ["", "   ", "v1\n", "v1\r", 123])
+def test_iter_items_validates_rubric_version_eagerly(bad_rv: Any) -> None:
+    with pytest.raises(ValueError, match="rubric_version"):
+        sc.iter_items(_BrokenEngine(), rubric_version=bad_rv)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"rubric": None}, "rubric"),
+        ({"rubric": "bad"}, "rubric"),
+        ({"judge_model": ""}, "judge_model"),
+        ({"judge_model": "   "}, "judge_model"),
+        ({"judge_model": "m\n"}, "judge_model"),
+        ({"judge_model": "m\r"}, "judge_model"),
+        ({"judge_model": 123}, "judge_model"),
+        ({"rubric_version": ""}, "rubric_version"),
+        ({"rubric_version": "v\n"}, "rubric_version"),
+        ({"rubric_version": 1}, "rubric_version"),
+        ({"limit": -1}, "limit"),
+        ({"limit": True}, "limit"),
+        ({"limit": False}, "limit"),
+        ({"limit": "1"}, "limit"),
+        ({"batch_size": 0}, "batch_size"),
+        ({"batch_size": -2}, "batch_size"),
+        ({"batch_size": True}, "batch_size"),
+        ({"batch_size": "2"}, "batch_size"),
+        ({"exclude_family": ""}, "exclude_family"),
+        ({"exclude_family": "fam\n"}, "exclude_family"),
+        ({"exclude_family": 1}, "exclude_family"),
+        ({"counts": {}}, "counts"),
+        ({"counts": "bad"}, "counts"),
+        ({"family": "not-callable"}, "family"),
+        ({"family": 123}, "family"),
+        ({"cells": "123"}, "cells"),
+        ({"cells": b"\x01"}, "cells"),
+        ({"cells": bytearray(b"\x01")}, "cells"),
+        ({"cells": {1: "a"}}, "cells"),
+        ({"cells": 123}, "cells"),
+        ({"cells": [0]}, "cells"),
+        ({"cells": [-1]}, "cells"),
+        ({"cells": [True]}, "cells"),
+        ({"cells": [False]}, "cells"),
+        ({"cells": ["1"]}, "cells"),
+        ({"cells": (x for x in [1])}, "cells"),
+    ],
+)
+def test_pending_prompts_validates_eagerly(kwargs: dict[str, Any], match: str) -> None:
+    params: dict[str, Any] = {"rubric": RUBRIC, "judge_model": "judge-model"}
+    params.update(kwargs)
+    rubric = params.pop("rubric")
+    judge_model = params.pop("judge_model")
+    with pytest.raises(ValueError, match=match):
+        sc.pending_prompts(_BrokenEngine(), rubric, judge_model, **params)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"rubric": None}, "rubric"),
+        ({"llm": _ModelLLM("")}, "llm.model"),
+        ({"llm": _ModelLLM("   ")}, "llm.model"),
+        ({"llm": _ModelLLM("m\n")}, "llm.model"),
+        ({"llm": _ModelLLM("m\r")}, "llm.model"),
+        ({"llm": _ModelLLM(None)}, "llm.model"),
+        ({"llm": object()}, "llm.model"),
+        ({"run_id": 0}, "run_id"),
+        ({"run_id": -1}, "run_id"),
+        ({"run_id": True}, "run_id"),
+        ({"run_id": False}, "run_id"),
+        ({"run_id": "1"}, "run_id"),
+        ({"run_id": None}, "run_id"),
+        ({"rubric_version": ""}, "rubric_version"),
+        ({"rubric_version": "v\n"}, "rubric_version"),
+        ({"limit": -1}, "limit"),
+        ({"limit": True}, "limit"),
+        ({"limit": False}, "limit"),
+        ({"batch_size": 0}, "batch_size"),
+        ({"batch_size": True}, "batch_size"),
+        ({"on_item": "not-callable"}, "on_item"),
+        ({"catch": [ValueError]}, "catch"),
+        ({"catch": ValueError}, "catch"),
+        ({"catch": (ValueError(),)}, "catch"),
+        ({"catch": (int,)}, "catch"),
+        ({"stop": [ValueError]}, "stop"),
+        ({"stop": ValueError}, "stop"),
+        ({"stop": (ValueError(),)}, "stop"),
+        ({"stop": (int,)}, "stop"),
+        ({"decided_by": ""}, "decided_by"),
+        ({"decided_by": "   "}, "decided_by"),
+        ({"decided_by": "llm\n"}, "decided_by"),
+        ({"decided_by": "llm\r"}, "decided_by"),
+        ({"decided_by": None}, "decided_by"),
+        ({"exclude_family": ""}, "exclude_family"),
+        ({"exclude_family": "fam\r"}, "exclude_family"),
+        ({"family": "not-callable"}, "family"),
+        ({"cells": "12"}, "cells"),
+        ({"cells": b"\x01"}, "cells"),
+        ({"cells": {1: 2}}, "cells"),
+        ({"cells": [0]}, "cells"),
+        ({"cells": [True]}, "cells"),
+        ({"cells": ["1"]}, "cells"),
+    ],
+)
+def test_check_validates_upfront_before_db(kwargs: dict[str, Any], match: str) -> None:
+    params: dict[str, Any] = {
+        "llm": _ModelLLM("judge-model"),
+        "rubric": RUBRIC,
+        "run_id": 1,
+    }
+    params.update(kwargs)
+    llm = params.pop("llm")
+    rubric = params.pop("rubric")
+    with pytest.raises(ValueError, match=match):
+        sc.check(_BrokenEngine(), llm, rubric, **params)  # type: ignore[arg-type]
+
+
+def test_check_accepts_base_exception_subclasses(engine) -> None:  # noqa: F811
+    counts = sc.check(
+        engine,
+        SeqLLM([]),
+        RUBRIC,
+        run_id=_run(engine, sc.STAGE),
+        catch=(KeyboardInterrupt,),  # type: ignore[arg-type]
+        stop=(SystemExit,),  # type: ignore[arg-type]
+    )
+    assert counts.quotes == 0
+
+
+@pytest.mark.parametrize("bad_run_id", [0, -1, True, False, "1", None])
+def test_run_prompt_versions_validates_upfront(bad_run_id: Any) -> None:
+    with pytest.raises(ValueError, match="run_id"):
+        sc.run_prompt_versions(_BrokenEngine(), bad_run_id)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"judge_model": ""}, "judge_model"),
+        ({"judge_model": "   "}, "judge_model"),
+        ({"judge_model": "j\n"}, "judge_model"),
+        ({"judge_model": "j\r"}, "judge_model"),
+        ({"judge_model": None}, "judge_model"),
+        ({"rubric_version": ""}, "rubric_version"),
+        ({"rubric_version": "v\n"}, "rubric_version"),
+        ({"batch_size": 0}, "batch_size"),
+        ({"batch_size": -1}, "batch_size"),
+        ({"batch_size": True}, "batch_size"),
+        ({"batch_size": False}, "batch_size"),
+        ({"defined": "crit"}, "defined"),
+        ({"defined": b"crit"}, "defined"),
+        ({"defined": bytearray(b"crit")}, "defined"),
+        ({"defined": {"crit": True}}, "defined"),
+        ({"defined": 123}, "defined"),
+        ({"defined": [1]}, "defined"),
+        ({"defined": [None]}, "defined"),
+        ({"defined": (x for x in ["a"])}, "defined"),
+    ],
+)
+def test_summarise_validates_upfront(kwargs: dict[str, Any], match: str) -> None:
+    params: dict[str, Any] = {"judge_model": "judge-model"}
+    params.update(kwargs)
+    judge_model = params.pop("judge_model")
+    with pytest.raises(ValueError, match=match):
+        sc.summarise(_BrokenEngine(), judge_model, **params)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("ids", "defined", "match"),
+    [
+        ("123", None, "ids"),
+        (b"\x01", None, "ids"),
+        (bytearray(b"\x01"), None, "ids"),
+        ({1: "a"}, None, "ids"),
+        (123, None, "ids"),
+        (None, None, "ids"),
+        ([0], None, "ids"),
+        ([-1], None, "ids"),
+        ([True], None, "ids"),
+        ([False], None, "ids"),
+        (["1"], None, "ids"),
+        ((x for x in [1]), None, "ids"),
+        ([1], "crit", "defined"),
+        ([1], b"crit", "defined"),
+        ([1], {"crit": 1}, "defined"),
+        ([1], [1], "defined"),
+        ([], "crit", "defined"),
+        ([], [123], "defined"),
+    ],
+)
+def test_cell_supports_validates_upfront(ids: Any, defined: Any, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        sc.cell_supports(_BrokenConn(), ids, defined=defined)  # type: ignore[arg-type]
+
+
+def test_cell_supports_empty_valid_ids_returns_empty_without_query() -> None:
+    assert sc.cell_supports(_BrokenConn(), []) == {}  # type: ignore[arg-type]
+    assert sc.cell_supports(_BrokenConn(), [], defined=["c1"]) == {}  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"verdict": ""}, "verdict"),
+        ({"verdict": "invalid"}, "verdict"),
+        ({"verdict": "CONFIRMED"}, "verdict"),
+        ({"verdict": sc.JUDGE_DISAGREEMENT}, "verdict"),
+        ({"verdict": None}, "verdict"),
+        ({"verdict": 123}, "verdict"),
+        ({"rubric_version": ""}, "rubric_version"),
+        ({"rubric_version": "v\n"}, "rubric_version"),
+        ({"batch_size": 0}, "batch_size"),
+        ({"batch_size": True}, "batch_size"),
+        ({"defined": "crit"}, "defined"),
+        ({"defined": b"crit"}, "defined"),
+        ({"defined": {"crit": 1}}, "defined"),
+        ({"defined": [1]}, "defined"),
+    ],
+)
+def test_iter_review_validates_eagerly(kwargs: dict[str, Any], match: str) -> None:
+    params: dict[str, Any] = {"verdict": sc.REFUTED}
+    params.update(kwargs)
+    verdict = params.pop("verdict")
+    with pytest.raises(ValueError, match=match):
+        sc.iter_review(_BrokenEngine(), verdict, **params)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("precap_status", "defined", "match"),
+    [
+        (123, False, "precap_status"),
+        (True, False, "precap_status"),
+        (["strong"], False, "precap_status"),
+        (None, 1, "defined"),
+        (None, 0, "defined"),
+        (None, "yes", "defined"),
+        (None, None, "defined"),
+    ],
+)
+def test_prompt_version_for_validates_inputs(precap_status: Any, defined: Any, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        sc.prompt_version_for(precap_status, defined=defined)
+
+
+def test_prompt_version_for_valid_inputs() -> None:
+    assert sc.prompt_version_for(None, False) == sc.PROMPT_VERSION
+    assert sc.prompt_version_for("", False) == sc.PROMPT_VERSION
+    assert sc.prompt_version_for("strong", False) == sc.PRECAP_PROMPT_VERSION
+    assert sc.prompt_version_for(None, True) == sc.DEFINED_PROMPT_VERSION
+    assert sc.prompt_version_for("strong", True) == sc.PRECAP_DEFINED_PROMPT_VERSION
+
+
+@pytest.mark.parametrize("bad_model", [None, 123, b"gpt-4", ["gpt-4"]])
+def test_model_family_validates_str(bad_model: Any) -> None:
+    with pytest.raises(ValueError, match="model"):
+        sc.model_family(bad_model)
+
+
+def test_model_family_preserves_empty_string() -> None:
+    assert sc.model_family("") == ""
+    assert sc.model_family("   ") == ""
