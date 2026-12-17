@@ -17,7 +17,14 @@ from core.assess import extract_criterion
 from core.chunk_store import ChunkRow, store_chunks
 from core.chunking import Chunk
 from core.keyword_search import search_chunks
-from core.retrieve import build_query, retrieve_evidence
+from core.retrieve import (
+    build_query,
+    carried_evidence,
+    chunk_labels,
+    chunk_neighbours,
+    normalise_text,
+    retrieve_evidence,
+)
 from core.runs import create_all
 from core.scope_pack import Criterion, Rubric
 from core.snapshot_store import SnapshotRow
@@ -722,3 +729,215 @@ def test_hybrid_fills_from_ordinary_pages_before_furniture(tmp_path: Path) -> No
     # The top 3 also hold only two: the deeper ordinary chunk goes in, before the login page.
     out = retrieve_evidence(engine, crit, entity_id=1, n=3, k=3, embedder=fake)
     assert _ids(out) == [2, 5, 1]
+
+
+class _UntouchedEngine:
+    """Sentinel engine that fails immediately if any DB interaction is attempted."""
+
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(f"engine.{name} must not be accessed for invalid input")
+
+
+def test_normalise_text_validates_type() -> None:
+    assert normalise_text("") == ""
+    assert normalise_text("  A\r\nB\tC  ") == "a b c"
+    for bad in (None, 123, True, b"abc", ["abc"]):
+        with pytest.raises(ValueError):
+            normalise_text(bad)  # type: ignore[arg-type]
+
+
+def test_build_query_validates_criterion() -> None:
+    for bad in (None, "question", {"question": "x"}, 42, object()):
+        with pytest.raises(ValueError):
+            build_query(bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_criterion", [None, "question", {"id": "c"}, 1, object()])
+def test_retrieve_evidence_rejects_invalid_criterion_upfront(bad_criterion: object) -> None:
+    engine: Engine = _UntouchedEngine()  # type: ignore[assignment]
+    embedder = FakeEmbedder([1.0])
+    reranker = FakeReranker()
+    with pytest.raises(ValueError):
+        retrieve_evidence(
+            engine,
+            bad_criterion,  # type: ignore[arg-type]
+            entity_id=1,
+            embedder=embedder,
+            reranker=reranker,
+        )
+    assert embedder.calls == []
+    assert reranker.queries == []
+
+
+@pytest.mark.parametrize("bad_entity_id", [0, -1, True, False, 1.5, "1", None])
+def test_retrieve_evidence_rejects_invalid_entity_id_upfront(bad_entity_id: object) -> None:
+    engine: Engine = _UntouchedEngine()  # type: ignore[assignment]
+    _, crit = _rubric()
+    embedder = FakeEmbedder([1.0])
+    with pytest.raises(ValueError):
+        retrieve_evidence(
+            engine,
+            crit,
+            entity_id=bad_entity_id,  # type: ignore[arg-type]
+            embedder=embedder,
+        )
+    assert embedder.calls == []
+
+
+@pytest.mark.parametrize("bad_n", [0, -1, True, False, 1.5, "1", None])
+def test_retrieve_evidence_rejects_invalid_n_upfront(bad_n: object) -> None:
+    engine: Engine = _UntouchedEngine()  # type: ignore[assignment]
+    _, crit = _rubric()
+    embedder = FakeEmbedder([1.0])
+    with pytest.raises(ValueError):
+        retrieve_evidence(
+            engine,
+            crit,
+            entity_id=1,
+            n=bad_n,  # type: ignore[arg-type]
+            embedder=embedder,
+        )
+    assert embedder.calls == []
+
+
+@pytest.mark.parametrize("bad_k", [0, -1, True, False, 1.5, "24", None, 2])
+def test_retrieve_evidence_rejects_invalid_k_upfront(bad_k: object) -> None:
+    engine: Engine = _UntouchedEngine()  # type: ignore[assignment]
+    _, crit = _rubric()
+    embedder = FakeEmbedder([1.0])
+    with pytest.raises(ValueError):
+        retrieve_evidence(
+            engine,
+            crit,
+            entity_id=1,
+            n=3,
+            k=bad_k,  # type: ignore[arg-type]
+            embedder=embedder,
+        )
+    assert embedder.calls == []
+
+
+@pytest.mark.parametrize("bad_model", ["", "   ", "bad\nmodel", "bad\rmodel", 123, True])
+@pytest.mark.parametrize("with_embedder", [False, True])
+def test_retrieve_evidence_rejects_invalid_model_upfront(
+    bad_model: object, with_embedder: bool
+) -> None:
+    engine: Engine = _UntouchedEngine()  # type: ignore[assignment]
+    _, crit = _rubric()
+    embedder = FakeEmbedder([1.0]) if with_embedder else None
+    with pytest.raises(ValueError):
+        retrieve_evidence(
+            engine,
+            crit,
+            entity_id=1,
+            embedder=embedder,
+            model=bad_model,  # type: ignore[arg-type]
+        )
+    if embedder is not None:
+        assert embedder.calls == []
+
+
+@pytest.mark.parametrize("bad_model", ["", "   ", "bad\nmodel", "bad\rmodel", 123, None])
+def test_retrieve_evidence_rejects_invalid_embedder_model_upfront(bad_model: object) -> None:
+    engine: Engine = _UntouchedEngine()  # type: ignore[assignment]
+    _, crit = _rubric()
+    embedder = FakeEmbedder([1.0], model=bad_model)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        retrieve_evidence(engine, crit, entity_id=1, embedder=embedder)
+    assert embedder.calls == []
+
+
+@pytest.mark.parametrize("bad_index", [True, False, 1.0, "0", None, -1, 4])
+def test_reranker_rejects_invalid_hit_index(tmp_path: Path, bad_index: object) -> None:
+    engine = make_engine(tmp_path)
+    snap = add_snapshot(engine, 1)
+    add_chunks(engine, snap, [f"terms passage {i}" for i in range(4)])
+    _, crit = _rubric(["terms"])
+    reranker = FixedReranker([RerankHit(index=bad_index, score=0.5)])  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        retrieve_evidence(engine, crit, entity_id=1, n=2, k=4, reranker=reranker)
+
+
+@pytest.mark.parametrize(
+    "bad_score",
+    [True, False, float("nan"), float("inf"), float("-inf"), "0.5", None],
+)
+def test_reranker_rejects_invalid_hit_score(tmp_path: Path, bad_score: object) -> None:
+    engine = make_engine(tmp_path)
+    snap = add_snapshot(engine, 1)
+    add_chunks(engine, snap, [f"terms passage {i}" for i in range(4)])
+    _, crit = _rubric(["terms"])
+    reranker = FixedReranker([RerankHit(index=0, score=bad_score)])  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        retrieve_evidence(engine, crit, entity_id=1, n=2, k=4, reranker=reranker)
+
+
+def test_reranker_accepts_integer_scores(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    snap = add_snapshot(engine, 1)
+    add_chunks(engine, snap, [f"terms passage {i}" for i in range(3)])
+    _, crit = _rubric(["terms"])
+    pool_ids = [
+        hit.chunk_id for hit in search_chunks(engine, build_query(crit), limit=3, entity_id=1)
+    ]
+    reranker = FixedReranker([RerankHit(index=0, score=1), RerankHit(index=2, score=5)])
+    out = retrieve_evidence(engine, crit, entity_id=1, n=2, k=3, reranker=reranker)
+    assert _ids(out) == [pool_ids[2], pool_ids[0]]
+
+
+@pytest.mark.parametrize("bad_entity_id", [0, -1, True, False, 1.5, "1", None])
+def test_carried_evidence_rejects_invalid_entity_id_upfront(bad_entity_id: object) -> None:
+    engine: Engine = _UntouchedEngine()  # type: ignore[assignment]
+    with pytest.raises(ValueError):
+        carried_evidence(engine, bad_entity_id, "public_terms")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_criterion_id", ["", "   ", "bad\nid", "bad\rid", 123, None])
+def test_carried_evidence_rejects_invalid_criterion_id_upfront(bad_criterion_id: object) -> None:
+    engine: Engine = _UntouchedEngine()  # type: ignore[assignment]
+    with pytest.raises(ValueError):
+        carried_evidence(engine, 1, bad_criterion_id)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("fn", [chunk_labels, chunk_neighbours])
+@pytest.mark.parametrize("empty_ids", [[], (), range(0)])
+def test_chunk_helpers_empty_valid_sequence_skips_db(fn: object, empty_ids: Sequence[int]) -> None:
+    engine: Engine = _UntouchedEngine()  # type: ignore[assignment]
+    assert fn(engine, empty_ids) == {}  # type: ignore[operator]
+
+
+@pytest.mark.parametrize("fn", [chunk_labels, chunk_neighbours])
+@pytest.mark.parametrize(
+    "bad_ids",
+    [
+        "",
+        "123",
+        b"",
+        b"123",
+        bytearray(b"1"),
+        None,
+        123,
+        {1, 2},
+        {1: "a"},
+        [0],
+        [-1],
+        [True],
+        [False],
+        [1, 0],
+        [1, True],
+        [1, "2"],
+        [1, 1.5],
+        [None],
+    ],
+)
+def test_chunk_helpers_reject_invalid_ids_upfront(fn: object, bad_ids: object) -> None:
+    engine: Engine = _UntouchedEngine()  # type: ignore[assignment]
+    with pytest.raises(ValueError):
+        fn(engine, bad_ids)  # type: ignore[operator]
+
+
+@pytest.mark.parametrize("fn", [chunk_labels, chunk_neighbours])
+def test_chunk_helpers_reject_generator_ids_upfront(fn: object) -> None:
+    engine: Engine = _UntouchedEngine()  # type: ignore[assignment]
+    with pytest.raises(ValueError):
+        fn(engine, (i for i in [1, 2]))  # type: ignore[operator]

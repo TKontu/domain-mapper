@@ -56,6 +56,7 @@ holds at most two such pages of texts and reads at most ``DEPTH_FACTOR * k`` tex
 
 from __future__ import annotations
 
+import math
 import unicodedata
 from collections.abc import Sequence
 from typing import Final
@@ -81,18 +82,53 @@ DEPTH_FACTOR: Final = 20
 CARRIED_MAX: Final = 2
 
 
+def _validate_positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_non_blank_str(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+    return value
+
+
+def _validate_optional_non_blank_str(name: str, value: object) -> str | None:
+    if value is None:
+        return None
+    return _validate_non_blank_str(name, value)
+
+
+def _validate_criterion(criterion: object) -> Criterion:
+    if not isinstance(criterion, Criterion):
+        raise ValueError(f"criterion must be a Criterion, got {type(criterion).__name__}")
+    return criterion
+
+
+def _validate_positive_int_sequence(name: str, values: object) -> list[int]:
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise ValueError(f"{name} must be a sequence of integers >= 1")
+    return [_validate_positive_int(f"{name} element", item) for item in values]
+
+
 def normalise_text(text: str) -> str:
     """The form in which two chunk texts count as the same (IX-09): Unicode NFKC, case folded,
     white space collapsed. Nothing fuzzy: another number, word or punctuation mark is another text.
 
     Callers: :func:`retrieve_evidence`, :func:`carried_evidence`,
     :func:`core.assess_staged.order_evidence` and :func:`core.assess_staged.lost_passage`."""
+    if not isinstance(text, str):
+        raise ValueError(f"text must be a str, got {type(text).__name__}")
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
 def build_query(criterion: Criterion) -> str:
     """Return ``retrieval_hints`` then ``question``, joined with single spaces."""
-    return " ".join([*criterion.retrieval_hints, criterion.question])
+    validated = _validate_criterion(criterion)
+    return " ".join([*validated.retrieval_hints, validated.question])
 
 
 def retrieve_evidence(
@@ -114,37 +150,44 @@ def retrieve_evidence(
     With ``reranker`` given, the top-``k`` candidate pool is reranked on the
     criterion ``question`` and cut to ``n``.
     """
-    if n < 1:
-        raise ValueError("n must be at least 1")
-    if k < n:
+    validated_criterion = _validate_criterion(criterion)
+    validated_entity_id = _validate_positive_int("entity_id", entity_id)
+    validated_n = _validate_positive_int("n", n)
+    validated_k = _validate_positive_int("k", k)
+    if validated_k < validated_n:
         raise ValueError("k must be at least n")
-    query = build_query(criterion)
+    validated_model = _validate_optional_non_blank_str("model", model)
+    query = build_query(validated_criterion)
     furniture_last = not names_deferred_subject(query)
-    depth = k * DEPTH_FACTOR
-    wanted = n if reranker is None else k
+    depth = validated_k * DEPTH_FACTOR
+    wanted = validated_n if reranker is None else validated_k
     if embedder is None:
         hits = search_chunks(
             engine,
             query,
             limit=depth,
-            entity_id=entity_id,
+            entity_id=validated_entity_id,
             furniture_last=furniture_last,
             function_words_last=True,
         )
         found = _distinct(engine, [hit.chunk_id for hit in hits], wanted)
-        return found if reranker is None else _rerank(criterion, found, reranker=reranker, n=n)
+        return (
+            found
+            if reranker is None
+            else _rerank(validated_criterion, found, reranker=reranker, n=validated_n)
+        )
 
-    resolved_model = model if model is not None else embedder.model
-    if not resolved_model:
-        raise ValueError("model must be non-empty")
-    vectors = embedder.embed([criterion.question])
+    resolved_model = _validate_non_blank_str(
+        "model", validated_model if validated_model is not None else embedder.model
+    )
+    vectors = embedder.embed([validated_criterion.question])
     if len(vectors) != 1:
         raise ValueError("embedder must return exactly one vector for the question")
     keyword_hits = search_chunks(
         engine,
         query,
         limit=depth,
-        entity_id=entity_id,
+        entity_id=validated_entity_id,
         furniture_last=furniture_last,
         function_words_last=True,
     )
@@ -153,13 +196,19 @@ def retrieve_evidence(
         vectors[0],
         model=resolved_model,
         limit=depth,
-        entity_id=entity_id,
+        entity_id=validated_entity_id,
         furniture_last=furniture_last,
     )
-    found = _distinct(engine, _fuse(keyword_hits[:k], vector_hits[:k], k=k), wanted)
-    if len(found) < wanted and max(len(keyword_hits), len(vector_hits)) > k:
-        found = _distinct(engine, _fuse(keyword_hits, vector_hits, k=k), wanted)
-    return found if reranker is None else _rerank(criterion, found, reranker=reranker, n=n)
+    found = _distinct(
+        engine, _fuse(keyword_hits[:validated_k], vector_hits[:validated_k], k=validated_k), wanted
+    )
+    if len(found) < wanted and max(len(keyword_hits), len(vector_hits)) > validated_k:
+        found = _distinct(engine, _fuse(keyword_hits, vector_hits, k=validated_k), wanted)
+    return (
+        found
+        if reranker is None
+        else _rerank(validated_criterion, found, reranker=reranker, n=validated_n)
+    )
 
 
 def _fuse(keyword: Sequence[KeywordHit], vector: Sequence[VectorHit], *, k: int) -> list[int]:
@@ -214,10 +263,22 @@ def _rerank(
     hits = reranker.rerank(criterion.question, [text for _, text in candidates], top_n=n)
     ranked: list[tuple[float, int, str]] = []
     for hit in hits:
-        if not 0 <= hit.index < len(candidates):
-            raise ValueError(f"reranker hit index {hit.index} is out of range")
-        chunk_id, text = candidates[hit.index]
-        ranked.append((hit.score, chunk_id, text))
+        index = hit.index
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or not 0 <= index < len(candidates)
+        ):
+            raise ValueError(f"reranker hit index {index!r} is out of range")
+        score = hit.score
+        if (
+            isinstance(score, bool)
+            or not isinstance(score, (int, float))
+            or not math.isfinite(score)
+        ):
+            raise ValueError(f"reranker hit score must be a finite number, got {score!r}")
+        chunk_id, text = candidates[index]
+        ranked.append((float(score), chunk_id, text))
     ranked.sort(key=lambda item: (-item[0], item[1]))
     return [(chunk_id, text) for _, chunk_id, text in ranked[:n]]
 
@@ -245,13 +306,15 @@ def carried_evidence(engine: Engine, entity_id: int, criterion_id: str) -> list[
     Production callers: ``landscape assess --staged --carry-evidence`` (``app/cli.py``) and
     :func:`core.assess_staged.lost_passage`.
     """
+    validated_entity_id = _validate_positive_int("entity_id", entity_id)
+    validated_criterion_id = _validate_non_blank_str("criterion_id", criterion_id)
     a = AssessmentRow
     grounded = sa.exists().where(EvidenceRow.assessment_id == a.id, EvidenceRow.grounded)
     last = (
         sa.select(a.id)
         .where(
-            a.entity_id == entity_id,
-            a.criterion_id == criterion_id,
+            a.entity_id == validated_entity_id,
+            a.criterion_id == validated_criterion_id,
             a.route_kind != "silent",
             a.status.not_in([SILENT, PRESENCE_NOT_STATED]),
             grounded,
@@ -274,7 +337,7 @@ def carried_evidence(engine: Engine, entity_id: int, criterion_id: str) -> list[
         if cited_ids:
             fast_stmt = sa.select(ChunkRow.id, ChunkRow.text).where(
                 ChunkRow.id.in_(cited_ids),
-                ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)),
+                ChunkRow.snapshot_id.in_(latest_snapshot_ids(validated_entity_id)),
                 present_chunk(),
             )
             cited_chunks = {
@@ -290,7 +353,10 @@ def carried_evidence(engine: Engine, entity_id: int, criterion_id: str) -> list[
         if unresolved:
             stmt = (
                 sa.select(ChunkRow.id, ChunkRow.text)
-                .where(ChunkRow.snapshot_id.in_(latest_snapshot_ids(entity_id)), present_chunk())
+                .where(
+                    ChunkRow.snapshot_id.in_(latest_snapshot_ids(validated_entity_id)),
+                    present_chunk(),
+                )
                 .order_by(ChunkRow.id)
                 .execution_options(yield_per=500)
             )
@@ -325,13 +391,14 @@ def carried_evidence(engine: Engine, entity_id: int, criterion_id: str) -> list[
 def chunk_labels(engine: Engine, ids: Sequence[int]) -> dict[int, ChunkLabel]:
     """Heading path and snapshot ``final_url`` per chunk id for prompt labels (EQ-02,
     EQ-03 rank 4); one query joining chunk to snapshot, empty for no ids."""
-    if not ids:
+    validated_ids = _validate_positive_int_sequence("ids", ids)
+    if not validated_ids:
         return {}
     with Session(engine) as session:
         rows = session.execute(
             sa.select(ChunkRow.id, ChunkRow.heading_path, SnapshotRow.final_url)
             .outerjoin(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id)
-            .where(ChunkRow.id.in_(ids))
+            .where(ChunkRow.id.in_(validated_ids))
         )
         return {
             row.id: ChunkLabel(tuple(row.heading_path or ()), row.final_url or None) for row in rows
@@ -344,7 +411,8 @@ def chunk_neighbours(engine: Engine, ids: Sequence[int]) -> dict[int, ChunkNeigh
     One self-join query over ``ids`` (at most two neighbour rows each); a chunk at a snapshot
     edge has ``None`` on that side; ids not found are absent; empty for no ids. Production
     caller: ``landscape assess --neighbours`` (``app/cli.py``)."""
-    if not ids:
+    validated_ids = _validate_positive_int_sequence("ids", ids)
+    if not validated_ids:
         return {}
     base = sa.orm.aliased(ChunkRow)
     near = sa.orm.aliased(ChunkRow)
@@ -358,7 +426,7 @@ def chunk_neighbours(engine: Engine, ids: Sequence[int]) -> dict[int, ChunkNeigh
                 present_chunk(near),
             ),
         )
-        .where(base.id.in_(ids), present_chunk(base))
+        .where(base.id.in_(validated_ids), present_chunk(base))
     )
     found: dict[int, dict[str, tuple[int, str]]] = {}
     with Session(engine) as session:
@@ -367,6 +435,6 @@ def chunk_neighbours(engine: Engine, ids: Sequence[int]) -> dict[int, ChunkNeigh
             found.setdefault(row.id, {})[side] = (row.nid, row.text)
     return {
         cid: ChunkNeighbours(found.get(cid, {}).get("before"), found.get(cid, {}).get("after"))
-        for cid in ids
+        for cid in validated_ids
         if cid in found
     }
