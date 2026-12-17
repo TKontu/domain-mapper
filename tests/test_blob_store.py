@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -227,3 +229,175 @@ def test_raw_store_root_allows_an_absolute_path_outside_from_a_worktree(
     main = _main_checkout(tmp_path)
     shared = main / ".agent-runs" / "raw-store"
     assert raw_store_root({"RAW_STORE_DIR": str(shared)}, cwd=tree) == shared.resolve()
+
+
+@pytest.mark.parametrize("bad_value", [123, None, Path("/tmp/raw"), ["raw"]])
+def test_raw_store_root_rejects_non_str_env_value(bad_value: Any, tmp_path: Path) -> None:
+    env: Any = {"RAW_STORE_DIR": bad_value}
+    with pytest.raises(BlobStoreError, match="RAW_STORE_DIR"):
+        raw_store_root(env, cwd=tmp_path)
+
+
+def test_raw_store_root_rejects_nul_in_env_value(tmp_path: Path) -> None:
+    with pytest.raises(BlobStoreError, match="NUL"):
+        raw_store_root({"RAW_STORE_DIR": "/tmp/raw\x00bad"}, cwd=tmp_path)
+
+
+def test_raw_store_root_wraps_os_error_from_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_resolve(self: Path, strict: bool = False) -> Path:
+        raise OSError("broken symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+    with pytest.raises(BlobStoreError, match="RAW_STORE_DIR"):
+        raw_store_root({"RAW_STORE_DIR": str(tmp_path / "raw")}, cwd=tmp_path)
+
+
+def test_raw_store_root_wraps_value_error_from_path_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_resolve(self: Path, strict: bool = False) -> Path:
+        raise ValueError("embedded null byte")
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+    with pytest.raises(BlobStoreError, match="RAW_STORE_DIR"):
+        raw_store_root({"RAW_STORE_DIR": str(tmp_path / "raw")}, cwd=tmp_path)
+
+
+def test_raw_store_root_wraps_os_error_from_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_cwd() -> Path:
+        raise OSError("cwd deleted")
+
+    monkeypatch.setattr(Path, "cwd", staticmethod(fail_cwd))
+    with pytest.raises(BlobStoreError, match="RAW_STORE_DIR"):
+        raw_store_root({})
+
+
+def test_filesystem_blob_store_accepts_str_root(tmp_path: Path) -> None:
+    root = tmp_path / "raw-str"
+    store = FilesystemBlobStore(str(root))
+    digest = store.put(DATA)
+    assert store.get(digest) == DATA
+
+
+@pytest.mark.parametrize("bad_root", [None, 123, b"/tmp/raw", ["raw"]])
+def test_filesystem_blob_store_rejects_non_path_or_str_root(bad_root: Any) -> None:
+    with pytest.raises(BlobStoreError, match="root"):
+        FilesystemBlobStore(bad_root)
+
+
+@pytest.mark.parametrize("blank_root", ["", "   ", "\t\n"])
+def test_filesystem_blob_store_rejects_blank_str_root(blank_root: str) -> None:
+    with pytest.raises(BlobStoreError, match="root"):
+        FilesystemBlobStore(blank_root)
+
+
+@pytest.mark.parametrize("nul_root", ["/tmp/a\x00b", Path("/tmp/a\x00b")])
+def test_filesystem_blob_store_rejects_nul_in_root(nul_root: Path | str) -> None:
+    with pytest.raises(BlobStoreError, match="NUL"):
+        FilesystemBlobStore(nul_root)
+
+
+@pytest.mark.parametrize("bad_data", ["text", None, 123, bytearray(b"abc")])
+def test_put_rejects_non_bytes(store: BlobStore, bad_data: Any) -> None:
+    with pytest.raises(BlobStoreError, match="bytes"):
+        store.put(bad_data)
+
+
+def test_filesystem_put_wraps_mkdir_os_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FilesystemBlobStore(tmp_path / "raw")
+
+    def fail_mkdir(
+        self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        raise PermissionError("read-only filesystem")
+
+    monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+    with pytest.raises(BlobStoreError, match="store blob"):
+        store.put(DATA)
+
+
+def test_filesystem_put_wraps_mkstemp_os_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FilesystemBlobStore(tmp_path / "raw")
+
+    def fail_mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(tempfile, "mkstemp", fail_mkstemp)
+    with pytest.raises(BlobStoreError, match="store blob"):
+        store.put(DATA)
+
+
+def test_filesystem_put_wraps_fsync_os_error_and_cleans_up_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "raw"
+    store = FilesystemBlobStore(root)
+
+    def fail_fsync(fd: int) -> None:
+        raise OSError("disk full on fsync")
+
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    with pytest.raises(BlobStoreError, match="store blob"):
+        store.put(DATA)
+
+    leftovers = [p for p in root.rglob("*") if p.is_file()]
+    assert leftovers == []
+
+
+def test_filesystem_put_wraps_replace_os_error_and_cleans_up_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "raw"
+    store = FilesystemBlobStore(root)
+
+    def fail_replace(src: Any, dst: Any) -> None:
+        raise OSError("cross-device link")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(BlobStoreError, match="store blob"):
+        store.put(DATA)
+
+    leftovers = [p for p in root.rglob("*") if p.is_file()]
+    assert leftovers == []
+
+
+def test_filesystem_get_wraps_is_a_directory_error(tmp_path: Path) -> None:
+    root = tmp_path / "raw"
+    store = FilesystemBlobStore(root)
+    blob_path = filesystem_path(root, DIGEST)
+    blob_path.mkdir(parents=True)
+
+    with pytest.raises(BlobStoreError) as exc_info:
+        store.get(DIGEST)
+    assert not isinstance(exc_info.value, BlobNotFound)
+
+
+def test_filesystem_get_wraps_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FilesystemBlobStore(tmp_path / "raw")
+
+    def fail_read_bytes(self: Path) -> bytes:
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read_bytes)
+    with pytest.raises(BlobStoreError) as exc_info:
+        store.get(DIGEST)
+    assert not isinstance(exc_info.value, BlobNotFound)
+
+
+def test_filesystem_exists_wraps_os_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = FilesystemBlobStore(tmp_path / "raw")
+
+    def fail_is_file(self: Path) -> bool:
+        raise PermissionError("cannot stat")
+
+    monkeypatch.setattr(Path, "is_file", fail_is_file)
+    with pytest.raises(BlobStoreError, match="check blob"):
+        store.exists(DIGEST)

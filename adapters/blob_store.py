@@ -102,13 +102,22 @@ def raw_store_root(env: Mapping[str, str], cwd: Path | None = None) -> Path:
     Raises :class:`RawStoreLocationError` when the result lies inside a linked
     git worktree, whose removal would delete the stored bodies.
     """
-    value = env.get("RAW_STORE_DIR")
-    configured = (
-        DEFAULT_RAW_STORE_DIR if value is None or not value.strip() else Path(value.strip())
-    )
-    base = Path.cwd() if cwd is None else Path(cwd)
-    root = (base / configured.expanduser()).resolve()
-    tree = _linked_worktree(root)
+    if "RAW_STORE_DIR" not in env:
+        configured = DEFAULT_RAW_STORE_DIR
+    else:
+        value = env["RAW_STORE_DIR"]
+        if not isinstance(value, str):
+            raise BlobStoreError(f"RAW_STORE_DIR must be a str, got {type(value).__name__}")
+        if "\x00" in value:
+            raise BlobStoreError("RAW_STORE_DIR must not contain NUL bytes")
+        stripped = value.strip()
+        configured = DEFAULT_RAW_STORE_DIR if not stripped else Path(stripped)
+    try:
+        base = Path.cwd() if cwd is None else Path(cwd)
+        root = (base / configured.expanduser()).resolve()
+        tree = _linked_worktree(root)
+    except (OSError, ValueError) as exc:
+        raise BlobStoreError(f"failed to resolve RAW_STORE_DIR: {exc}") from exc
     if tree is not None:
         raise RawStoreLocationError(
             f"RAW_STORE_DIR resolves to {root}, inside the linked git worktree {tree}; "
@@ -124,34 +133,57 @@ def _check_digest(digest: str) -> None:
         raise BlobStoreError(f"not a lowercase sha256 hex digest: {digest!r}")
 
 
+def _check_bytes(data: bytes) -> None:
+    if not isinstance(data, bytes):
+        raise BlobStoreError(f"blob data must be bytes, got {type(data).__name__}")
+
+
 class FilesystemBlobStore:
     """Store blobs under ``root/<d[:2]>/<d[2:4]>/<d>``."""
 
-    def __init__(self, root: Path) -> None:
-        self.root = Path(root)
+    def __init__(self, root: Path | str) -> None:
+        if isinstance(root, str):
+            if "\x00" in root:
+                raise BlobStoreError("blob store root must not contain NUL bytes")
+            if not root.strip():
+                raise BlobStoreError("blob store root must not be blank")
+            self.root = Path(root)
+        elif isinstance(root, Path):
+            if "\x00" in str(root):
+                raise BlobStoreError("blob store root must not contain NUL bytes")
+            self.root = root
+        else:
+            raise BlobStoreError(
+                f"blob store root must be a Path or str, got {type(root).__name__}"
+            )
 
     def _path(self, digest: str) -> Path:
         return self.root / digest[:2] / digest[2:4] / digest
 
     def put(self, data: bytes) -> str:
+        _check_bytes(data)
         digest = hashlib.sha256(data).hexdigest()
         path = self._path(digest)
-        if path.is_file():
-            return digest
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(prefix=_TEMP_PREFIX, dir=path.parent)
+        try:
+            if path.is_file():
+                return digest
+            path.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, temporary = tempfile.mkstemp(prefix=_TEMP_PREFIX, dir=path.parent)
+        except OSError as exc:
+            raise BlobStoreError(f"failed to store blob {digest}: {exc}") from exc
         try:
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, path)
-        except BaseException:
+        except BaseException as exc:
             try:
                 os.unlink(temporary)
-            except FileNotFoundError:
+            except OSError:
                 pass
+            if isinstance(exc, OSError):
+                raise BlobStoreError(f"failed to store blob {digest}: {exc}") from exc
             raise
         return digest
 
@@ -161,6 +193,8 @@ class FilesystemBlobStore:
             data = self._path(digest).read_bytes()
         except FileNotFoundError:
             raise BlobNotFound(f"no blob for digest {digest}") from None
+        except OSError as exc:
+            raise BlobStoreError(f"failed to read blob {digest}: {exc}") from exc
         actual = hashlib.sha256(data).hexdigest()
         if actual != digest:
             raise BlobStoreError(
@@ -170,7 +204,10 @@ class FilesystemBlobStore:
 
     def exists(self, digest: str) -> bool:
         _check_digest(digest)
-        return self._path(digest).is_file()
+        try:
+            return self._path(digest).is_file()
+        except OSError as exc:
+            raise BlobStoreError(f"failed to check blob {digest}: {exc}") from exc
 
 
 class InMemoryBlobStore:
@@ -180,6 +217,7 @@ class InMemoryBlobStore:
         self._blobs: dict[str, bytes] = {}
 
     def put(self, data: bytes) -> str:
+        _check_bytes(data)
         digest = hashlib.sha256(data).hexdigest()
         if digest not in self._blobs:
             self._blobs[digest] = bytes(data)
