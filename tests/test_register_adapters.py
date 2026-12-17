@@ -8,9 +8,11 @@ index is contacted.
 from __future__ import annotations
 
 import unittest
+from collections.abc import Iterator, Sequence
 from dataclasses import fields
 from datetime import date
 from decimal import Decimal
+from typing import Any
 
 from adapters.registers import (
     DEFAULT_LIMIT,
@@ -30,6 +32,7 @@ from adapters.registers import (
     RegisterError,
     TenderAward,
     TenderSource,
+    _InMemorySource,
 )
 
 BUSINESS = (
@@ -480,6 +483,169 @@ class PublicationSourceTests(unittest.TestCase):
     def test_duplicate_work_ids_are_rejected(self) -> None:
         with self.assertRaises(RegisterError):
             InMemoryPublicationSource((PUBLICATIONS[0], PUBLICATIONS[0]))
+
+
+class _CountingRecords:
+    """Iterable wrapper that counts how many records a query loop inspects."""
+
+    def __init__(self, items: Sequence[Any]) -> None:
+        self._items = tuple(items)
+        self.visited = 0
+
+    def __iter__(self) -> Iterator[Any]:
+        for item in self._items:
+            self.visited += 1
+            yield item
+
+
+class RegisterHardeningTests(unittest.TestCase):
+    def test_constructor_rejects_invalid_records_containers(self) -> None:
+        bad_containers: tuple[Any, ...] = (
+            "not-a-sequence",
+            b"bytes",
+            bytearray(b"bytes"),
+            {"A-1": BUSINESS[0]},
+            123,
+            None,
+        )
+        for cls in (
+            InMemoryBusinessRegister,
+            InMemoryAccreditationRegister,
+            InMemoryProfessionalRegister,
+            InMemoryTenderSource,
+            InMemoryPublicationSource,
+        ):
+            for bad in bad_containers:
+                with self.subTest(cls=cls.__name__, bad=type(bad).__name__):
+                    with self.assertRaises(TypeError):
+                        cls(bad)
+
+    def test_in_memory_source_rejects_non_callable_identity(self) -> None:
+        for records in ((), BUSINESS):
+            for bad_identity in (None, "register_id", 42):
+                with self.subTest(records_len=len(records), identity=bad_identity):
+                    with self.assertRaises(TypeError):
+                        _InMemorySource(
+                            "custom",
+                            records,
+                            identity=bad_identity,  # type: ignore[arg-type]
+                            id_label="register_id",
+                        )
+
+    def test_constructor_rejects_wrong_record_types(self) -> None:
+        cases: tuple[tuple[type[Any], Sequence[Any]], ...] = (
+            (InMemoryBusinessRegister, (PUBLICATIONS[0],)),
+            (InMemoryAccreditationRegister, (BUSINESS[0],)),
+            (InMemoryProfessionalRegister, (BUSINESS[0],)),
+            (InMemoryTenderSource, (BUSINESS[0],)),
+            (InMemoryPublicationSource, (BUSINESS[0],)),
+        )
+        for cls, wrong_records in cases:
+            with self.subTest(cls=cls.__name__):
+                with self.assertRaises(TypeError):
+                    cls(wrong_records)
+
+        with self.assertRaises(TypeError):
+            _InMemorySource(
+                "typed",
+                (BUSINESS[0], PUBLICATIONS[0]),
+                identity=lambda r: r.register_id,
+                id_label="register_id",
+                record_type=BusinessRecord,
+            )
+
+    def test_country_filter_strips_whitespace_and_rejects_blank(self) -> None:
+        business = InMemoryBusinessRegister(BUSINESS)
+        self.assertEqual(
+            [hit.register_id for hit in business.search("acme", country=" de ")],
+            ["A-1"],
+        )
+        with self.assertRaises(ValueError):
+            business.search("acme", country="   ")
+
+        accreditation = InMemoryAccreditationRegister(ACCREDITATIONS)
+        self.assertEqual(
+            [hit.register_id for hit in accreditation.entries_for("acme", country=" de ")],
+            ["ACC-1"],
+        )
+        with self.assertRaises(ValueError):
+            accreditation.entries_for("acme", country="   ")
+
+        tender = InMemoryTenderSource(TENDERS)
+        self.assertEqual(
+            [hit.notice_id for hit in tender.award_notices(country=" fr ")],
+            ["T-2"],
+        )
+        with self.assertRaises(ValueError):
+            tender.award_notices(country="   ")
+
+    def test_terms_reject_strings_bytes_mappings_and_non_iterables(self) -> None:
+        tender = InMemoryTenderSource(TENDERS)
+        publication = InMemoryPublicationSource(PUBLICATIONS)
+        bad_terms: tuple[Any, ...] = (
+            "79",
+            b"79",
+            bytearray(b"79"),
+            {"79": "code"},
+            123,
+            None,
+        )
+        for bad in bad_terms:
+            with self.subTest(kind="classification_codes", bad=type(bad).__name__):
+                with self.assertRaises(TypeError):
+                    tender.award_notices(classification_codes=bad)
+            with self.subTest(kind="keywords", bad=type(bad).__name__):
+                with self.assertRaises(TypeError):
+                    tender.award_notices(keywords=bad)
+            with self.subTest(kind="topics", bad=type(bad).__name__):
+                with self.assertRaises(TypeError):
+                    publication.works(topics=bad)
+
+    def test_query_methods_stop_scanning_at_limit(self) -> None:
+        business = InMemoryBusinessRegister(BUSINESS)
+        business_tracker = _CountingRecords(BUSINESS)
+        business._records = business_tracker  # type: ignore[assignment]
+        self.assertEqual(
+            [hit.register_id for hit in business.search("a", limit=1)],
+            ["A-1"],
+        )
+        self.assertEqual(business_tracker.visited, 1)
+
+        accreditation = InMemoryAccreditationRegister(ACCREDITATIONS)
+        accreditation_tracker = _CountingRecords(ACCREDITATIONS)
+        accreditation._records = accreditation_tracker  # type: ignore[assignment]
+        self.assertEqual(
+            [hit.register_id for hit in accreditation.entries_for("acme", limit=1)],
+            ["ACC-1"],
+        )
+        self.assertEqual(accreditation_tracker.visited, 1)
+
+        professional = InMemoryProfessionalRegister(PROFESSIONALS)
+        professional_tracker = _CountingRecords(PROFESSIONALS)
+        professional._records = professional_tracker  # type: ignore[assignment]
+        self.assertEqual(
+            [hit.register_id for hit in professional.search(limit=1)],
+            ["P-1"],
+        )
+        self.assertEqual(professional_tracker.visited, 1)
+
+        tender = InMemoryTenderSource(TENDERS)
+        tender_tracker = _CountingRecords(TENDERS)
+        tender._records = tender_tracker  # type: ignore[assignment]
+        self.assertEqual(
+            [hit.notice_id for hit in tender.award_notices(limit=1)],
+            ["T-1"],
+        )
+        self.assertEqual(tender_tracker.visited, 1)
+
+        publication = InMemoryPublicationSource(PUBLICATIONS)
+        publication_tracker = _CountingRecords(PUBLICATIONS)
+        publication._records = publication_tracker  # type: ignore[assignment]
+        self.assertEqual(
+            [hit.work_id for hit in publication.works(limit=1)],
+            ["W-1"],
+        )
+        self.assertEqual(publication_tracker.visited, 1)
 
 
 if __name__ == "__main__":

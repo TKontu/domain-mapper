@@ -43,7 +43,7 @@ per source from the scope pack's catalogue.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -241,7 +241,7 @@ def _optional_text(value: object, name: str) -> str | None:
 
 def _require_country(value: object, name: str) -> str | None:
     country = _optional_text(value, name)
-    return None if country is None else country.upper()
+    return None if country is None else country.strip().upper()
 
 
 def _require_limit(value: object) -> int:
@@ -250,9 +250,9 @@ def _require_limit(value: object) -> int:
     return value
 
 
-def _require_terms(values: Sequence[str], name: str) -> list[str]:
-    if isinstance(values, (str, bytes)):
-        raise TypeError(f"{name} must be a sequence of strings, not a string")
+def _require_terms(values: object, name: str) -> list[str]:
+    if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Iterable):
+        raise TypeError(f"{name} must be a sequence of strings")
     terms: list[str] = []
     for item in values:
         if not isinstance(item, str):
@@ -295,11 +295,20 @@ class _InMemorySource[RecordT]:
         *,
         identity: Callable[[RecordT], str],
         id_label: str,
+        record_type: type[RecordT] | None = None,
     ) -> None:
         self.name = _require_text(name, "name")
+        if not callable(identity):
+            raise TypeError("identity must be callable")
+        if isinstance(records, (str, bytes, bytearray, Mapping)) or not isinstance(
+            records, Iterable
+        ):
+            raise TypeError("records must be a sequence of records")
         self._records: tuple[RecordT, ...] = tuple(records)
         self._by_id: dict[str, RecordT] = {}
         for record in self._records:
+            if record_type is not None and not isinstance(record, record_type):
+                raise TypeError(f"records must contain only {record_type.__name__} instances")
             key = _require_text(identity(record), id_label)
             if key in self._by_id:
                 raise RegisterError(f"records repeat {id_label} {key!r}")
@@ -307,9 +316,6 @@ class _InMemorySource[RecordT]:
 
     def _get(self, register_id: str) -> RecordT | None:
         return self._by_id.get(_require_text(register_id, "register_id"))
-
-    def _bounded(self, hits: list[RecordT], limit: int) -> list[RecordT]:
-        return hits[:limit]
 
 
 class InMemoryBusinessRegister(_InMemorySource[BusinessRecord]):
@@ -326,6 +332,7 @@ class InMemoryBusinessRegister(_InMemorySource[BusinessRecord]):
             records,
             identity=lambda record: record.register_id,
             id_label="register_id",
+            record_type=BusinessRecord,
         )
 
     def lookup(self, register_id: str) -> BusinessRecord | None:
@@ -341,13 +348,15 @@ class InMemoryBusinessRegister(_InMemorySource[BusinessRecord]):
         needle = _require_text(name, "name")
         country_code = _require_country(country, "country")
         bound = _require_limit(limit)
-        hits = [
-            record
-            for record in self._records
-            if _matches(record.name, needle)
-            and (country_code is None or record.country.upper() == country_code)
-        ]
-        return self._bounded(hits, bound)
+        hits: list[BusinessRecord] = []
+        for record in self._records:
+            if _matches(record.name, needle) and (
+                country_code is None or record.country.upper() == country_code
+            ):
+                hits.append(record)
+                if len(hits) >= bound:
+                    break
+        return hits
 
 
 class InMemoryAccreditationRegister(_InMemorySource[AccreditationRecord]):
@@ -364,6 +373,7 @@ class InMemoryAccreditationRegister(_InMemorySource[AccreditationRecord]):
             records,
             identity=lambda record: record.register_id,
             id_label="register_id",
+            record_type=AccreditationRecord,
         )
 
     def lookup(self, register_id: str) -> AccreditationRecord | None:
@@ -381,14 +391,17 @@ class InMemoryAccreditationRegister(_InMemorySource[AccreditationRecord]):
         country_code = _require_country(country, "country")
         wanted_status = None if status is None else _require_status(status)
         bound = _require_limit(limit)
-        hits = [
-            record
-            for record in self._records
-            if _matches(record.organisation, organisation_name)
-            and (country_code is None or (record.country or "").upper() == country_code)
-            and (wanted_status is None or record.status == wanted_status)
-        ]
-        return self._bounded(hits, bound)
+        hits: list[AccreditationRecord] = []
+        for record in self._records:
+            if (
+                _matches(record.organisation, organisation_name)
+                and (country_code is None or (record.country or "").upper() == country_code)
+                and (wanted_status is None or record.status == wanted_status)
+            ):
+                hits.append(record)
+                if len(hits) >= bound:
+                    break
+        return hits
 
 
 class InMemoryProfessionalRegister(_InMemorySource[ListedProfessional]):
@@ -405,6 +418,7 @@ class InMemoryProfessionalRegister(_InMemorySource[ListedProfessional]):
             records,
             identity=lambda record: record.register_id,
             id_label="register_id",
+            record_type=ListedProfessional,
         )
 
     def lookup(self, register_id: str) -> ListedProfessional | None:
@@ -420,19 +434,19 @@ class InMemoryProfessionalRegister(_InMemorySource[ListedProfessional]):
         name_needle = _optional_text(name, "name")
         expertise_needle = _optional_text(expertise_area, "expertise_area")
         bound = _require_limit(limit)
-        hits = [
-            record
-            for record in self._records
-            if (name_needle is None or _matches(record.name, name_needle))
-            and (
+        hits: list[ListedProfessional] = []
+        for record in self._records:
+            if (name_needle is None or _matches(record.name, name_needle)) and (
                 expertise_needle is None
                 or (
                     record.expertise_area is not None
                     and _matches(record.expertise_area, expertise_needle)
                 )
-            )
-        ]
-        return self._bounded(hits, bound)
+            ):
+                hits.append(record)
+                if len(hits) >= bound:
+                    break
+        return hits
 
 
 class InMemoryTenderSource(_InMemorySource[TenderAward]):
@@ -449,6 +463,7 @@ class InMemoryTenderSource(_InMemorySource[TenderAward]):
             records,
             identity=lambda record: record.notice_id,
             id_label="notice_id",
+            record_type=TenderAward,
         )
 
     def award_notices(
@@ -483,7 +498,9 @@ class InMemoryTenderSource(_InMemorySource[TenderAward]):
             if start is not None and (record.award_date is None or record.award_date < start):
                 continue
             hits.append(record)
-        return self._bounded(hits, bound)
+            if len(hits) >= bound:
+                break
+        return hits
 
 
 class InMemoryPublicationSource(_InMemorySource[Publication]):
@@ -500,6 +517,7 @@ class InMemoryPublicationSource(_InMemorySource[Publication]):
             records,
             identity=lambda record: record.work_id,
             id_label="work_id",
+            record_type=Publication,
         )
 
     def works(
@@ -528,4 +546,6 @@ class InMemoryPublicationSource(_InMemorySource[Publication]):
             if start is not None and (record.published_on is None or record.published_on < start):
                 continue
             hits.append(record)
-        return self._bounded(hits, bound)
+            if len(hits) >= bound:
+                break
+        return hits
