@@ -66,8 +66,19 @@ def not_merged_entity() -> sa.ColumnElement[bool]:
     return Entity.merged_into.is_(None)
 
 
+def _validate_non_blank_str(name: str, value: object) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+
+
+def _validate_positive_int(name: str, value: object) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+
+
 def scope_entity_ids(session: Session, scope_id: str) -> list[int]:
     """Ids of the unmerged entities of ``scope_id`` in id order (``presence-extract`` all mode)."""
+    _validate_non_blank_str("scope_id", scope_id)
     stmt = (
         sa.select(Entity.id)
         .where(Entity.scope_id == scope_id, not_merged_entity())
@@ -99,10 +110,16 @@ def iter_entities(
     crawls one homepage per yielded entity and passes ``exclude_status="out_of_scope"`` (SO-11).
     ``landscape screen`` passes ``status="unscreened"``.
     """
-    if batch < 1:
-        raise ValueError(f"batch must be >= 1, got {batch}")
-    if limit is not None and limit < 1:
-        raise ValueError(f"limit must be >= 1, got {limit}")
+    _validate_non_blank_str("scope_id", scope_id)
+    _validate_positive_int("batch", batch)
+    if limit is not None:
+        _validate_positive_int("limit", limit)
+    if status is not None:
+        _validate_non_blank_str("status", status)
+    if exclude_status is not None:
+        _validate_non_blank_str("exclude_status", exclude_status)
+    if not isinstance(include_merged, bool):
+        raise ValueError(f"include_merged must be a bool, got {type(include_merged).__name__}")
     return _iter_entities(
         engine,
         scope_id,
@@ -120,6 +137,7 @@ def count_entities_by_status(engine: Engine, scope_id: str) -> dict[str, int]:
     Production callers (SC-05): ``landscape attributes-extract --all``, ``landscape
     attributes-candidates`` and ``assess_pairs`` in ``scripts/live_m1_run.py``.
     """
+    _validate_non_blank_str("scope_id", scope_id)
     stmt = (
         sa.select(Entity.status, sa.func.count())
         .where(Entity.scope_id == scope_id, not_merged_entity())
@@ -138,6 +156,15 @@ def undecided_line(
     Undecided is computed by exclusion, so a status added later is counted too. Same callers as
     :func:`count_entities_by_status`; ``advice`` says what that caller offers instead.
     """
+    if not isinstance(advice, str):
+        raise ValueError(f"advice must be a string, got {type(advice).__name__}")
+    if not isinstance(counts, Mapping):
+        raise ValueError(f"counts must be a mapping, got {type(counts).__name__}")
+    for status, count in counts.items():
+        if not isinstance(status, str) or not status.strip():
+            raise ValueError("counts keys must be non-blank strings")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError(f"count for {status!r} must be an integer >= 0, got {count!r}")
     undecided = {s: n for s, n in sorted(counts.items()) if n and s not in decided}
     if not undecided:
         return None

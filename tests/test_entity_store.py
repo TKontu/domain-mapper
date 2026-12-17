@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from unittest import mock
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
@@ -17,6 +18,7 @@ from core.entity_store import (
     Entity,
     count_entities_by_status,
     iter_entities,
+    scope_entity_ids,
     undecided_line,
 )
 from core.runs import create_all
@@ -99,6 +101,48 @@ class IterEntitiesTest(unittest.TestCase):
             with self.subTest(**kwargs), self.assertRaises(ValueError):
                 iter_entities(self.engine, "example", **kwargs)
 
+    def test_iter_entities_rejects_invalid_inputs_before_session(self) -> None:
+        invalid_calls: list[tuple[object, dict[str, object]]] = [
+            ("", {}),
+            ("   ", {}),
+            (None, {}),
+            (123, {}),
+            ("example", {"batch": True}),
+            ("example", {"batch": False}),
+            ("example", {"batch": "2"}),
+            ("example", {"batch": 1.5}),
+            ("example", {"limit": True}),
+            ("example", {"limit": False}),
+            ("example", {"limit": "2"}),
+            ("example", {"limit": 1.5}),
+            ("example", {"status": ""}),
+            ("example", {"status": "  "}),
+            ("example", {"status": 123}),
+            ("example", {"exclude_status": ""}),
+            ("example", {"exclude_status": "  "}),
+            ("example", {"exclude_status": 123}),
+            ("example", {"include_merged": 1}),
+            ("example", {"include_merged": "true"}),
+            ("example", {"include_merged": None}),
+        ]
+        with mock.patch("core.entity_store.Session", side_effect=AssertionError("no session")):
+            for scope_id, kwargs in invalid_calls:
+                with self.subTest(scope_id=scope_id, kwargs=kwargs), self.assertRaises(ValueError):
+                    iter_entities(self.engine, scope_id, **kwargs)  # type: ignore[arg-type]
+
+    def test_count_entities_by_status_rejects_invalid_scope_id_before_session(self) -> None:
+        with mock.patch("core.entity_store.Session", side_effect=AssertionError("no session")):
+            for bad in ("", "   ", None, 123):
+                with self.subTest(scope_id=bad), self.assertRaises(ValueError):
+                    count_entities_by_status(self.engine, bad)  # type: ignore[arg-type]
+
+    def test_scope_entity_ids_rejects_invalid_scope_id_before_query(self) -> None:
+        fake_session = mock.MagicMock(spec=Session)
+        fake_session.scalars.side_effect = AssertionError("no query")
+        for bad in ("", "   ", None, 123):
+            with self.subTest(scope_id=bad), self.assertRaises(ValueError):
+                scope_entity_ids(fake_session, bad)  # type: ignore[arg-type]
+
     def test_count_by_status_is_one_aggregate_query_for_one_scope(self) -> None:  # SC-05
         statuses = ["unscreened", "in_scope", "borderline", "new_status", "borderline"]
         with Session(self.engine) as session, session.begin():
@@ -137,6 +181,35 @@ class UndecidedLineTest(unittest.TestCase):  # SC-05
             with self.subTest(counts=counts):
                 self.assertIsNone(
                     undecided_line(counts, decided={"in_scope", "out_of_scope"}, advice="x")
+                )
+
+    def test_rejects_invalid_advice_and_counts(self) -> None:
+        for bad_advice in (None, 123, ["a"]):
+            with self.subTest(advice=bad_advice), self.assertRaises(ValueError):
+                undecided_line(
+                    {"unscreened": 1},
+                    decided={"in_scope"},
+                    advice=bad_advice,  # type: ignore[arg-type]
+                )
+        bad_counts: list[object] = [
+            None,
+            [("unscreened", 1)],
+            {"": 1},
+            {"   ": 1},
+            {123: 1},
+            {"unscreened": -1},
+            {"unscreened": True},
+            {"unscreened": False},
+            {"unscreened": "1"},
+            {"unscreened": 1.5},
+            {"in_scope": -1},
+        ]
+        for counts in bad_counts:
+            with self.subTest(counts=counts), self.assertRaises(ValueError):
+                undecided_line(
+                    counts,  # type: ignore[arg-type]
+                    decided={"in_scope"},
+                    advice="do this",
                 )
 
 
