@@ -22,7 +22,7 @@ and reporting) are later rows, unwired by design; the production writer is ``lan
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -49,6 +49,7 @@ DECIDED_BY_AUTO: Final = "auto"
 PIPELINE_FLAT: Final = "flat"
 PIPELINE_STAGED: Final = "staged"
 """Pipeline of every row the flat assess chain writes; NULL (rows before CV-04) reads as flat."""
+_PIPELINES: Final = (PIPELINE_FLAT, PIPELINE_STAGED)
 
 _IN_CHUNK: Final = 500
 """Evidence ids per ``IN`` list, well under SQLite and PostgreSQL bind limits."""
@@ -111,7 +112,11 @@ def check_basis(basis: str | None) -> None:
     only inside :func:`core.inference_store.record_inferred`, which writes the inference record
     and its premises with the value (option B step 2); a direct writer call refuses it.
     """
-    if basis is None or basis in (BASIS_STATED, BASIS_ASSERTED):
+    if basis is None:
+        return
+    if not isinstance(basis, str):
+        raise ValueError(f"basis must be one of {', '.join(BASES)}, got {basis!r}")
+    if basis in (BASIS_STATED, BASIS_ASSERTED):
         return
     if basis == BASIS_INFERRED:
         if _INFERENCE_WRITE.get():
@@ -121,6 +126,128 @@ def check_basis(basis: str | None) -> None:
             "core.inference_store.record_inferred"
         )
     raise ValueError(f"basis must be one of {', '.join(BASES)}, got {basis!r}")
+
+
+def _validate_positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_non_negative_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be an integer >= 0, got {value!r}")
+    return value
+
+
+def _validate_non_blank_line(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+    return value
+
+
+def _validate_optional_non_blank_line(name: str, value: object) -> str | None:
+    if value is None:
+        return None
+    return _validate_non_blank_line(name, value)
+
+
+def _validate_id_sequence(name: str, item_name: str, values: object) -> list[int]:
+    if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Iterable):
+        raise ValueError(f"{name} must be a sequence of integers >= 1")
+    return [_validate_positive_int(item_name, item) for item in values]
+
+
+def _validate_vote_statuses(vote_statuses: object) -> list[str]:
+    if isinstance(vote_statuses, (str, bytes, bytearray, Mapping)) or not isinstance(
+        vote_statuses, Iterable
+    ):
+        raise ValueError("vote_statuses must be a sequence of non-blank strings")
+    return [_validate_non_blank_line("vote_statuses item", status) for status in vote_statuses]
+
+
+def _validate_evidence_sources(
+    evidence_sources: object,
+) -> dict[int, tuple[str | None, str | None]]:
+    if evidence_sources is None:
+        return {}
+    if not isinstance(evidence_sources, Mapping):
+        raise ValueError(
+            f"evidence_sources must be a mapping or None, got {type(evidence_sources).__name__}"
+        )
+    validated: dict[int, tuple[str | None, str | None]] = {}
+    for chunk_id, value in evidence_sources.items():
+        # Existing callers/tests (e.g. test_export_tier) pass 0-based synthetic chunk ids.
+        _validate_non_negative_int("evidence_sources key", chunk_id)
+        if not isinstance(value, tuple) or len(value) != 2:
+            raise ValueError(
+                f"evidence_sources values must be (tier, kind) 2-tuples, got {value!r}"
+            )
+        tier, kind = value
+        if tier is not None and (not isinstance(tier, str) or tier not in SOURCE_TIERS):
+            raise ValueError(
+                f"evidence_sources tier must be None or one of {', '.join(SOURCE_TIERS)}, "
+                f"got {tier!r}"
+            )
+        if kind is not None and (not isinstance(kind, str) or kind not in PAGE_KINDS):
+            raise ValueError(
+                f"evidence_sources kind must be None or one of {', '.join(PAGE_KINDS)}, "
+                f"got {kind!r}"
+            )
+        validated[chunk_id] = (tier, kind)
+    return validated
+
+
+def _validate_assessment_write(
+    *,
+    entity_id: int,
+    criterion_id: str,
+    extraction: Extraction,
+    route: Route,
+    rubric_version: str,
+    extractor_model: str,
+    verifier_model: str,
+    run_id: int,
+    retrieved_chunk_ids: Sequence[int],
+    evidence_sources: Mapping[int, tuple[str | None, str | None]] | None,
+    pipeline: str,
+    abstain_reason: str | None,
+    entity_brief_id: int | None,
+    basis: str | None,
+    precap_status: str | None,
+    cap_reason: str | None,
+    own_abstain_reason: str | None,
+    vote_statuses: Sequence[str],
+    criterion_sha256: str | None,
+) -> tuple[list[int], dict[int, tuple[str | None, str | None]], list[str]]:
+    _validate_positive_int("entity_id", entity_id)
+    _validate_positive_int("run_id", run_id)
+    _validate_non_blank_line("criterion_id", criterion_id)
+    _validate_non_blank_line("rubric_version", rubric_version)
+    _validate_non_blank_line("extractor_model", extractor_model)
+    _validate_non_blank_line("verifier_model", verifier_model)
+    if not isinstance(extraction, Extraction):
+        raise ValueError(f"extraction must be an Extraction, got {type(extraction).__name__}")
+    if not isinstance(route, Route):
+        raise ValueError(f"route must be a Route, got {type(route).__name__}")
+    if not isinstance(pipeline, str) or pipeline not in _PIPELINES:
+        raise ValueError(f"pipeline must be one of {', '.join(_PIPELINES)}, got {pipeline!r}")
+    if entity_brief_id is not None:
+        _validate_positive_int("entity_brief_id", entity_brief_id)
+    _validate_optional_non_blank_line("abstain_reason", abstain_reason)
+    _validate_optional_non_blank_line("precap_status", precap_status)
+    _validate_optional_non_blank_line("cap_reason", cap_reason)
+    _validate_optional_non_blank_line("own_abstain_reason", own_abstain_reason)
+    _validate_optional_non_blank_line("criterion_sha256", criterion_sha256)
+    check_basis(basis)
+    validated_chunk_ids = _validate_id_sequence(
+        "retrieved_chunk_ids", "retrieved_chunk_id", retrieved_chunk_ids
+    )
+    validated_sources = _validate_evidence_sources(evidence_sources)
+    validated_votes = _validate_vote_statuses(vote_statuses)
+    return validated_chunk_ids, validated_sources, validated_votes
 
 
 class AssessmentRow(Base):
@@ -335,9 +462,29 @@ def record_assessment(
     stored as ``omitted_chunks`` (AS-21). ``basis`` (SO-04) is checked by :func:`check_basis`
     before anything is written.
     """
-    check_basis(basis)
+    validated_chunk_ids, validated_sources, validated_votes = _validate_assessment_write(
+        entity_id=entity_id,
+        criterion_id=criterion_id,
+        extraction=extraction,
+        route=route,
+        rubric_version=rubric_version,
+        extractor_model=extractor_model,
+        verifier_model=verifier_model,
+        run_id=run_id,
+        retrieved_chunk_ids=retrieved_chunk_ids,
+        evidence_sources=evidence_sources,
+        pipeline=pipeline,
+        abstain_reason=abstain_reason,
+        entity_brief_id=entity_brief_id,
+        basis=basis,
+        precap_status=precap_status,
+        cap_reason=cap_reason,
+        own_abstain_reason=own_abstain_reason,
+        vote_statuses=vote_statuses,
+        criterion_sha256=criterion_sha256,
+    )
     with Session(engine) as session, session.begin():
-        return write_assessment(
+        return _write_assessment_validated(
             session,
             entity_id=entity_id,
             criterion_id=criterion_id,
@@ -347,8 +494,8 @@ def record_assessment(
             extractor_model=extractor_model,
             verifier_model=verifier_model,
             run_id=run_id,
-            retrieved_chunk_ids=retrieved_chunk_ids,
-            evidence_sources=evidence_sources,
+            retrieved_chunk_ids=validated_chunk_ids,
+            evidence_sources=validated_sources,
             pipeline=pipeline,
             abstain_reason=abstain_reason,
             entity_brief_id=entity_brief_id,
@@ -356,7 +503,7 @@ def record_assessment(
             precap_status=precap_status,
             cap_reason=cap_reason,
             own_abstain_reason=own_abstain_reason,
-            vote_statuses=vote_statuses,
+            vote_statuses=validated_votes,
             criterion_sha256=criterion_sha256,
         )
 
@@ -389,8 +536,75 @@ def write_assessment(
     ES-01: lets :func:`core.inference_store.record_inferred` write a group-attributed cell with
     basis ``inferred`` and its inference record in one transaction.
     """
-    check_basis(basis)
-    sources = evidence_sources or {}
+    validated_chunk_ids, validated_sources, validated_votes = _validate_assessment_write(
+        entity_id=entity_id,
+        criterion_id=criterion_id,
+        extraction=extraction,
+        route=route,
+        rubric_version=rubric_version,
+        extractor_model=extractor_model,
+        verifier_model=verifier_model,
+        run_id=run_id,
+        retrieved_chunk_ids=retrieved_chunk_ids,
+        evidence_sources=evidence_sources,
+        pipeline=pipeline,
+        abstain_reason=abstain_reason,
+        entity_brief_id=entity_brief_id,
+        basis=basis,
+        precap_status=precap_status,
+        cap_reason=cap_reason,
+        own_abstain_reason=own_abstain_reason,
+        vote_statuses=vote_statuses,
+        criterion_sha256=criterion_sha256,
+    )
+    return _write_assessment_validated(
+        session,
+        entity_id=entity_id,
+        criterion_id=criterion_id,
+        extraction=extraction,
+        route=route,
+        rubric_version=rubric_version,
+        extractor_model=extractor_model,
+        verifier_model=verifier_model,
+        run_id=run_id,
+        retrieved_chunk_ids=validated_chunk_ids,
+        evidence_sources=validated_sources,
+        pipeline=pipeline,
+        abstain_reason=abstain_reason,
+        entity_brief_id=entity_brief_id,
+        basis=basis,
+        precap_status=precap_status,
+        cap_reason=cap_reason,
+        own_abstain_reason=own_abstain_reason,
+        vote_statuses=validated_votes,
+        criterion_sha256=criterion_sha256,
+    )
+
+
+def _write_assessment_validated(
+    session: Session,
+    *,
+    entity_id: int,
+    criterion_id: str,
+    extraction: Extraction,
+    route: Route,
+    rubric_version: str,
+    extractor_model: str,
+    verifier_model: str,
+    run_id: int,
+    retrieved_chunk_ids: Sequence[int],
+    evidence_sources: Mapping[int, tuple[str | None, str | None]],
+    pipeline: str,
+    abstain_reason: str | None,
+    entity_brief_id: int | None,
+    basis: str | None,
+    precap_status: str | None,
+    cap_reason: str | None,
+    own_abstain_reason: str | None,
+    vote_statuses: Sequence[str],
+    criterion_sha256: str | None,
+) -> int:
+    sources = evidence_sources
     row = AssessmentRow(
         entity_id=entity_id,
         criterion_id=criterion_id,
@@ -537,11 +751,19 @@ def iter_current_assessments(
     Production callers: ``app.cli.run_export``, ``app.cli.run_scores_export`` and
     :func:`current_assessments`.
     """
-    if batch_size < 1:
-        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
-    if entity_ids is not None and not entity_ids:
+    _validate_positive_int("batch_size", batch_size)
+    if entity_id is not None:
+        _validate_positive_int("entity_id", entity_id)
+    validated_entity_ids = (
+        None if entity_ids is None else _validate_id_sequence("entity_ids", "entity_id", entity_ids)
+    )
+    _validate_optional_non_blank_line("criterion_id", criterion_id)
+    _validate_optional_non_blank_line("rubric_version", rubric_version)
+    if validated_entity_ids is not None and not validated_entity_ids:
         return iter(())
-    return _iter_current(engine, entity_id, entity_ids, criterion_id, rubric_version, batch_size)
+    return _iter_current(
+        engine, entity_id, validated_entity_ids, criterion_id, rubric_version, batch_size
+    )
 
 
 def merged_entities() -> sa.Select[Any]:

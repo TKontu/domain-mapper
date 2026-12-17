@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -12,12 +13,15 @@ from sqlalchemy.orm import Session
 
 from core.assess import Extraction, Quote
 from core.assessment_store import (
+    _INFERENCE_WRITE,
     AssessmentRow,
     CurrentEvidence,
     EvidenceRow,
+    check_basis,
     current_assessments,
     iter_current_assessments,
     record_assessment,
+    write_assessment,
 )
 from core.entity_store import Entity
 from core.migrate import migrate_additive
@@ -506,3 +510,340 @@ def test_omitted_chunks_stored_and_old_schema_gains_it(tmp_path) -> None:  # AS-
         assert [r.omitted_chunks for r in rows] == [None, 3]
     finally:
         engine.dispose()
+
+
+# --- CORE-774A: upfront input validation -----------------------------------------------------
+
+
+class _UnreachableEngine:
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"engine should not be touched before validation ({name})")
+
+
+class _UnreachableSession:
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"session should not be touched before validation ({name})")
+
+
+def _valid_write_kwargs() -> dict[str, Any]:
+    return {
+        "entity_id": 1,
+        "criterion_id": CRIT,
+        "extraction": extraction(),
+        "route": Route("accept", "high", "ok"),
+        "rubric_version": RUBRIC_VERSION,
+        "extractor_model": "extractor-x",
+        "verifier_model": "verifier-y",
+        "run_id": 1,
+    }
+
+
+@pytest.mark.parametrize("basis", [None, "stated", "asserted"])
+def test_check_basis_accepts_valid_direct_values(basis: str | None) -> None:
+    check_basis(basis)
+
+
+def test_check_basis_inferred_requires_context_var() -> None:
+    with pytest.raises(ValueError, match="inference record"):
+        check_basis("inferred")
+    token = _INFERENCE_WRITE.set(True)
+    try:
+        check_basis("inferred")
+    finally:
+        _INFERENCE_WRITE.reset(token)
+
+
+@pytest.mark.parametrize(
+    "bad_basis",
+    ["", "   ", "bogus", "stated\n", 123, True, False, b"stated", ["stated"], object()],
+)
+def test_check_basis_rejects_invalid_and_non_str(bad_basis: Any) -> None:
+    with pytest.raises(ValueError, match="basis"):
+        check_basis(bad_basis)
+
+
+_BAD_WRITE_KWARGS: list[dict[str, Any]] = [
+    {"entity_id": 0},
+    {"entity_id": -1},
+    {"entity_id": True},
+    {"entity_id": False},
+    {"entity_id": "1"},
+    {"entity_id": 1.5},
+    {"entity_id": None},
+    {"run_id": 0},
+    {"run_id": -1},
+    {"run_id": True},
+    {"run_id": False},
+    {"run_id": "1"},
+    {"run_id": 1.5},
+    {"run_id": None},
+    {"criterion_id": ""},
+    {"criterion_id": "   "},
+    {"criterion_id": "c\n1"},
+    {"criterion_id": "c\r1"},
+    {"criterion_id": 123},
+    {"criterion_id": None},
+    {"rubric_version": ""},
+    {"rubric_version": "   "},
+    {"rubric_version": "1\n2"},
+    {"rubric_version": "1\r2"},
+    {"rubric_version": 1},
+    {"rubric_version": None},
+    {"extractor_model": ""},
+    {"extractor_model": "   "},
+    {"extractor_model": "m\nx"},
+    {"extractor_model": "m\rx"},
+    {"extractor_model": 123},
+    {"extractor_model": None},
+    {"verifier_model": ""},
+    {"verifier_model": "   "},
+    {"verifier_model": "v\nx"},
+    {"verifier_model": "v\rx"},
+    {"verifier_model": 123},
+    {"verifier_model": None},
+    {"extraction": None},
+    {"extraction": "strong"},
+    {"extraction": {}},
+    {"extraction": object()},
+    {"route": None},
+    {"route": "accept"},
+    {"route": {}},
+    {"route": object()},
+    {"pipeline": ""},
+    {"pipeline": "other"},
+    {"pipeline": "flat\n"},
+    {"pipeline": 123},
+    {"pipeline": None},
+    {"pipeline": True},
+    {"entity_brief_id": 0},
+    {"entity_brief_id": -1},
+    {"entity_brief_id": True},
+    {"entity_brief_id": False},
+    {"entity_brief_id": "1"},
+    {"entity_brief_id": 1.5},
+    {"abstain_reason": ""},
+    {"abstain_reason": "   "},
+    {"abstain_reason": "a\nb"},
+    {"abstain_reason": "a\rb"},
+    {"abstain_reason": 123},
+    {"abstain_reason": True},
+    {"precap_status": ""},
+    {"precap_status": "   "},
+    {"precap_status": "s\nb"},
+    {"precap_status": "s\rb"},
+    {"precap_status": 123},
+    {"precap_status": False},
+    {"cap_reason": ""},
+    {"cap_reason": "   "},
+    {"cap_reason": "r\nb"},
+    {"cap_reason": "r\rb"},
+    {"cap_reason": 123},
+    {"own_abstain_reason": ""},
+    {"own_abstain_reason": "   "},
+    {"own_abstain_reason": "o\nb"},
+    {"own_abstain_reason": "o\rb"},
+    {"own_abstain_reason": 123},
+    {"criterion_sha256": ""},
+    {"criterion_sha256": "   "},
+    {"criterion_sha256": "abc\n"},
+    {"criterion_sha256": "abc\r"},
+    {"criterion_sha256": 123},
+    {"basis": "inferred"},
+    {"basis": "bogus"},
+    {"basis": ""},
+    {"basis": 123},
+    {"basis": True},
+    {"basis": b"stated"},
+    {"retrieved_chunk_ids": "12"},
+    {"retrieved_chunk_ids": b"12"},
+    {"retrieved_chunk_ids": bytearray(b"12")},
+    {"retrieved_chunk_ids": 123},
+    {"retrieved_chunk_ids": None},
+    {"retrieved_chunk_ids": {1: 2}},
+    {"retrieved_chunk_ids": [0]},
+    {"retrieved_chunk_ids": [-1]},
+    {"retrieved_chunk_ids": [True]},
+    {"retrieved_chunk_ids": [False]},
+    {"retrieved_chunk_ids": ["1"]},
+    {"retrieved_chunk_ids": [1, 0]},
+    {"retrieved_chunk_ids": [1, True]},
+    {"evidence_sources": []},
+    {"evidence_sources": "abc"},
+    {"evidence_sources": 123},
+    {"evidence_sources": {-1: ("registry", "dedicated")}},
+    {"evidence_sources": {True: ("registry", "dedicated")}},
+    {"evidence_sources": {False: ("registry", "dedicated")}},
+    {"evidence_sources": {"1": ("registry", "dedicated")}},
+    {"evidence_sources": {1.5: ("registry", "dedicated")}},
+    {"evidence_sources": {1: ("registry",)}},
+    {"evidence_sources": {1: ("registry", "dedicated", "extra")}},
+    {"evidence_sources": {1: ["registry", "dedicated"]}},
+    {"evidence_sources": {1: "registry"}},
+    {"evidence_sources": {1: None}},
+    {"evidence_sources": {1: ("bogus", "dedicated")}},
+    {"evidence_sources": {1: ("", "dedicated")}},
+    {"evidence_sources": {1: (123, "dedicated")}},
+    {"evidence_sources": {1: ("registry", "bogus")}},
+    {"evidence_sources": {1: ("registry", "")}},
+    {"evidence_sources": {1: ("registry", 123)}},
+    {"vote_statuses": "strong"},
+    {"vote_statuses": b"strong"},
+    {"vote_statuses": bytearray(b"strong")},
+    {"vote_statuses": 123},
+    {"vote_statuses": None},
+    {"vote_statuses": {"strong": 1}},
+    {"vote_statuses": [""]},
+    {"vote_statuses": ["   "]},
+    {"vote_statuses": ["strong\n"]},
+    {"vote_statuses": ["strong\r"]},
+    {"vote_statuses": [123]},
+    {"vote_statuses": [None]},
+    {"vote_statuses": ["strong", ""]},
+]
+
+
+@pytest.mark.parametrize("bad_kwargs", _BAD_WRITE_KWARGS)
+def test_record_assessment_rejects_invalid_inputs_before_engine(
+    bad_kwargs: dict[str, Any],
+) -> None:
+    kwargs = {**_valid_write_kwargs(), **bad_kwargs}
+    with pytest.raises(ValueError):
+        record_assessment(_UnreachableEngine(), **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_kwargs", _BAD_WRITE_KWARGS)
+def test_write_assessment_rejects_invalid_inputs_before_session(
+    bad_kwargs: dict[str, Any],
+) -> None:
+    kwargs = {**_valid_write_kwargs(), **bad_kwargs}
+    with pytest.raises(ValueError):
+        write_assessment(_UnreachableSession(), **kwargs)  # type: ignore[arg-type]
+
+
+def test_record_assessment_accepts_generators_and_zero_evidence_source_key(engine) -> None:
+    from core.assessment_store import AssessmentRetrievalRow, AssessmentVoteRow
+
+    eid, rid = add_entity(engine), add_run(engine)
+    q0 = Quote(0, "quote zero", True, "exact", (0, 10))
+    aid = record_assessment(
+        engine,
+        entity_id=eid,
+        criterion_id=CRIT,
+        extraction=extraction(q0),
+        route=Route("accept", "high", "ok"),
+        rubric_version=RUBRIC_VERSION,
+        extractor_model="e",
+        verifier_model="v",
+        run_id=rid,
+        retrieved_chunk_ids=(cid for cid in (4, 2)),  # type: ignore[arg-type]
+        evidence_sources={0: ("marketing_page", None)},
+        pipeline="staged",
+        vote_statuses=(s for s in ("strong", "weak")),  # type: ignore[arg-type]
+    )
+    with Session(engine) as session:
+        retrievals = list(
+            session.scalars(sa.select(AssessmentRetrievalRow).order_by(AssessmentRetrievalRow.rank))
+        )
+        votes = list(
+            session.scalars(sa.select(AssessmentVoteRow).order_by(AssessmentVoteRow.sample))
+        )
+    assert [(r.assessment_id, r.chunk_id, r.rank) for r in retrievals] == [
+        (aid, 4, 0),
+        (aid, 2, 1),
+    ]
+    assert [(v.assessment_id, v.sample, v.status) for v in votes] == [
+        (aid, 0, "strong"),
+        (aid, 1, "weak"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"entity_id": 0},
+        {"entity_id": -1},
+        {"entity_id": True},
+        {"entity_id": False},
+        {"entity_id": "1"},
+        {"entity_id": 1.5},
+        {"criterion_id": ""},
+        {"criterion_id": "   "},
+        {"criterion_id": "c\n1"},
+        {"criterion_id": "c\r1"},
+        {"criterion_id": 123},
+        {"rubric_version": ""},
+        {"rubric_version": "   "},
+        {"rubric_version": "1\n"},
+        {"rubric_version": "1\r"},
+        {"rubric_version": 1},
+    ],
+)
+def test_current_assessments_rejects_invalid_inputs_before_engine(
+    bad_kwargs: dict[str, Any],
+) -> None:
+    with pytest.raises(ValueError):
+        current_assessments(_UnreachableEngine(), **bad_kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"batch_size": 0},
+        {"batch_size": -1},
+        {"batch_size": True},
+        {"batch_size": False},
+        {"batch_size": "10"},
+        {"batch_size": 1.5},
+        {"batch_size": None},
+        {"entity_id": 0},
+        {"entity_id": -1},
+        {"entity_id": True},
+        {"entity_id": False},
+        {"entity_id": "1"},
+        {"entity_id": 1.5},
+        {"entity_ids": "12"},
+        {"entity_ids": b"12"},
+        {"entity_ids": bytearray(b"12")},
+        {"entity_ids": 123},
+        {"entity_ids": {1: 2}},
+        {"entity_ids": [0]},
+        {"entity_ids": [-1]},
+        {"entity_ids": [True]},
+        {"entity_ids": [False]},
+        {"entity_ids": ["1"]},
+        {"entity_ids": [1, 0]},
+        {"entity_ids": [1, True]},
+        {"criterion_id": ""},
+        {"criterion_id": "   "},
+        {"criterion_id": "c\n1"},
+        {"criterion_id": "c\r1"},
+        {"criterion_id": 123},
+        {"rubric_version": ""},
+        {"rubric_version": "   "},
+        {"rubric_version": "1\n"},
+        {"rubric_version": "1\r"},
+        {"rubric_version": 1},
+        {"entity_ids": [], "batch_size": 0},
+        {"entity_ids": [], "criterion_id": ""},
+    ],
+)
+def test_iter_current_assessments_rejects_invalid_inputs_eagerly_before_engine(
+    bad_kwargs: dict[str, Any],
+) -> None:
+    # Call without consuming the iterator: validation must happen eagerly.
+    with pytest.raises(ValueError):
+        iter_current_assessments(_UnreachableEngine(), **bad_kwargs)  # type: ignore[arg-type]
+
+
+def test_iter_current_empty_entity_ids_does_not_touch_engine() -> None:
+    assert list(iter_current_assessments(_UnreachableEngine(), entity_ids=[])) == []  # type: ignore[arg-type]
+    assert list(iter_current_assessments(_UnreachableEngine(), entity_ids=(i for i in ()))) == []  # type: ignore[arg-type]
+
+
+def test_iter_current_accepts_generator_entity_ids(engine) -> None:
+    a, b = add_entity(engine, "Acme"), add_entity(engine, "Bolt")
+    rid = add_run(engine)
+    aid = record_v(engine, a, rid, criterion_id="c1")
+    record_v(engine, b, rid, criterion_id="c1")
+    got = list(iter_current_assessments(engine, entity_ids=(x for x in (a,))))  # type: ignore[arg-type]
+    assert [r.id for r in got] == [aid]
