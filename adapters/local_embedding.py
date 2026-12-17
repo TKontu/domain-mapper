@@ -64,9 +64,9 @@ def _as_list(value: Any) -> Any:
 
 
 def _normalised(vector: list[float]) -> list[float]:
-    norm = math.sqrt(sum(x * x for x in vector))
-    if norm == 0.0:
-        raise EmbeddingShapeError("model returned a zero embedding")
+    norm = math.hypot(*vector)
+    if norm == 0.0 or not math.isfinite(norm):
+        raise EmbeddingShapeError("model returned a zero or non-finite embedding")
     return [x / norm for x in vector]
 
 
@@ -76,12 +76,19 @@ class _LazyModel:
     def __init__(self, model: str, device: str, loader: Loader) -> None:
         self.model = _require_text(model, "model")
         self._device = _require_text(device, "device")
+        if not callable(loader):
+            raise ValueError("loader must be callable")
         self._loader = loader
         self._loaded: Any = None
 
     def _get(self) -> Any:
         if self._loaded is None:
-            self._loaded = self._loader(self.model, self._device)
+            try:
+                self._loaded = self._loader(self.model, self._device)
+            except EmbeddingError:
+                raise
+            except Exception as exc:
+                raise EmbeddingError(f"local model load failed: {type(exc).__name__}") from None
         return self._loaded
 
 
@@ -108,7 +115,14 @@ class LocalEmbedder(_LazyModel):
         width: int | None = None
         for start in range(0, len(items), self._batch_size):
             batch = items[start : start + self._batch_size]
-            rows = _as_list(encoder.encode(batch, batch_size=len(batch), normalize_embeddings=True))
+            try:
+                rows = _as_list(
+                    encoder.encode(batch, batch_size=len(batch), normalize_embeddings=True)
+                )
+            except EmbeddingError:
+                raise
+            except Exception as exc:
+                raise EmbeddingError(f"local embed failed: {type(exc).__name__}") from None
             if not isinstance(rows, list) or len(rows) != len(batch):
                 count = len(rows) if isinstance(rows, list) else 0
                 raise EmbeddingShapeError(
@@ -142,7 +156,13 @@ class LocalReranker(_LazyModel):
         limit = _require_positive_int(top_n, "top_n")
         if not items:
             return []
-        scores = _as_list(self._get().predict([(query_text, doc) for doc in items]))
+        reranker = self._get()
+        try:
+            scores = _as_list(reranker.predict([(query_text, doc) for doc in items]))
+        except EmbeddingError:
+            raise
+        except Exception as exc:
+            raise EmbeddingError(f"local rerank failed: {type(exc).__name__}") from None
         if not isinstance(scores, list) or len(scores) != len(items):
             raise EmbeddingShapeError("model returned a score count unlike the documents")
         hits: list[RerankHit] = []
