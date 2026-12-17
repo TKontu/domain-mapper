@@ -17,8 +17,9 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from adapters.parser import InMemoryParser, ParsedDocument
+from core import chunk_store
 from core.boilerplate import strip_entity_boilerplate
-from core.chunk_store import ChunkRow, store_chunks
+from core.chunk_store import ChunkRow, chunk_row, store_chunks
 from core.chunking import Chunk
 from core.parse_chunk import parse_and_chunk
 from core.runs import create_all
@@ -373,3 +374,72 @@ class TestParsedChunks(StoreFixture):
             current = set(session.scalars(latest_snapshot_ids(1)))
         assert current == set(pages)
         assert old not in current
+
+
+class TestValidation(StoreFixture):
+    @pytest.mark.parametrize("bad_snapshot_id", [0, -1, True, False, "1", 1.5, None])
+    def test_store_chunks_rejects_invalid_snapshot_id_before_session(
+        self, monkeypatch: pytest.MonkeyPatch, bad_snapshot_id: object
+    ) -> None:
+        store_chunks(self.engine, 1, [make_chunk(0, text="kept")])
+
+        def fail_session(*args: object, **kwargs: object) -> object:
+            raise AssertionError("Session must not open on invalid input")
+
+        def untouched() -> Iterator[Chunk]:
+            raise AssertionError("input must not be consumed")
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(chunk_store, "Session", fail_session)
+        with pytest.raises(ValueError, match="snapshot_id"):
+            store_chunks(self.engine, bad_snapshot_id, untouched())  # type: ignore[arg-type]
+
+        monkeypatch.undo()
+        assert [row.text for row in rows_for(self.engine, 1)] == ["kept"]
+
+    @pytest.mark.parametrize("bad_batch_size", [0, -3, True, False, "5", 2.5, None])
+    def test_store_chunks_rejects_invalid_batch_size_before_session(
+        self, monkeypatch: pytest.MonkeyPatch, bad_batch_size: object
+    ) -> None:
+        store_chunks(self.engine, 1, [make_chunk(0, text="kept")])
+
+        def fail_session(*args: object, **kwargs: object) -> object:
+            raise AssertionError("Session must not open on invalid input")
+
+        def untouched() -> Iterator[Chunk]:
+            raise AssertionError("input must not be consumed")
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(chunk_store, "Session", fail_session)
+        with pytest.raises(ValueError, match="batch_size"):
+            store_chunks(
+                self.engine,
+                1,
+                untouched(),
+                batch_size=bad_batch_size,  # type: ignore[arg-type]
+            )
+
+        monkeypatch.undo()
+        assert [row.text for row in rows_for(self.engine, 1)] == ["kept"]
+
+    def test_store_chunks_rolls_back_on_malformed_item_in_iterator(self) -> None:
+        store_chunks(self.engine, 1, [make_chunk(0, text="old a"), make_chunk(1, text="old b")])
+
+        def malformed() -> Iterator[object]:
+            yield make_chunk(0, text="new a")
+            yield "not-a-chunk"
+
+        with pytest.raises(ValueError, match="chunk"):
+            store_chunks(self.engine, 1, malformed(), batch_size=1)  # type: ignore[arg-type]
+
+        assert [row.text for row in rows_for(self.engine, 1)] == ["old a", "old b"]
+
+    @pytest.mark.parametrize("bad_snapshot_id", [0, -2, True, False, "1", 1.5, None])
+    def test_chunk_row_rejects_invalid_snapshot_id(self, bad_snapshot_id: object) -> None:
+        with pytest.raises(ValueError, match="snapshot_id"):
+            chunk_row(bad_snapshot_id, make_chunk(0))  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("bad_chunk", [None, "chunk", {"seq": 0}, 42])
+    def test_chunk_row_rejects_non_chunk(self, bad_chunk: object) -> None:
+        with pytest.raises(ValueError, match="chunk"):
+            chunk_row(1, bad_chunk)  # type: ignore[arg-type]

@@ -90,6 +90,11 @@ PRESENT_CHUNK_SQL: Final = (
 """:func:`present_chunk` for readers in plain SQL; the chunk table is ``c`` there."""
 
 
+def _validate_positive_int(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1")
+
+
 def store_chunks(
     engine: Engine,
     snapshot_id: int,
@@ -98,8 +103,8 @@ def store_chunks(
     batch_size: int = DEFAULT_BATCH_SIZE,
 ) -> int:
     """Replace ``snapshot_id``'s chunk rows with ``chunks``; return rows written."""
-    if batch_size < 1:
-        raise ValueError("batch_size must be at least 1")
+    _validate_positive_int(snapshot_id, "snapshot_id")
+    _validate_positive_int(batch_size, "batch_size")
 
     written = 0
     with Session(engine) as session, session.begin():
@@ -122,6 +127,9 @@ def store_chunks(
 
 def chunk_row(snapshot_id: int, chunk: Chunk) -> ChunkRow:
     """The new row of one parsed ``chunk``, without a vector."""
+    _validate_positive_int(snapshot_id, "snapshot_id")
+    if not isinstance(chunk, Chunk):
+        raise ValueError("chunk must be a Chunk")
     return ChunkRow(
         snapshot_id=snapshot_id,
         seq=chunk.seq,

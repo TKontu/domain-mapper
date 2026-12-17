@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from adapters.fetcher import FetchResult
+from core import snapshot_store
 from core.chunk_store import ChunkRow, store_chunks
 from core.chunking import Chunk
 from core.runs import create_all
@@ -204,6 +205,123 @@ class TestValidation(StoreFixture):
             )
 
         assert [item.id for item in rows(self.engine)] == [snapshot_id]
+
+    @pytest.mark.parametrize("bad_entity_id", [0, -1, True, False, "1", 1.5])
+    def test_invalid_entity_id_raises_before_session_opens(
+        self, monkeypatch: pytest.MonkeyPatch, bad_entity_id: object
+    ) -> None:
+        def fail_session(*args: object, **kwargs: object) -> object:
+            raise AssertionError("Session must not open on invalid input")
+
+        monkeypatch.setattr(snapshot_store, "Session", fail_session)
+        with pytest.raises(ValueError, match="entity_id"):
+            record_snapshot(
+                self.engine,
+                entity_id=bad_entity_id,  # type: ignore[arg-type]
+                url=URL,
+                result=make_result(),
+                source_kind="page",
+            )
+
+    @pytest.mark.parametrize("bad_run_id", [0, -5, True, False, "9", 2.0])
+    def test_invalid_run_id_raises_before_session_opens(
+        self, monkeypatch: pytest.MonkeyPatch, bad_run_id: object
+    ) -> None:
+        def fail_session(*args: object, **kwargs: object) -> object:
+            raise AssertionError("Session must not open on invalid input")
+
+        monkeypatch.setattr(snapshot_store, "Session", fail_session)
+        with pytest.raises(ValueError, match="run_id"):
+            record_snapshot(
+                self.engine,
+                entity_id=1,
+                url=URL,
+                result=make_result(),
+                source_kind="page",
+                run_id=bad_run_id,  # type: ignore[arg-type]
+            )
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        ["   ", "\t", "https://example.test/\npage", "https://example.test/\rpage", 123, None],
+    )
+    def test_invalid_url_raises_before_session_opens(
+        self, monkeypatch: pytest.MonkeyPatch, bad_url: object
+    ) -> None:
+        def fail_session(*args: object, **kwargs: object) -> object:
+            raise AssertionError("Session must not open on invalid input")
+
+        monkeypatch.setattr(snapshot_store, "Session", fail_session)
+        with pytest.raises(ValueError, match="url"):
+            record_snapshot(
+                self.engine,
+                entity_id=1,
+                url=bad_url,  # type: ignore[arg-type]
+                result=make_result(),
+                source_kind="page",
+            )
+
+    @pytest.mark.parametrize(
+        "bad_source_kind",
+        ["   ", "\t", "page\nnext", "page\rnext", 42, None],
+    )
+    def test_invalid_source_kind_raises_before_session_opens(
+        self, monkeypatch: pytest.MonkeyPatch, bad_source_kind: object
+    ) -> None:
+        def fail_session(*args: object, **kwargs: object) -> object:
+            raise AssertionError("Session must not open on invalid input")
+
+        monkeypatch.setattr(snapshot_store, "Session", fail_session)
+        with pytest.raises(ValueError, match="source_kind"):
+            record_snapshot(
+                self.engine,
+                entity_id=1,
+                url=URL,
+                result=make_result(),
+                source_kind=bad_source_kind,  # type: ignore[arg-type]
+            )
+
+    @pytest.mark.parametrize("bad_result", [None, "not-a-result", {"final_url": FINAL_URL}, 123])
+    def test_non_fetch_result_raises_before_session_opens(
+        self, monkeypatch: pytest.MonkeyPatch, bad_result: object
+    ) -> None:
+        def fail_session(*args: object, **kwargs: object) -> object:
+            raise AssertionError("Session must not open on invalid input")
+
+        monkeypatch.setattr(snapshot_store, "Session", fail_session)
+        with pytest.raises(ValueError, match="result"):
+            record_snapshot(
+                self.engine,
+                entity_id=1,
+                url=URL,
+                result=bad_result,  # type: ignore[arg-type]
+                source_kind="page",
+            )
+
+    @pytest.mark.parametrize("bad_entity_id", [0, -1, True, False, "1", 1.5])
+    def test_latest_snapshot_ids_rejects_invalid_entity_id(self, bad_entity_id: object) -> None:
+        with pytest.raises(ValueError, match="entity_id"):
+            latest_snapshot_ids(bad_entity_id)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "bad_as_of",
+        [
+            datetime(2026, 11, 25, 12, 30, 45),
+            "2026-11-25T12:30:45Z",
+            12345,
+        ],
+    )
+    def test_latest_snapshot_ids_rejects_naive_or_non_datetime_as_of(
+        self, bad_as_of: object
+    ) -> None:
+        with pytest.raises(ValueError, match="as_of"):
+            latest_snapshot_ids(as_of=bad_as_of)  # type: ignore[arg-type]
+
+    def test_latest_snapshot_ids_accepts_none_and_aware_as_of(self) -> None:
+        stmt = latest_snapshot_ids(1, as_of=FETCHED_AT)
+        assert stmt is not None
+        stmt_none = latest_snapshot_ids(None, as_of=None)
+        assert stmt_none is not None
 
 
 class TestSchema(StoreFixture):
