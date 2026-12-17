@@ -237,6 +237,41 @@ class ResponseSizeCapTests(_HardeningTestCase):
             client.complete(PROMPT, purpose="screen", run_id=self.run_id)
         self.assertEqual(str(ctx.exception), f"response exceeds {limit} bytes")
 
+    def test_monkeypatched_urllib_transport_accepts_protocol_and_enforces_cap(self) -> None:
+        ok_raw = _openai_bytes("ok")
+        oversized_raw = _openai_bytes(SECRET_BODY)
+        limit = len(oversized_raw) - 1
+        self.assertLessEqual(len(ok_raw), limit)
+        responses = iter(
+            (
+                HttpResponse(status=200, body=ok_raw),
+                HttpResponse(status=200, body=oversized_raw),
+            )
+        )
+
+        def strict_transport(
+            url: str, *, headers: Any, body: bytes, timeout: float
+        ) -> HttpResponse:
+            del url, headers, body, timeout
+            return next(responses)
+
+        with mock.patch.object(llm_mod, "urllib_transport", strict_transport):
+            client = OpenAICompatibleLLM(
+                "http://gateway:8000/v1",
+                "local-small",
+                db=self.engine,
+                max_response_bytes=limit,
+            )
+            self.assertIs(client.transport, strict_transport)
+            result = client.complete(PROMPT, purpose="screen", run_id=self.run_id)
+            self.assertEqual(result.text, "ok")
+
+            with self.assertRaises(LlmError) as ctx:
+                client.complete(PROMPT, purpose="screen", run_id=self.run_id)
+            self.assertEqual(str(ctx.exception), f"response exceeds {limit} bytes")
+            self.assertNotIn(SECRET_BODY, str(ctx.exception))
+            self.assertNotIn(PROMPT, str(ctx.exception))
+
 
 class HttpErrorCloseTests(unittest.TestCase):
     def test_urllib_transport_closes_http_error(self) -> None:

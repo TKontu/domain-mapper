@@ -200,6 +200,9 @@ def urllib_transport(
         raise LlmError(f"transport failed: {type(exc).__name__}") from None
 
 
+_DEFAULT_URLLIB_TRANSPORT: Final = urllib_transport
+
+
 def _require_text(value: str, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-empty string")
@@ -437,8 +440,8 @@ class _BaseHttpLLM:
         retries = HTTP_RETRIES
         while True:
             try:
-                if self.transport is urllib_transport:
-                    response = urllib_transport(
+                if self.transport is _DEFAULT_URLLIB_TRANSPORT:
+                    response = _DEFAULT_URLLIB_TRANSPORT(
                         url,
                         headers=headers,
                         body=body,
