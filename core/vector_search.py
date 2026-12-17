@@ -73,14 +73,19 @@ def search_chunks_by_vector(
     """Return up to ``limit`` chunks by cosine score, score desc then chunk_id asc.
 
     With ``furniture_last``, consent, login and job pages follow all other pages (CR-349)."""
-    if limit < 1:
-        raise ValueError("limit must be at least 1")
-    if batch_size < 1:
-        raise ValueError("batch_size must be at least 1")
-    if not model:
-        raise ValueError("model must be non-empty")
-    query = _query_vector(query_vector)
-    query_norm = math.sqrt(math.fsum(value * value for value in query))
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("limit must be an integer >= 1")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError("batch_size must be an integer >= 1")
+    if not isinstance(model, str) or not model.strip() or "\r" in model or "\n" in model:
+        raise ValueError("model must be a non-blank single-line string")
+    if entity_id is not None and (
+        isinstance(entity_id, bool) or not isinstance(entity_id, int) or entity_id < 1
+    ):
+        raise ValueError("entity_id must be None or an integer >= 1")
+    if not isinstance(furniture_last, bool):
+        raise ValueError("furniture_last must be a bool")
+    query, query_norm = _query_vector(query_vector)
 
     heap: list[tuple[bool, float, int, VectorHit]] = []
     with Session(engine) as session:
@@ -114,21 +119,37 @@ def search_chunks_by_vector(
     return [item[3] for item in sorted(heap, key=lambda item: item[:3], reverse=True)]
 
 
-def _query_vector(query_vector: Sequence[float]) -> list[float]:
-    if isinstance(query_vector, (str, bytes)) or not isinstance(query_vector, Sequence):
+def _vector_with_norm(values: Sequence[float]) -> tuple[Sequence[float], float]:
+    norm = math.hypot(*values)
+    if norm == 0.0:
+        return values, 0.0
+    if not math.isfinite(norm):
+        scale = max(abs(value) for value in values)
+        scaled = [value / scale for value in values]
+        return scaled, math.hypot(*scaled)
+    return values, norm
+
+
+def _query_vector(query_vector: Sequence[float]) -> tuple[Sequence[float], float]:
+    if isinstance(query_vector, (str, bytes, bytearray)) or not isinstance(query_vector, Sequence):
         raise ValueError("query_vector must be a non-empty sequence of finite numbers")
     values: list[float] = []
     for value in query_vector:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("query_vector must contain only finite numbers")
-        if not math.isfinite(value):
+        try:
+            number = float(value)
+        except OverflowError as exc:
+            raise ValueError("query_vector must contain only finite numbers") from exc
+        if not math.isfinite(number):
             raise ValueError("query_vector must contain only finite numbers")
-        values.append(float(value))
+        values.append(number)
     if not values:
         raise ValueError("query_vector must be non-empty")
-    if math.fsum(value * value for value in values) == 0.0:
+    scaled, norm = _vector_with_norm(values)
+    if norm == 0.0:
         raise ValueError("query_vector must have a non-zero norm")
-    return values
+    return scaled, norm
 
 
 def _stored_vector(value: Any, chunk_id: int) -> list[float]:
@@ -138,18 +159,25 @@ def _stored_vector(value: Any, chunk_id: int) -> list[float]:
     for element in value:
         if isinstance(element, bool) or not isinstance(element, (int, float)):
             raise ValueError(f"chunk id {chunk_id} has a malformed embedding vector")
-        if not math.isfinite(element):
+        try:
+            number = float(element)
+        except OverflowError as exc:
+            raise ValueError(f"chunk id {chunk_id} has a malformed embedding vector") from exc
+        if not math.isfinite(number):
             raise ValueError(f"chunk id {chunk_id} has a malformed embedding vector")
-        vector.append(float(element))
+        vector.append(number)
     return vector
 
 
 def _cosine(query: Sequence[float], query_norm: float, vector: Sequence[float]) -> float:
-    norm = math.sqrt(math.fsum(value * value for value in vector))
+    scaled_vector, norm = _vector_with_norm(vector)
     if norm == 0.0:
         return 0.0
-    dot = math.fsum(left * right for left, right in zip(query, vector, strict=True))
-    return dot / (query_norm * norm)
+    score = math.fsum(
+        (left / query_norm) * (right / norm)
+        for left, right in zip(query, scaled_vector, strict=True)
+    )
+    return max(-1.0, min(1.0, score))
 
 
 def _pages(
