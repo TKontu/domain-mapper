@@ -52,6 +52,7 @@ from core.llm_calls import LlmCallUsage, log_llm_call
 DEFAULT_TIMEOUT_SECONDS: Final = 60.0
 DEFAULT_ANTHROPIC_BASE_URL: Final = "https://api.anthropic.com"
 DEFAULT_MAX_TOKENS: Final = 1024
+MAX_RESPONSE_BYTES: Final = 16 * 1024 * 1024
 ANTHROPIC_VERSION: Final = "2023-06-01"
 # The result tool's name; the response's ``tool_use`` block carries the object.
 RESULT_TOOL_NAME: Final = "emit_result"
@@ -176,14 +177,20 @@ def urllib_transport(
     headers: Mapping[str, str],
     body: bytes,
     timeout: float,
+    max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> HttpResponse:
     """Default transport: one stdlib POST, no redirects beyond urllib's own."""
+    limit = _require_positive_int(max_bytes, "max_bytes")
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return HttpResponse(status=response.status, body=response.read())
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
+                raise LlmError(f"response exceeds {limit} bytes")
+            return HttpResponse(status=response.status, body=raw)
     except urllib.error.HTTPError as exc:
         # The error body is deliberately not read: it can echo the prompt.
+        exc.close()
         return HttpResponse(status=exc.code)
     except OSError as exc:
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
@@ -200,19 +207,29 @@ def _require_text(value: str, name: str) -> str:
 
 
 def _validate_timeout(timeout: float) -> float:
-    if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
         raise ValueError("timeout must be a finite number of seconds > 0")
     return float(timeout)
 
 
 def _validate_rate(value: float, name: str) -> float:
-    if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
         raise ValueError(f"{name} must be a finite number >= 0")
     return float(value)
 
 
 def _require_positive_int(value: int, name: str) -> int:
-    if not isinstance(value, int) or value < 1:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be an integer >= 1")
     return value
 
@@ -242,6 +259,8 @@ def _decode_body(response: HttpResponse) -> dict[str, Any]:
         payload = json.loads(response.body)
     except ValueError:
         raise LlmError("response body is not valid JSON") from None
+    except RecursionError:
+        raise LlmError("response body is nested too deeply") from None
     if not isinstance(payload, dict):
         raise LlmError("response body is not a JSON object")
     return cast("dict[str, Any]", payload)
@@ -385,6 +404,7 @@ class _BaseHttpLLM:
         cost_per_mtok_in: float,
         cost_per_mtok_out: float,
         sleep: Callable[[float], None] = time.sleep,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
     ) -> None:
         self.model = _require_text(model, "model")
         self._sleep = sleep
@@ -393,6 +413,7 @@ class _BaseHttpLLM:
         self._timeout = _validate_timeout(timeout)
         self._cost_in = _validate_rate(cost_per_mtok_in, "cost_per_mtok_in")
         self._cost_out = _validate_rate(cost_per_mtok_out, "cost_per_mtok_out")
+        self._max_response_bytes = _require_positive_int(max_response_bytes, "max_response_bytes")
 
     def _cost(self, tokens_in: int, tokens_out: int) -> float:
         return tokens_in / 1_000_000 * self._cost_in + tokens_out / 1_000_000 * self._cost_out
@@ -416,7 +437,18 @@ class _BaseHttpLLM:
         retries = HTTP_RETRIES
         while True:
             try:
-                response = self.transport(url, headers=headers, body=body, timeout=self._timeout)
+                if self.transport is urllib_transport:
+                    response = urllib_transport(
+                        url,
+                        headers=headers,
+                        body=body,
+                        timeout=self._timeout,
+                        max_bytes=self._max_response_bytes,
+                    )
+                else:
+                    response = self.transport(
+                        url, headers=headers, body=body, timeout=self._timeout
+                    )
             except LlmTimeout:
                 # LL-05: name the model and the limit (never the URL or key).
                 raise LlmTimeout(
@@ -427,6 +459,8 @@ class _BaseHttpLLM:
             retries -= 1
             self._sleep(HTTP_RETRY_DELAY_SECONDS)
         _raise_for_status(response)
+        if len(response.body) > self._max_response_bytes:
+            raise LlmError(f"response exceeds {self._max_response_bytes} bytes")
         return _decode_body(response)
 
     @contextmanager
@@ -473,6 +507,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         provider: str = "",
         reasoning: Reasoning | ReasoningEffort | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
     ) -> None:
         super().__init__(
             model,
@@ -482,6 +517,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
             cost_per_mtok_in=cost_per_mtok_in,
             cost_per_mtok_out=cost_per_mtok_out,
             sleep=sleep,
+            max_response_bytes=max_response_bytes,
         )
         self._base_url = _require_text(base_url, "base_url").rstrip("/")
         if schema_mode not in ("response_format", "guided_json", "json_object"):
@@ -641,6 +677,7 @@ class AnthropicLLM(_BaseHttpLLM):
         cost_per_mtok_out: float = 0.0,
         on_cost: Callable[[float, int], None] | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
     ) -> None:
         super().__init__(
             model,
@@ -650,6 +687,7 @@ class AnthropicLLM(_BaseHttpLLM):
             cost_per_mtok_in=cost_per_mtok_in,
             cost_per_mtok_out=cost_per_mtok_out,
             sleep=sleep,
+            max_response_bytes=max_response_bytes,
         )
         # CS-01: called with (cost, run_id) for every call the provider answered (billed).
         self._on_cost = on_cost
