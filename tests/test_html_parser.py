@@ -10,14 +10,16 @@ import pytest
 
 from adapters import html_parser
 from adapters.html_parser import HtmlParser
-from adapters.parser import ParseError, Parser
+from adapters.parser import ParsedDocument, ParseError, Parser
 from core.parse_chunk import parse_and_chunk
 
 URL = "https://example.test/page"
 HTML = "text/html"
 
 
-def parse(body: bytes, content_type: str = HTML, *, parser: HtmlParser | None = None):
+def parse(
+    body: bytes, content_type: str = HTML, *, parser: HtmlParser | None = None
+) -> ParsedDocument:
     return (parser or HtmlParser()).parse(body, content_type=content_type, url=URL)
 
 
@@ -421,3 +423,38 @@ def test_links_and_heading_of_an_inner_form_count_for_the_outer_one() -> None:
     assert text.split("\n\n") == ["A", "[x](/x)" * 5, "C"]
     body = "<body><form>A<div><form><h1>T</h1></form></div>C</form></body>"
     assert parse(body.encode()).markdown.split("\n\n") == ["A", "# T", "C"]
+
+
+@pytest.mark.parametrize("bad_max_bytes", [True, False, 0, -1, 1.5, "10", None])
+def test_constructor_rejects_bool_non_int_and_non_positive_max_bytes(
+    bad_max_bytes: object,
+) -> None:
+    with pytest.raises(ValueError, match="max_bytes"):
+        HtmlParser(max_bytes=bad_max_bytes)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_body", [None, "<p>x</p>", 123, bytearray(b"<p>x</p>")])
+def test_parse_rejects_non_bytes_body(bad_body: object) -> None:
+    with pytest.raises(ParseError, match="body"):
+        HtmlParser().parse(bad_body, content_type=HTML, url=URL)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_url", [None, 123, b"https://example.test/page"])
+def test_parse_rejects_non_str_url(bad_url: object) -> None:
+    with pytest.raises(ParseError, match="url"):
+        HtmlParser().parse(b"<p>x</p>", content_type=HTML, url=bad_url)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("charset", ["hex", "base64", "zlib", "bz2", "utf-8\x00"])
+def test_non_text_and_invalid_charset_codecs_raise_parse_error(charset: str) -> None:
+    with pytest.raises(ParseError, match="charset"):
+        parse(b"<p>x</p>", f"text/html; charset={charset}")
+
+
+def test_decode_returning_non_str_raises_parse_error() -> None:
+    class NonStrDecodeBytes(bytes):
+        def decode(self, encoding: str = "utf-8", errors: str = "strict") -> Any:
+            return b"not-a-str"
+
+    with pytest.raises(ParseError, match="charset"):
+        parse(NonStrDecodeBytes(b"<p>x</p>"), "text/html; charset=utf-8")
