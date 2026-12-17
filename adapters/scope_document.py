@@ -13,17 +13,23 @@ the cell formed by the drawn lines around it. A drawn line is a painted rectangl
 * Top and bottom: the horizontal lines of that column. If every horizontal line of a page with
   vertical ones spans the whole table, the rows are the pieces of the vertical lines instead.
 
-Bound: one page's runs and lines in memory, besides what ``pypdf`` keeps of the open document.
+Bound: input capped at ``max_bytes`` (read in chunks, stopped at ``max_bytes + 1``) and at most
+``max_pages`` pages; one page's runs and lines in memory besides ``pypdf``'s document.
 Production caller: ``landscape scope-lines`` (``app/cli.py``).
 """
 
 from __future__ import annotations
 
+import io
+import os
 from collections.abc import Iterator
-from math import isinf
+from math import isfinite, isinf
 from pathlib import Path
 from typing import Any, BinaryIO, Final
 
+DEFAULT_MAX_BYTES: Final = 20 * 1024 * 1024
+DEFAULT_MAX_PAGES: Final = 500
+_READ_CHUNK: Final = 64 * 1024
 THIN: Final = 1.6
 _MIN_LENGTH: Final = 4.0
 _SAME_LINE: Final = 8.0
@@ -42,19 +48,88 @@ class ScopeDocumentError(ValueError):
     """The PDF cannot be read."""
 
 
-def read_pages(source: Path | BinaryIO) -> Iterator[Page]:
+def _require_positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _read_stream(stream: Any, max_bytes: int) -> bytes:
+    buf = bytearray()
+    while (remaining := max_bytes + 1 - len(buf)) > 0:
+        chunk = stream.read(min(_READ_CHUNK, remaining))
+        if not isinstance(chunk, bytes):
+            raise ScopeDocumentError("PDF source must yield bytes")
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ScopeDocumentError(f"PDF exceeds {max_bytes} bytes")
+    return bytes(buf)
+
+
+def _read_bytes(source: object, max_bytes: int) -> bytes:
+    if isinstance(source, os.PathLike):
+        with open(source, "rb") as fh:
+            return _read_stream(fh, max_bytes)
+    if isinstance(source, (str, bytes, bytearray, io.TextIOBase)):
+        raise ScopeDocumentError("PDF source must be a path or binary stream")
+    if not callable(getattr(source, "read", None)):
+        raise ScopeDocumentError("PDF source must be a path or binary stream")
+    return _read_stream(source, max_bytes)
+
+
+def read_pages(
+    source: Path | os.PathLike[str] | BinaryIO,
+    *,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    max_pages: int = DEFAULT_MAX_PAGES,
+) -> Iterator[Page]:
     """Yield the pages of one PDF; :class:`ScopeDocumentError` if unreadable."""
+    max_bytes = _require_positive_int(max_bytes, "max_bytes")
+    max_pages = _require_positive_int(max_pages, "max_pages")
+    return _iter_pages(source, max_bytes=max_bytes, max_pages=max_pages)
+
+
+def _iter_pages(
+    source: Path | os.PathLike[str] | BinaryIO,
+    *,
+    max_bytes: int,
+    max_pages: int,
+) -> Iterator[Page]:
     from pypdf import PdfReader  # local: keeps CLI start-up free of the import
 
     try:
-        for number, page in enumerate(PdfReader(source).pages, start=1):
+        data = _read_bytes(source, max_bytes)
+        reader = PdfReader(io.BytesIO(data))
+        if len(reader.pages) > max_pages:
+            raise ScopeDocumentError(f"PDF exceeds {max_pages} pages")
+        for number, page in enumerate(reader.pages, start=1):
             yield _page(number, page)
+    except ScopeDocumentError:
+        raise
     except Exception as exc:  # noqa: BLE001 - any reader failure means the document is unusable
         raise ScopeDocumentError(f"PDF unreadable: {type(exc).__name__}") from None
 
 
-def _at(cm: Any, x: float, y: float) -> tuple[float, float]:
-    return x * cm[0] + y * cm[2] + cm[4], x * cm[1] + y * cm[3] + cm[5]
+def _at(cm: Any, x: float, y: float) -> tuple[float, float] | None:
+    if len(cm) < 6:
+        return None
+    px = x * cm[0] + y * cm[2] + cm[4]
+    py = x * cm[1] + y * cm[3] + cm[5]
+    if not (isfinite(px) and isfinite(py)):
+        return None
+    return px, py
+
+
+def _floats(operands: Any, count: int) -> tuple[float, ...] | None:
+    if len(operands) < count:
+        return None
+    try:
+        vals = tuple(float(operands[i]) for i in range(count))
+    except (TypeError, ValueError):
+        return None
+    return vals if all(isfinite(v) for v in vals) else None
 
 
 def _page(number: int, page: Any) -> Page:
@@ -64,25 +139,48 @@ def _page(number: int, page: Any) -> Page:
     path: list[list[tuple[float, float]]] = []
 
     def text(body: str, cm: Any, tm: Any, _font: object, _size: object) -> None:
-        if body:
-            runs.append((*_at(cm, tm[4], tm[5]), body))
+        if body and len(tm) >= 6:
+            pt = _at(cm, float(tm[4]), float(tm[5]))
+            if pt is not None:
+                runs.append((*pt, body))
 
     def operand(operator: bytes, operands: Any, cm: Any, _tm: object) -> None:
         if operator == b"re":
-            x, y, w, h = map(float, operands)
-            path.append([_at(cm, x, y), _at(cm, x + w, y + h)])
+            vals = _floats(operands, 4)
+            if vals is None:
+                return
+            x, y, w, h = vals
+            p0, p1 = _at(cm, x, y), _at(cm, x + w, y + h)
+            if p0 is not None and p1 is not None:
+                path.append([p0, p1])
         elif operator == b"m":
-            path.append([_at(cm, float(operands[0]), float(operands[1]))])
+            vals = _floats(operands, 2)
+            if vals is None:
+                return
+            pt = _at(cm, vals[0], vals[1])
+            if pt is not None:
+                path.append([pt])
         elif operator == b"l" and path:
-            path[-1].append(_at(cm, float(operands[0]), float(operands[1])))
+            vals = _floats(operands, 2)
+            if vals is None:
+                return
+            pt = _at(cm, vals[0], vals[1])
+            if pt is not None:
+                path[-1].append(pt)
         elif operator in _PAINT or operator == b"n":
             for points in path if operator != b"n" else ():
                 xs, ys = [p[0] for p in points], [p[1] for p in points]
                 x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+                if not (isfinite(x1 - x0) and isfinite(y1 - y0)):
+                    continue
                 if y1 - y0 <= THIN and x1 - x0 > _MIN_LENGTH:
-                    across.append((x0, x1, (y0 + y1) / 2))
+                    mid = (y0 + y1) / 2
+                    if isfinite(mid):
+                        across.append((x0, x1, mid))
                 elif x1 - x0 <= THIN and y1 - y0 > _MIN_LENGTH:
-                    down.append((y0, y1, (x0 + x1) / 2))
+                    mid = (x0 + x1) / 2
+                    if isfinite(mid):
+                        down.append((y0, y1, mid))
             path.clear()
 
     plain = page.extract_text(visitor_text=text, visitor_operand_before=operand) or ""
@@ -93,6 +191,9 @@ def _page(number: int, page: Any) -> Page:
 
 
 def _cells(across: list[_Segment], down: list[_Segment], runs: list[_Run]) -> list[Cell]:
+    across = [s for s in across if isfinite(s[0]) and isfinite(s[1]) and isfinite(s[2])]
+    down = [s for s in down if isfinite(s[0]) and isfinite(s[1]) and isfinite(s[2])]
+    runs = [r for r in runs if isfinite(r[0]) and isfinite(r[1])]
     left = min((s[2] for s in down), default=0.0)
     right = max((s[2] for s in down), default=0.0)
     by_column = any(s[0] > left + _SNAP or s[1] < right - _SNAP for s in across)
