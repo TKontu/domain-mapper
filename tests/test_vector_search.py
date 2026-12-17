@@ -242,3 +242,153 @@ def test_furniture_last_orders_before_the_limit_cut(tmp_path: Path) -> None:
         for limit in (1, 2, 4):
             assert search(limit, batch_size=size, furniture_last=True) == last[:limit]
     assert [names[h.chunk_id] for h in last if h.furniture] == ["f2", "f3", "f1"]
+
+
+class _UnusableEngine:
+    """Sentinel engine that fails loudly if a DB session is ever opened."""
+
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(f"engine should not be touched before validation (accessed {name!r})")
+
+
+def _forbid_session(*_args: object, **_kwargs: object) -> object:
+    raise AssertionError("Session should not be opened before argument validation")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        # limit
+        {"model": "m1", "limit": 0},
+        {"model": "m1", "limit": -1},
+        {"model": "m1", "limit": True},
+        {"model": "m1", "limit": False},
+        {"model": "m1", "limit": 1.5},
+        {"model": "m1", "limit": "1"},
+        {"model": "m1", "limit": None},
+        # batch_size
+        {"model": "m1", "limit": 1, "batch_size": 0},
+        {"model": "m1", "limit": 1, "batch_size": -5},
+        {"model": "m1", "limit": 1, "batch_size": True},
+        {"model": "m1", "limit": 1, "batch_size": False},
+        {"model": "m1", "limit": 1, "batch_size": 2.5},
+        {"model": "m1", "limit": 1, "batch_size": "5"},
+        {"model": "m1", "limit": 1, "batch_size": None},
+        # model
+        {"model": "", "limit": 1},
+        {"model": "   ", "limit": 1},
+        {"model": "\t", "limit": 1},
+        {"model": "m1\nm2", "limit": 1},
+        {"model": "m1\rm2", "limit": 1},
+        {"model": "m1\r\nm2", "limit": 1},
+        {"model": None, "limit": 1},
+        {"model": 123, "limit": 1},
+        {"model": True, "limit": 1},
+        # entity_id
+        {"model": "m1", "limit": 1, "entity_id": 0},
+        {"model": "m1", "limit": 1, "entity_id": -1},
+        {"model": "m1", "limit": 1, "entity_id": True},
+        {"model": "m1", "limit": 1, "entity_id": False},
+        {"model": "m1", "limit": 1, "entity_id": 1.5},
+        {"model": "m1", "limit": 1, "entity_id": "1"},
+        # furniture_last
+        {"model": "m1", "limit": 1, "furniture_last": 1},
+        {"model": "m1", "limit": 1, "furniture_last": 0},
+        {"model": "m1", "limit": 1, "furniture_last": "true"},
+        {"model": "m1", "limit": 1, "furniture_last": None},
+    ],
+)
+def test_invalid_arguments_fail_before_opening_session(
+    monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, object]
+) -> None:
+    monkeypatch.setattr("core.vector_search.Session", _forbid_session)
+    with pytest.raises(ValueError):
+        search_chunks_by_vector(_UnusableEngine(), [1.0], **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        [],
+        [math.nan],
+        [math.inf],
+        [-math.inf],
+        [True],
+        [False],
+        ["x"],
+        [0.0, 0.0],
+        [10**400],
+        "12",
+        b"\x01\x02",
+        bytearray(b"\x01\x02"),
+        {1.0, 2.0},
+        None,
+        123,
+    ],
+)
+def test_invalid_query_vectors_fail_before_opening_session(
+    monkeypatch: pytest.MonkeyPatch, query: object
+) -> None:
+    monkeypatch.setattr("core.vector_search.Session", _forbid_session)
+    with pytest.raises(ValueError):
+        search_chunks_by_vector(
+            _UnusableEngine(),  # type: ignore[arg-type]
+            query,  # type: ignore[arg-type]
+            model="m1",
+            limit=1,
+        )
+
+
+def test_generator_query_vector_fails_before_opening_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("core.vector_search.Session", _forbid_session)
+    with pytest.raises(ValueError):
+        search_chunks_by_vector(
+            _UnusableEngine(),  # type: ignore[arg-type]
+            (x for x in [1.0]),  # type: ignore[arg-type]
+            model="m1",
+            limit=1,
+        )
+
+
+def test_overflow_safe_cosine_for_large_and_small_finite_vectors(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    snap = add_snapshot(engine, None)
+    add_chunks(engine, snap, ["same large", "diag large", "opposite large", "zero"])
+    ids = ids_by_text(engine)
+    set_embedding(engine, ids["same large"], [1e200, 1e200], "m1")
+    set_embedding(engine, ids["diag large"], [1e200, 0.0], "m1")
+    set_embedding(engine, ids["opposite large"], [-1e200, -1e200], "m1")
+    set_embedding(engine, ids["zero"], [0.0, 0.0], "m1")
+
+    hits = search_chunks_by_vector(engine, [1e200, 1e200], model="m1", limit=10)
+    assert [h.chunk_id for h in hits] == [
+        ids["same large"],
+        ids["diag large"],
+        ids["zero"],
+        ids["opposite large"],
+    ]
+    assert all(math.isfinite(h.score) and -1.0 <= h.score <= 1.0 for h in hits)
+    assert [h.score for h in hits] == pytest.approx(
+        [1.0, math.sqrt(0.5), 0.0, -1.0],
+        abs=1e-9,
+    )
+
+    # Even vectors whose Euclidean norm exceeds float max stay finite and accurate.
+    snap_extreme = add_snapshot(engine, None, "https://example.test/extreme")
+    add_chunks(engine, snap_extreme, ["same extreme"])
+    extreme_id = ids_by_text(engine)["same extreme"]
+    set_embedding(engine, extreme_id, [1e308, 1e308], "m-extreme")
+    extreme_hits = search_chunks_by_vector(engine, [1e308, 1e308], model="m-extreme", limit=1)
+    assert [h.chunk_id for h in extreme_hits] == [extreme_id]
+    assert extreme_hits[0].score == pytest.approx(1.0, abs=1e-9)
+
+    # Tiny finite vectors also stay finite and non-zero without underflow.
+    snap_small = add_snapshot(engine, None, "https://example.test/small")
+    add_chunks(engine, snap_small, ["same small"])
+    small_id = ids_by_text(engine)["same small"]
+    set_embedding(engine, small_id, [1e-200, 1e-200], "m-small")
+    small_hits = search_chunks_by_vector(engine, [1e-200, 1e-200], model="m-small", limit=1)
+    assert [h.chunk_id for h in small_hits] == [small_id]
+    assert small_hits[0].score == pytest.approx(1.0, abs=1e-9)
