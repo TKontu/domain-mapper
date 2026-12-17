@@ -149,3 +149,39 @@ def test_page_cap_keeps_the_first_pages() -> None:
         make_pdf(LONG, LONG, LONG), content_type="application/pdf", url=URL
     )
     assert len(doc.pages) == 2
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"min_chars_per_page": True},
+        {"min_chars_per_page": False},
+        {"min_chars_per_page": 1.5},
+        {"min_chars_per_page": 0},
+        {"max_pages": True},
+        {"max_pages": 2.5},
+        {"max_pages": -1},
+        {"max_bytes": True},
+        {"max_bytes": 100.0},
+        {"max_bytes": 0},
+    ],
+)
+def test_constructor_rejects_bool_float_and_non_positive(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        TextLayerParser(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_content_type", [None, 123, b"application/pdf"])
+def test_parse_rejects_non_str_content_type(bad_content_type: object) -> None:
+    parser = TextLayerParser()
+    with pytest.raises(ParseError) as exc_info:
+        parser.parse(make_pdf(LONG), content_type=bad_content_type, url=URL)  # type: ignore[arg-type]
+    assert type(exc_info.value) is ParseError
+
+
+@pytest.mark.parametrize("bad_body", [None, "pdf", 123, bytearray(b"%PDF-1.4")])
+def test_parse_rejects_non_bytes_body(bad_body: object) -> None:
+    parser = TextLayerParser()
+    with pytest.raises(ParseError) as exc_info:
+        parser.parse(bad_body, content_type="application/pdf", url=URL)  # type: ignore[arg-type]
+    assert type(exc_info.value) is ParseError

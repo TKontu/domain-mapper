@@ -12,8 +12,6 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from adapters.local_embedding import LocalEmbedder, LocalReranker
-
 from adapters.embedding import (
     Embedder,
     EmbeddingError,
@@ -25,6 +23,7 @@ from adapters.embedding import (
     build_embedder,
     build_reranker,
 )
+from adapters.local_embedding import LocalEmbedder, LocalReranker, _normalised
 from core.config import Settings
 
 
@@ -105,6 +104,73 @@ class LocalEmbedderTests(unittest.TestCase):
         emb.embed(["b", "c"])
         self.assertEqual(loader.loads, [("m", "cpu")])
 
+    def test_large_finite_vector_normalises_without_overflow(self) -> None:
+        class LargeEncoder:
+            def encode(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
+                return [[1e200, 1e200] for _ in texts]
+
+        emb = LocalEmbedder("m", loader=CountingLoader(LargeEncoder()))
+        [vector] = emb.embed(["large"])
+        expected = 1.0 / math.sqrt(2.0)
+        self.assertAlmostEqual(vector[0], expected)
+        self.assertAlmostEqual(vector[1], expected)
+        self.assertAlmostEqual(math.hypot(*vector), 1.0)
+
+    def test_normalised_rejects_zero_and_non_finite_norm(self) -> None:
+        with self.assertRaises(EmbeddingShapeError):
+            _normalised([0.0, 0.0])
+        with self.assertRaises(EmbeddingShapeError):
+            _normalised([float("inf"), 1.0])
+        with self.assertRaises(EmbeddingShapeError):
+            _normalised([float("nan"), 1.0])
+
+    def test_non_callable_loader_rejected(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            LocalEmbedder("m", loader="not-callable")  # type: ignore[arg-type]
+        self.assertIn("loader must be callable", str(ctx.exception))
+
+    def test_loader_exception_wrapped_without_leaking_message(self) -> None:
+        def failing_loader(model: str, device: str) -> Any:
+            raise RuntimeError("secret loader failure")
+
+        emb = LocalEmbedder("m", loader=failing_loader)
+        with self.assertRaises(EmbeddingError) as ctx:
+            emb.embed(["a"])
+        self.assertIn("RuntimeError", str(ctx.exception))
+        self.assertNotIn("secret", str(ctx.exception))
+        self.assertIsNone(ctx.exception.__cause__)
+
+    def test_loader_embedding_error_reraised_untouched(self) -> None:
+        def failing_loader(model: str, device: str) -> Any:
+            raise EmbeddingShapeError("specific shape error")
+
+        emb = LocalEmbedder("m", loader=failing_loader)
+        with self.assertRaises(EmbeddingShapeError) as ctx:
+            emb.embed(["a"])
+        self.assertEqual(str(ctx.exception), "specific shape error")
+
+    def test_encode_exception_wrapped_without_leaking_input(self) -> None:
+        class FailingEncoder:
+            def encode(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
+                raise RuntimeError(f"failed on {texts[0]}")
+
+        emb = LocalEmbedder("m", loader=CountingLoader(FailingEncoder()))
+        with self.assertRaises(EmbeddingError) as ctx:
+            emb.embed(["secret passage"])
+        self.assertIn("RuntimeError", str(ctx.exception))
+        self.assertNotIn("secret", str(ctx.exception))
+        self.assertIsNone(ctx.exception.__cause__)
+
+    def test_encode_embedding_error_reraised_untouched(self) -> None:
+        class FailingEncoder:
+            def encode(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
+                raise EmbeddingShapeError("backend shape failure")
+
+        emb = LocalEmbedder("m", loader=CountingLoader(FailingEncoder()))
+        with self.assertRaises(EmbeddingShapeError) as ctx:
+            emb.embed(["a"])
+        self.assertEqual(str(ctx.exception), "backend shape failure")
+
 
 class LocalRerankerTests(unittest.TestCase):
     def test_orders_by_score_and_bounds_top_n(self) -> None:
@@ -140,6 +206,33 @@ class LocalRerankerTests(unittest.TestCase):
         rr.rerank("q", ["a"], top_n=1)
         rr.rerank("q", ["b"], top_n=1)
         self.assertEqual(loader.loads, [("r", "cpu")])
+
+    def test_non_callable_loader_rejected(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            LocalReranker("r", loader=123)  # type: ignore[arg-type]
+        self.assertIn("loader must be callable", str(ctx.exception))
+
+    def test_predict_exception_wrapped_without_leaking_input(self) -> None:
+        class FailingCrossEncoder:
+            def predict(self, pairs: list[tuple[str, str]], **kwargs: Any) -> list[float]:
+                raise RuntimeError(f"failed on {pairs[0]}")
+
+        rr = LocalReranker("r", loader=CountingLoader(FailingCrossEncoder()))
+        with self.assertRaises(EmbeddingError) as ctx:
+            rr.rerank("secret query", ["secret doc"], top_n=1)
+        self.assertIn("RuntimeError", str(ctx.exception))
+        self.assertNotIn("secret", str(ctx.exception))
+        self.assertIsNone(ctx.exception.__cause__)
+
+    def test_predict_embedding_error_reraised_untouched(self) -> None:
+        class FailingCrossEncoder:
+            def predict(self, pairs: list[tuple[str, str]], **kwargs: Any) -> list[float]:
+                raise EmbeddingShapeError("cross encoder shape failure")
+
+        rr = LocalReranker("r", loader=CountingLoader(FailingCrossEncoder()))
+        with self.assertRaises(EmbeddingShapeError) as ctx:
+            rr.rerank("q", ["a"], top_n=1)
+        self.assertEqual(str(ctx.exception), "cross encoder shape failure")
 
 
 class MissingExtraTests(unittest.TestCase):

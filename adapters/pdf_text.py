@@ -36,6 +36,12 @@ class TextLayerUnusable(ParseError):
     """The PDF has no usable text layer; parse it with another parser."""
 
 
+def _require_positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 class TextLayerParser:
     """A :class:`~adapters.parser.Parser` for PDFs with embedded text; see the module docstring."""
 
@@ -46,14 +52,16 @@ class TextLayerParser:
         max_pages: int = _MAX_PAGES,
         max_bytes: int = DEFAULT_MAX_BYTES,
     ) -> None:
-        if min_chars_per_page < 1 or max_pages < 1 or max_bytes < 1:
-            raise ValueError("min_chars_per_page, max_pages and max_bytes must be positive")
-        self._min_chars = min_chars_per_page
-        self._max_pages = max_pages
-        self._max_bytes = max_bytes
+        self._min_chars = _require_positive_int(min_chars_per_page, "min_chars_per_page")
+        self._max_pages = _require_positive_int(max_pages, "max_pages")
+        self._max_bytes = _require_positive_int(max_bytes, "max_bytes")
 
     def parse(self, body: bytes, *, content_type: str, url: str) -> ParsedDocument:
         """Parse one PDF's text layer or raise :class:`TextLayerUnusable`."""
+        if not isinstance(content_type, str):
+            raise ParseError("content_type must be a string")
+        if not isinstance(body, bytes):
+            raise ParseError("body must be bytes")
         if content_type.split(";")[0].strip().lower() not in _PDF_TYPES:
             raise ParseError("unsupported content type")
         if len(body) > self._max_bytes:
