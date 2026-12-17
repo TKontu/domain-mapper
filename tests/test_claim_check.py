@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,9 +17,13 @@ from core.claim_check import (
     check_entity,
     exact_entries,
     find_source,
+    gate_not_found,
+    latest_checks,
     normalise_name,
+    record_checks,
     register_params,
     scope_filter,
+    verify_claims,
 )
 from core.runs import create_all
 from core.scope_pack import ScopePackError, Source, load_scope_pack
@@ -396,3 +400,260 @@ def test_presence_path_is_unchanged():
     assert got == ("not_checkable", "identifier_unconfirmed", ["presence"])
     got = run_entity(held(), presences=[("FI", "site")])
     assert got == ("not_found", "not_in_complete_register", ["presence", "identifier"])
+
+
+# --- CORE-775B: upfront input validation ----------------------------------------
+
+
+class _BrokenRegister:
+    def entries_for(self, organisation: str, *, limit: int):
+        raise AssertionError("register must not be queried")
+
+
+class _BrokenSession:
+    def execute(self, *args, **kwargs):
+        raise AssertionError("session.execute must not be called")
+
+    def add_all(self, *args, **kwargs):
+        raise AssertionError("session.add_all must not be called")
+
+
+class _BrokenConn:
+    def execute(self, *args, **kwargs):
+        raise AssertionError("conn.execute must not be called")
+
+
+class _BrokenEngine:
+    def connect(self, *args, **kwargs):
+        raise AssertionError("engine.connect must not be called")
+
+    def begin(self, *args, **kwargs):
+        raise AssertionError("engine.begin must not be called")
+
+
+@pytest.mark.parametrize("bad", [None, 123, b"Arven", ["Arven"]])
+def test_normalise_name_rejects_non_str(bad):
+    with pytest.raises(ValueError, match="name"):
+        normalise_name(bad)
+
+
+@pytest.mark.parametrize("bad", [None, 42, b"Arven"])
+def test_exact_entries_rejects_non_str_without_querying_register(bad):
+    with pytest.raises(ValueError, match="name"):
+        exact_entries(_BrokenRegister(), bad)
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "--...", "®"])
+def test_exact_entries_empty_normalised_name_skips_register(blank):
+    assert exact_entries(_BrokenRegister(), blank) == []
+
+
+@pytest.mark.parametrize("bad_check", [None, {}, "reg"])
+def test_check_claim_rejects_invalid_check(bad_check):
+    with pytest.raises(ValueError, match="check"):
+        check_claim(bad_check, "Arven Ltd", SITE, TODAY)
+
+
+@pytest.mark.parametrize("bad_name", [None, 123, b"Arven"])
+def test_check_claim_rejects_non_str_name_upfront(bad_name):
+    check = RegisterCheck(register=_BrokenRegister(), sha256="ab")
+    with pytest.raises(ValueError, match="name"):
+        check_claim(check, bad_name, SITE, TODAY)
+
+
+@pytest.mark.parametrize("bad_date", [datetime(2026, 6, 15, 12, 0), "2026-06-15", None, 123])
+def test_check_claim_rejects_invalid_check_date_upfront(bad_date):
+    check = RegisterCheck(register=_BrokenRegister(), sha256="ab")
+    with pytest.raises(ValueError, match="check_date"):
+        check_claim(check, "Arven Ltd", SITE, bad_date)
+
+
+@pytest.mark.parametrize("bad_cid", [123, b"iso", []])
+def test_check_claim_rejects_invalid_criterion_id_upfront(bad_cid):
+    check = RegisterCheck(register=_BrokenRegister(), sha256="ab")
+    with pytest.raises(ValueError, match="criterion_id"):
+        check_claim(check, "Arven Ltd", SITE, TODAY, criterion_id=bad_cid)
+
+
+@pytest.mark.parametrize(
+    "bad_iter",
+    ["Arven", b"Arven", bytearray(b"a"), {"a": "b"}, 123, [None], ["ok", 42]],
+)
+def test_check_claim_rejects_invalid_other_names_upfront(bad_iter):
+    check = RegisterCheck(register=_BrokenRegister(), sha256="ab")
+    with pytest.raises(ValueError, match="other_names"):
+        check_claim(check, "Arven Ltd", SITE, TODAY, other_names=bad_iter)
+
+
+@pytest.mark.parametrize(
+    "bad_iter",
+    ["FI", b"FI", bytearray(b"FI"), {"FI": 1}, 123, [None], ["FI", 9]],
+)
+def test_check_claim_rejects_invalid_identifier_countries_upfront(bad_iter):
+    check = RegisterCheck(register=_BrokenRegister(), sha256="ab")
+    with pytest.raises(ValueError, match="identifier_countries"):
+        check_claim(check, "Arven Ltd", SITE, TODAY, identifier_countries=bad_iter)
+
+
+def test_check_claim_validates_even_when_register_is_none():
+    with pytest.raises(ValueError, match="check_date"):
+        check_claim(RegisterCheck(refused="no_source"), "Arven Ltd", SITE, datetime(2026, 6, 15))
+
+
+def test_check_claim_accepts_generator_iterables():
+    check = RegisterCheck(
+        register=InMemoryAccreditationRegister([rec(name="Arven Alias", country="FI")]),
+        sha256="ab",
+        complete_for=frozenset({"FI"}),
+    )
+    outcome, details = check_claim(
+        check,
+        "Arven Ltd",
+        (),
+        TODAY,
+        other_names=(n for n in ["Arven Alias"]),
+        identifier_countries=(c for c in ["fi"]),
+    )
+    assert outcome == "confirmed"
+    assert details["located_from"] == ["identifier"]
+
+
+@pytest.mark.parametrize("bad_outcome", ["unknown", "", None, 123])
+def test_gate_not_found_rejects_invalid_outcome(bad_outcome):
+    with pytest.raises(ValueError, match="outcome"):
+        gate_not_found(bad_outcome, {}, [])
+
+
+@pytest.mark.parametrize("bad_details", [None, [], "details", 123])
+def test_gate_not_found_rejects_invalid_details(bad_details):
+    with pytest.raises(ValueError, match="details"):
+        gate_not_found("confirmed", bad_details, [])
+
+
+@pytest.mark.parametrize(
+    "bad_conf",
+    ["high", b"high", bytearray(b"high"), {"high": 1}, 123, [None], ["high", 1]],
+)
+def test_gate_not_found_rejects_invalid_confidences(bad_conf):
+    with pytest.raises(ValueError, match="confidences"):
+        gate_not_found("confirmed", {}, bad_conf)
+
+
+@pytest.mark.parametrize("bad_registry", ["", "   ", "reg\nname", "reg\rname", None, 123])
+def test_record_checks_rejects_invalid_registry_even_when_found_empty(bad_registry):
+    with pytest.raises(ValueError, match="registry"):
+        record_checks(_BrokenSession(), bad_registry, {})
+
+
+@pytest.mark.parametrize("bad_found", [None, [], "found", 123])
+def test_record_checks_rejects_non_mapping_found_upfront(bad_found):
+    with pytest.raises(ValueError, match="found"):
+        record_checks(_BrokenSession(), "reg", bad_found)
+
+
+def _valid_details():
+    return {"check_date": "2026-06-15", "register_sha256": "ab"}
+
+
+@pytest.mark.parametrize("bad_aid", [0, -1, True, False, "1", 1.5, None])
+def test_record_checks_rejects_invalid_assessment_id_upfront(bad_aid):
+    with pytest.raises(ValueError, match="assessment_id"):
+        record_checks(_BrokenSession(), "reg", {bad_aid: ("confirmed", _valid_details())})
+
+
+@pytest.mark.parametrize(
+    "bad_entry",
+    [
+        ["confirmed", {"check_date": "2026-06-15", "register_sha256": "ab"}],
+        ("confirmed",),
+        ("confirmed", {"check_date": "2026-06-15", "register_sha256": "ab"}, "extra"),
+        None,
+    ],
+)
+def test_record_checks_rejects_invalid_entry_tuple_upfront(bad_entry):
+    with pytest.raises(ValueError, match="2-tuple"):
+        record_checks(_BrokenSession(), "reg", {1: bad_entry})
+
+
+@pytest.mark.parametrize("bad_outcome", ["bogus", None, 123])
+def test_record_checks_rejects_invalid_outcome_upfront(bad_outcome):
+    with pytest.raises(ValueError, match="outcome"):
+        record_checks(_BrokenSession(), "reg", {1: (bad_outcome, _valid_details())})
+
+
+@pytest.mark.parametrize("bad_details", [None, [], "x"])
+def test_record_checks_rejects_non_dict_details_upfront(bad_details):
+    with pytest.raises(ValueError, match="dict"):
+        record_checks(_BrokenSession(), "reg", {1: ("confirmed", bad_details)})
+
+
+@pytest.mark.parametrize(
+    "bad_details",
+    [
+        {"register_sha256": "ab"},
+        {"check_date": TODAY, "register_sha256": "ab"},
+        {"check_date": None, "register_sha256": "ab"},
+    ],
+)
+def test_record_checks_rejects_missing_or_non_str_check_date_upfront(bad_details):
+    with pytest.raises(ValueError, match="check_date"):
+        record_checks(_BrokenSession(), "reg", {1: ("confirmed", bad_details)})
+
+
+def test_record_checks_rejects_missing_register_sha256_upfront():
+    with pytest.raises(ValueError, match="register_sha256"):
+        record_checks(_BrokenSession(), "reg", {1: ("confirmed", {"check_date": "2026-06-15"})})
+
+
+def test_record_checks_empty_found_with_valid_registry_skips_session():
+    assert record_checks(_BrokenSession(), "reg", {}) == 0
+
+
+@pytest.mark.parametrize("bad_ids", ["123", b"123", bytearray(b"1"), {1: "a"}, 123, None])
+def test_latest_checks_rejects_non_sequence_upfront(bad_ids):
+    with pytest.raises(ValueError, match="assessment_ids"):
+        latest_checks(_BrokenConn(), bad_ids)
+
+
+@pytest.mark.parametrize("bad_ids", [[0], [-1], [True], [False], ["1"], [1, None], [1, 2.5]])
+def test_latest_checks_rejects_invalid_id_elements_upfront(bad_ids):
+    with pytest.raises(ValueError, match="assessment_id"):
+        latest_checks(_BrokenConn(), bad_ids)
+
+
+def test_latest_checks_empty_sequence_skips_conn():
+    assert latest_checks(_BrokenConn(), []) == {}
+
+
+@pytest.mark.parametrize("bad_pack", [None, {}, "pack"])
+def test_verify_claims_rejects_invalid_pack_upfront(bad_pack):
+    with pytest.raises(ValueError, match="pack"):
+        verify_claims(_BrokenEngine(), bad_pack, {}, TODAY)
+
+
+@pytest.mark.parametrize("bad_registers", [None, [], "registers"])
+def test_verify_claims_rejects_invalid_registers_upfront(bad_registers):
+    pack = load_scope_pack(EXAMPLE)
+    with pytest.raises(ValueError, match="registers"):
+        verify_claims(_BrokenEngine(), pack, bad_registers, TODAY)
+
+
+@pytest.mark.parametrize("bad_date", [datetime(2026, 6, 15, 0, 0), "2026-06-15", None])
+def test_verify_claims_rejects_invalid_check_date_upfront(bad_date):
+    pack = load_scope_pack(EXAMPLE)
+    regs = {"certification_register": RegisterCheck(refused="no_source")}
+    with pytest.raises(ValueError, match="check_date"):
+        verify_claims(_BrokenEngine(), pack, regs, bad_date)
+
+
+def test_verify_claims_rejects_missing_verify_with_register_upfront():
+    pack = load_scope_pack(EXAMPLE)
+    with pytest.raises(ValueError, match="certification_register"):
+        verify_claims(_BrokenEngine(), pack, {}, TODAY)
+
+
+@pytest.mark.parametrize("bad_entry", [None, "not_a_check", {}])
+def test_verify_claims_rejects_non_register_check_value_upfront(bad_entry):
+    pack = load_scope_pack(EXAMPLE)
+    with pytest.raises(ValueError, match="certification_register"):
+        verify_claims(_BrokenEngine(), pack, {"certification_register": bad_entry}, TODAY)

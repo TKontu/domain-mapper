@@ -134,6 +134,52 @@ class RegisterCheck:
     refused: str | None = None
 
 
+# --- validation -----------------------------------------------------------------
+
+
+def _validate_date(name: str, value: object) -> date:
+    if not isinstance(value, date) or isinstance(value, datetime):
+        raise ValueError(f"{name} must be a date (not datetime), got {value!r}")
+    return value
+
+
+def _validate_str_iterable(name: str, values: object) -> list[str]:
+    if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Iterable):
+        raise ValueError(f"{name} must be an iterable of strings")
+    items: list[str] = []
+    for item in values:
+        if not isinstance(item, str):
+            raise ValueError(f"{name} items must be str, got {type(item).__name__}")
+        items.append(item)
+    return items
+
+
+def _validate_outcome(outcome: object) -> str:
+    if not isinstance(outcome, str) or outcome not in OUTCOMES:
+        raise ValueError(f"outcome must be one of {', '.join(OUTCOMES)}, got {outcome!r}")
+    return outcome
+
+
+def _validate_positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _validate_non_blank_line(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must not contain CR or LF characters")
+    return value
+
+
+def _validate_id_sequence(name: str, item_name: str, values: object) -> list[int]:
+    if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Iterable):
+        raise ValueError(f"{name} must be a sequence of integers >= 1")
+    return [_validate_positive_int(item_name, item) for item in values]
+
+
 # --- names ----------------------------------------------------------------------
 
 _DROPPED = frozenset(".'’‘`´")
@@ -146,6 +192,8 @@ def normalise_name(name: str) -> str:
     punctuation separates words. ``+`` and other mathematical signs stay: they tell names apart.
     Letters without a decomposition (``ø``, ``ł``) stay too.
     """
+    if not isinstance(name, str):
+        raise ValueError(f"name must be a str, got {type(name).__name__}")
     kept = "".join(
         c for c in name if c not in _DROPPED and unicodedata.category(c) not in ("Cf", "So")
     )
@@ -164,6 +212,8 @@ def exact_entries(register: Register, name: str) -> list[Entry]:
     higher one until nothing was cut.
     """
     wanted = normalise_name(name)
+    if not wanted:
+        return []
     limit = _FIRST_LIMIT
     while len(found := register.entries_for(name, limit=limit)) >= limit:
         limit *= 4
@@ -193,6 +243,16 @@ def check_claim(
     entity's own location is known. An entry whose scope lacks the criterion's ``scope_filter``
     text is not a match either (``other_scope_ids``).
     """
+    if not isinstance(check, RegisterCheck):
+        raise ValueError(f"check must be a RegisterCheck, got {type(check).__name__}")
+    if not isinstance(name, str):
+        raise ValueError(f"name must be a str, got {type(name).__name__}")
+    _validate_date("check_date", check_date)
+    if criterion_id is not None and not isinstance(criterion_id, str):
+        raise ValueError(f"criterion_id must be a str or None, got {type(criterion_id).__name__}")
+    extra_names = _validate_str_iterable("other_names", other_names)
+    id_countries = _validate_str_iterable("identifier_countries", identifier_countries)
+
     matches: list[Entry] = []
     elsewhere: list[Entry] = []
     other_scope: list[Entry] = []
@@ -212,14 +272,14 @@ def check_claim(
     if check.register is None:
         return result(NOT_CHECKABLE, check.refused or "no_source")
     names: dict[str, str] = {}
-    for candidate in (name, *other_names):
+    for candidate in (name, *extra_names):
         names.setdefault(normalise_name(candidate), candidate)
     names.pop("", None)
     if not names:
         return result(NOT_CHECKABLE, "name_unusable")
     known = list(presences)
     by_presence = any(kind in _LOCATED for _, kind in known)
-    from_ids = [c.upper() for c in identifier_countries if c]
+    from_ids = [c.upper() for c in id_countries if c]
     known += [(c, "hq") for c in from_ids]
     located_from = (["presence"] if by_presence else []) + (["identifier"] if from_ids else [])
     anywhere = {country for country, _ in known}
@@ -293,7 +353,10 @@ def gate_not_found(
     Otherwise ``not_found`` becomes ``not_checkable`` with reason ``identifier_unconfirmed`` and
     ``identifier_confidence`` (the best one held, or ``none``). Other outcomes pass unchanged.
     """
-    held = set(confidences)
+    _validate_outcome(outcome)
+    if not isinstance(details, dict):
+        raise ValueError(f"details must be a dict, got {type(details).__name__}")
+    held = set(_validate_str_iterable("confidences", confidences))
     if outcome != NOT_FOUND or any(checkable(c) for c in held):
         return outcome, details
     best = next((c for c in _CONFIDENCE_RANK if c in held), "none")
@@ -432,6 +495,21 @@ def record_checks(
     assessment, registry, register content and check date is not repeated. Callers bound ``found``
     (at most :data:`BATCH`) and own the transaction.
     """
+    _validate_non_blank_line("registry", registry)
+    if not isinstance(found, Mapping):
+        raise ValueError(f"found must be a mapping, got {type(found).__name__}")
+    for aid, entry in found.items():
+        _validate_positive_int("assessment_id", aid)
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise ValueError(f"found[{aid!r}] must be a (outcome, details) 2-tuple")
+        outcome, details = entry
+        _validate_outcome(outcome)
+        if not isinstance(details, dict):
+            raise ValueError(f"details for assessment {aid} must be a dict")
+        if "check_date" not in details or not isinstance(details["check_date"], str):
+            raise ValueError(f"details for assessment {aid} must contain a str 'check_date'")
+        if "register_sha256" not in details:
+            raise ValueError(f"details for assessment {aid} must contain 'register_sha256'")
     if not found:
         return 0
     row = ClaimCheckRow
@@ -463,7 +541,7 @@ def latest_checks(conn: sa.Connection, assessment_ids: Sequence[int]) -> dict[in
     The object is the stored ``details_json`` plus ``registry`` and ``outcome``. Ids without a
     check are absent. Production caller: ``app.cli.run_export`` (one query per batch).
     """
-    ids = list(assessment_ids)
+    ids = _validate_id_sequence("assessment_ids", "assessment_id", assessment_ids)
     if not ids:
         return {}
     row = ClaimCheckRow
@@ -489,10 +567,18 @@ def verify_claims(
     per outcome) and keeps its status. A claimed status also gets ``original_status``,
     ``adjusted_status`` and ``adjust_reason`` (rule G, :func:`adjust_status`).
     """
-    no_claim: Collection[str] = {s.id for s in pack.rubric.status_scale if s.value is None}
+    if not isinstance(pack, ScopePack):
+        raise ValueError(f"pack must be a ScopePack, got {type(pack).__name__}")
+    if not isinstance(registers, Mapping):
+        raise ValueError(f"registers must be a mapping, got {type(registers).__name__}")
+    _validate_date("check_date", check_date)
     criteria = [
         (c.id, c.verify_with) for t in pack.rubric.topics for c in t.criteria if c.verify_with
     ]
+    for _, registry in criteria:
+        if registry not in registers or not isinstance(registers[registry], RegisterCheck):
+            raise ValueError(f"registers must map {registry!r} to a RegisterCheck")
+    no_claim: Collection[str] = {s.id for s in pack.rubric.status_scale if s.value is None}
     counts: Counter[str] = Counter()
     if not criteria:
         return counts
