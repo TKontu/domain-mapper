@@ -411,9 +411,12 @@ from core.screen import ScreenError, ScreenResult, screen_entity
 from core.screen_store import (
     DEFAULT_MAX_CHARS,
     SCREENED_STATUSES,
+    STATUS_BORDERLINE,
     STATUS_IN_SCOPE,
     STATUS_OUT_OF_SCOPE,
+    ScreenReview,
     is_screen_owed,
+    iter_screen_reviews,
     latest_screen_segments,
     latest_screen_segments_many,
     load_entity_text,
@@ -11938,6 +11941,111 @@ def screen(
         cloud,
         extractor_model=extractor_model,
     )
+
+
+_SCREEN_LIST_STATUSES: Final = frozenset({*SCREENED_STATUSES, STATUS_UNSCREENED})
+
+
+def _tsv_cell(text: str | None) -> str:
+    if text is None:
+        return "-"
+    return " ".join(text.split())
+
+
+def _format_screen_review_tsv(review: ScreenReview) -> str:
+    confidence_str = "-" if review.confidence is None else f"{review.confidence:.2f}"
+    segments_csv = ",".join(review.segments) if review.segments else "-"
+    return "\t".join(
+        (
+            str(review.entity_id),
+            review.status,
+            confidence_str,
+            _tsv_cell(review.primary_domain),
+            _tsv_cell(review.name),
+            segments_csv,
+            _tsv_cell(review.reason),
+        )
+    )
+
+
+def _screen_review_json(review: ScreenReview) -> str:
+    payload = {
+        "entity_id": review.entity_id,
+        "primary_domain": review.primary_domain,
+        "name": review.name,
+        "status": review.status,
+        "in_scope": review.in_scope,
+        "segments": list(review.segments),
+        "confidence": review.confidence,
+        "reason": review.reason,
+        "borderline": review.borderline,
+        "enough_text": review.enough_text,
+        "screened_at": (
+            None if review.screened_at is None else review.screened_at.astimezone(UTC).isoformat()
+        ),
+    }
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def run_screen_list(
+    scope: Path,
+    *,
+    status: str | None = STATUS_BORDERLINE,
+    limit: int | None = None,
+    as_json: bool = False,
+) -> None:
+    """List screened entities of ``scope`` with their latest verdict (TRIAGE-771).
+
+    Read-only via :func:`core.screen_store.iter_screen_reviews`. Validates ``status`` and
+    ``limit`` before loading settings or opening the database (exit 2 on invalid input).
+    Emits one TSV line per entity by default, or one JSON object per line with ``as_json``.
+    """
+    if status is not None and status not in _SCREEN_LIST_STATUSES:
+        valid = ", ".join(["all", *sorted(_SCREEN_LIST_STATUSES)])
+        typer.echo(f"error: invalid --status {status!r}; expected one of: {valid}", err=True)
+        raise typer.Exit(2)
+    if limit is not None and (isinstance(limit, bool) or limit < 1):
+        typer.echo(f"error: --limit must be >= 1, got {limit!r}", err=True)
+        raise typer.Exit(2)
+    settings = _load(scope)
+    pack = _load_pack_or_exit(scope)
+    engine = _open_engine(settings)
+    try:
+        for review in iter_screen_reviews(engine, pack.scope.id, status=status, limit=limit):
+            typer.echo(
+                _screen_review_json(review) if as_json else _format_screen_review_tsv(review)
+            )
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
+
+
+@app.command(
+    name="screen-list",
+    help="List screened entities and their latest verdict (default: borderline).",
+)
+def screen_list(
+    scope: ScopeOpt,
+    status: Annotated[
+        str,
+        typer.Option(
+            "--status",
+            help=(
+                "Filter by entity status: borderline (default), in_scope, out_of_scope,"
+                " insufficient_text, unscreened, or all."
+            ),
+        ),
+    ] = STATUS_BORDERLINE,
+    limit: LimitOpt = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit one JSON object per line instead of TSV."),
+    ] = False,
+) -> None:
+    """List screened entities and their latest screening verdict."""
+    resolved_status = None if status == "all" else status
+    run_screen_list(scope, status=resolved_status, limit=limit, as_json=as_json)
 
 
 @app.command(name="assess", help="Assess one entity against one rubric criterion.")

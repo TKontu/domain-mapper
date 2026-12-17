@@ -23,7 +23,8 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
 
@@ -33,7 +34,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from sqlalchemy.types import TypeDecorator
 
 from core.chunk_store import ChunkRow, present_chunk
-from core.entity_store import STATUS_UNSCREENED, Entity
+from core.entity_store import STATUS_UNSCREENED, Entity, not_merged_entity
 from core.links import is_deferred_link
 from core.page_boilerplate import is_code_text, is_page_boilerplate
 from core.runs import DONE, PENDING, Base, WorkUnit
@@ -53,6 +54,7 @@ STATUS_INSUFFICIENT_TEXT: Final = "insufficient_text"
 SCREENED_STATUSES: Final = frozenset(
     {STATUS_IN_SCOPE, STATUS_OUT_OF_SCOPE, STATUS_BORDERLINE, STATUS_INSUFFICIENT_TEXT}
 )
+_VALID_REVIEW_STATUSES: Final = frozenset({*SCREENED_STATUSES, STATUS_UNSCREENED})
 
 PAGE_TURN_CHARS: Final = 500
 """Characters one page adds per round-robin turn: at the default bound, 16 long pages fit."""
@@ -204,6 +206,143 @@ def latest_screen_segments_many(
     )
     with Session(engine) as session:
         return {entity_id: tuple(segments) for entity_id, segments in session.execute(stmt)}
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenReview:
+    """One entity paired with its latest screening verdict, read by :func:`iter_screen_reviews`."""
+
+    entity_id: int
+    primary_domain: str
+    name: str
+    status: str
+    in_scope: bool | None
+    segments: tuple[str, ...]
+    confidence: float | None
+    reason: str | None
+    borderline: bool | None
+    enough_text: bool | None
+    screened_at: datetime | None
+
+
+def iter_screen_reviews(
+    engine: Engine,
+    scope_id: str,
+    *,
+    status: str | None = STATUS_BORDERLINE,
+    limit: int | None = None,
+    batch: int = 500,
+) -> Iterator[ScreenReview]:
+    """Stream unmerged entities of ``scope_id`` with their latest screening verdict (TRIAGE-771).
+
+    Entities are keyset-paged by ascending ``Entity.id`` in batches of at most ``batch``; each
+    page fetches the latest ``ScreenResultRow`` (highest ``created_at``, ties broken by highest
+    ``id``) in one bounded query, so memory is bounded by ``batch``. Entities without a
+    ``screen_result`` row still yield with verdict fields set to ``None`` and ``segments=()``.
+
+    Production caller: ``app.cli.run_screen_list`` (``landscape screen-list``).
+    """
+    if not isinstance(scope_id, str) or not scope_id.strip():
+        raise ValueError(f"scope_id must be a non-blank string, got {scope_id!r}")
+    if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1:
+        raise ValueError(f"batch must be a positive int, got {batch!r}")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+        raise ValueError(f"limit must be a positive int, got {limit!r}")
+    if status is not None and (not isinstance(status, str) or status not in _VALID_REVIEW_STATUSES):
+        valid = ", ".join(sorted(_VALID_REVIEW_STATUSES))
+        raise ValueError(f"status must be one of {valid}, got {status!r}")
+    return _iter_screen_reviews(engine, scope_id, status=status, limit=limit, batch=batch)
+
+
+def _iter_screen_reviews(
+    engine: Engine,
+    scope_id: str,
+    *,
+    status: str | None,
+    limit: int | None,
+    batch: int,
+) -> Iterator[ScreenReview]:
+    last_id = 0
+    remaining = limit
+    while remaining is None or remaining > 0:
+        page_size = batch if remaining is None else min(batch, remaining)
+        entity_stmt = (
+            sa.select(Entity.id, Entity.primary_domain, Entity.name, Entity.status)
+            .where(Entity.scope_id == scope_id, Entity.id > last_id, not_merged_entity())
+            .order_by(Entity.id)
+            .limit(page_size)
+        )
+        if status is not None:
+            entity_stmt = entity_stmt.where(Entity.status == status)
+        with Session(engine) as session:
+            entity_rows = list(session.execute(entity_stmt))
+            if not entity_rows:
+                return
+            entity_ids = [row[0] for row in entity_rows]
+            latest_by_entity = _latest_screen_rows(session, entity_ids)
+            page: list[ScreenReview] = []
+            for entity_id, primary_domain, name, stored_status in entity_rows:
+                verdict = latest_by_entity.get(entity_id)
+                if verdict is None:
+                    page.append(
+                        ScreenReview(
+                            entity_id=entity_id,
+                            primary_domain=primary_domain,
+                            name=name,
+                            status=stored_status,
+                            in_scope=None,
+                            segments=(),
+                            confidence=None,
+                            reason=None,
+                            borderline=None,
+                            enough_text=None,
+                            screened_at=None,
+                        )
+                    )
+                else:
+                    page.append(
+                        ScreenReview(
+                            entity_id=entity_id,
+                            primary_domain=primary_domain,
+                            name=name,
+                            status=stored_status,
+                            in_scope=verdict.in_scope,
+                            segments=tuple(verdict.segments),
+                            confidence=verdict.confidence,
+                            reason=verdict.reason,
+                            borderline=verdict.borderline,
+                            enough_text=verdict.enough_text,
+                            screened_at=verdict.created_at,
+                        )
+                    )
+        yield from page
+        last_id = entity_rows[-1][0]
+        if remaining is not None:
+            remaining -= len(entity_rows)
+
+
+def _latest_screen_rows(session: Session, entity_ids: Sequence[int]) -> dict[int, ScreenResultRow]:
+    if not entity_ids:
+        return {}
+    rank = (
+        sa.func.row_number()
+        .over(
+            partition_by=ScreenResultRow.entity_id,
+            order_by=(ScreenResultRow.created_at.desc(), ScreenResultRow.id.desc()),
+        )
+        .label("rank")
+    )
+    ranked = (
+        sa.select(ScreenResultRow.id, rank)
+        .where(ScreenResultRow.entity_id.in_(list(entity_ids)))
+        .subquery()
+    )
+    stmt = (
+        sa.select(ScreenResultRow)
+        .join(ranked, ranked.c.id == ScreenResultRow.id)
+        .where(ranked.c.rank == 1)
+    )
+    return {row.entity_id: row for row in session.scalars(stmt)}
 
 
 def is_screen_owed(engine: Engine, entity_id: int, input_hash: str) -> bool:
