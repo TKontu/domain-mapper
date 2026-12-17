@@ -16,6 +16,7 @@ review server's ``/api/flag``, ``/api/flags`` and ``/api/flag/<id>/resolve``
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
@@ -107,10 +108,43 @@ class QueueItem:
 
 
 def _text(value: str, what: str) -> str:
+    if not isinstance(value, str):
+        raise FlagError(f"{what} must be a string")
     stripped = value.strip()
     if not stripped:
         raise FlagError(f"{what} must not be empty")
     return stripped
+
+
+def _identifier(value: object, what: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise FlagError(f"{what} must be a non-blank string")
+    if "\r" in value or "\n" in value:
+        raise FlagError(f"{what} must not contain CR/LF")
+    return value
+
+
+def _positive_int(value: object, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise FlagError(f"{what} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _aware_datetime(value: object, what: str) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise FlagError(f"{what} must be a timezone-aware datetime")
+    return value
+
+
+def _validate_criteria(criteria: object) -> set[str]:
+    if isinstance(criteria, (str, bytes, bytearray)) or not isinstance(criteria, Iterable):
+        raise FlagError("criteria must be a collection of strings")
+    allowed: set[str] = set()
+    for item in criteria:
+        if not isinstance(item, str):
+            raise FlagError("criteria must contain only strings")
+        allowed.add(item)
+    return allowed
 
 
 _ENTITY_ID = re.compile(r"[0-9]{1,18}")
@@ -121,8 +155,8 @@ def find_entity(engine: Engine, scope_id: str, ref: str) -> Entity:
 
     Anything else (empty, non-ASCII digits, out-of-range ids, lookup errors) is a FlagError.
     """
-    if not ref:
-        raise FlagError("entity is required")
+    scope_id = _identifier(scope_id, "scope_id")
+    ref = _identifier(ref, "entity")
     where = Entity.id == int(ref) if _ENTITY_ID.fullmatch(ref) else Entity.name == ref
     try:
         with Session(engine) as session:
@@ -142,12 +176,16 @@ def add_flag(
     scope_id: str,
     entity_ref: str,
     criterion_id: str,
-    criteria: set[str],
+    criteria: Iterable[str],
     reason: str,
     source: str = DEFAULT_SOURCE,
 ) -> int:
     """Append one flag on (entity, criterion); refuse unknown entity/criterion or empty text."""
-    if criterion_id not in criteria:
+    scope_id = _identifier(scope_id, "scope_id")
+    entity_ref = _identifier(entity_ref, "entity")
+    criterion_id = _identifier(criterion_id, "criterion_id")
+    allowed = _validate_criteria(criteria)
+    if criterion_id not in allowed:
         raise FlagError(f"unknown criterion {criterion_id!r}")
     reason = _text(reason, "reason")
     source = _text(source, "source")
@@ -173,7 +211,10 @@ def resolve_flag(
     A flag of another scope is unknown. A concurrent resolution that lands between the check and
     the commit trips the unique ``flag_id`` and is refused as already resolved.
     """
+    scope_id = _identifier(scope_id, "scope_id")
+    flag_id = _positive_int(flag_id, "flag_id")
     note = _text(note, "note")
+    source = _text(source, "source")
     try:
         with Session(engine) as session, session.begin():
             flag = session.get(CellFlagRow, flag_id)
@@ -191,7 +232,10 @@ def resolve_flag(
 
 def age_days(created: datetime, now: datetime) -> int:
     """Whole days between ``created`` and ``now`` (never negative)."""
-    if created.tzinfo is None:
+    if not isinstance(created, datetime):
+        raise FlagError("created must be a datetime")
+    now = _aware_datetime(now, "now")
+    if created.tzinfo is None or created.utcoffset() is None:
         created = created.replace(tzinfo=UTC)
     return max(0, (now - created).days)
 
@@ -204,7 +248,10 @@ def queue(
     ``status`` is the latest assessment of the cell (highest ``created_at``, then ``id``, over all
     rubric versions), ``none`` when the cell has none. ``cell_flags`` counts all flags of the cell.
     """
-    now = now or datetime.now(UTC)
+    scope_id = _identifier(scope_id, "scope_id")
+    if not isinstance(open_only, bool):
+        raise FlagError(f"open_only must be a bool, got {open_only!r}")
+    now = datetime.now(UTC) if now is None else _aware_datetime(now, "now")
     f, r = CellFlagRow, CellFlagResolutionRow
     with Session(engine) as session:
         rows = session.execute(

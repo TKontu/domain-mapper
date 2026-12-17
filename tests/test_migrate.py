@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -246,3 +247,93 @@ def test_shorter_varchar_is_widened_on_postgres_not_sqlite() -> None:
     assert widen_statements(sqlite.dialect(), table, reflected) == []
     same = {"decided_by": {"name": "decided_by", "type": sa.String(128)}}
     assert widen_statements(postgresql.dialect(), table, same) == []
+
+
+@pytest.mark.parametrize("bad_dialect", [None, "postgresql", 123, object()])
+def test_widen_statements_rejects_invalid_dialect(bad_dialect: Any) -> None:
+    from core.migrate import widen_statements
+
+    md = sa.MetaData()
+    table = sa.Table("t", md, sa.Column("name", sa.String(128)))
+    with pytest.raises(ValueError, match="dialect"):
+        widen_statements(bad_dialect, table, {})
+
+
+@pytest.mark.parametrize("bad_table", [None, "t", 123, object()])
+def test_widen_statements_rejects_invalid_table_for_both_dialects(bad_table: Any) -> None:
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    from core.migrate import widen_statements
+
+    for dialect in (postgresql.dialect(), sqlite.dialect()):
+        with pytest.raises(ValueError, match="table"):
+            widen_statements(dialect, bad_table, {})
+
+
+@pytest.mark.parametrize("bad_reflected", [None, "bad", 123, [("name", {})]])
+def test_widen_statements_rejects_invalid_reflected_for_both_dialects(bad_reflected: Any) -> None:
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    from core.migrate import widen_statements
+
+    md = sa.MetaData()
+    table = sa.Table("t", md, sa.Column("name", sa.String(128)))
+    for dialect in (postgresql.dialect(), sqlite.dialect()):
+        with pytest.raises(ValueError, match="reflected"):
+            widen_statements(dialect, table, bad_reflected)
+
+
+@pytest.mark.parametrize("bad_engine", [None, "sqlite:///:memory:", 123, object()])
+def test_plan_additive_rejects_invalid_engine_before_inspect(monkeypatch, bad_engine: Any) -> None:
+    def _fail_inspect(_obj: Any) -> Any:
+        raise AssertionError("sa.inspect must not be called")
+
+    monkeypatch.setattr(sa, "inspect", _fail_inspect)
+    with pytest.raises(ValueError, match="engine"):
+        plan_additive(bad_engine)
+
+
+@pytest.mark.parametrize("bad_metadata", ["bad", 123, object(), sa.Table("t", sa.MetaData())])
+def test_plan_additive_rejects_invalid_metadata_before_inspect(
+    monkeypatch, bad_metadata: Any
+) -> None:
+    eng = sa.create_engine("sqlite:///:memory:")
+
+    def _fail_inspect(_obj: Any) -> Any:
+        raise AssertionError("sa.inspect must not be called")
+
+    monkeypatch.setattr(sa, "inspect", _fail_inspect)
+    try:
+        with pytest.raises(ValueError, match="metadata"):
+            plan_additive(eng, bad_metadata)
+    finally:
+        eng.dispose()
+
+
+@pytest.mark.parametrize("bad_engine", [None, "sqlite:///:memory:", 123, object()])
+def test_migrate_additive_rejects_invalid_engine_before_create_all(
+    monkeypatch, bad_engine: Any
+) -> None:
+    def _fail_create_all(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("create_all must not be called")
+
+    monkeypatch.setattr(Base.metadata, "create_all", _fail_create_all)
+    with pytest.raises(ValueError, match="engine"):
+        migrate_additive(bad_engine)
+
+
+@pytest.mark.parametrize("bad_metadata", ["bad", 123, object(), sa.Table("t", sa.MetaData())])
+def test_migrate_additive_rejects_invalid_metadata_before_db(
+    monkeypatch, bad_metadata: Any
+) -> None:
+    eng = sa.create_engine("sqlite:///:memory:")
+
+    def _fail_inspect(_obj: Any) -> Any:
+        raise AssertionError("sa.inspect must not be called")
+
+    monkeypatch.setattr(sa, "inspect", _fail_inspect)
+    try:
+        with pytest.raises(ValueError, match="metadata"):
+            migrate_additive(eng, bad_metadata)
+    finally:
+        eng.dispose()

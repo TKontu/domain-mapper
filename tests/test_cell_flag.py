@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -160,3 +162,178 @@ def test_concurrent_resolve_refused_not_integrity_error(monkeypatch, engine) -> 
     with engine.connect() as conn:
         notes = conn.execute(sa.text("SELECT note FROM cell_flag_resolution")).scalars().all()
     assert notes == ["rival"]
+
+
+class _BrokenEngine:
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"engine.{name} must not be touched")
+
+
+_BAD_IDENTIFIERS: list[Any] = [None, 123, True, b"x", "", "   ", "a\nb", "a\rb"]
+_BAD_TEXTS: list[Any] = [None, 123, True, b"x", ["x"], "", "   ", "\t\n"]
+
+
+@pytest.mark.parametrize("bad", _BAD_TEXTS)
+def test_text_rejects_invalid_values(bad: Any) -> None:
+    with pytest.raises(cf.FlagError):
+        cf._text(bad, "reason")
+
+
+def test_text_strips_and_allows_multiline() -> None:
+    assert cf._text("  line1\nline2  ", "reason") == "line1\nline2"
+
+
+@pytest.mark.parametrize("bad_scope", _BAD_IDENTIFIERS)
+def test_find_entity_rejects_invalid_scope_before_db(bad_scope: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.find_entity(broken, bad_scope, "acme")
+
+
+@pytest.mark.parametrize("bad_ref", _BAD_IDENTIFIERS)
+def test_find_entity_rejects_invalid_ref_before_db(bad_ref: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.find_entity(broken, "example", bad_ref)
+
+
+@pytest.mark.parametrize("bad_scope", _BAD_IDENTIFIERS)
+def test_add_flag_rejects_invalid_scope_before_db(bad_scope: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.add_flag(broken, bad_scope, "acme", CRIT.id, {CRIT.id}, "reason")
+
+
+@pytest.mark.parametrize("bad_ref", _BAD_IDENTIFIERS)
+def test_add_flag_rejects_invalid_entity_ref_before_db(bad_ref: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.add_flag(broken, "example", bad_ref, CRIT.id, {CRIT.id}, "reason")
+
+
+@pytest.mark.parametrize("bad_crit", _BAD_IDENTIFIERS)
+def test_add_flag_rejects_invalid_criterion_id_before_db(bad_crit: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.add_flag(broken, "example", "acme", bad_crit, {CRIT.id}, "reason")
+
+
+@pytest.mark.parametrize(
+    "bad_criteria",
+    [
+        None,
+        123,
+        True,
+        CRIT.id,
+        CRIT.id.encode(),
+        bytearray(CRIT.id.encode()),
+        [123],
+        {CRIT.id, None},
+    ],
+)
+def test_add_flag_rejects_invalid_criteria_before_db(bad_criteria: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.add_flag(broken, "example", "acme", CRIT.id, bad_criteria, "reason")
+
+
+@pytest.mark.parametrize("bad_reason", _BAD_TEXTS)
+def test_add_flag_rejects_invalid_reason_before_db(bad_reason: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.add_flag(broken, "example", "acme", CRIT.id, {CRIT.id}, bad_reason)
+
+
+@pytest.mark.parametrize("bad_source", _BAD_TEXTS)
+def test_add_flag_rejects_invalid_source_before_db(bad_source: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.add_flag(broken, "example", "acme", CRIT.id, {CRIT.id}, "reason", bad_source)
+
+
+def test_add_flag_accepts_non_set_iterable_criteria(engine) -> None:  # noqa: F811
+    _fixture(engine)
+    flag_id = cf.add_flag(engine, "example", "acme", CRIT.id, (c for c in [CRIT.id]), "reason")
+    assert flag_id == 1
+
+
+@pytest.mark.parametrize("bad_scope", _BAD_IDENTIFIERS)
+def test_resolve_flag_rejects_invalid_scope_before_db(bad_scope: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.resolve_flag(broken, 1, "note", scope_id=bad_scope)
+
+
+@pytest.mark.parametrize("bad_id", [True, False, 0, -1, -99, "1", 1.5, None])
+def test_resolve_flag_rejects_invalid_flag_id_before_db(bad_id: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.resolve_flag(broken, bad_id, "note", scope_id="example")
+
+
+@pytest.mark.parametrize("bad_note", _BAD_TEXTS)
+def test_resolve_flag_rejects_invalid_note_before_db(bad_note: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.resolve_flag(broken, 1, bad_note, scope_id="example")
+
+
+@pytest.mark.parametrize("bad_source", _BAD_TEXTS)
+def test_resolve_flag_rejects_invalid_source_before_db(bad_source: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.resolve_flag(broken, 1, "note", bad_source, scope_id="example")
+
+
+@pytest.mark.parametrize("bad_created", [None, "2026-01-01", date(2026, 1, 1), 123, True])
+def test_age_days_rejects_non_datetime_created(bad_created: Any) -> None:
+    with pytest.raises(cf.FlagError):
+        cf.age_days(bad_created, datetime(2026, 1, 2, tzinfo=UTC))
+
+
+@pytest.mark.parametrize(
+    "bad_now",
+    [None, "2026-01-02", date(2026, 1, 2), 123, True, datetime(2026, 1, 2, 0, 0, 0)],
+)
+def test_age_days_rejects_invalid_or_naive_now(bad_now: Any) -> None:
+    with pytest.raises(cf.FlagError):
+        cf.age_days(datetime(2026, 1, 1, tzinfo=UTC), bad_now)
+
+
+def test_age_days_accepts_naive_or_aware_created_with_aware_now() -> None:
+    now = datetime(2026, 1, 4, tzinfo=UTC)
+    assert cf.age_days(datetime(2026, 1, 1), now) == 3
+    assert cf.age_days(datetime(2026, 1, 1, tzinfo=UTC), now) == 3
+    assert cf.age_days(datetime(2026, 1, 10, tzinfo=UTC), now) == 0
+
+
+@pytest.mark.parametrize("bad_scope", _BAD_IDENTIFIERS)
+def test_queue_rejects_invalid_scope_before_db(bad_scope: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.queue(broken, bad_scope)
+
+
+@pytest.mark.parametrize("bad_open", [0, 1, "true", None, []])
+def test_queue_rejects_non_bool_open_only_before_db(bad_open: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.queue(broken, "example", open_only=bad_open)
+
+
+@pytest.mark.parametrize(
+    "bad_now",
+    [datetime(2026, 1, 2, 0, 0, 0), date(2026, 1, 2), "2026-01-02", 0, False, ""],
+)
+def test_queue_rejects_invalid_now_before_db(bad_now: Any) -> None:
+    broken: Any = _BrokenEngine()
+    with pytest.raises(cf.FlagError):
+        cf.queue(broken, "example", now=bad_now)
+
+
+def test_queue_accepts_explicit_aware_now(engine) -> None:  # noqa: F811
+    _fixture(engine)
+    cf.add_flag(engine, "example", "acme", CRIT.id, {CRIT.id}, "check")
+    items = cf.queue(engine, "example", now=datetime(2099, 1, 1, tzinfo=UTC))
+    assert len(items) == 1
+    assert items[0].age_days > 0
