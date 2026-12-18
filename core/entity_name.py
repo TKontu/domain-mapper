@@ -206,7 +206,9 @@ def record_name_origin(
     if not isinstance(session, Session):
         raise ValueError(f"session must be a Session, got {type(session).__name__}")
     _validate_positive_int("entity_id", entity_id)
-    _validate_non_blank_str("old_name", old_name)
+    # Stored names come from candidates unchecked and may hold a line break: accept those.
+    if not isinstance(old_name, str) or not old_name.strip():
+        raise ValueError("old_name must be a non-blank string")
     if not isinstance(resolution, NameResolution):
         raise ValueError(f"resolution must be a NameResolution, got {type(resolution).__name__}")
     if resolution.name is not None:

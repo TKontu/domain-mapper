@@ -266,8 +266,6 @@ def _res() -> Any:
         ({"old_name": "   "}, "old_name"),
         ({"old_name": None}, "old_name"),
         ({"old_name": b"x"}, "old_name"),
-        ({"old_name": "a\nb"}, "old_name"),
-        ({"old_name": "a\rb"}, "old_name"),
         ({"resolution": None}, "resolution"),
         ({"resolution": ("Acme", "schema.org", 1)}, "resolution"),
         ({"run_id": True}, "run_id"),
@@ -310,7 +308,11 @@ def cli_record(**args: Any) -> None:
 def test_record_name_origin_rejects_bad_resolution_fields(resolution: NameResolution) -> None:
     with pytest.raises(ValueError):
         cli_record(
-            session=_broken_session(), entity_id=1, old_name="W | A", resolution=resolution, run_id=None
+            session=_broken_session(),
+            entity_id=1,
+            old_name="W | A",
+            resolution=resolution,
+            run_id=None,
         )
 
 
@@ -328,3 +330,15 @@ def test_record_name_origin_valid_input_adds_row() -> None:
     with Session(engine) as session:
         row = session.scalars(select(EntityNameOrigin)).one()
         assert (row.entity_id, row.new_name, row.run_id) == (1, "Acme", None)
+
+
+@pytest.mark.parametrize("stored", ["Widgets |\nAcme", "Widgets\r\n| Acme"])
+def test_record_name_origin_keeps_a_stored_name_with_a_line_break(stored: str) -> None:
+    """Candidate names are stored unchecked, so a line break in one must not stop the batch."""
+    assert is_title_form(stored)
+    engine = create_engine("sqlite://")
+    create_all(engine)
+    with Session(engine) as session, session.begin():
+        cli_record(session=session, entity_id=1, old_name=stored, resolution=_res(), run_id=None)
+    with Session(engine) as session:
+        assert session.scalars(select(EntityNameOrigin)).one().old_name == stored
