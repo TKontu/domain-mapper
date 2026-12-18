@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import textwrap
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -175,6 +176,35 @@ class PolicyTests(unittest.TestCase):
     def test_recycle_halt_wins_over_backoff(self):
         t = tracker(main_at_start="a", recycles=1, no_advance=4)
         self.assertEqual(rs.after_round(CFG, t, recycled=True, main_sha="a").kind, "halt")
+
+    def test_a_recycled_round_that_met_a_limit_does_not_count_towards_the_halt(self):
+        t = tracker(main_at_start="a", recycles=1, no_advance=1)
+        rs.decide(CFG, t, obs(600, activity=T0, limited=True))
+        self.assertTrue(t.limit_met)
+        self.assertIsNone(rs.after_round(CFG, t, recycled=True, main_sha="a"))
+        self.assertEqual((t.recycles, t.no_advance), (1, 2))
+        # a row of such rounds backs off as any frozen main does, and never halts
+        for _ in range(5):
+            self.assertEqual(rs.after_round(CFG, t, recycled=True, main_sha="a").kind, "backoff")
+        t.limit_met = False  # as the next round begins
+        self.assertEqual(rs.after_round(CFG, t, recycled=True, main_sha="a").kind, "halt")
+        # a round that advanced main, or was not recycled, is counted as ever
+        t = tracker(main_at_start="a", recycles=1, limit_met=True)
+        self.assertEqual(rs.after_round(CFG, t, recycled=True, main_sha="b").kind, "halt")
+        t = tracker(main_at_start="a", recycles=1, limit_met=True)
+        self.assertIsNone(rs.after_round(CFG, t, recycled=False, main_sha="a"))
+        self.assertEqual((t.recycles, t.no_advance), (0, 1))
+
+    def test_a_transient_rate_limit_error_is_no_met_limit(self):
+        t = tracker()
+        held = rs.decide(CFG, t, obs(600, activity=T0, limited=True, limit_transient=True))
+        self.assertEqual((held.reason, t.limit_met), ("usage limit", False))
+
+    def test_undelivered_nudges_recycle_under_their_own_reason(self):
+        silent = obs(CFG.silence_s, activity=T0)
+        self.assertEqual(rs.decide(CFG, tracker(undelivered=2), silent).kind, "nudge_silent")
+        action = rs.decide(CFG, tracker(undelivered=CFG.max_nudges), silent)
+        self.assertEqual((action.kind, action.reason), ("recycle", "3 nudges could not be delivered"))
 
     def test_overrides_shorten_timers_and_reject_unknown_keys(self):
         self.assertEqual(rs.with_overrides(CFG, ["silence_s=60"]).silence_s, 60)
@@ -1225,3 +1255,360 @@ class AgyAgentTests(unittest.TestCase):
             lanes, kind = rs.lane_states(FakeHerdr([]))
         self.assertEqual(kind, "(lane state)")
         self.assertEqual(lanes, [("live-domain-mapper-cur", "running")])
+
+
+AGY_RULE = "─" * 100
+AGY_FOOT = " " * 60 + "accept-edits · medium\n"
+AGY_IDLE = f"\n{AGY_RULE}\n>\n{AGY_RULE}\n\n{AGY_FOOT}"
+# The quota screen of a live agy session (2026-12-18): the end of the round prompt, the notice and
+# the chooser under the input box. The account in the link and the error id are made up.
+AGY_QUOTA = (
+    "    python3 scripts/round_supervisor.py complete --outcome continue\n"
+    "  Only for a reached goal, an operator instruction or an obstacle blocking all future lanes,\n"
+    '  use --outcome halt --reason "<why>" instead. Then end your turn; a new session takes the\n'
+    "  next round.\n"
+    "\n"
+    "⚠ You've reached your Google AI Ultra quota limit. Resets Dec 24 at 3:59 PM.\n"
+    "Add AI credits:\n"
+    "https://antigravity.google/g1-credits?utm_source=antigravity&utm_medium=web&email=\n"
+    "someone%40example.com\n"
+    "Error ID: 00000000-0000-4000-8000-000000000000-1\n"
+)
+AGY_CHOOSER = (
+    f"\n{AGY_RULE}\n>\n{AGY_RULE}\n"
+    "Antigravity CLI  quota limit reached\n"
+    "Quota limit reached  (Google AI Ultra)\n"
+    "\n"
+    "> Add AI credits\n"
+    "  Purchase top-up credits in your browser\n"
+    "  Switch model\n"
+    "  Continue with another available model (/model)\n"
+    "  Not now\n"
+    "  Wait until quota resets Dec 24 at 3:59 PM\n"
+    "\n"
+    "Keyboard: ↑/↓ Navigate  enter Select  esc Close\n"
+    f"\n{AGY_FOOT}"
+)
+AGY_QUOTA_RESET = datetime(2026, 12, 24, 15, 59).timestamp()  # the notice names no zone: local time
+# The texts of agy's HTTP 429 answers, from its CLI log, each with the seconds it names.
+AGY_429 = (
+    ("Third-party quota reached. Please switch to Gemini models or upgrade your subscription to "
+     "increase your limits. Resets in 162h32m13s", 585133),
+    ("5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to "
+     "reset. Resets in 4h33m37s", 16417),
+    ("Individual quota reached. Please upgrade your subscription to increase your limits. Resets "
+     "in 100h2m50s", 360170),
+)  # fmt: skip
+AGY_NO_TIME = "⚠ Individual quota reached. Please upgrade your subscription.\n"
+
+
+class AgyLimitScreenTests(unittest.TestCase):
+    """Which visible agy screens `observe` takes for a usage limit, and the reset time it reads."""
+
+    SEEN = at("2026-12-18T09:00Z")
+
+    def observe(self, screen, status="idle", quiet=3600, kind="agy"):
+        herdr = FakeHerdr([{"name": rs.AGENT, "agent_status": status}])
+        herdr.screen = lambda: screen
+        sup = rs.Supervisor(CFG, (), herdr, agent_kind=kind)
+        sup.t = rs.Tracker(round=4, started=self.SEEN - 1800, last_progress=self.SEEN)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(rs, "STATE", Path(tmp)),
+            mock.patch.object(rs, "PROJECT_LOGS", Path(tmp)),
+            mock.patch.object(rs, "newest_activity", lambda _s, _t, agent_kind="": self.SEEN),
+        ):
+            return sup.observe(self.SEEN + quiet)
+
+    def test_the_live_quota_screen_is_a_limit_until_its_local_reset_time(self):
+        scrolled_off = "  an answer that pushed the notice off the screen\n" + AGY_CHOOSER
+        for screen in (AGY_QUOTA + AGY_CHOOSER, AGY_QUOTA + AGY_IDLE, scrolled_off):
+            for status in ("idle", "done", "blocked"):
+                with self.subTest(screen=screen[-300:-250], status=status):
+                    o = self.observe(screen, status)
+                    self.assertEqual((o.limited, o.limit_reset), (True, AGY_QUOTA_RESET))
+                    action = rs.decide(CFG, tracker(started=self.SEEN - 1800), o)
+                    self.assertEqual((action.kind, action.reason), ("wait", "usage limit"))
+
+    def test_each_429_text_is_a_limit_that_resets_when_it_says(self):
+        for text, span in AGY_429:
+            for lead in ("⚠ ", "", "⚠ RESOURCE_EXHAUSTED (code 429): "):
+                for width in (200, 60, 30):
+                    with self.subTest(text=text[:30], lead=lead, width=width):
+                        said = "\n".join(textwrap.wrap(f"{lead}{text}.", width))
+                        o = self.observe(f"  Supervisor: a prompt\n\n{said}\n{AGY_IDLE}")
+                        self.assertEqual((o.limited, o.limit_reset), (True, self.SEEN + span))
+
+    def test_talk_about_limits_is_no_notice(self):
+        prompt = rs.ROUND_PROMPT.format(
+            round=4, script=rs.SELF, lane_prefix=rs.LANE_PREFIX, lanes=rs.LANES
+        )
+        said = f"⚠ {AGY_429[0][0]}.\n"
+        for body in (
+            textwrap.indent(prompt, "  "),
+            "Approaching usage limit · resets at 3pm\n",
+            "time limit reached\n",
+            f"The dashboard said quota limit reached twice. {AGY_429[1][0]}\n",
+            "Quota limit reached is what the planner of round 3 wrote in its handoff.\n",
+            "The subagent Executor A1 encountered an error and has either stopped or failed to "
+            f"start execution: RESOURCE_EXHAUSTED (code 429): {AGY_429[0][0]}.\n",
+            # a notice the session has moved past: the supervisor's own prompt, or an answer
+            f"{said}\n  {rs.LIMIT_RESET_PROMPT.format(round=4)}\n",
+            f"{said}\nI switched to another model and carry on with the review.\n",
+        ):
+            with self.subTest(body=body[-70:]):
+                self.assertFalse(self.observe(body + AGY_IDLE).limited)
+
+    def test_a_session_that_is_writing_is_not_held(self):
+        o = self.observe(AGY_QUOTA + AGY_CHOOSER, quiet=60)
+        self.assertEqual((o.limited, o.limit_fresh), (False, True))
+        self.assertFalse(self.observe(AGY_QUOTA + AGY_CHOOSER, "working", quiet=60).limit_fresh)
+
+    def test_claude_sessions_read_their_own_notice_only(self):
+        self.assertFalse(self.observe(AGY_QUOTA + AGY_CHOOSER, kind="claude").limited)
+        claude = f"{PROMPT}  ⎿  {WEEKLY}\n{IDLE_BOX}"
+        self.assertTrue(self.observe(claude, kind="claude").limited)
+        self.assertFalse(self.observe(claude).limited)
+
+    def test_an_agy_notice_never_holds_without_end(self):
+        # no time on the notice, or one too far off to believe: limit_max_s after it was said
+        far = f"⚠ Third-party quota reached. Resets in 9000h0m0s.\n{AGY_IDLE}"
+        last_year = f"⚠ You've reached your quota limit. Resets Nov 1 at 3:59 PM.\n{AGY_IDLE}"
+        for screen in (AGY_NO_TIME + AGY_IDLE, far, last_year):
+            o = self.observe(screen)
+            self.assertEqual((o.limited, o.limit_reset), (True, self.SEEN + CFG.limit_max_s))
+        # and a notice still standing limit_max_s after its reset no longer holds the round
+        over = CFG.limit_margin_s + CFG.limit_max_s
+        for screen, span in (
+            (AGY_NO_TIME + AGY_IDLE, CFG.limit_max_s),
+            (f"⚠ {AGY_429[1][0]}.\n{AGY_IDLE}", AGY_429[1][1]),
+            (AGY_QUOTA + AGY_CHOOSER, AGY_QUOTA_RESET - self.SEEN),
+        ):
+            with self.subTest(screen=screen[:40]):
+                self.assertTrue(self.observe(screen, quiet=span + over - 60).limited)
+                self.assertFalse(self.observe(screen, quiet=span + over).limited)
+
+    def test_the_quota_chooser_is_an_open_dialog_for_agy_only(self):
+        self.assertTrue(rs.dialog_open(AGY_QUOTA + AGY_CHOOSER, rs.AGY_OPTION_RE))
+        self.assertFalse(rs.dialog_open(AGY_QUOTA + AGY_IDLE, rs.AGY_OPTION_RE))
+        self.assertFalse(rs.dialog_open(AGY_QUOTA + AGY_CHOOSER))
+
+
+class AgyLimitResetTimeTests(unittest.TestCase):
+    """The reset time an agy notice names."""
+
+    def test_a_span_counts_from_when_the_notice_was_said(self):
+        seen = at("2026-12-18T09:00Z")
+        for said, span in (
+            *AGY_429,
+            ("Resets in 57m3s.", 3423),
+            ("resets in 45s", 45),
+            ("Resets in 1h0m0.5s", 3600.5),
+            ("Resets in 2d1h", 176400),
+        ):
+            self.assertEqual(rs.agy_limit_reset(said, seen), seen + span, said)
+
+    def test_a_time_without_a_zone_is_local(self):
+        seen = datetime(2026, 12, 18, 11, 0).timestamp()
+        for said in (
+            "You've reached your Google AI Ultra quota limit. Resets Dec 24 at 3:59 PM.",
+            "Wait until quota resets Dec 24 at 3:59 PM",
+        ):
+            self.assertEqual(rs.agy_limit_reset(said, seen), AGY_QUOTA_RESET, said)
+        new_year = datetime(2026, 12, 30, 11, 0).timestamp()
+        jan = datetime(2027, 1, 2, 9, 0).timestamp()
+        self.assertEqual(rs.agy_limit_reset("Resets Jan 2 at 9:00 AM.", new_year), jan)
+        self.assertEqual(
+            rs.agy_limit_reset("Resets at 3:59 PM.", seen), datetime(2026, 12, 18, 15, 59).timestamp()
+        )
+        zoned = rs.agy_limit_reset("Resets Dec 24 at 3:59 PM (UTC).", seen)
+        self.assertEqual(zoned, at("2026-12-24T15:59Z"))
+
+    def test_no_readable_time_gives_none(self):
+        for said in (AGY_NO_TIME, "Resets Foo 31 at 2:00 PM", "Resets Feb 30 at 2:00 PM", "Resets soon"):
+            self.assertIsNone(rs.agy_limit_reset(said, at("2026-12-18T09:00Z")), said)
+
+    def test_claudes_notice_still_needs_its_zone(self):
+        said = "5-hour limit reached ∙ resets Dec 24 at 3:59 PM"
+        self.assertIsNone(rs.limit_reset(said, at("2026-12-18T09:00Z")))
+
+
+class AgyLimitResumeTests(unittest.TestCase):
+    """The whole poll around an agy quota limit, with a scripted screen and clock."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.now = self.activity = at("2026-12-17T17:19Z")  # the prompt that agy answered with 429
+        self.said, self.chooser, self.closes = AGY_QUOTA, True, True
+        self.status, self.sent, self.keys, self.finished, self.prompt_rc = "idle", [], [], [], 0
+        for target, name, value in (
+            (rs, "STATE", self.tmp),
+            (rs, "PROJECT_LOGS", self.tmp),
+            (rs, "newest_activity", lambda _s, floor, agent_kind="": max(floor, self.activity)),
+            (rs.time, "time", lambda: self.now),
+            (rs.time, "sleep", lambda _s: None),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        state = {"round": 42, "session": "s", "tab": "", "started": self.now - 60}
+        (self.tmp / "current.json").write_text(json.dumps({**state, "agent_kind": "agy"}))
+        self.sup = self.supervisor()
+
+    def supervisor(self):
+        herdr = FakeHerdr([])
+        herdr.agents = lambda: [{"name": rs.AGENT, "agent_status": self.status}]
+        herdr.screen = self.screen
+        herdr.notify = lambda *_: None
+        herdr.prompt = self.on_prompt
+        herdr.keys = self.on_keys
+        sup = rs.Supervisor(CFG, (), herdr)
+        self.assertTrue(sup.adopt())
+        self.assertEqual(sup.agent_kind, "agy")
+        sup.refresh_progress = lambda _now: None
+        sup.finish_round = lambda *, recycled: self.finished.append(self.now) or True
+        return sup
+
+    def screen(self):
+        """The notice, then every prompt that got through, as agy echoes it; chooser or idle box."""
+        echo = "".join(f"\n  {text}\n" for _, text in self.sent)
+        return self.said + echo + (AGY_CHOOSER if self.chooser else AGY_IDLE)
+
+    def on_prompt(self, text):
+        if self.prompt_rc == 0:
+            self.sent.append((self.now, text))
+            self.activity = self.now  # agy writes a prompt to its transcript
+        return self.prompt_rc, ""
+
+    def on_keys(self, *keys):
+        self.keys.append(keys)
+        self.chooser = self.chooser and not self.closes
+
+    def run_to(self, end):
+        while self.now < end:
+            self.assertTrue(self.sup.step())
+            self.now += CFG.poll_s
+
+    def test_the_limit_is_waited_out_then_the_chooser_closed_and_the_planner_told(self):
+        due = AGY_QUOTA_RESET + CFG.limit_margin_s
+        self.assertGreater(due - self.now, 10 * CFG.round_cap_s)  # far beyond the round cap
+        self.run_to(due)
+        self.assertEqual((self.sent, self.keys, self.finished), ([], [], []))
+        self.assertEqual((self.sup.t.nudges, self.sup.t.limit_met), (0, True))
+        self.run_to(due + 2 * CFG.poll_s)
+        self.assertEqual((self.keys, len(self.sent)), ([("esc",)], 1))
+        resumed, text = self.sent[0]
+        self.assertIn("limit has reset", text)
+        # the days waited are no round time: silence and the cap count from the prompt
+        self.run_to(resumed + CFG.silence_s)
+        self.assertEqual((len(self.sent), self.finished, self.sup.t.nudges), (1, [], 0))
+        self.run_to(resumed + CFG.silence_s + 2 * CFG.poll_s)
+        self.assertEqual((len(self.sent), self.finished, self.sup.t.nudges), (2, [], 1))
+
+    def test_a_span_on_the_screen_does_not_age_also_across_a_restart(self):
+        text, span = AGY_429[1]
+        self.said, self.chooser = f"  the round prompt\n\n⚠ {text}.\n", False
+        due = self.activity + span + CFG.limit_margin_s
+        self.run_to(due - 3600)
+        self.sup = self.supervisor()  # it reads "Resets in 4h33m37s" again, hours later
+        self.run_to(due)
+        self.assertEqual(self.sent, [])
+        self.run_to(due + 2 * CFG.poll_s)
+        self.assertEqual((len(self.sent), self.keys, self.finished), (1, [], []))
+
+    def test_a_notice_without_a_time_is_asked_after_the_longest_wait(self):
+        self.said, self.chooser = f"  the round prompt\n\n{AGY_NO_TIME}", False
+        due = self.activity + CFG.limit_max_s + CFG.limit_margin_s
+        self.run_to(due)
+        self.assertEqual((self.sent, self.finished), ([], []))
+        self.run_to(due + 2 * CFG.poll_s)
+        self.assertEqual((len(self.sent), self.finished), (1, []))
+
+    def test_a_limit_still_in_force_after_the_prompt_is_waited_out_again(self):
+        text, span = AGY_429[1]
+        self.said, self.chooser = f"  the round prompt\n\n⚠ {text}.\n", False
+        self.run_to(self.activity + span + CFG.limit_margin_s + 2 * CFG.poll_s)
+        again = self.sent[0][0]
+        self.said = f"  {self.sent[0][1]}\n\n⚠ {AGY_429[0][0]}.\n"  # agy answers with the weekly 429
+        self.sent.clear()
+        self.run_to(again + AGY_429[0][1] + CFG.limit_margin_s)
+        self.assertEqual((self.sent, self.finished, self.sup.t.nudges), ([], [], 0))
+        self.run_to(again + AGY_429[0][1] + CFG.limit_margin_s + 2 * CFG.poll_s)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_chooser_that_stays_open_gets_no_text_and_ends_in_a_recycle(self):
+        self.closes = False
+        stale = AGY_QUOTA_RESET + CFG.limit_margin_s + CFG.limit_max_s
+        self.run_to(stale)
+        self.assertEqual((self.sent, self.finished), ([], []))
+        self.assertEqual(set(self.keys), {("esc",)})
+        self.run_to(stale + CFG.silence_s + CFG.poll_s)
+        self.assertEqual(self.sent, [])
+        self.assertTrue(self.finished)
+        recycled = [n["text"] for n in rs.read_news() if n["text"].startswith("Replaced")]
+        self.assertEqual(recycled[0], "Replaced the planner session: round exceeded its time cap")
+        self.assertIsNone(rs.after_round(CFG, self.sup.t, recycled=True, main_sha=""))
+
+
+class UndeliveredNudgeTests(unittest.TestCase):
+    """A nudge that Herdr could not deliver spends no nudge; three in a row recycle the session."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.now, self.rc, self.finished = T0, 1, []
+        for target, name, value in (
+            (rs, "STATE", Path(tmp.name)),
+            (rs, "newest_activity", lambda _s, floor, agent_kind="": floor),
+            (rs.time, "time", lambda: self.now),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        herdr = FakeHerdr([{"name": rs.AGENT, "agent_status": "idle"}])
+        herdr.screen = lambda: ""
+        herdr.prompt = lambda _text: (self.rc, "agent is not accepting input")
+        self.sup = rs.Supervisor(CFG, (), herdr)
+        self.sup.t = tracker()
+        self.sup.refresh_progress = lambda _now: None
+        self.sup.finish_round = lambda *, recycled: self.finished.append(self.now) or True
+
+    def run_to(self, end):
+        while self.now < end and not self.finished:
+            self.assertTrue(self.sup.step())
+            self.now += CFG.poll_s
+
+    def test_an_undelivered_nudge_spends_none_and_a_delivered_one_clears_the_count(self):
+        self.run_to(T0 + CFG.silence_s + CFG.poll_s)
+        self.assertEqual((self.sup.t.nudges, self.sup.t.undelivered), (0, 1))
+        self.assertEqual(rs.read_news()[-1]["text"], "A nudge did not reach the planner")
+        self.rc = 0
+        self.run_to(T0 + CFG.silence_s + CFG.nudge_gap_s + CFG.poll_s)
+        self.assertEqual((self.sup.t.nudges, self.sup.t.undelivered), (1, 0))
+
+    def test_three_in_a_row_recycle_under_their_own_reason(self):
+        self.run_to(T0 + CFG.round_cap_s)
+        self.assertEqual(self.finished, [T0 + CFG.silence_s + CFG.max_nudges * CFG.nudge_gap_s])
+        self.assertEqual((self.sup.t.nudges, self.sup.t.undelivered), (0, CFG.max_nudges))
+        self.assertEqual(
+            rs.read_news()[-1]["text"],
+            "Replaced the planner session: 3 nudges could not be delivered",
+        )
+
+    def test_outward_progress_and_a_new_round_clear_the_count(self):
+        self.sup.t = tracker(nudges=2, undelivered=2, limit_met=True, recycles=1)
+        del self.sup.refresh_progress
+        self.sup.fp = "before"
+        with mock.patch.object(rs, "fingerprint", lambda _run: "after"):
+            self.sup.refresh_progress(self.now)
+        self.assertEqual((self.sup.t.nudges, self.sup.t.undelivered), (0, 0))
+        self.sup.t.undelivered = 2
+        self.sup.herdr.new_tab = lambda: ("tab", "pane")
+        self.sup.herdr.start = lambda *_a, **_k: None
+        self.rc = 0
+        with mock.patch.object(rs, "main_sha", lambda _run: "a"), mock.patch.object(rs.time, "sleep"):
+            self.sup.begin_round(5)
+        t = self.sup.t
+        self.assertEqual((t.undelivered, t.limit_met, t.recycles), (0, False, 1))

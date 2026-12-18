@@ -98,11 +98,12 @@ empty or malformed id and a model that someone holds a lease on.
 | Transcript silent (subagents included) | 45 min | Nudge |
 | No change in default branch, PR heads or round ledgers | 3 h | Nudge |
 | Approval dialog unanswered | 30 min | Notify, refuse with Esc, tell the agent. Never approves |
-| Usage limit on screen | until 5 min after the reset time in the notice; without a readable time, however long | Wait, no nudge or recycle, also in the 5 min after a transcript write unless Herdr reports the session as working; one issue note + notify per episode, repeated at most every 6 h. After the reset: close an open dialog with Esc, send one prompt to continue (not a nudge), and count silence, progress and the round cap from its delivery. A refused prompt is tried again after 10 min and restarts no timer; if the notice is then gone, no nudge or recycle for 45 min after the last attempt |
+| Usage limit on screen (Claude Code's notice; agy's quota notice, 429 text or chooser) | until 5 min after the reset time in the notice; without a readable time, however long (agy: 6 h after the notice was said, also when the time is more than 8 days away) | Wait, no nudge or recycle, also in the 5 min after a transcript write unless Herdr reports the session as working; one issue note + notify per episode, repeated at most every 6 h. After the reset: close an open dialog (agy: its quota chooser) with Esc, send one prompt to continue (not a nudge), and count silence, progress and the round cap from its delivery. A refused prompt is tried again after 10 min and restarts no timer; if the notice is then gone, no nudge or recycle for 45 min after the last attempt. An agy notice that still stands 6 h after its reset holds the round no longer |
 | Rate-limit error as last item, no reset time | 30 min of silence | Then treated as any silent session |
 | 3 nudges with no outward progress | | Recycle: new session; takeoff rebuilds from Git |
+| 3 nudges in a row that Herdr could not deliver | | Recycle, named as such; an undelivered nudge spends no nudge |
 | Round older than | 12 h | Recycle |
-| 2 consecutive recycles | | HALT and notify |
+| 2 consecutive recycles | | HALT and notify. A recycled round that waited on a usage limit and did not move the default branch is not counted as one |
 | Default branch unchanged over 3 rounds | 5 min → 30 min → 2 h | Back off before the next round; one `watchdog` dashboard note "main unchanged across N rounds; backing off M min". Never halts |
 
 A stall is never a reason to halt. The backoff wait is interruptible by `stop` (halts) and

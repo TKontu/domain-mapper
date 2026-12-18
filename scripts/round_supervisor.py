@@ -129,10 +129,27 @@ LIMIT_RE = re.compile(
 )
 LIMIT_KEPT_RE = re.compile(r"^\s{0,4}(?:[●⏺⎿✻]\s+)?Automatic continue cancelled\b")
 LIMIT_OVER_RE = re.compile(r"^\s{0,4}(?:[●⏺⎿✻]\s+)?(?:Your )?usage limit (?:has )?reset\b", re.I)
+# agy (Antigravity CLI) words its notice differently and draws no item glyphs, so the same two tests
+# are put to paragraphs. `agy_limit_on_screen` takes a paragraph for agy's own notice only by
+# - shape: it begins with one of the wordings below (its screen notice, its chooser and the texts of
+#   its HTTP 429 answers), which ends there or goes on with a new sentence, never with running text;
+# - place: it is the last paragraph of the transcript, or it stands below the input box, where agy
+#   draws its quota chooser.
+AGY_LIMIT_RE = re.compile(
+    r"(?:⚠\W?\s*)?(?:Antigravity CLI\s+)?"
+    r"(?:(?:transport error \(ResourceExhausted, HTTP 429\)|RESOURCE_EXHAUSTED \(code 429\)):\s+)?"
+    r"(?:You['’]ve reached your (?:[\w'’-]+ ){0,4}quota limit"
+    r"|(?:[\w-]+ ){0,2}quota (?:limit )?reached"
+    r"|(?:[\w-]+ ){0,3}usage limit reached"
+    r")(?:\s*$|\.(?:\s|$)|\s+\()",
+    re.I,
+)
 ITEM_RE = re.compile(r"^(?:\s{0,4}[●⏺⎿]|❯\s+\S)")  # a message, tool call, tool result or prompt
 TOOL_CALL_RE = re.compile(r"^\s{0,2}[●⏺]\s+(?:[A-Z]\w*|\S.* \(MCP\))\(")
 BOX_RE = re.compile(r"^\s*[─▔━]{3}")  # top edge of the input box or of a dialog
 OPTION_RE = re.compile(r"^\s*❯\s*\d+\.\s")  # the highlighted choice of an open dialog
+# agy's chooser: its highlighted choice or its key line ("... enter Select  esc Close").
+AGY_OPTION_RE = re.compile(r"^\s*(?:>\s+\S|Keyboard:.*\besc Close\b)")
 # Surely transcript, never part of a dialog: a message or tool call at the left edge (the agent list
 # in the footer is indented) or a tool result.
 PAST_RE = re.compile(r"^(?:[●⏺]|\s{0,4}⎿)")
@@ -142,6 +159,14 @@ RATE_LIMITED_RE = re.compile(r"^\s{0,4}[●⏺⎿✻]\s+(?:API Error\b.*\b)?rate
 RESET_RE = re.compile(
     r"\bresets?\s+(?:at\s+)?(?:(?P<month>[A-Z][a-z]{2})[a-z]*\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?"
     r"(?P<hour>1[0-2]|[1-9])(?::(?P<minute>[0-5]\d))?\s*(?P<half>[ap])m\s*\((?P<zone>[^)]+)\)",
+    re.I,
+)
+# agy names no zone: `Resets in 162h32m13s` (a 429 answer), `Resets Dec 24 at 3:59 PM` (its notice).
+AGY_RESET_IN_RE = re.compile(r"\bresets\s+in\s+((?:\d+(?:\.\d+)?[dhms])+)", re.I)
+AGY_RESET_AT_RE = re.compile(
+    r"\bresets\s+(?:(?P<month>[A-Z][a-z]{2})[a-z]*\s+(?P<day>\d{1,2}),?\s+)?(?:at\s+)?"
+    r"(?P<hour>1[0-2]|[1-9])(?::(?P<minute>[0-5]\d))?\s*(?P<half>[ap])m\b"
+    r"(?:\s*\((?P<zone>[^)]+)\))?",
     re.I,
 )
 MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
@@ -219,8 +244,9 @@ class Config:
     blocked_s: int = 30 * 60
     settle_s: int = 10 * 60
     round_cap_s: int = 12 * 3600
-    limit_max_s: int = 6 * 3600
+    limit_max_s: int = 6 * 3600  # between reports; agy: wait without a named reset, hold after it
     limit_margin_s: int = 5 * 60  # after the named reset time; Claude's own continue goes first
+    limit_reset_max_s: int = 8 * 86400  # agy: a named reset further off than this is not believed
     limit_transient_s: int = 30 * 60  # silence after which a rate-limit error stops holding
     max_nudges: int = 3
     max_recycles: int = 2
@@ -248,6 +274,8 @@ class Tracker:
     limit_prompted: float | None = None  # newest reset time whose one prompt was delivered
     limit_tried: float = 0.0  # last attempt at that prompt; a refused one is tried again
     resumed: float = 0.0  # when it was delivered: silence, progress and cap count from here
+    limit_met: bool = False  # the round waited on a usage limit: its recycle is not held against it
+    undelivered: int = 0  # consecutive nudges that Herdr could not deliver
     recycles: int = 0
     no_advance: int = 0
     main_at_start: str = ""
@@ -317,7 +345,7 @@ def limit_on_screen(screen: str) -> str:
     return notice
 
 
-def dialog_open(screen: str) -> bool:
+def dialog_open(screen: str, option: re.Pattern[str] = OPTION_RE) -> bool:
     """Whether a choice is highlighted where a live dialog can be; typed text could answer it.
 
     That is below the last box edge. A low pane may cut the edge off; a live dialog is then still
@@ -327,20 +355,54 @@ def dialog_open(screen: str) -> bool:
     lines = screen.splitlines()
     edges = [i for i, line in enumerate(lines) if BOX_RE.match(line)]
     start = max(edges or [i for i, line in enumerate(lines) if PAST_RE.match(line)], default=0)
-    return any(OPTION_RE.match(line) for line in lines[start:])
+    return any(option.match(line) for line in lines[start:])
 
 
-def limit_reset(notice: str, seen: float) -> float | None:
+def agy_limit_on_screen(screen: str) -> str:
+    """agy's own quota notice if the visible screen ends in it (rule at `AGY_LIMIT_RE`).
+
+    The answer is the notice with what follows it on the screen, because the reset time may stand
+    in a later line of the paragraph or of the chooser. A paragraph is tried as its first line and
+    as a whole, so that a notice wrapped inside its phrase in a narrow pane is still one.
+    """
+    lines = screen.splitlines()
+    edges = [i for i, line in enumerate(lines) if BOX_RE.match(line)]
+    box = edges[-2] if len(edges) > 1 else edges[-1] if edges else len(lines)  # the input box
+    notice, start = "", None
+    for i, line in enumerate(lines):
+        if i > 0 and lines[i - 1].strip() and not BOX_RE.match(lines[i - 1]):
+            continue  # not the first line of a paragraph
+        if BOX_RE.match(line) or not line.strip():
+            continue
+        end = next(
+            (j for j in range(i, len(lines)) if BOX_RE.match(lines[j]) or not lines[j].strip()),
+            len(lines),
+        )
+        text = " ".join(x.strip() for x in lines[i:end])
+        if AGY_LIMIT_RE.match(line.strip()) or AGY_LIMIT_RE.match(text):
+            if i < box:
+                notice = text  # the newest in the transcript; a later paragraph takes it back
+            elif start is None:
+                start = i
+        elif i < box:
+            notice = ""
+    chooser = " ".join(" ".join(lines[start:]).split()) if start is not None else ""
+    return f"{notice} {chooser}".strip()
+
+
+def limit_reset(notice: str, seen: float, pattern: re.Pattern[str] = RESET_RE) -> float | None:
     """The reset time a notice names, given when it was said; None when it cannot be read.
 
     A clock time alone is the first such time after `seen`; a date takes the first year
-    that does not put it more than DATE_PAST_DAYS before `seen`.
+    that does not put it more than DATE_PAST_DAYS before `seen`. Where the pattern lets a notice
+    name no zone (agy's), the time is local.
     """
-    match = RESET_RE.search(notice)
+    match = pattern.search(notice)
     if not match:
         return None
     try:
-        said = datetime.fromtimestamp(seen, zoneinfo.ZoneInfo(re.sub(r"\s", "", match["zone"])))
+        zone = zoneinfo.ZoneInfo(re.sub(r"\s", "", match["zone"])) if match["zone"] else None
+        said = datetime.fromtimestamp(seen, zone)
     except (KeyError, ValueError, OSError):  # unknown, malformed or a directory of zones
         return None
     hour = int(match["hour"]) % 12 + (12 if match["half"].lower() == "p" else 0)
@@ -357,6 +419,20 @@ def limit_reset(notice: str, seen: float) -> float | None:
             if date >= said - timedelta(days=DATE_PAST_DAYS):
                 return date.timestamp()
     return None
+
+
+def agy_limit_reset(notice: str, seen: float) -> float | None:
+    """The reset time an agy notice names, given when it was said; None when it names none.
+
+    "Resets in 162h32m13s" stays on the screen as it was written, so it counts from `seen` and
+    not from the poll that reads it; "Resets Dec 24 at 3:59 PM" is read as `limit_reset` reads.
+    """
+    span = AGY_RESET_IN_RE.search(notice)
+    if not span:
+        return limit_reset(notice, seen, AGY_RESET_AT_RE)
+    units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    parts = re.findall(r"([\d.]+)([dhms])", span[1].lower())
+    return seen + sum(float(n) * units[unit] for n, unit in parts)
 
 
 def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
@@ -384,6 +460,7 @@ def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
     if o.limited and not (o.limit_transient and o.now - o.activity >= cfg.limit_transient_s):
         t.blocked_since = None
         t.limited_since = t.limited_since or o.now
+        t.limit_met = t.limit_met or not o.limit_transient
         if (
             o.limit_reset is not None
             and o.now >= o.limit_reset + cfg.limit_margin_s
@@ -423,16 +500,23 @@ def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
         return Action("wait")
     if o.now - t.last_nudge < cfg.nudge_gap_s:
         return Action("wait", "nudge spacing")
+    if t.undelivered >= cfg.max_nudges:  # the supervisor could not speak; the planner was not asked
+        return Action("recycle", f"{t.undelivered} nudges could not be delivered")
     if t.nudges >= cfg.max_nudges:
         return Action("recycle", f"{t.nudges} nudges without outward progress")
     return Action("nudge_silent" if silent else "nudge_progress")
 
 
 def after_round(cfg: Config, t: Tracker, *, recycled: bool, main_sha: str) -> Action | None:
-    """Circuit breaker between rounds: halt on repeated recycles; back off on a frozen main."""
+    """Circuit breaker between rounds: halt on repeated recycles; back off on a frozen main.
+
+    A recycled round that waited on a usage limit and did not advance the default branch is no
+    recycle here: the limit says nothing about the work, so it must not lead to a halt. It still
+    counts as a round without an advance, so a row of them backs off."""
     advanced = bool(main_sha) and main_sha != t.main_at_start
     t.no_advance = 0 if advanced else t.no_advance + 1
-    t.recycles = t.recycles + 1 if recycled else 0
+    if not (recycled and t.limit_met and not advanced):
+        t.recycles = t.recycles + 1 if recycled else 0
     if t.recycles >= cfg.max_recycles:
         return Action("halt", f"{t.recycles} consecutive recycled rounds")
     if t.no_advance >= cfg.max_no_advance:
@@ -681,7 +765,7 @@ class Supervisor:
         keep.update(
             round=round_no, started=now, last_progress=now, last_nudge=0.0, nudges=0,
             blocked_since=None, done_since=None, limited_since=None, limit_reported=None,
-            limit_prompted=None, limit_tried=0.0, resumed=0.0,
+            limit_prompted=None, limit_tried=0.0, resumed=0.0, limit_met=False, undelivered=0,
             main_at_start=sha,
         )  # fmt: skip
         self.t = Tracker(**keep)
@@ -759,12 +843,10 @@ class Supervisor:
         fresh = now - activity < self.cfg.poll_s * 5
         # A working session may show the words in passing, so it is never held while it writes. One
         # that has stopped on the notice is only kept from the time rules until its writes end.
-        if (
-            self.agent_kind == "claude"
-            and status is not None
-            and not (fresh and status == "working")
-        ):
-            notice = limit_on_screen(self.herdr.screen())
+        agy = self.agent_kind == "agy"
+        if status is not None and not (fresh and status == "working"):
+            screen = self.herdr.screen()
+            notice = agy_limit_on_screen(screen) if agy else limit_on_screen(screen)
         limit_fresh = bool(fresh and notice and not RATE_LIMITED_RE.match(notice))
         if fresh:
             notice = None
@@ -775,7 +857,16 @@ class Supervisor:
             if seen is None:
                 first_seen = self.t.limited_since or now
                 seen = activity if activity > self.t.started else first_seen
-            reset = limit_reset(notice, seen)
+            reset = agy_limit_reset(notice, seen) if agy else limit_reset(notice, seen)
+        if notice and agy:
+            # No endless wait on an agy notice. Without a time, or with one too far off to believe,
+            # it is taken to reset limit_max_s after it was said. And it holds the round for at most
+            # limit_max_s after its reset: by then the prompt did not get through, or the same
+            # notice stands again, and the rules for a silent session apply.
+            if reset is None or reset - seen > self.cfg.limit_reset_max_s:
+                reset = seen + self.cfg.limit_max_s
+            if now >= reset + self.cfg.limit_margin_s + self.cfg.limit_max_s:
+                notice = reset = None
         return Observation(
             now=now,
             status=status,
@@ -797,7 +888,7 @@ class Supervisor:
         if new is None:
             return
         if self.fp is not None and new != self.fp:
-            self.t.last_progress, self.t.nudges = now, 0
+            self.t.last_progress, self.t.nudges, self.t.undelivered = now, 0, 0
             log("outward progress")
         self.fp = new
 
@@ -814,10 +905,11 @@ class Supervisor:
         sent, because it could pick an option; this and a refused prompt are tried again later.
         """
         self.t.limit_tried = now
-        if observed.status == "blocked" or dialog_open(self.herdr.screen()):
-            self.herdr.keys("esc")
+        option = AGY_OPTION_RE if self.agent_kind == "agy" else OPTION_RE
+        if observed.status == "blocked" or dialog_open(self.herdr.screen(), option):
+            self.herdr.keys("esc")  # agy's quota chooser closes on it too ("esc Close")
             time.sleep(2)
-        if dialog_open(self.herdr.screen()):
+        if dialog_open(self.herdr.screen(), option):
             log("usage limit has reset, but a dialog stays open; not prompted")
             return
         rc, out = self.herdr.prompt(LIMIT_RESET_PROMPT.format(round=self.t.round))
@@ -854,9 +946,14 @@ class Supervisor:
             )
             quiet = int((now - latest) // 60)
             text = SILENT_NUDGE if action.kind == "nudge_silent" else PROGRESS_NUDGE
-            self.herdr.prompt(text.format(minutes=quiet or minutes, round=self.t.round))
-            self.t.nudges += 1
-            news("watchdog", f"Nudged the planner: {action.kind.removeprefix('nudge_')}")
+            rc, out = self.herdr.prompt(text.format(minutes=quiet or minutes, round=self.t.round))
+            if rc:  # not delivered is not the same as not answered: it spends no nudge
+                self.t.undelivered += 1
+                log(f"round {self.t.round}: nudge not delivered: {out[:300]}")
+                news("watchdog", "A nudge did not reach the planner")
+            else:
+                self.t.nudges, self.t.undelivered = self.t.nudges + 1, 0
+                news("watchdog", f"Nudged the planner: {action.kind.removeprefix('nudge_')}")
             self.t.last_nudge = now
         elif action.kind == "resume":
             self.resume(now, observed)
