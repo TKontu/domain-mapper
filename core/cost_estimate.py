@@ -63,6 +63,7 @@ class CostProfile:
 
     def input_tokens(self, prompt_bytes: int) -> int:
         """Planned input tokens of one call; at most bytes plus the prompt overhead."""
+        _require_count("prompt_bytes", prompt_bytes)
         bound = prompt_bytes + _PROMPT_OVERHEAD_TOKENS
         if self.tokens_per_byte is None:
             return bound
@@ -70,12 +71,37 @@ class CostProfile:
 
     def output_tokens(self, max_tokens: int) -> int:
         """Planned output tokens of one call; at most ``max_tokens``."""
+        _require_count("max_tokens", max_tokens)
         if self.tokens_out is None:
             return max_tokens
         return min(max_tokens, math.ceil(self.tokens_out * SAFETY_MARGIN))
 
 
 UNMEASURED: Final = CostProfile(None, 0, None, 0)
+
+
+def _require_count(name: str, value: object, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return value
+
+
+def _require_line(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip() or "\r" in value or "\n" in value:
+        raise ValueError(f"{name} must be a non-blank single-line string")
+    return value
+
+
+def _require_rate(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number >= 0")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite number >= 0") from exc
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f"{name} must be a finite number >= 0")
+    return number
 
 
 def _upper_quantile[T: (int, float)](values: list[T]) -> T:
@@ -85,6 +111,8 @@ def _upper_quantile[T: (int, float)](values: list[T]) -> T:
 
 def load_profile(engine: Engine, model: str, purpose: str) -> CostProfile:
     """Read the newest usable rows of ``(model, purpose)``; two queries of at most MAX_ROWS."""
+    _require_line("model", model)
+    _require_line("purpose", purpose)
     usable = (
         LlmCall.model == model,
         LlmCall.purpose == purpose,
@@ -128,6 +156,12 @@ def estimate_cost(
     max_tokens: int,
 ) -> float:
     """Planned USD of one call; :data:`UNMEASURED` gives exactly ``worst_case_cost``."""
+    _require_count("prompt_bytes", prompt_bytes)
+    if not isinstance(profile, CostProfile):
+        raise ValueError("profile must be a CostProfile")
+    rate_in = _require_rate("rate_in", rate_in)
+    rate_out = _require_rate("rate_out", rate_out)
+    _require_count("max_tokens", max_tokens)
     tokens_in = profile.input_tokens(prompt_bytes)
     tokens_out = profile.output_tokens(max_tokens)
     return tokens_in / 1_000_000 * rate_in + tokens_out / 1_000_000 * rate_out
@@ -135,6 +169,7 @@ def estimate_cost(
 
 def run_cost(engine: Engine, run_id: int) -> float:
     """USD logged for one run, failed calls included."""
+    _require_count("run_id", run_id, 1)
     with Session(engine) as session:
         return float(
             session.scalar(

@@ -120,3 +120,64 @@ def test_only_the_newest_rows_are_read(engine, monkeypatch) -> None:
     add(engine, 40, tokens_out=100, prompt_bytes=None)
     profile = load(engine)
     assert (profile.input_rows, profile.output_rows, profile.tokens_out) == (40, 40, 100)
+
+
+class _Untouched:
+    """An engine stand-in: any use fails the test, so validation must come first."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"engine touched: {name}")
+
+
+BAD_TEXT = ["", "  ", "a\nb", "a\rb", None, 5, b"m"]
+BAD_COUNT = [-1, True, False, 1.0, "1", None]
+BAD_RATE = [-0.1, float("nan"), float("inf"), float("-inf"), True, "1", None, 10**400]
+
+
+@pytest.mark.parametrize("bad", BAD_TEXT)
+def test_load_profile_rejects_bad_model_and_purpose(bad) -> None:
+    with pytest.raises(ValueError, match="model"):
+        ce.load_profile(_Untouched(), bad, PURPOSE)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="purpose"):
+        ce.load_profile(_Untouched(), MODEL, bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", BAD_COUNT)
+def test_estimate_cost_rejects_bad_counts(bad) -> None:
+    with pytest.raises(ValueError, match="prompt_bytes"):
+        ce.estimate_cost(bad, ce.UNMEASURED, **RATES)
+    with pytest.raises(ValueError, match="max_tokens"):
+        ce.estimate_cost(1, ce.UNMEASURED, **{**RATES, "max_tokens": bad})
+
+
+@pytest.mark.parametrize("bad", BAD_RATE)
+def test_estimate_cost_rejects_bad_rates(bad) -> None:
+    with pytest.raises(ValueError, match="rate_in"):
+        ce.estimate_cost(1, ce.UNMEASURED, **{**RATES, "rate_in": bad})
+    with pytest.raises(ValueError, match="rate_out"):
+        ce.estimate_cost(1, ce.UNMEASURED, **{**RATES, "rate_out": bad})
+
+
+@pytest.mark.parametrize("bad", [None, 1, "p", (None, 0, None, 0)])
+def test_estimate_cost_rejects_non_profile(bad) -> None:
+    with pytest.raises(ValueError, match="profile"):
+        ce.estimate_cost(1, bad, **RATES)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", BAD_COUNT)
+def test_profile_methods_reject_bad_counts(bad) -> None:
+    with pytest.raises(ValueError, match="prompt_bytes"):
+        ce.UNMEASURED.input_tokens(bad)
+    with pytest.raises(ValueError, match="max_tokens"):
+        ce.UNMEASURED.output_tokens(bad)
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.0, "1", None])
+def test_run_cost_rejects_bad_run_id(bad) -> None:
+    with pytest.raises(ValueError, match="run_id"):
+        ce.run_cost(_Untouched(), bad)  # type: ignore[arg-type]
+
+
+def test_valid_edges_still_accepted(engine) -> None:
+    assert ce.estimate_cost(0, ce.UNMEASURED, rate_in=0, rate_out=0.0, max_tokens=0) == 0.0
+    assert ce.run_cost(engine, 1) == 0.0
