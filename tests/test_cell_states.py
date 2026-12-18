@@ -182,3 +182,79 @@ def test_presence_not_stated_status_is_not_stated_cell() -> None:
     """PA-01: a presence ``not_stated`` status is the not-stated cell, never evidenced."""
     assert cell_state("not_stated", None) == NOT_STATED
     assert cell_state("stated", None) == EVIDENCED
+
+
+# --- CORE-777B: upfront input validation (ValueError, nothing touched on bad input) ---
+
+
+@pytest.mark.parametrize("bad", [1, 1.5, b"x", ["a"], True])
+def test_cell_state_rejects_non_str_status_or_basis(bad: object) -> None:
+    with pytest.raises(ValueError, match="status"):
+        cell_state(bad, None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="basis"):
+        cell_state("strong", bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", [None, [], "row", 3, [("status", "strong")]])
+def test_row_cell_state_rejects_non_mapping_row(bad: object) -> None:
+    with pytest.raises(ValueError, match="row"):
+        row_cell_state(bad)  # type: ignore[arg-type]
+
+
+def test_row_cell_state_stays_tolerant_of_odd_register_and_coerces_fields() -> None:
+    for register in ("x", 3, ["confirmed"], None):
+        assert row_cell_state({"status": "silent", "register": register}) == NOT_STATED
+    assert row_cell_state({"status": 5, "basis": 7}) == EVIDENCED  # str()-coerced as before
+
+
+def test_register_note_validation_and_tolerance() -> None:
+    from core.cell_state import register_note
+
+    for tolerated in (None, "x", 3, [], ["confirmed"]):
+        assert register_note(tolerated) is None  # type: ignore[arg-type]
+    base = {"outcome": "confirmed", "check_date": "2026-01-01"}
+    assert register_note(base) == "register: listed (checked 2026-01-01)"
+    assert register_note({**base, "matches": None}) == "register: listed (checked 2026-01-01)"
+    for bad in ("abc", 5, {"a": 1}):
+        with pytest.raises(ValueError, match="matches"):
+            register_note({**base, "matches": bad})  # type: ignore[arg-type]
+    for bad_m in (["abc"], [None], [3]):
+        with pytest.raises(ValueError, match="match"):
+            register_note({**base, "matches": bad_m})  # type: ignore[arg-type]
+    # other outcomes never read matches
+    assert register_note({"outcome": "not_checkable", "matches": "abc"}) is None
+
+
+_BAD_STATES = [
+    None,
+    [("evidenced", 1)],
+    "evidenced",
+    {1: 1},
+    {EVIDENCED: True},
+    {EVIDENCED: 1.0},
+    {EVIDENCED: float("nan")},
+    {EVIDENCED: float("inf")},
+    {EVIDENCED: -1},
+    {EVIDENCED: "1"},
+    {EVIDENCED: None},
+    {NA: -1},
+]
+
+
+@pytest.mark.parametrize("bad", _BAD_STATES)
+def test_disclosure_count_and_rate_reject_bad_states(bad: object) -> None:
+    from core.cell_state import disclosure_count
+
+    with pytest.raises(ValueError, match="states"):
+        disclosure_count(bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="states"):
+        disclosure_rate(bad)  # type: ignore[arg-type]
+
+
+def test_disclosure_accepts_counter_and_zero_counts() -> None:
+    from collections import Counter
+
+    from core.cell_state import disclosure_count
+
+    assert disclosure_count(Counter({EVIDENCED: 0, NA: 0})) == (0, 0)
+    assert disclosure_rate(Counter({EVIDENCED: 2, NOT_STATED: 2})) == 0.5

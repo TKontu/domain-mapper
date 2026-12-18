@@ -21,7 +21,7 @@ are left out of its denominator.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
 from core.assessment_store import BASIS_INFERRED
@@ -48,11 +48,29 @@ CELL_STATE_WORDS: Final[Mapping[str, str]] = {
 _SILENT: Final = "silent"
 
 
+def _check_optional_str(name: str, value: object) -> None:
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{name} must be a str or None, got {type(value).__name__}")
+
+
+def _check_states(states: object) -> None:
+    """Validate a ``{state: count}`` mapping (str keys, non-bool int values >= 0)."""
+    if not isinstance(states, Mapping):
+        raise ValueError(f"states must be a Mapping, got {type(states).__name__}")
+    for key, n in states.items():
+        if not isinstance(key, str):
+            raise ValueError(f"states key must be a str, got {type(key).__name__}")
+        if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+            raise ValueError(f"states[{key!r}] must be a non-negative int, got {n!r}")
+
+
 def cell_state(status: str | None, basis: str | None) -> str:
     """State of one assessed cell from its stored ``status`` and ``basis``.
 
     ``status`` ``None`` means no assessment for an applicable criterion (``not_stated``).
     """
+    _check_optional_str("status", status)
+    _check_optional_str("basis", basis)
     if status is None or status in (_SILENT, PRESENCE_NOT_STATED):  # PA-01
         return NOT_STATED
     if status == NA:
@@ -69,6 +87,8 @@ _REGISTER_STATES: Final[Mapping[str, str]] = {
 def row_cell_state(row: Mapping[str, Any]) -> str:
     """:func:`cell_state` of one ``export`` JSON line; a ``not_stated`` cell with a register
     outcome (``register`` key) of ``confirmed``/``not_found`` takes the register state."""
+    if not isinstance(row, Mapping):
+        raise ValueError(f"row must be a Mapping, got {type(row).__name__}")
     status = row.get("status")
     basis = row.get("basis")
     state = cell_state(
@@ -86,7 +106,14 @@ def register_note(register: Mapping[str, Any] | None) -> str | None:
     ``None`` for no check or an outcome that answers neither (not checkable, contradicted).
     """
     if not isinstance(register, Mapping):
-        return None
+        return None  # no check (None) or a non-Mapping value: tolerated, nothing to say
+    matches = register.get("matches") or []
+    if register.get("outcome") == "confirmed":
+        if isinstance(matches, str | bytes) or not isinstance(matches, Sequence):
+            raise ValueError(f"register matches must be a list, got {type(matches).__name__}")
+        for m in matches:
+            if not isinstance(m, Mapping):
+                raise ValueError(f"register match must be a Mapping, got {type(m).__name__}")
     checked = f"checked {register.get('check_date')}"
     outcome = register.get("outcome")
     if outcome == "not_found":
@@ -94,7 +121,7 @@ def register_note(register: Mapping[str, Any] | None) -> str | None:
     if outcome != "confirmed":
         return None
     parts = []
-    for m in register.get("matches") or []:
+    for m in matches:
         bits = [str(m.get("register_id") or "")]
         if m.get("scope"):
             bits.append(f"scope: {m['scope']}")
@@ -105,6 +132,7 @@ def register_note(register: Mapping[str, Any] | None) -> str | None:
 
 def disclosure_count(states: Mapping[str, int]) -> tuple[int, int]:
     """``(disclosed, applicable)``: cells in :data:`DISCLOSED` states and non-``na`` cells."""
+    _check_states(states)
     total = sum(n for s, n in states.items() if s != NA)
     return sum(n for s, n in states.items() if s in DISCLOSED), total
 
