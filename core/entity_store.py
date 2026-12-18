@@ -66,6 +66,14 @@ def not_merged_entity() -> sa.ColumnElement[bool]:
     return Entity.merged_into.is_(None)
 
 
+def entity_ids_with_status(status: str) -> sa.Select[int]:
+    """STATUS-778: ids of the unmerged entities with ``status``, as a subquery for a paged reader.
+
+    Callers: :func:`core.digest.iter_digests` and ``landscape assess --all --status``.
+    """
+    return sa.select(Entity.id).where(Entity.status == status, not_merged_entity())
+
+
 def _validate_non_blank_str(name: str, value: object) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-blank string")
