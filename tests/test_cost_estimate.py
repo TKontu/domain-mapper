@@ -99,6 +99,17 @@ def test_null_prompt_bytes_counts_for_the_output_part_only(engine) -> None:
     assert cost(profile, rate_out=0.0) == in_bound
 
 
+def test_output_part_counts_only_rows_of_the_same_reasoning_setting(engine) -> None:
+    # JUDGECUT-781: calls with limited reasoning are shorter, so they must not lower the figure
+    # of a run without the limit; the input does not depend on the setting.
+    add(engine, 30, reasoning="low", tokens_out=100)
+    assert load(engine).basis == "input measured (30 rows), output worst case"
+    assert ce.load_profile(engine, MODEL, PURPOSE, reasoning="low").tokens_out == 100
+    add(engine, 30, tokens_out=3000)
+    assert load(engine).tokens_out == 3000
+    assert ce.load_profile(engine, MODEL, PURPOSE, reasoning="low").tokens_out == 100
+
+
 def test_upper_quantile_not_the_mean(engine) -> None:
     add(engine, 90, tokens_out=100)
     add(engine, 10, tokens_out=1000)

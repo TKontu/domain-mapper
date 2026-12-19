@@ -520,3 +520,181 @@ def test_cli_named_judge_estimate_reflects_max_tokens(monkeypatch, tmp_path: Pat
         with engine.begin() as conn:
             conn.execute(sa.text("DELETE FROM support_check"))
     assert estimates[0] > estimates[1]
+
+
+# --- JUDGECUT-781: ``support-check --reasoning`` ----------------------------------------------------
+
+MINIMAX = {
+    "DM_MINIMAX_BASE_URL": "https://mm.example/v1",
+    "DM_MINIMAX_API_KEY": "k-mm",
+    "DM_JUDGE_MODEL": "minimax/judge-1",
+    "DM_MODEL_RATES": "judge-1=0.3/1.2,deepseek-v4-flash=0.3/1.2,kimi-k2=0.6/2.5",
+}
+
+
+def _wire(monkeypatch, tmp_path: Path, engine, **extra: str) -> list[bytes]:  # noqa: F811
+    """The real client, budget wrapper and call log over a fake transport; the sent bodies."""
+    _named_env(
+        monkeypatch, tmp_path, engine,
+        **{**MINIMAX, "DM_CLOUD_SPEND_LEDGER": str(tmp_path / "l.jsonl"), **extra},
+    )  # fmt: skip
+    sent: list[bytes] = []
+
+    def transport(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        sent.append(body)
+        reply = {
+            "choices": [{"message": {"content": json.dumps(YES)}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+        }
+        return HttpResponse(200, json.dumps(reply).encode())
+
+    def make(settings: Any, db: Any, named: Any, **kw: Any) -> BudgetedLLM:
+        return build_named_llm(settings, named, db=db, transport=transport, **kw)
+
+    monkeypatch.setattr(cli, "_make_support_check_named_llm", make)
+    return sent
+
+
+def _judged(sent: list[bytes]) -> list[dict[str, Any]]:
+    bodies = [json.loads(b) for b in sent]
+    return [b for b in bodies if b["messages"][0]["content"] != cli.PREFLIGHT_PROMPT]
+
+
+def _stored_reasoning(engine, run_id: int) -> list[tuple[Any, ...]]:  # noqa: F811
+    """As a later reader finds it: the setting of the run that wrote each answer."""
+    stmt = sa.text(
+        "SELECT DISTINCT s.value_id, c.reasoning FROM support_check s JOIN llm_call c"
+        " ON c.run_id = s.run_id AND c.purpose = 'support_check' WHERE s.run_id = :r ORDER BY 1"
+    )
+    with engine.connect() as conn:
+        return [tuple(r) for r in conn.execute(stmt, {"r": run_id})]
+
+
+@pytest.mark.parametrize("judge", ["model", "model2"])
+def test_cli_reasoning_reaches_every_judge_call_and_the_records(
+    monkeypatch, tmp_path: Path, engine, judge  # noqa: F811
+) -> None:  # fmt: skip
+    ids = _fixture(engine, cells=3)
+    extra = {}
+    if judge == "model2":
+        extra = {"DM_JUDGE_MODEL": "deepseek/deepseek-v4-flash",
+                 "DM_JUDGE2_MODEL": "minimax/judge-1"}  # fmt: skip
+    sent = _wire(monkeypatch, tmp_path, engine, **extra)
+    out = tmp_path / "o.json"
+    res = _invoke("--judge", judge, "--reasoning", "low", "--out", str(out))
+    assert res.exit_code == 0, res.output
+    assert [b.get("reasoning_effort") for b in _judged(sent)] == ["low"] * 3
+    lines = res.output.splitlines()
+    assert "reasoning low" in next(x for x in lines if x.startswith("estimate:"))
+    assert "reasoning low" in next(x for x in lines if x.startswith("judge:"))
+    record = json.loads(out.read_text())
+    assert record["reasoning"] == "low"
+    stored = _stored_reasoning(engine, record["support_check_run_id"])
+    assert stored == [(i, "low") for i in ids]
+
+
+def test_cli_without_reasoning_the_request_is_unchanged(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    ids = _fixture(engine, cells=1)
+    sent = _wire(monkeypatch, tmp_path, engine)
+    out = tmp_path / "o.json"
+    res = _invoke("--out", str(out))
+    assert res.exit_code == 0, res.output
+    [body] = _judged(sent)
+    # The whole request, byte for byte: nothing beside these four fields.
+    content = body["messages"][0]["content"]
+    expected = {
+        "model": "judge-1",
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": 4096,
+        "response_format": {"type": "json_object"},
+    }
+    assert sent[-1] == json.dumps(expected, separators=(",", ":")).encode()
+    assert "reasoning model default" in res.output
+    record = json.loads(out.read_text())
+    assert record["reasoning"] is None
+    assert _stored_reasoning(engine, record["support_check_run_id"]) == [(ids[0], None)]
+
+
+@pytest.mark.parametrize(
+    ("args", "env", "told"),
+    [
+        (["--reasoning", "off"], {}, "'off' is not known for provider 'minimax'; known: low"),
+        (["--reasoning", "low"], {"DM_JUDGE_MODEL": "deepseek/deepseek-v4-flash"},
+         "'low' is not known for provider 'deepseek'"),
+        (["--reasoning", "low"], {"DM_JUDGE_MODEL": "kimi/kimi-k2"},
+         "reasoning cannot be set for provider 'kimi'"),
+        # the judge that is called decides, not the other configured one
+        (["--judge", "model2", "--reasoning", "low"], {"DM_JUDGE2_MODEL": "kimi/kimi-k2"},
+         "reasoning cannot be set for provider 'kimi'"),
+        (["--reasoning", "high"], {}, "is not one of"),
+        (["--judge", "local", "--reasoning", "low"], {}, "--reasoning requires --judge model"),
+        (["--judge", "cloud", "--reasoning", "low"], {}, "--reasoning requires --judge model"),
+    ],
+)  # fmt: skip
+def test_cli_reasoning_refused_before_any_call(
+    monkeypatch, tmp_path: Path, engine, args, env, told  # noqa: F811
+) -> None:  # fmt: skip
+    _fixture(engine, cells=1)
+    sent = _wire(monkeypatch, tmp_path, engine, **env)
+    before = _runs(engine)
+    out = tmp_path / "o.json"
+    with (
+        mock.patch.object(cli, "_make_support_check_llm") as local,
+        mock.patch.object(cli, "_make_support_check_cloud_llm") as cloud,
+    ):
+        res = _invoke(*args, "--out", str(out))
+    assert res.exit_code == 2, res.output
+    assert told in res.output
+    local.assert_not_called()
+    cloud.assert_not_called()
+    assert sent == [] and _runs(engine) == before and not out.exists()
+
+
+def test_cli_reasoning_leaves_stored_answers_valid(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    # The setting is no part of the resume rule: an answered quote is not asked again, and both
+    # kinds of answer count alike.
+    _fixture(engine, cells=2)
+    sent = _wire(monkeypatch, tmp_path, engine)
+    assert _invoke("--limit", "1").exit_code == 0
+    res = _invoke("--reasoning", "low")
+    assert res.exit_code == 0, res.output
+    assert [b.get("reasoning_effort") for b in _judged(sent)] == [None, "low"]
+    assert "cells 2 confirmed 2" in res.output
+    calls = len(sent)
+    res = _invoke("--reasoning", "low")
+    assert res.exit_code == 0 and "estimate: 0 calls" in res.output
+    assert len(sent) == calls
+
+
+def test_cli_reasoning_estimate_uses_calls_of_the_same_setting(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    from core.llm_calls import record_llm_call
+
+    _fixture(engine, cells=1)
+    _wire(monkeypatch, tmp_path, engine)
+    run_id = cli._open_run(engine, "t")
+
+    def earlier(reasoning: str | None, tokens_out: int) -> None:
+        for _ in range(30):
+            record_llm_call(
+                engine, run_id=run_id, model="judge-1", purpose=sc.PURPOSE, prompt="p" * 1000,
+                tokens_in=300, tokens_out=tokens_out, reasoning=reasoning,
+            )  # fmt: skip
+
+    def estimate(*extra: str) -> float:
+        # A cap below any estimate: the refusal shows the figure and nothing is called.
+        res = _invoke("--max-usd", "0.0000001", *extra)
+        assert res.exit_code == 2, res.output
+        line = next(x for x in res.output.splitlines() if x.startswith("estimate:"))
+        return float(line.split(" up to ")[1].split(" USD")[0])
+
+    full = 4096 * 1.2 / 1e6  # the output part at the limit
+    earlier("low", 100)
+    assert estimate() > full  # cheap limited calls say nothing about unlimited ones
+    assert estimate("--reasoning", "low") < full
+    earlier(None, 3000)
+    assert 3000 * 1.2 / 1e6 < estimate()
+    assert estimate("--reasoning", "low") < full / 2
