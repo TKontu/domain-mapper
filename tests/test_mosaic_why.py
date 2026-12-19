@@ -14,8 +14,9 @@ from app.compare import render_compare
 from app.mosaic import ABSTAIN_WORDS, entity_slug, render_entity_page, render_mosaic
 from core import assess_staged
 from core.scope_pack import load_scope_pack
+from tests._small_example import small_example
 
-EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
+EXAMPLE_SCOPE = small_example()
 HOSTILE = '"><script>alert(1)</script>'
 
 

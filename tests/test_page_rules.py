@@ -15,6 +15,7 @@ from app.mosaic import entity_slug
 from core import document_owner as owner
 from core import unit_rows
 from core.document_owner import provider_names
+from tests._small_example import small_example
 from tests.test_document_owner import FOREIGN, GONE, HTML, NO_TEXT, OWN, PLAIN
 from tests.test_document_owner import _store as _pdf_store
 from tests.test_unit_assessments import REGISTER, _ev, _row
@@ -22,7 +23,7 @@ from tests.test_unit_rows import _add_facts, _fact
 from tests.test_unit_rows import _args as _map_args
 from tests.test_unit_rows import _render as _render_map
 
-EXAMPLE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
+EXAMPLE = small_example()
 # snapshot ids of the store: 1 OWN, 2 FOREIGN, 3 PLAIN (foreign), 4 HTML, 5 NO_TEXT (no text)
 FOREIGN_WORDS = "the stored evidence is from a document that does not name the provider"
 PARTLY_WORDS = "some stored evidence is from a document that does not name the provider"

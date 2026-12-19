@@ -10,6 +10,7 @@ from typing import Any
 import yaml
 
 from core.scope_pack import ScopePackError, load_scope_pack, scope_pack_json_schemas
+from tests._small_example import small_example
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
 
@@ -91,7 +92,7 @@ class OfferingsTest(unittest.TestCase):
         self.fails("extra")
 
     def test_unit_hash_json_unchanged_without_requires(self) -> None:
-        pack = load_scope_pack(EXAMPLE)
+        pack = load_scope_pack(small_example())
         c = next(c for t in pack.rubric.topics for c in t.criteria if c.id == "public_terms")
         self.assertEqual(c.canonical_json(), PUBLIC_TERMS_JSON)
 

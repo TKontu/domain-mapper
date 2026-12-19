@@ -9,8 +9,9 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from app import cli
+from tests._small_example import small_example
 
-EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
+EXAMPLE_SCOPE = small_example()
 
 SCORES = [
     {
