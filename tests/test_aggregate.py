@@ -15,8 +15,9 @@ import pytest
 from core.aggregate import TopicScore, criterion_applies, score_topics
 from core.assessment_store import CurrentAssessment, CurrentEvidence
 from core.scope_pack import Criterion, Rubric, Status, Topic, load_scope_pack
+from tests._small_example import small_example
 
-EXAMPLE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
+EXAMPLE = small_example()
 
 
 def status(status_id: str, value: float | None) -> Status:

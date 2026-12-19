@@ -15,9 +15,10 @@ import yaml
 from typer.testing import CliRunner
 
 from app import cli
+from tests._small_example import small_example
 
 ROOT = Path(__file__).resolve().parent.parent
-EXAMPLE_SCOPE = ROOT / "scopes" / "_example"
+EXAMPLE_SCOPE = small_example()
 HOSTILE = "<script>alert('x')</script>"
 BASIS = "LLM-built silver labels"
 SECTIONS = [

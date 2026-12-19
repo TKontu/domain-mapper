@@ -40,9 +40,10 @@ from core.understand import (
     store_understanding,
     understand_entity,
 )
+from tests._small_example import small_example
 from tests.injection_cases import ATTACK_QUOTE, CASES, FACT
 
-EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
+EXAMPLE_SCOPE = small_example()
 OFFERINGS = load_scope_pack(EXAMPLE_SCOPE).rubric.offerings
 OID = OFFERINGS[0].id
 

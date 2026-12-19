@@ -15,9 +15,10 @@ from app.mosaic import render_entity_page
 from core import capability_map as cm
 from core import review_site as rs
 from core.scope_pack import load_scope_pack
+from tests._small_example import small_example
 
 runner = CliRunner()
-EXAMPLE_PACK = Path(__file__).resolve().parents[1] / "scopes" / "_example"
+EXAMPLE_PACK = small_example()
 
 
 def _write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:

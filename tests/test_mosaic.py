@@ -12,8 +12,9 @@ from typer.testing import CliRunner
 from app import cli
 from app.mosaic import render_mosaic
 from core.scope_pack import load_scope_pack
+from tests._small_example import small_example
 
-EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
+EXAMPLE_SCOPE = small_example()
 
 SCORES = [
     {
