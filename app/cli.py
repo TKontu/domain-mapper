@@ -15206,6 +15206,7 @@ def run_support_check(
     cells: Sequence[int] | None = None,
     max_tokens: int | None = None,
     reasoning: Reasoning | ReasoningEffort | None = None,
+    proof: Literal["quote", "passage"] = "quote",
 ) -> None:
     """RD-00 stage 2: judge every grounded quote of the current evidenced cells; append answers.
 
@@ -15257,12 +15258,19 @@ def run_support_check(
     count against the same cap, and costs, counts and verdicts cover both runs. The count line gives
     ``repeated N repeat_answered M``; one line per cell names a verdict of this judge that the first
     calls alone would not have given (``confirmed`` is the one that :func:`run_export` can publish).
+    ``proof`` (COREQ-783 c, ``--proof``, a trial): with ``passage`` the words that meet a condition
+    may also stand in the chunk or the stored context (:data:`core.support_check.PROOFS`). The skip
+    rule and the verdicts printed and written here are then those of that setting; every other
+    reader stays on ``quote``. ``out`` names the setting; with ``passage`` the estimate and count
+    lines do too, and ``met_outside_quote N`` counts the conditions met by words outside the quote.
+    Removed after the comparison run of COREQ-783 (c), with the wording that loses.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
     if judge not in ("local", "cloud", "model", "model2"):
         typer.echo("error: --judge must be local, cloud, model or model2", err=True)
         raise typer.Exit(2)
+    versions = support_check_mod.judge_versions(pack.rubric, proof)
     named_mode = judge in ("model", "model2")
     if reasoning is not None and not named_mode:
         typer.echo("error: --reasoning requires --judge model or model2", err=True)
@@ -15369,7 +15377,7 @@ def run_support_check(
             for prompt in support_check_mod.pending_prompts(
                 engine, pack.rubric, model, rubric_version=rubric_version, limit=limit,
                 exclude_family=exclude_family, counts=pre_counts, family=family_fn,
-                cells=cells or None,
+                cells=cells or None, proof=proof,
             ):  # fmt: skip
                 calls += 1
                 estimate += cost_estimate.estimate_cost(
@@ -15389,6 +15397,7 @@ def run_support_check(
                 )
                 + "".join(f"; {j.setting} {j.model} on provider {j.provider}" for j in judges)
                 + reasoning_note
+                + (f"; proof {proof}" if proof == support_check_mod.PASSAGE_PROOF else "")
                 + (
                     f"; a call without a usable answer is repeated once with reasoning"
                     f" {REPEAT_REASONING}: not in the estimate, as their number is known only"
@@ -15468,6 +15477,7 @@ def run_support_check(
                     else support_check_mod.DECIDED_BY_JUDGE
                 ),
                 repeat=repeat,
+                proof=proof,
             )
         except SQLAlchemyError:
             raise
@@ -15480,9 +15490,8 @@ def run_support_check(
         run_cap = cap if (cloud or named is not None) else settings.llm_budget_usd
         spent = _run_spend(llm, engine, run_id) if counts.not_done else 0.0
         summary = support_check_mod.summarise(
-            engine, llm.model, rubric_version=rubric_version,
-            versions=support_check_mod.judge_versions(pack.rubric),
-        )  # fmt: skip
+            engine, llm.model, rubric_version=rubric_version, versions=versions
+        )
         prompt_versions = support_check_mod.run_prompt_versions(engine, run_id)
         if cloud or named is not None:
             cost = cost_estimate.run_cost(engine, run_id)
@@ -15492,7 +15501,7 @@ def run_support_check(
             used = support_check_mod.run_prompt_versions(engine, repeat_id)
             prompt_versions = sorted({*prompt_versions, *used})
             changed = support_check_mod.repeat_changes(
-                engine, llm.model, repeat_id, versions=support_check_mod.judge_versions(pack.rubric)
+                engine, llm.model, repeat_id, versions=versions
             )
     except SQLAlchemyError as exc:
         for repeat_id in repeat_runs:
@@ -15529,6 +15538,7 @@ def run_support_check(
             "cap_usd": cap if (cloud or named is not None) else None,
             "max_tokens": judge_max_tokens,
             "reasoning": reasoning,  # null = not sent, the model's default
+            "proof": proof,
             "prompt_version": support_check_mod.PROMPT_VERSION,
             "prompt_versions": prompt_versions,
             "estimate_usd": estimate,
@@ -15558,6 +15568,8 @@ def run_support_check(
         }
         if counts.yes_without_words is not None:
             record["yes_without_words"] = counts.yes_without_words
+        if counts.met_outside_quote is not None:
+            record["met_outside_quote"] = counts.met_outside_quote
         if counts.not_done:
             record["cap_stop"] = {
                 "cap_usd": run_cap,
@@ -15648,12 +15660,23 @@ def support_check(
             " usable answer is repeated once with it.",
         ),
     ] = None,
+    proof: Annotated[
+        Literal["quote", "passage"],
+        typer.Option(
+            "--proof",
+            help="For criteria with conditions: where the words that meet a condition may stand."
+            " quote (default): in the quote. passage (a trial): in the quote, its chunk or the"
+            " context before it; its answers count in this command only, so export and"
+            " support-review do not change. Removed after the comparison run of COREQ-783 (c),"
+            " when one of the two wordings goes.",
+        ),
+    ] = "quote",
 ) -> None:
     """``[--limit N] [--rubric-version V] [--out PATH] [--judge local|cloud|model|model2
-    --max-usd X] [--cell ID ...] [--max-tokens N] [--reasoning on|off|low]``; ``--cell`` restricts
-    judging to the named cells."""
+    --max-usd X] [--cell ID ...] [--max-tokens N] [--reasoning on|off|low]
+    [--proof quote|passage]``; ``--cell`` restricts judging to the named cells."""
     run_support_check(
-        scope, limit, rubric_version, out, judge, max_usd, cell, max_tokens, reasoning
+        scope, limit, rubric_version, out, judge, max_usd, cell, max_tokens, reasoning, proof
     )
 
 
