@@ -229,6 +229,38 @@ class StartTests(LaneTestCase):
             self.start()
         self.assertFalse(any(c[1:3] == ["tab", "create"] for c in self.world.calls))
 
+    def table(self):
+        (self.root / ".agent").mkdir()
+        (self.root / ".agent/config.toml").write_text(
+            "[supervisor.models.claude]\n"
+            'increment = ["claude-opus-5-5", "claude-sonnet-5-5"]\nwatch = "claude-haiku-5-5"\n'
+        )
+
+    def test_an_agent_lane_names_the_model_of_its_role(self):
+        self.table()
+        record = self.start(cmd=None, agent="claude", role="watch")
+        started = next(c for c in self.world.calls if c[1:3] == ["agent", "start"])
+        self.assertEqual(started[started.index("--model") + 1], "claude-haiku-5-5")
+        self.assertIn("availableModels", started[started.index("--settings") + 1])
+        self.assertEqual(record["model"], "claude-haiku-5-5")
+        self.assertIn("--role watch --model claude-haiku-5-5", record["resume_cmd"])
+
+    def test_an_agent_lane_without_a_listed_model_is_refused_before_any_tab(self):
+        with self.assertRaisesRegex(lanes.LaneError, "name the model"):
+            self.start(cmd=None, agent="claude")
+        self.table()
+        for model, agent in (("fable", "claude"), ("", "agy")):
+            with self.subTest(agent=agent), self.assertRaises(lanes.LaneError):
+                self.start(cmd=None, agent=agent, model=model)
+        self.assertFalse(any(c[1:3] == ["tab", "create"] for c in self.world.calls))
+
+    def test_a_launcher_that_starts_an_agent_without_a_model_is_refused(self):
+        launcher = self.root / "agent.sh"
+        launcher.write_text("claude -p 'do it'\n")
+        with self.assertRaisesRegex(lanes.LaneError, "names no model"):
+            self.start(cmd=launcher)
+        self.assertFalse(any(c[1:3] == ["tab", "create"] for c in self.world.calls))
+
     def test_a_running_lane_is_never_relaunched(self):
         self.start()
         run = Path(self.root / ".agent-runs/lanes/a1/runner.pid")
@@ -244,10 +276,10 @@ class StartTests(LaneTestCase):
         self.world.tabs = []
         self.world.agents["live-proj-a1"] = "idle"
         with self.assertRaisesRegex(lanes.LaneError, "agent live-proj-a1 already exists"):
-            self.start(cmd=None, agent="claude")
+            self.start(cmd=None, agent="claude", model="claude-opus-5-5")
 
     def test_an_agent_lane_exports_absolute_run_dirs_before_the_agent_starts(self):
-        self.start(cmd=None, agent="claude")
+        self.start(cmd=None, agent="claude", model="claude-opus-5-5")
         herdr = [c[1:] for c in self.world.calls if c[:1] == ["herdr"]]
         runs = [i for i, c in enumerate(herdr) if c[:2] == ["pane", "run"]]
         start = next(i for i, c in enumerate(herdr) if c[:2] == ["agent", "start"])
@@ -271,7 +303,7 @@ class StartTests(LaneTestCase):
         self.start(seams=seams)
         self.assertEqual(self.world.spawned[0][:3], ["setsid", "-f", "nohup"])
         with self.assertRaisesRegex(lanes.LaneError, "needs Herdr"):
-            self.start(lane="a2", cmd=None, agent="claude", seams=seams)
+            self.start(lane="a2", cmd=None, agent="claude", model="claude-opus-5-5", seams=seams)
 
     def test_lane_names_are_plain_slugs(self):
         for bad in ("", "A1", "../x", "a b", "-a"):
@@ -336,7 +368,7 @@ class CleanupTests(LaneTestCase):
 
     def agent_lane_reporting_parent(self, *, state="done", registered=True):
         """A recorded --agent lane whose single pane reports the parent dir, not the worktree."""
-        record = self.start(cmd=None, agent="claude")
+        record = self.start(cmd=None, agent="claude", model="claude-opus-5-5")
         if state in ("done", "recorded"):
             Path(record["rc_file"]).write_text("0\n2026-01-01T00:00:00Z\n")
             if state == "recorded":
@@ -598,7 +630,7 @@ class CleanupTests(LaneTestCase):
         self.assertIn("hold tab t1 live-proj-x: foreign", self.cleanup(go=False))
 
     def test_a_records_cwd_outside_the_lane_paths_is_not_attributed(self):
-        self.start(cwd=self.root, cmd=None, agent="claude")
+        self.start(cwd=self.root, cmd=None, agent="claude", model="claude-opus-5-5")
         Path(self.root / ".agent-runs/lanes/a1/runner.rc").write_text("0\n2026-01-01T00:00:00Z\n")
         self.world.tabs = [{"tab_id": "t10", "label": "live-proj-a1"}]
         self.world.panes = [{"tab_id": "t10", "cwd": "/work", "agent_status": "idle"}]
