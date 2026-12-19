@@ -16,8 +16,10 @@ is ``unsure``; a cell without stored answers is ``unchecked``.
 
 For a criterion with ``conditions`` the judge is not asked ``supports_value`` but each condition of
 the rule on its own, and code combines the answers into ``supports_value`` (:func:`parse`): the same
-two questions are stored. Each quote is judged alone, so conditions met by two different quotes of
-one cell do not confirm it.
+two questions are stored. The judge also copies, per condition, the words of the quote that meet
+it; a "yes" whose words do not stand in the quote counts as "no" (QUOTE-780). The words are not
+stored. Each quote is judged alone, so conditions met by two different quotes of one cell do not
+confirm it.
 
 The judge is a structural :class:`LLM` (core does not import adapters, D-006); the production
 caller ``landscape support-check`` (:func:`app.cli.run_support_check`) builds the local verifier
@@ -50,6 +52,7 @@ from core.assessment_store import (
 )
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
+from core.grounding import VERBATIM_TIER_METHODS, ground_and_locate
 from core.runs import Base
 from core.scope_pack import PRESENCE_NOT_STATED, Criterion, Offering, Rubric
 
@@ -68,12 +71,17 @@ PRECAP_DEFINED_PROMPT_VERSION: Final = "rd02-precap-def-v1"
 at the two versions above were given without the definition and no longer count."""
 DEFAULT_VERSIONS: Final = (PROMPT_VERSION, PRECAP_PROMPT_VERSION)
 DEFINED_VERSIONS: Final = (DEFINED_PROMPT_VERSION, PRECAP_DEFINED_PROMPT_VERSION)
-CONDITIONS_VERSION: Final = "-cond-v1-"
+CONDITIONS_VERSION: Final = "-cond-v2-"
 """TOPICQ-779: a criterion with ``conditions`` appends this and a digest of their text to each of
 its two versions (:func:`criterion_versions`): answers given without the conditions, or to other
-wording, no longer count. Bump it when the conditions part of the prompt changes."""
+wording, no longer count. Bump it when the conditions part of the prompt changes, and add it to
+:data:`CONDITIONS_VERSIONS`. v2 (QUOTE-780): the judge copies the words that meet a condition."""
+CONDITIONS_VERSIONS: Final = ("-cond-v1-", CONDITIONS_VERSION)
+"""Every conditions version so far, for a reader without the pack (:func:`_version_matches`)."""
 CONDITION: Final = "condition_"
 """Reply key of condition N is ``condition_N``, numbered from 1 as in the prompt; never stored."""
+WORDS: Final = "_words"
+"""Reply key of the words copied for condition N is ``condition_N_words``; never stored."""
 VALUE_TABLE: Final = "assessment"
 SUPPORTS: Final = "supports_value"
 ABOUT: Final = "about_entity"
@@ -303,7 +311,11 @@ def _version_matches(versions: Mapping[str, tuple[str, str]] | None) -> sa.Colum
         bases = [pair[position] for pair in (DEFAULT_VERSIONS, DEFINED_VERSIONS)]
         return sa.or_(
             latest.prompt_version.in_(bases),
-            *(latest.prompt_version.startswith(b + CONDITIONS_VERSION) for b in bases),
+            *(
+                latest.prompt_version.startswith(base + version)
+                for base in bases
+                for version in CONDITIONS_VERSIONS
+            ),
         )
 
     newest = (
@@ -333,6 +345,9 @@ class Counts:
     family_checked: bool = False
     not_done: list[int] = field(default_factory=list)
     """CAP-700: assessment id of each quote left unjudged by a ``stop`` (one entry per quote)."""
+    yes_without_words: int | None = None
+    """QUOTE-780: "yes" answers to a condition counted as "no" because their words do not stand in
+    the quote; None until the judge replied about a criterion with ``conditions``."""
     answers: dict[str, dict[str, int]] = field(
         default_factory=lambda: {q: dict.fromkeys(ANSWERS, 0) for q in QUESTIONS}
     )
@@ -341,6 +356,8 @@ class Counts:
         parts = [f"quotes {self.quotes} skipped {self.skipped} errors {self.errors}"]
         for q in QUESTIONS:
             parts.append(q + " " + " ".join(f"{a} {self.answers[q][a]}" for a in ANSWERS))
+        if self.yes_without_words is not None:
+            parts.append(f"yes_without_words {self.yes_without_words}")
         if self.family_checked:
             parts.append(
                 f"skipped same_family {self.same_family} extractor_unknown {self.extractor_unknown}"
@@ -439,14 +456,18 @@ def _condition_keys(conditions: int) -> list[str]:
 
 
 def response_schema(conditions: int = 0) -> dict[str, object]:
-    """Reply schema; with ``conditions`` (their number) one key per condition takes the place of
-    ``supports_value``. Keys, not an array: strict modes do not enforce an array's length."""
+    """Reply schema; with ``conditions`` (their number) two keys per condition take the place of
+    ``supports_value``: the words copied from the quote, then the answer, so that the judge looks
+    for the words first. Keys, not an array: strict modes do not enforce an array's length."""
     answer = {"type": "string", "enum": list(ANSWERS)}
-    asked = [*_condition_keys(conditions), ABOUT] if conditions else list(QUESTIONS)
+    properties: dict[str, object] = {}
+    for key in _condition_keys(conditions):
+        properties |= {key + WORDS: {"type": "string"}, key: answer}
+    properties |= dict.fromkeys([ABOUT] if conditions else QUESTIONS, answer)
     return {
         "type": "object",
-        "properties": dict.fromkeys(asked, answer),
-        "required": asked,
+        "properties": properties,
+        "required": list(properties),
         "additionalProperties": False,
     }
 
@@ -464,9 +485,10 @@ def _definition(criterion: Criterion, offerings: Iterable[Offering]) -> str:
         if by_id[oid].not_this:
             lines.append(f"Not this: {by_id[oid].not_this}\n")
     shown = "this service" if len(criterion.requires) == 1 else "one of these services"
-    question = "a condition" if criterion.conditions else SUPPORTS
+    # The words of the quote meet a condition; the definition says what the quote must be about.
+    question, verb = ("a condition", "is about") if criterion.conditions else (SUPPORTS, "shows")
     lines.append(
-        f"Answer yes to {question} only if the quote, read in its chunk, shows {shown} with\n"
+        f"Answer yes to {question} only if the quote, read in its chunk, {verb} {shown} with\n"
         "every part of the definition (words in brackets are examples, one is enough). If a part\n"
         "is missing or only implied, answer unsure.\n"
     )
@@ -483,11 +505,14 @@ def _questions(criterion: Criterion) -> str:
         )
     keys = _condition_keys(len(criterion.conditions))
     return (
-        "You check one quote against the conditions of a rule. Answer every condition on its own,\n"
-        "then one question about the entity, each with yes, no or unsure (unsure when the text\n"
-        "does not let you decide):\n"
+        "You check one quote against the conditions of a rule. For every condition on its own,\n"
+        "copy the words of the quote that meet it, then answer; after that answer one question\n"
+        "about the entity. Each answer is yes, no or unsure (unsure when the text does not let\n"
+        "you decide):\n"
         + "".join(
-            f"- {key}: does the quote, read in its chunk, show that condition {n} is met?\n"
+            f"- {key}{WORDS}: the words of the quote itself that show that condition {n} is met;\n"
+            f"  empty unless {key} is yes.\n"
+            f"- {key}: do these words show that condition {n} is met?\n"
             for n, key in enumerate(keys, 1)
         )
     )
@@ -500,9 +525,13 @@ def _conditions(criterion: Criterion) -> str:
     listed = "".join(f"{n}. {text}\n" for n, text in enumerate(criterion.conditions, 1))
     return (
         f"Conditions:\n{listed}"
-        "The quote, read in its chunk, decides. A condition that is only implied, or that is met\n"
-        "only by a neighbouring subject (another service, product, organisation or person in the\n"
-        'text), is not "yes". Do not let the answer to one condition decide another.\n'
+        "Only the words of the quote decide. For a yes, copy the shortest continuous stretch of\n"
+        "the quote that by itself shows that the condition is met: word for word, in the language\n"
+        "of the quote, not from the chunk or the context. If no such words stand in the quote,\n"
+        'the answer is not "yes". The chunk only tells who and what the quote is about. A\n'
+        "condition that is only implied, or that is met only by a neighbouring subject (another\n"
+        'service, product, organisation or person in the text), is not "yes". Do not let the\n'
+        "answer to one condition decide another.\n"
     )
 
 
@@ -542,27 +571,48 @@ def build_prompt(
     )
 
 
-def parse(parsed: object, conditions: int = 0) -> dict[str, str] | None:
-    """Both answers from one parsed reply, or ``None`` if either is missing or invalid.
+def _stands_in(words: str, quote: str) -> bool:
+    """Whether ``words`` hold a letter or digit and stand in ``quote`` verbatim, by the rule for a
+    quote in its chunk (:mod:`core.assess`): case, spacing and punctuation may differ."""
+    return (
+        any(c.isalnum() for c in words)
+        and ground_and_locate(words, quote).match_tier in VERBATIM_TIER_METHODS
+    )
 
-    With ``conditions`` (their number) the reply must hold exactly one valid answer per condition
-    plus ``about_entity``; ``supports_value`` is then ``no`` if any condition is ``no``, ``yes`` if
-    all are ``yes``, else ``unsure``."""
+
+def parse(
+    parsed: object, conditions: int = 0, quote: str = ""
+) -> tuple[dict[str, str], int] | None:
+    """Both answers from one parsed reply and the number of "yes" answers turned down, or ``None``
+    if an answer is missing or invalid.
+
+    With ``conditions`` (their number) the reply must hold exactly one valid answer and one string
+    of copied words per condition plus ``about_entity``. A ``yes`` whose words do not stand in
+    ``quote`` (:func:`_stands_in`) is turned down: it counts as ``no``. ``supports_value`` is then
+    ``no`` if any condition is ``no``, ``yes`` if all are ``yes``, else ``unsure``."""
     if not isinstance(parsed, Mapping):
         return None
+    turned_down = 0
     if conditions:
         keys = _condition_keys(conditions)
-        if set(parsed) != {*keys, ABOUT}:
+        if set(parsed) != {*keys, *(k + WORDS for k in keys), ABOUT}:
             return None
         met = [parsed[k] for k in keys]
+        words = [parsed[k + WORDS] for k in keys]
         if not all(isinstance(a, str) and a in ANSWERS for a in met):
             return None
+        if not all(isinstance(w, str) for w in words):
+            return None
+        for n, copied in enumerate(words):
+            if met[n] == "yes" and not _stands_in(copied, quote):
+                met[n] = "no"
+                turned_down += 1
         supports = "no" if "no" in met else "unsure" if "unsure" in met else "yes"
         parsed = {SUPPORTS: supports, ABOUT: parsed[ABOUT]}
     out = {q: parsed.get(q) for q in QUESTIONS}
     if not all(isinstance(a, str) and a in ANSWERS for a in out.values()):
         return None
-    return {q: str(a) for q, a in out.items()}
+    return {q: str(a) for q, a in out.items()}, turned_down
 
 
 def _entity_names(engine: Engine, ids: Sequence[int]) -> dict[int, str]:
@@ -780,10 +830,15 @@ def check(
                     counts.extractor_unknown -= 1  # _pending counted it as sent
                 continue
             counts.quotes += 1
-            answers = parse(result.parsed, len(crit.conditions))
-            if answers is None:
+            if crit.conditions and counts.yes_without_words is None:
+                counts.yes_without_words = 0
+            reply = parse(result.parsed, len(crit.conditions), item.quote)
+            if reply is None:
                 counts.errors += 1
                 continue
+            answers, turned_down = reply
+            if counts.yes_without_words is not None:
+                counts.yes_without_words += turned_down
             for q, a in answers.items():
                 counts.answers[q][a] += 1
                 rows.append(
