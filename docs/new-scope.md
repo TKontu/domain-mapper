@@ -39,6 +39,13 @@ one). Optional: `purpose`, `languages`, `crawl`, `presence_terms`, `formal_docum
 - Segment (`Segment`): `id`, `label`, `definition`; optional `subtypes`.
 - Layer (`Layer`): `id`, `countries` (at least one), `discovery_target`
   (`exhaustive` | `near_exhaustive` | `notable`), `rubric_depth` (`full` | `core`); optional `label`.
+- `countries` of a layer: `landscape screen --layer <id>` tells the model that the run is for these
+  countries. An entity whose page states no link to one of them (located there, or serves customers
+  there) is then out of scope, but only when the page itself shows that it belongs elsewhere; when the
+  page does not tell, the country does not decide. A layer with `"*"` adds nothing, and an unknown layer
+  id is refused. The option does not filter entities. A verdict counts only for the countries it was
+  given for: to ask again for other countries, or for none, add `--rescreen-changed`; without it an
+  entity that is already screened keeps its verdict.
 - `crawl` (`CrawlPolicy`): `max_pages` (1–50, default 1), `priority_paths` (absolute paths),
   `discover_links` (default false), `priority_links` (up to 100 literal terms, default none =
   off: discovered links with a term in path or anchor text are fetched first, for at most half of the
@@ -76,6 +83,11 @@ Required: `status_scale` (at least one `Status`) and `topics` (at least one `Top
 
 - Optional top-level `version` (string): joins each assess unit hash when set; bump it when
   `status_scale` ids or labels change so stale assessments re-run once (PV-03).
+- Optional top-level `two_judge_statuses` (list of ids of `status_scale`): the statuses that
+  `landscape export --publish-gate` publishes only when two different judge models confirm them;
+  `landscape entity-merge` weighs cells by the same rule. Without the field these are `strong` and
+  `red_flag`; an empty list means that one judge is enough for every status. It decides only what is
+  published: changing it makes no stored answer stale, and nothing is asked or judged again.
 - Status: `id`, `label`, `value` (number or `null`), `color`.
 - Topic: `id`, `label`, `criteria` (at least one); optional `segments` (empty means all).
 - Criterion: `id`, `question`, `applies_to` (at least one segment id), `statuses` (status id →

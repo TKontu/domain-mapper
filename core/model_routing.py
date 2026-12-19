@@ -168,7 +168,7 @@ def check_independence(settings: Settings, judge_role: str) -> list[NamedModel]:
     """Resolve the extractor and the judges; raise when a judge shares a family.
 
     The judge of ``judge_role`` must differ in family from the extractor. When both
-    ``DM_JUDGE_MODEL`` and ``DM_JUDGE2_MODEL`` are set (D-017 strong/red_flag two-judge rule),
+    ``DM_JUDGE_MODEL`` and ``DM_JUDGE2_MODEL`` are set (D-017 two-judge rule),
     the two judges must differ from each other and from the extractor. Returns the resolved
     judges (the one of ``judge_role`` first).
     """
@@ -187,6 +187,6 @@ def check_independence(settings: Settings, judge_role: str) -> list[NamedModel]:
     if len(judges) == 2 and judges[0].family == judges[1].family:
         raise ModelRoutingError(
             f"DM_JUDGE_MODEL and DM_JUDGE2_MODEL share family {judges[0].family!r};"
-            " the two judges for strong/red_flag must be different families"
+            " the two judges of a cell must be different families"
         )
     return judges

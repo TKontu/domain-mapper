@@ -1545,8 +1545,16 @@ WITHHELD_REASONS: Final = (
 )
 # PA-01: a presence ``not_stated`` cell states no claim, like silent.
 _NOT_PUBLISHABLE: Final = frozenset({"silent", "na", PRESENCE_NOT_STATED})
-# D-017: 'strong' and 'red_flag' need two-judge agreement (status or basis).
+# D-017: statuses that need two-judge agreement (status or basis) when the pack names none.
 TWO_JUDGE: Final = frozenset({"strong", "red_flag"})
+
+
+def two_judge_ids(rubric: Rubric) -> frozenset[str]:
+    """The status ids that need a second judge: the pack's ``two_judge_statuses``, else
+    :data:`TWO_JUDGE` (GAPS-782). Callers: the publish gate of ``landscape export`` and
+    ``landscape entity-merge``."""
+    listed = rubric.two_judge_statuses
+    return TWO_JUDGE if listed is None else frozenset(listed)
 
 
 def publish_decision(
@@ -1556,15 +1564,18 @@ def publish_decision(
     support: str,
     judges: Sequence[str] | None,
     extractor: str | None,
+    *,
+    two_judge: Collection[str] = TWO_JUDGE,
 ) -> tuple[str, str | None]:
     """``(publish, withheld_reason)`` of one cell under the precision-first gate.
 
     ``judges`` are the confirming judge models (:func:`cell_supports`). Silent/na cells are
     ``n/a``. Any other cell is ``published`` only when grounded, ``confirmed``, judged locally
     and by another model family than its extractor, and, when its status or basis is in
-    :data:`TWO_JUDGE`, by at least two distinct such judge models (D-017); else ``unverified``
-    with the first failing reason: ``not_grounded`` (stored flags all false; ``None`` = no flag),
-    the verdict (``refuted``/``unsure``/``unchecked``/``judge_disagreement``),
+    ``two_judge`` (:func:`two_judge_ids`; the default is for a reader without a pack), by at least
+    two distinct such judge models (D-017); else ``unverified`` with the first failing reason:
+    ``not_grounded`` (stored flags all false; ``None`` = no flag), the verdict
+    (``refuted``/``unsure``/``unchecked``/``judge_disagreement``),
     ``interim_judge`` (a ``cloud_interim:`` judge), ``judge_unknown`` (judge or extractor not
     recorded), ``same_family_judge``, ``needs_second_judge``.
     """
@@ -1583,7 +1594,7 @@ def publish_decision(
     independent = [j for j in names if model_family(j) not in ("", extractor_family)]
     if not independent:
         return UNVERIFIED, SAME_FAMILY_JUDGE
-    if (status in TWO_JUDGE or basis in TWO_JUDGE) and len(independent) < 2:
+    if (status in two_judge or basis in two_judge) and len(independent) < 2:
         return UNVERIFIED, NEEDS_SECOND_JUDGE
     return PUBLISHED, None
 
