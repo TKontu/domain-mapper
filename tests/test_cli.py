@@ -121,7 +121,7 @@ class ValidateTest(unittest.TestCase):
         result = self.invoke("validate", "--scope", EXAMPLE_SCOPE)
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn("scope: ", result.stdout)
-        for label in ("segments: 2", "layers: 3", "topics: 2", "criteria: "):
+        for label in ("segments: 2", "layers: 4", "topics: 3", "criteria: 7"):
             self.assertIn(label, result.stdout)
 
     def test_example_pack_prints_optional_file_counts(self) -> None:

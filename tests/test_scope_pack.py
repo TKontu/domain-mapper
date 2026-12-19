@@ -6,6 +6,7 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
+from core.recall import validate_request
 from core.scope_pack import CrawlPolicy, Scope, ScopePack, ScopePackError, load_scope_pack
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
@@ -16,8 +17,8 @@ class ExamplePackTest(unittest.TestCase):
         pack = load_scope_pack(EXAMPLE)
         self.assertIsInstance(pack, ScopePack)
         self.assertEqual(len(pack.scope.segments), 2)
-        self.assertEqual(len(pack.scope.layers), 3)
-        self.assertEqual(len(pack.rubric.topics), 2)
+        self.assertEqual(len(pack.scope.layers), 4)
+        self.assertEqual(len(pack.rubric.topics), 3)
         for section in (
             pack.vocabulary.entries,
             pack.sources.sources,
@@ -26,6 +27,27 @@ class ExamplePackTest(unittest.TestCase):
             pack.views.views,
         ):
             self.assertTrue(section)
+
+    def test_example_is_ready_for_a_live_run(self) -> None:
+        """GP-04: one real country on its own, labelled so, and a crawl of at most 8 pages, no PDFs."""
+        pack = load_scope_pack(EXAMPLE)
+        invented = {"XA", "XB", "XC", "*"}
+        real = [la for la in pack.scope.layers if not set(la.countries) & invented]
+        self.assertEqual([la.countries for la in real], [["IE"]])
+        self.assertIn("real country", real[0].label or "")
+        self.assertEqual({c for la in pack.scope.layers for c in la.countries}, invented | {"IE"})
+        # Segment and country format only: the ``*`` layer lets any two capital letters pass.
+        for segment in pack.scope.segments:
+            validate_request(pack, segment=segment.id, country="IE", limit=1)
+        self.assertEqual((pack.scope.crawl.max_pages, pack.scope.crawl.max_documents), (8, 0))
+
+    def test_example_criteria_have_conditions(self) -> None:
+        """GP-04: one to three conditions each; enough criteria to judge a share of the cells."""
+        criteria = [c for t in load_scope_pack(EXAMPLE).rubric.topics for c in t.criteria]
+        self.assertEqual(
+            {c.id: len(c.conditions) for c in criteria if not 1 <= len(c.conditions) <= 3}, {}
+        )
+        self.assertGreaterEqual(len(criteria), 5)
 
     def test_example_cross_references_resolve(self) -> None:
         pack = load_scope_pack(EXAMPLE)

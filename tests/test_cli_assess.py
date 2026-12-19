@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -22,8 +21,9 @@ from core.chunking import Chunk
 from core.entity_store import Entity
 from core.runs import FAILED, FINISHED, Run, create_all
 from core.snapshot_store import SnapshotRow
+from tests._small_example import small_example
 
-EXAMPLE_SCOPE = str(Path(__file__).resolve().parent.parent / "scopes" / "_example")
+EXAMPLE_SCOPE = str(small_example())
 CRIT = "public_terms"
 OTHER_MARKER = "OTHER-ENTITY-MARKER-zz9"
 
