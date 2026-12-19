@@ -452,3 +452,24 @@ def test_extractor_model_cache_separated_from_default_model(
     assert r3.exit_code == 0, r3.output
     assert "skipped 1" in r3.output
     assert calls_made == 1  # preflight only; extraction unit was skipped
+
+
+# --- ASSESS-778: the assess output floor does not reach this command --------------------------
+
+
+def test_extractor_model_request_keeps_the_cloud_output_limit(
+    engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _named_env(monkeypatch)
+    eid, ids = _seed(engine, "alpha", [TEXT])
+    limits: list[int] = []
+
+    def post(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        limits.append(json.loads(body)["max_tokens"])
+        return _ok_response({"ok": True} if len(limits) == 1 else _extract_payload(ids[0]))
+
+    monkeypatch.setattr(llm_module, "urllib_transport", post)
+    result = _cli("--entity", str(eid), "--attribute", ATTR, "--extractor-model")
+    assert result.exit_code == 0, result.output
+    assert limits == [cli.PREFLIGHT_MAX_TOKENS, 1024]

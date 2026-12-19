@@ -5863,6 +5863,18 @@ def run_export(
     typer.echo(f"exported {count} assessments to {out}")
 
 
+def _assess_named_max_tokens(settings: Settings, named: model_routing.NamedModel) -> int:
+    """Output limit of the ``assess --extractor-model`` extractor (ASSESS-778).
+
+    ``DM_CLOUD_MAX_TOKENS``, but at least the floor of the paid ``support-check`` judges: the
+    default of 1024 cut off the longest answers. On the gateway an explicit
+    ``DM_LOCAL_MAX_TOKENS`` is kept as it is, as for the local extractor on the same server.
+    """
+    if named.provider == GATEWAY_PROVIDER and settings.local_max_tokens is not None:
+        return settings.local_max_tokens
+    return max(settings.cloud_max_tokens, SUPPORT_CHECK_DEFAULT_MAX_TOKENS)
+
+
 def _make_assess_llm(
     settings: Settings,
     db: DbTarget,
@@ -5871,11 +5883,14 @@ def _make_assess_llm(
     temperature: float | None = None,
     spend: RunSpend | None = None,
     named: model_routing.NamedModel | None = None,
+    named_max_tokens: int | None = None,
 ) -> LLM:
     """Build the assess extractor; ``cloud`` (``assess --cloud``, CV-10) uses the cloud model.
 
     ``named`` (``assess --extractor-model``, ASSESS-753) builds the resolved ``DM_EXTRACTOR_MODEL``
     at its provider endpoint via :func:`build_named_llm`, billed at ``DM_MODEL_RATES``.
+    ``named_max_tokens`` is its output limit (``assess``: :func:`_assess_named_max_tokens`);
+    without it (``attributes-extract``) the limit is ``DM_CLOUD_MAX_TOKENS``.
     ``temperature`` (``assess --temperature``, CV-10-DT, local-only) is sent when set.
     ``spend`` (LB-04) is the run's shared counter; without it the extractor has its own.
     """
@@ -5888,6 +5903,7 @@ def _make_assess_llm(
             db=db,
             budget_usd=settings.llm_budget_usd,
             timeout=settings.llm_timeout_s,
+            max_tokens=named_max_tokens,
             spend=spend,
         )
     if cloud:
@@ -7195,6 +7211,7 @@ def run_assess(
             }
             if named is not None:
                 assess_kw["named"] = named
+                assess_kw["named_max_tokens"] = _assess_named_max_tokens(settings, named)
             llm = _make_assess_llm(settings, engine, **assess_kw)
             verify_llm = _make_verify_llm(
                 settings, engine, cloud=cloud, temperature=temperature, spend=spend
