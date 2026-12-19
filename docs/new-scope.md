@@ -39,6 +39,14 @@ one). Optional: `purpose`, `languages`, `crawl`, `presence_terms`, `formal_docum
 - Segment (`Segment`): `id`, `label`, `definition`; optional `subtypes`.
 - Layer (`Layer`): `id`, `countries` (at least one), `discovery_target`
   (`exhaustive` | `near_exhaustive` | `notable`), `rubric_depth` (`full` | `core`); optional `label`.
+- `countries` of a layer: `landscape screen --layer <id>` tells the model that the run is for these
+  countries. An entity whose page states no link to one of them (located there, or serves customers
+  there, also as part of a region or worldwide) is then out of scope, but only when the page itself
+  shows that it belongs elsewhere; when the page does not tell, the country does not decide. A layer
+  with `"*"` adds nothing, and an unknown layer id is refused. The option does not filter entities. **An entity has one screening status for the
+  whole scope:** the last screening decides, whatever layer it was for. A later run for another layer,
+  or for none, silently keeps that status; add `--rescreen-changed` to ask again.
+  The new verdict then replaces the old one.
 - `crawl` (`CrawlPolicy`): `max_pages` (1–50, default 1), `priority_paths` (absolute paths),
   `discover_links` (default false), `priority_links` (up to 100 literal terms, default none =
   off: discovered links with a term in path or anchor text are fetched first, for at most half of the
@@ -76,6 +84,13 @@ Required: `status_scale` (at least one `Status`) and `topics` (at least one `Top
 
 - Optional top-level `version` (string): joins each assess unit hash when set; bump it when
   `status_scale` ids or labels change so stale assessments re-run once (PV-03).
+- Two judges: `landscape export --publish-gate` publishes the statuses `strong` and `red_flag` only when
+  two different judge models confirm them, in every pack that has them. The optional top-level
+  `further_two_judge_statuses` (list of ids of `status_scale`) adds statuses to these two, for example
+  the top status of a scale with other ids; it cannot take the two out. `silent`, `na` and
+  `not_stated` are refused, because they are never published. `landscape entity-merge` weighs cells by
+  the same rule. The field decides only what is published: changing it makes no stored answer stale,
+  and nothing is asked or judged again.
 - Status: `id`, `label`, `value` (number or `null`), `color`.
 - Topic: `id`, `label`, `criteria` (at least one); optional `segments` (empty means all).
 - Criterion: `id`, `question`, `applies_to` (at least one segment id), `statuses` (status id →

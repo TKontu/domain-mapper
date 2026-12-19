@@ -114,7 +114,8 @@ their plan with `--dry-run`; without it they exit 1 with "not implemented yet":
 | `synthesize` | no command writes the market summary yet |
 
 `crawl`, `screen` and `assess` also take `--dry-run`: it prints the plan and settings (never the API
-key) and exits 0. `--layer` is only shown in that plan; `crawl` and `screen` do not filter by it yet.
+key) and exits 0. `crawl` only shows `--layer` in that plan. `screen` tells the model the countries of
+the layer; it does not filter entities by it.
 A missing scope directory or an invalid `DM_*` setting exits 2.
 
 **How web pages are fetched:** `landscape crawl` (entities, `--url` and documents) and

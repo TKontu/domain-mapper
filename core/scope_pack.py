@@ -371,6 +371,10 @@ class Rubric(_Model):
     version: str | None = None  # PV-03: joins the assess unit hash only when set
     score_inferred: bool = False  # SO-04 Q2 C: inferred values count in topic scores only if true
     register_step: int = Field(default=1, ge=1)  # SO-07 G: steps a contradicted/not_found lowers
+    # GAPS-782: status ids that need two judges to be published, beside the two of D-017
+    # (``core.support_check.TWO_JUDGE``), which a pack cannot waive. Read only when publishing,
+    # never part of a hash, key or prompt.
+    further_two_judge_statuses: list[str] = Field(default_factory=list)
 
 
 # --- optional files -----------------------------------------------------------
@@ -597,6 +601,14 @@ def _check(pack: ScopePack) -> None:
     segments = {s.id for s in scope.segments}
     statuses = {s.id for s in rubric.status_scale}
     valued = {s.id: s.value for s in rubric.status_scale}
+    further = rubric.further_two_judge_statuses
+    _known(further, statuses, "rubric.yaml", "further_two_judge_statuses")
+    for status in further:
+        if status in ("silent", "na", PRESENCE_NOT_STATED):
+            raise ScopePackError(
+                "rubric.yaml",
+                f"further_two_judge_statuses lists {status}, which is never published",
+            )
     for topic in rubric.topics:
         _known(topic.segments, segments, "rubric.yaml", f"topics.{topic.id}.segments")
         for c in topic.criteria:

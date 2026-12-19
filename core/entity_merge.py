@@ -28,7 +28,7 @@ deleted. Caller: ``landscape entity-merge`` (:func:`app.cli.entity_merge`).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -139,7 +139,9 @@ def cell_rank(publish: str, status: str, reason: str | None = None) -> tuple[int
 
 
 def _gates(
-    conn: Connection, rows: Sequence[CurrentAssessment]
+    conn: Connection,
+    rows: Sequence[CurrentAssessment],
+    two_judge: Collection[str] = sc.TWO_JUDGE,
 ) -> dict[int, tuple[str, str | None]]:
     supports = sc.cell_supports(conn, [r.id for r in rows])
     out: dict[int, tuple[str, str | None]] = {}
@@ -147,7 +149,13 @@ def _gates(
         verdict, _, judges = supports.get(row.id) or (sc.UNCHECKED, "", ())
         grounded = any(ev.grounded for ev in row.evidence) if row.evidence else None
         out[row.id] = sc.publish_decision(
-            row.status, row.basis, grounded, verdict, judges, row.extractor_model
+            row.status,
+            row.basis,
+            grounded,
+            verdict,
+            judges,
+            row.extractor_model,
+            two_judge=two_judge,
         )
     return out
 
@@ -190,9 +198,18 @@ def _ids(conn: Connection, sql: str, **params: Any) -> list[int]:
 
 
 def merge_entities(
-    engine: Engine, scope_id: str, source: int, target: int, *, apply: bool = False
+    engine: Engine,
+    scope_id: str,
+    source: int,
+    target: int,
+    *,
+    apply: bool = False,
+    two_judge: Collection[str] = sc.TWO_JUDGE,
 ) -> MergePlan:
-    """Plan (and with ``apply`` write) folding ``source`` into ``target``; see the module doc."""
+    """Plan (and with ``apply`` write) folding ``source`` into ``target``; see the module doc.
+
+    ``two_judge``: the status ids that the publish gate wants two judges for
+    (:func:`core.support_check.two_judge_ids`)."""
     _validate_scope_id(scope_id)
     _validate_entity_id(source, "source")
     _validate_entity_id(target, "target")
@@ -225,7 +242,7 @@ def merge_entities(
         plan.kept_on_source["screen_result"] = len(
             _ids(conn, "SELECT id FROM screen_result WHERE entity_id = :s", s=source)
         )
-        plan.moved["assessment"] = _merge_assessments(conn, plan, apply)
+        plan.moved["assessment"] = _merge_assessments(conn, plan, apply, two_judge)
         if apply:
             conn.execute(
                 sa.text("UPDATE entity SET status = :m, merged_into = :t WHERE id = :s"),
@@ -235,10 +252,12 @@ def merge_entities(
     return plan
 
 
-def _merge_assessments(conn: Connection, plan: MergePlan, apply: bool) -> int:
+def _merge_assessments(
+    conn: Connection, plan: MergePlan, apply: bool, two_judge: Collection[str]
+) -> int:
     source, target = plan.source, plan.target
     current = list(iter_current_assessments(conn, entity_ids=[source, target]))
-    gates = _gates(conn, current)
+    gates = _gates(conn, current, two_judge)
     by_key: dict[tuple[str, str], dict[int, CurrentAssessment]] = {}
     for row in current:
         by_key.setdefault((row.criterion_id, row.rubric_version), {})[row.entity_id] = row

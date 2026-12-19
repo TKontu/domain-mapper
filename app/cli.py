@@ -2081,6 +2081,15 @@ def _run_spend(llm: LLM, engine: Engine, run_id: int) -> float:
     return llm.spent if isinstance(llm, BudgetedLLM) else cost_estimate.run_cost(engine, run_id)
 
 
+def _layer_countries(pack: ScopePack, layer: str) -> tuple[str, ...]:
+    """:func:`core.screen.layer_countries`; an unknown layer exits 2."""
+    try:
+        return screen_mod.layer_countries(pack, layer)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+
+
 class _ScreenBudgetStop(Exception):
     """Raised by the screen handler so StageRunner records the unit failed and stops."""
 
@@ -2114,6 +2123,13 @@ def run_screen(
     old verdict and status. The flag is removed, and this becomes the default, after a live run has
     been read.
 
+    ``layer`` (GAPS-782) tells the model the countries of that layer
+    (:func:`core.screen.layer_countries`; a layer with ``*`` adds nothing, an unknown one exits 2).
+    They join the unit digest, so a verdict counts only for the same countries: with
+    ``rescreen_changed`` an entity screened for others, or for none, is asked again. An entity has
+    one status for the whole scope: the last screening decides, whatever layer it was for, and a
+    later run without the flag keeps it. One stderr line of a run with countries says so.
+
     ``cloud`` (``screen --cloud``, SC-06) screens on the cloud model via
     :func:`_make_screen_cloud_llm`: the CS-01 ledger guard refuses before any call or run row
     (exit 2), and ``settings.llm_budget_usd`` caps the run's spend.
@@ -2129,15 +2145,14 @@ def run_screen(
         raise typer.Exit(2)
     settings = _load(scope)
     if dry_run:
+        if layer is not None:
+            _layer_countries(_load_pack_or_exit(scope), layer)  # exits 2 like the run itself
         _print_plan("screen", scope, layer, limit, settings)
         if cloud or extractor_model:
             typer.echo(f"output limit per call: {_screen_paid_max_tokens(settings)} tokens")
         return
-    try:
-        pack = load_scope_pack(scope)
-    except ScopePackError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(2) from None
+    pack = _load_pack_or_exit(scope)
+    countries = () if layer is None else _layer_countries(pack, layer)
     named: model_routing.NamedModel | None = None
     if extractor_model:
         if settings.llm_budget_usd <= 0:
@@ -2161,6 +2176,22 @@ def run_screen(
             )
             raise typer.Exit(2)
     named_extractor = None if named is None else f"{named.provider}/{named.model}"
+    if countries:
+        line = (
+            f"countries of this run: {', '.join(countries)}; an entity has one status for the"
+            " whole scope, from its last screening"
+        )
+        if not rescreen_changed:
+            line += (
+                "; entities already screened keep theirs, whatever layer it was for"
+                " (--rescreen-changed asks again)"
+            )
+        typer.echo(line, err=True)
+    digest_extra: dict[str, Any] = {}  # joined only when set
+    if named_extractor is not None:
+        digest_extra["named_extractor"] = named_extractor
+    if countries:
+        digest_extra["countries"] = countries
 
     engine = _open_engine(settings)
     run_id: int | None = None
@@ -2203,6 +2234,7 @@ def run_screen(
                 text=text,
                 run_id=run_id,
                 max_chars=DEFAULT_MAX_CHARS,
+                countries=countries,
             )
 
         def units() -> Iterator[tuple[str, str]]:
@@ -2229,13 +2261,7 @@ def run_screen(
                     if not text.strip():
                         window.append((entity, None))
                         continue
-                    digest = (
-                        _screen_unit_digest(pack.scope.id, text, cloud=cloud)
-                        if named_extractor is None
-                        else _screen_unit_digest(
-                            pack.scope.id, text, cloud=cloud, named_extractor=named_extractor
-                        )
-                    )
+                    digest = _screen_unit_digest(pack.scope.id, text, cloud=cloud, **digest_extra)
                     if rescreen_changed and not is_screen_owed(engine, entity.id, digest):
                         unchanged += 1
                         continue
@@ -5788,6 +5814,7 @@ def run_export(
     sectioned = any(v is not None for v in sections.values())
     criterion_hashes = {c.id: c.canonical_sha256() for t in rubric.topics for c in t.criteria}
     versions = support_check_mod.judge_versions(rubric)  # ASSESS-725: which verdicts count
+    two_judge = support_check_mod.two_judge_ids(rubric)
     conditioned = {c.id for t in rubric.topics for c in t.criteria if c.conditions}
     units: set[int] = set()
     unit_reasons: dict[int, str | None] = {}
@@ -5883,6 +5910,7 @@ def run_export(
                                 verdict,
                                 judges,
                                 row.extractor_model,
+                                two_judge=two_judge,
                             )
                             if gate[0] == support_check_mod.PUBLISHED and origin is None:
                                 gate = (support_check_mod.UNVERIFIED, support_check_mod.NO_ORIGIN)
@@ -6354,6 +6382,7 @@ def _screen_unit_digest(
     *,
     cloud: bool = False,
     named_extractor: str | None = None,
+    countries: Sequence[str] = (),
 ) -> str:
     """Screen skip-state digest; joins ``screen.PROMPT_VERSION`` only when != "v1" (PV-02).
 
@@ -6363,6 +6392,7 @@ def _screen_unit_digest(
     so their digests join ``temperature=None`` instead; ``named_extractor`` also appends
     ``extractor=<provider>/<model>`` so named-extractor verdicts are cache-separated from local,
     cloud and other named-extractor models. Local and cloud digests are unchanged.
+    ``countries`` (``screen --layer``, GAPS-782) join only when the prompt names them.
     """
     temperature = None if (cloud or named_extractor is not None) else screen_mod.SCREEN_TEMPERATURE
     key = f"{scope_id}\0{text}\0temperature={temperature}"
@@ -6370,6 +6400,8 @@ def _screen_unit_digest(
         key += f"\0{screen_mod.PROMPT_VERSION}"
     if named_extractor is not None:
         key += f"\0extractor={named_extractor}"
+    if countries:
+        key += f"\0countries={','.join(countries)}"
     return hashlib.sha256(key.encode()).hexdigest()
 
 
@@ -12211,7 +12243,16 @@ def resolve(
 @app.command(name="screen", help="Screen unscreened entities with the small local model.")
 def screen(
     scope: ScopeOpt,
-    layer: LayerOpt = None,
+    layer: Annotated[
+        str | None,
+        typer.Option(
+            "--layer",
+            help="Market layer to run: its countries are told to the model (none for a layer with"
+            " '*'). Entities are not filtered. An entity has one status for the whole scope, from"
+            " its last screening, whatever layer that was for; a later run keeps it unless"
+            " --rescreen-changed is given.",
+        ),
+    ] = None,
     limit: LimitOpt = None,
     dry_run: DryRunOpt = False,
     jobs: JobsOpt = 1,
@@ -15852,9 +15893,12 @@ def entity_merge(
     Prints the rows moved per table, rows kept on the source and one line per conflicting cell.
     A refused merge (same, unknown, merged or out-of-scope entity) exits 2 and writes nothing.
     """
+    two_judge = support_check_mod.two_judge_ids(_load_pack_or_exit(scope).rubric)
     engine, scope_id = _flag_engine(scope)
     try:
-        plan = entity_merge_mod.merge_entities(engine, scope_id, source, into, apply=apply)
+        plan = entity_merge_mod.merge_entities(
+            engine, scope_id, source, into, apply=apply, two_judge=two_judge
+        )
     except entity_merge_mod.MergeError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(2) from None
