@@ -70,6 +70,25 @@ def test_later_whole_word_match_in_the_same_section_is_found() -> None:
     assert text[slice(*found.span)] == "answer" and found.span[0] == text.rindex("answer")
 
 
+@pytest.mark.parametrize(
+    ("text", "span"),
+    [
+        ("Yes, we, answer. Then we answered.", "we, answer"),
+        ("Then we answered. Yes, we, answer.", "we, answer"),
+        ("We answered. We, answered. Yes: we, answer. We answered.", "we, answer"),
+        ("We answered; we, answered; we answer.", "we answer"),
+    ],
+)
+def test_part_word_match_hides_no_other_verbatim_match(text: str, span: str) -> None:
+    found = _find("we answer", {11: TERMS, 12: text})
+    assert found is not None and text[slice(*found.span)] == span
+
+
+def test_many_part_word_matches_are_not_a_whole_word() -> None:
+    text = "We answered, we, answered. " * 300
+    assert _find("we answer", {11: TERMS, 12: text}) is None
+
+
 def test_section_with_only_part_of_a_word_does_not_hide_a_farther_one() -> None:
     found = _find("answer", {11: TERMS, 12: "Unanswered mail.", 13: "We answer."})
     assert found is not None and found.chunk_id == 13

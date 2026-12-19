@@ -357,15 +357,21 @@ def _words(text: str) -> str:
     return f" {' '.join(re.sub(r'[^\w\s]', '', text.lower()).split())} "
 
 
-def grounded_count(quotes: Sequence[Quote]) -> int:
-    """Grounded quotes for ``evidence_min``. A moved quote counts only when its words are not in a
-    quote already counted, so one sentence cited under two sections, with a full stop more or less,
-    is one piece of evidence. Quotes that stand where they are cited all count."""
-    counted = [_words(q.text) for q in quotes if q.grounded and q.cited_chunk_id is None]
-    moved = [_words(q.text) for q in quotes if q.grounded and q.cited_chunk_id is not None]
-    for words in sorted(moved, key=len, reverse=True):
-        if not any(words in other for other in counted):
-            counted.append(words)
+def grounded_count(quotes: Sequence[Quote], places: Places) -> int:
+    """Grounded quotes for ``evidence_min``. Quotes that stand where they are cited all count. A
+    moved quote does not when a counted quote of the same page has its words, or a part of them: one
+    sentence cited under two sections, with a full stop more or less, is one piece of evidence. The
+    same sentence on another page is evidence of its own, as when it is cited right."""
+
+    def entry(q: Quote) -> tuple[int | None, str]:
+        place = places.get(q.chunk_id)
+        return (None if place is None else place[0]), _words(q.text)
+
+    counted = [entry(q) for q in quotes if q.grounded and q.cited_chunk_id is None]
+    moved = [entry(q) for q in quotes if q.grounded and q.cited_chunk_id is not None]
+    for page, words in sorted(moved, key=lambda e: len(e[1]), reverse=True):
+        if not any(p == page and (words in other or other in words) for p, other in counted):
+            counted.append((page, words))
     return len(counted)
 
 
@@ -422,7 +428,7 @@ def _validate(
             failures.append(f"quote {i}: not found verbatim in chunk {cid}")
         quotes.append(quote)
 
-    n_grounded = grounded_count(quotes)
+    n_grounded = grounded_count(quotes, places)
     if status != SILENT and n_grounded < criterion.evidence_min:
         failures.append(
             f"evidence_min: {n_grounded} grounded quote(s), need {criterion.evidence_min}"

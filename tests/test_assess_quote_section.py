@@ -129,6 +129,9 @@ BARE = REPLY.removesuffix(".")
         [(11, BARE), (10, REPLY)],
         [(11, BARE), (13, REPLY)],  # it stands in two sections (sections of a page overlap)
         [(11, "two business days"), (12, REPLY)],  # a part of a counted sentence
+        [(12, "two business days"), (11, REPLY)],  # the part stands where it is cited
+        [(11, "two business days"), (10, REPLY)],  # both moved
+        [(10, REPLY), (11, "two business days")],
     ],
 )
 def test_one_sentence_under_two_sections_counts_once(quotes: list[tuple[int, str]]) -> None:
@@ -143,6 +146,16 @@ def test_two_different_moved_sentences_count_twice() -> None:
     chunks = [(11, TERMS), (12, REPLY + " Our office is open daily.")]
     quotes = [(11, REPLY), (11, "Our office is open daily.")]
     assert _run(quotes, chunks, {11: (1, 0), 12: (1, 1)}, evidence_min=2).checks_passed
+
+
+@pytest.mark.parametrize("cited", [21, 22])  # under the wrong section of page 2, or the right one
+@pytest.mark.parametrize("quote", [REPLY, "two business days"])
+def test_a_sentence_of_another_page_is_evidence_of_its_own(quote: str, cited: int) -> None:
+    chunks = [(11, REPLY), (21, TERMS), (22, "Contact. " + REPLY)]
+    places = {11: (1, 0), 21: (2, 0), 22: (2, 1)}
+    ex = _run([(11, REPLY), (cited, quote)], chunks, places, evidence_min=2)
+    assert [q.chunk_id for q in ex.quotes] == [11, 22]
+    assert ex.checks_passed, ex.failures
 
 
 @pytest.mark.parametrize("quote", ["We", "answer wit"])
@@ -160,18 +173,30 @@ def test_short_word_or_part_of_a_word_is_not_moved(quote: str) -> None:
     ],
 )
 def test_presence_answer(evidence_min: int, quotes: list[tuple[int, str]], status: str) -> None:
+    _presence(evidence_min, quotes, status, {11: (1, 0), 12: (1, 1)})
+
+
+def test_presence_counts_a_sentence_of_two_pages_twice() -> None:
+    places = {11: (1, 0), 12: (1, 1), 21: (2, 0), 22: (2, 1)}
+    _presence(2, [(12, REPLY), (21, REPLY)], PRESENCE_STATED, places)
+
+
+def _presence(
+    evidence_min: int, quotes: list[tuple[int, str]], status: str, places: dict[int, Any]
+) -> None:
     rubric, criterion = _rubric(evidence_min)
     scale = [*rubric.status_scale]
     stated = scale[0].model_copy(update={"id": PRESENCE_STATED})
     rubric = rubric.model_copy(update={"status_scale": [stated, *scale[1:]]})
     parsed = _out(PRESENCE_STATED, [{"chunk_id": c, "quote": q} for c, q in quotes])
     out = assess_presence(
-        FakeLLM(parsed), rubric, criterion, [(11, TERMS), (12, REPLY)],
-        run_id=7, headings=_labels({11: (1, 0), 12: (1, 1)}),
+        FakeLLM(parsed), rubric, criterion,
+        [(c, TERMS if seq == 0 else REPLY) for c, (_, seq) in places.items()],
+        run_id=7, headings=_labels(places),
     )  # fmt: skip
     assert out.extraction.status == status
     if status == PRESENCE_STATED:
-        assert [q.chunk_id for q in out.extraction.quotes] == [12]
+        assert [q.chunk_id for q in out.extraction.quotes] == sorted(places)[1::2]
 
 
 def test_place_changes_no_prompt() -> None:

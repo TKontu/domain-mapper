@@ -21,7 +21,7 @@ Production callers: ``core.assess``, ``core.understand`` and ``core.attribute_ex
 from __future__ import annotations
 
 import unicodedata
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping
 from typing import Final, NamedTuple
 
@@ -91,15 +91,25 @@ def _ground(quote: str, text: str, maps: ContentMaps) -> tuple[str, tuple[int, i
 
 
 def _ground_words(quote: str, text: str, maps: ContentMaps) -> tuple[str, tuple[int, int]] | None:
-    """:func:`_ground`, but the first match that does not begin or end inside a word."""
-    while (found := _ground(quote, text, maps)) is not None:
+    """A verbatim match of ``quote`` in ``text`` that does not begin or end inside a word.
+
+    The offsets of ``maps`` are those of the whole ``text``, also when it holds only a part. The
+    text itself is read by the tiers that are not verbatim only, so those get an empty one."""
+    while (found := _ground(quote, " ", maps)) is not None:
         start, end = found[1]
         if not _in_word(text, start) and not _in_word(text, end):
             return found
-        # go on after the start of this match; the offsets stay those of the whole text
-        rest = bisect_right(maps.norm_map, start)
-        maps = ContentMaps(maps.norm_content[rest:], maps.norm_map[rest:])
+        # Tier 1 was tried first on all of ``maps``, so a tier 2 match can stand before this one.
+        before = bisect_left(maps.norm_map, end - 1)
+        earlier = _ground_words(quote, text, _part(maps, 0, before))
+        if earlier is not None:
+            return earlier
+        maps = _part(maps, bisect_right(maps.norm_map, start), len(maps.norm_map))
     return None
+
+
+def _part(maps: ContentMaps, start: int, end: int) -> ContentMaps:
+    return ContentMaps(maps.norm_content[start:end], maps.norm_map[start:end])
 
 
 def _in_word(text: str, at: int) -> bool:
