@@ -385,3 +385,148 @@ def test_extractor_model_cap_stop_exits_1_and_marks_run_failed(
     assert _entity_status(engine, e1) == STATUS_IN_SCOPE
     assert _entity_status(engine, e2) == STATUS_UNSCREENED
     assert _runs(engine) == [("preflight", FINISHED), ("screen", FAILED)]
+
+
+# --- 7. SCREENCUT-783: output limit of the paid routes ---------------------------------------
+
+PAID_ROUTES = pytest.mark.parametrize("route", ["--extractor-model", "--cloud"])
+LIMITS = pytest.mark.parametrize(
+    ("setting", "expected"),
+    [(None, 4096), ("512", 4096), ("9000", 9000)],
+    ids=["default", "smaller", "larger"],
+)
+
+
+def _paid_env(monkeypatch: pytest.MonkeyPatch, setting: str | None = None) -> None:
+    _named_env(monkeypatch, DM_CLOUD_LLM_API_KEY="k-cloud")
+    if setting is None:
+        monkeypatch.delenv("DM_CLOUD_MAX_TOKENS", raising=False)
+    else:
+        monkeypatch.setenv("DM_CLOUD_MAX_TOKENS", setting)
+
+
+def _record_limits(monkeypatch: pytest.MonkeyPatch, *, needs: int = 1) -> list[int]:
+    """Fake both paid endpoints; return the output limit of every screen request (no preflight).
+
+    A request with a limit under ``needs`` gets a reply cut at that limit.
+    """
+    limits: list[int] = []
+
+    def transport(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        request = json.loads(body)
+        limit = request["max_tokens"]
+        if limit == cli.PREFLIGHT_MAX_TOKENS:
+            return _ok_response({"ok": True})
+        limits.append(limit)
+        cut = limit < needs
+        if url == NAMED_URL:
+            text = json.dumps(answer())
+            choice = {
+                "message": {"content": text[:20] if cut else text},
+                "finish_reason": "length" if cut else "stop",
+            }
+            usage = {"prompt_tokens": 50, "completion_tokens": 20}
+            reply: dict[str, Any] = {"choices": [choice], "usage": usage}
+        else:
+            block = {
+                "type": "tool_use",
+                "id": "t1",
+                "name": llm_module.RESULT_TOOL_NAME,
+                "input": {} if cut else answer(),
+            }
+            reply = {
+                "content": [block],
+                "stop_reason": "max_tokens" if cut else "tool_use",
+                "usage": {"input_tokens": 50, "output_tokens": 20},
+            }
+        return HttpResponse(status=200, body=json.dumps(reply).encode())
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    return limits
+
+
+@PAID_ROUTES
+@LIMITS
+def test_paid_screen_request_has_the_output_floor(
+    engine,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    setting: str | None,
+    expected: int,
+) -> None:
+    seed_entity(engine, "Acme", [[(0, "We are a translation agency.")]])
+    _paid_env(monkeypatch, setting)
+    limits = _record_limits(monkeypatch)
+    result = _screen_cli(route)
+    assert result.exit_code == 0, result.output
+    assert limits == [expected]
+
+
+@PAID_ROUTES
+def test_reply_longer_than_the_general_limit_is_screened_in_one_call(
+    engine,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+) -> None:
+    eid = seed_entity(engine, "Acme", [[(0, "We are a translation agency.")]])
+    _paid_env(monkeypatch)
+    limits = _record_limits(monkeypatch, needs=2000)
+    result = _screen_cli(route)
+    assert result.exit_code == 0, result.output
+    assert _entity_status(engine, eid) == STATUS_IN_SCOPE
+    assert len(limits) == 1
+
+
+@PAID_ROUTES
+@LIMITS
+def test_dry_run_names_the_output_limit_of_the_call(
+    engine,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    setting: str | None,
+    expected: int,
+) -> None:
+    _paid_env(monkeypatch, setting)
+    result = _screen_cli(route, "--dry-run")
+    assert result.exit_code == 0, result.output
+    assert f"output limit per call: {expected} tokens" in result.output.splitlines()
+
+
+@pytest.mark.parametrize("limit", [None, "777"], ids=["unset", "set"])
+def test_local_screen_output_limit_is_unchanged(
+    engine,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str | None,
+) -> None:
+    seed_entity(engine, "Acme", [[(0, "We are a translation agency.")]])
+    if limit is not None:
+        monkeypatch.setenv("DM_LOCAL_MAX_TOKENS", limit)
+    bodies: list[dict[str, Any]] = []
+
+    def transport(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        bodies.append(json.loads(body))
+        return _ok_response(answer())
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    result = _screen_cli()
+    assert result.exit_code == 0, result.output
+    assert [body.get("max_tokens") for body in bodies] == [None if limit is None else int(limit)]
+    assert "output limit per call" not in _screen_cli("--dry-run").output
+
+
+@PAID_ROUTES
+def test_verdict_under_the_old_limit_is_not_asked_again(
+    engine,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+) -> None:
+    seed_entity(engine, "Acme", [[(0, "We are a translation agency.")]])
+    _paid_env(monkeypatch)
+    limits = _record_limits(monkeypatch)
+    with mock.patch.object(cli, "SCREEN_PAID_MIN_MAX_TOKENS", 1):  # the limit before the floor
+        before = _screen_cli(route)
+    after = _screen_cli(route, "--rescreen-changed")
+    assert before.exit_code == 0, before.output
+    assert after.exit_code == 0, after.output
+    assert "unchanged 1" in after.output.splitlines()
+    assert limits == [1024]
