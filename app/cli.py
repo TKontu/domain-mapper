@@ -15885,6 +15885,57 @@ def _assign_provider_slugs(
     return assigned
 
 
+_BACK_TO_MOSAIC_RE = re.compile(r'<p><a href="[^"]*">back to mosaic</a></p>\n?')
+# One tag at a time, never a pair: an unclosed element must not make the search rescan the page.
+_LINK_TAG_RE = re.compile(
+    r"(?P<script><script\b)|(?P<endscript></script\b)"
+    r"|(?P<a><a(?=[\s/>])[^>]*(?:>|\Z))|(?P<enda></a\s*>)",
+    re.I,
+)
+_ATTR_RE = re.compile(
+    r"""(?P<name>[^\s"'>/=]+)(?:\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)'|(?P<bare>[^\s"'>]+)))?"""
+)
+_EXTERNAL_URL_RE = re.compile(r"[a-z][a-z0-9+.-]*:|//|#", re.I)
+_SITE_PAGE_RE = re.compile(r"(?:/p/|(?:\.\.?/)*)([^/?#]+?)(?:\.html)?([?#].*)?")
+
+
+def _relink_entity_page(page_html: str, page_ids: Collection[str], suffix: str) -> str:
+    """MAPNAV-779: the local links of an imported entity page, made to fit the topic-map site.
+
+    A link to a page in ``page_ids`` gets this site's form (``<id><suffix>``); any other local link
+    keeps only its text, and the link back to the mosaic, which this site lacks, goes entirely.
+    Scripts are left alone. The time is linear in the page, also with unclosed tags.
+    """
+    in_script = dropped = False  # dropped: the open anchor lost its tag, so its </a> goes too
+
+    def _open_anchor(tag: str) -> str:
+        attrs = _ATTR_RE.finditer(tag, 2)
+        attr = next((a for a in attrs if a["name"].lower() == "href"), None)
+        group = attr and next((g for g in ("dq", "sq", "bare") if attr[g] is not None), None)
+        if not attr or not group or _EXTERNAL_URL_RE.match(attr[group]):
+            return tag  # not a link to a page here
+        page = _SITE_PAGE_RE.fullmatch(attr[group])
+        if page is None or page[1] not in page_ids:
+            return ""
+        target = f"{page[1]}{suffix}{page[2] or ''}"
+        return tag[: attr.start(group)] + target + tag[attr.end(group) :]
+
+    def _fix(m: re.Match[str]) -> str:
+        nonlocal in_script, dropped
+        if m["script"] or m["endscript"]:
+            in_script = bool(m["script"])
+        elif not in_script and m["a"]:
+            tag = _open_anchor(m[0])
+            dropped = not tag
+            return tag
+        elif not in_script and dropped:
+            dropped = False
+            return ""
+        return m[0]
+
+    return _LINK_TAG_RE.sub(_fix, _BACK_TO_MOSAIC_RE.sub("", page_html))
+
+
 @app.command(
     name="topic-map",
     help="Render a static rubric-topic review site from rubric rows or pre-read topic-fill JSONL.",
@@ -16045,14 +16096,22 @@ def topic_map_cmd(
     else:
         resolved_banner = ""
 
-    href: review_site.Href = (
-        review_site.served_href if served_links else (lambda pid: f"{pid}.html")
-    )
+    suffix = "" if served_links else ".html"
+
+    def href(page_id: str) -> str:  # no mosaic page here, so no tab for it (MAPNAV-779)
+        return "" if page_id == _MOSAIC_PAGE else f"{page_id}{suffix}"
+
     provider_slugs = _assign_provider_slugs(providers)
     linked_providers = [
-        dataclasses.replace(p, page=slug if served_links else f"{slug}.html")
-        for p, slug in provider_slugs
+        dataclasses.replace(p, page=f"{slug}{suffix}") for p, slug in provider_slugs
     ]
+    pages_index: dict[str, str] = {
+        capability_map_mod.MAP_PAGE_ID: title,
+        review_site.MATRIX_ID: "Matrix",
+        review_site.COMPARE_ID: "Compare",
+        review_site.METHOD_ID: "Method",
+        **{slug: p.name for p, slug in provider_slugs},
+    }
 
     try:
         out.mkdir(parents=True, exist_ok=True)
@@ -16112,7 +16171,9 @@ def topic_map_cmd(
         for p, slug in provider_slugs:
             existing_page = entity_pages / f"{slug}.html" if entity_pages is not None else None
             if existing_page is not None and existing_page.is_file():
-                base_html = existing_page.read_text(encoding="utf-8")
+                base_html = _relink_entity_page(
+                    existing_page.read_text(encoding="utf-8"), pages_index, suffix
+                )
             else:
                 base_html = capability_map_mod.minimal_entity_page(p.name, (), p.entity_id)
             ep_html = review_site.entity_page(
@@ -16127,14 +16188,6 @@ def topic_map_cmd(
             )
             _write_atomic(out / f"{slug}.html", ep_html)
 
-        pages_index: dict[str, str] = {
-            capability_map_mod.MAP_PAGE_ID: title,
-            review_site.MATRIX_ID: "Matrix",
-            review_site.COMPARE_ID: "Compare",
-            review_site.METHOD_ID: "Method",
-        }
-        for p, slug in provider_slugs:
-            pages_index[slug] = p.name
         _write_atomic(out / "pages.json", json.dumps(pages_index, indent=2) + "\n")
 
         report: dict[str, object] = {

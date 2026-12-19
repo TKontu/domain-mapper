@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from app.cli import app
+from app.cli import _relink_entity_page, app
+from app.mosaic import render_entity_page
+from core import capability_map as cm
+from core import review_site as rs
+from core.scope_pack import load_scope_pack
 
 runner = CliRunner()
 EXAMPLE_PACK = Path(__file__).resolve().parents[1] / "scopes" / "_example"
@@ -695,3 +701,131 @@ def test_topic_map_io_errors_exit_2_cleanly(
     assert res_write.exit_code == 2
     assert isinstance(res_write.exception, SystemExit)
     assert "error:" in res_write.output
+
+
+def _local_links(page_html: str) -> set[str]:
+    """Local targets of a page: anchors, the home of the search box, pages named in the data."""
+    markup = re.sub(r"<script.*?</script>", "", page_html, flags=re.S)
+    found = {a or b for a, b in re.findall(r"""\shref=(?:"([^"]*)"|'([^']*)')""", markup)}
+    found |= set(re.findall(r'data-home="([^"]*)"', markup))
+    if 'id="cap-data">' in page_html:
+        raw = page_html.split('id="cap-data">', 1)[1].split("</script>", 1)[0]
+        found |= {str(p["page"]) for p in json.loads(raw)["providers"]}
+    return {u for u in found if not re.match(r"https?://|#", u)}
+
+
+def _tabs(page_html: str) -> list[str]:
+    return re.findall(r'<a class="tab[^"]*" href="[^"]*">([^<]*)</a>', page_html)
+
+
+@pytest.mark.parametrize("links", ["--static-links", "--served-links"])
+@pytest.mark.parametrize("source", ["--rows-json", "--fill-jsonl"])
+def test_topic_map_every_local_link_resolves(tmp_path: Path, source: str, links: str) -> None:
+    """MAPNAV-779: no page links to a page the command does not write."""
+    topics_path = _sample_topics_json(tmp_path / "topics.json")
+    rows_path = tmp_path / "rows.jsonl"
+    answers: list[dict[str, object]] = (
+        [{"criterion_id": "iso_cert", "status": "strong"}]
+        if source == "--rows-json"
+        else [{"topic": "iso_cert", "state": "known", "quote": "Q.", "url": "https://a.example/q"}]
+    )
+    providers = [(1, "Alpha Co", "alpha.html"), (2, "Beta Co", ""), (3, "Gamma Co", "gamma.html")]
+    _write_jsonl(
+        rows_path,
+        [
+            {"entity_id": eid, "provider": name, "page": page, **a}
+            for eid, name, page in providers
+            for a in answers
+        ],
+    )
+    # pages of another site: one written by `mosaic`, one with links of several forms
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    page = render_entity_page(load_scope_pack(EXAMPLE_PACK), {"entity_id": 1}, {}, "mosaic")
+    (existing / "alpha.html").write_text(cm.insert_map_link(page), encoding="utf-8")
+    (existing / "gamma.html").write_text(
+        "<html><body><h1 id='top'>Gamma Co</h1>"
+        "<a href='../compare.html?q=x'>comparison</a> <a href=\"/p/alpha\">Alpha</a> "
+        '<a href="old/notes.html"><b>old notes</b></a> <a href="#top">up</a> '
+        '<a href="https://g.example/">site</a></body></html>',
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "site"
+    args = ["topic-map", "--topics-json", str(topics_path), source, str(rows_path), links]
+    args += ["--entity-pages", str(existing), "--banner", "Notice.", "--out", str(out_dir)]
+    res = runner.invoke(app, args)
+    assert res.exit_code == 0, res.output
+
+    ids = set(json.loads((out_dir / "pages.json").read_text(encoding="utf-8")))
+    pages = {p.name: p.read_text(encoding="utf-8") for p in out_dir.glob("*.html")}
+    assert set(pages) == {f"{i}.html" for i in ids} | {"index.html"}
+    targets = ids if links == "--served-links" else set(pages)
+    dead = {
+        name: bad
+        for name, text in pages.items()
+        if (bad := {re.split(r"[?#]", u)[0] for u in _local_links(text)} - targets)
+    }
+    assert dead == {}
+    for text in pages.values():
+        assert _tabs(text) == ["Capability map", "Matrix", "Compare", "Method"]
+
+    suffix = "" if links == "--served-links" else ".html"
+    assert "back to mosaic" not in pages["alpha.html"]
+    assert f'<a href="capability-map{suffix}">Capability map</a>' in pages["alpha.html"]
+    gamma = pages["gamma.html"]
+    assert f"<a href='compare{suffix}?q=x'>comparison</a>" in gamma
+    assert f'<a href="alpha{suffix}">Alpha</a>' in gamma
+    assert " <b>old notes</b> " in gamma
+    assert '<a href="#top">up</a> <a href="https://g.example/">site</a>' in gamma
+
+
+def test_site_bar_of_other_commands_keeps_the_mosaic_tab() -> None:
+    bar = rs.topbar("mosaic")
+    assert _tabs(bar) == ["Capability map", "Mosaic", "Matrix", "Compare", "Method"]
+    assert '<a class="tab on" href="mosaic">Mosaic</a>' in bar
+
+
+_FILLER = '<p class="x">Some text of the page.</p>\n'
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        '<a href="compare.html">' + _FILLER * 5000,
+        ('<a href="old.html">' + _FILLER) * 2000,
+        '<a href="' * 20000,
+        "<a " * 60000,
+        "<script>" * 20000,
+        '<p><a href="' * 20000,
+    ],
+    ids=["one", "many", "open-quotes", "open-tags", "open-scripts", "open-paragraphs"],
+)
+def test_relink_is_linear_on_unclosed_markup(page: str) -> None:
+    """Linear work takes milliseconds here; a backtracking pattern takes far over the bound."""
+    start = time.process_time()
+    _relink_entity_page(page, {"compare"}, "")
+    assert time.process_time() - start < 3
+
+
+@pytest.mark.parametrize(
+    ("markup", "expected"),
+    [
+        ('<a href="compare.html">x', '<a href="compare">x'),
+        ('<a href="old.html">x<p>y</p>', "x<p>y</p>"),
+        ('<a href="old.html">x <a href="compare.html">y</a>', 'x <a href="compare">y</a>'),
+        ("<a class=c href=compare.html>x</a>", "<a class=c href=compare>x</a>"),
+        ('<a href = "compare.html">x</a>', '<a href = "compare">x</a>'),
+        ("<A HREF='compare.html#k'>x</A>", "<A HREF='compare#k'>x</A>"),
+        (
+            '<a title="a < b, href=old.html" href="compare.html">x</a>',
+            '<a title="a < b, href=old.html" href="compare">x</a>',
+        ),
+        ('<a name="k">x</a>', '<a name="k">x</a>'),
+        (
+            '<script>s=\'<a href="old.html">x</a>\'</script><a href="old.html">x</a>',
+            "<script>s='<a href=\"old.html\">x</a>'</script>x",
+        ),
+    ],
+)
+def test_relink_rewrites_only_local_links(markup: str, expected: str) -> None:
+    assert _relink_entity_page(markup, {"compare"}, "") == expected
