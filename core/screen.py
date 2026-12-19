@@ -80,11 +80,13 @@ def _country_rule(countries: Sequence[str]) -> str:
     return (
         f"This run is for these countries (country codes): {', '.join(countries)}. The page text "
         "links an entity to a country when it says that the entity is located there or serves "
-        "customers there. If the page text states no link to any of these countries and itself "
-        "shows that the entity belongs elsewhere, in_scope is false. The language of the text or "
-        "the domain name alone does not show that. If the page text does not tell where the "
-        "entity belongs, the country must not decide: judge by the segments alone and do not "
-        "lower the confidence for it. The country never changes enough_text.\n"
+        "customers there; a statement that it serves customers worldwide, or in a region that "
+        "contains one of these countries, is such a link. If the page text states no link to any "
+        "of these countries and itself shows that the entity belongs elsewhere, in_scope is "
+        "false. The language of the text or the domain name alone does not show that. If the page "
+        "text does not tell where the entity belongs, the country must not decide: judge by the "
+        "segments alone and do not lower the confidence for it. The country never changes "
+        "enough_text.\n"
     )
 
 

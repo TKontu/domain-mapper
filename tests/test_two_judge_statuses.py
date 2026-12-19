@@ -1,4 +1,4 @@
-"""GAPS-782 (b): ``two_judge_statuses`` of the rubric says which statuses need a second judge."""
+"""GAPS-782 (b): ``further_two_judge_statuses`` of the rubric adds statuses that need two judges."""
 
 from __future__ import annotations
 
@@ -28,14 +28,14 @@ SHOWN = (sc.PUBLISHED, None)
 
 
 def _scope(tmp_path: Path, ids: list[str] | None, base: str | Path = EXAMPLE_SCOPE) -> Path:
-    """A copy of ``base`` with ``two_judge_statuses: ids`` (``None``: without the field)."""
+    """A copy of ``base`` with ``further_two_judge_statuses: ids`` (``None``: without the field)."""
     scope = tmp_path / f"scope-{'none' if ids is None else '-'.join(ids) or 'empty'}"
     shutil.copytree(base, scope)
     path = scope / "rubric.yaml"
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert "two_judge_statuses" not in data
+    assert "further_two_judge_statuses" not in data
     if ids is not None:
-        data["two_judge_statuses"] = ids
+        data["further_two_judge_statuses"] = ids
     path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     return scope
 
@@ -52,9 +52,10 @@ def _gate(pack: ScopePack, status: str, basis: str | None = None, judges=("beta-
     )
 
 
-def test_absent_field_keeps_the_two_ids(tmp_path: Path) -> None:
-    pack = load_scope_pack(_scope(tmp_path, None))
-    assert pack.rubric.two_judge_statuses is None
+@pytest.mark.parametrize("ids", [None, []])
+def test_absent_or_empty_field_keeps_the_two_ids(tmp_path: Path, ids: list[str] | None) -> None:
+    pack = load_scope_pack(_scope(tmp_path, ids))
+    assert pack.rubric.further_two_judge_statuses == []
     assert sc.two_judge_ids(pack.rubric) == {"strong", "red_flag"}
     assert _gate(pack, "strong") == _gate(pack, "red_flag") == NEEDS
     assert _gate(pack, "standard") == SHOWN
@@ -62,29 +63,44 @@ def test_absent_field_keeps_the_two_ids(tmp_path: Path) -> None:
     assert sc.publish_decision("strong", None, True, sc.CONFIRMED, ("beta-1",), "alpha-1") == NEEDS
 
 
-def test_empty_list_needs_no_second_judge(tmp_path: Path) -> None:
-    pack = load_scope_pack(_scope(tmp_path, []))
-    assert sc.two_judge_ids(pack.rubric) == frozenset()
-    assert _gate(pack, "strong") == _gate(pack, "red_flag") == SHOWN
-    assert _gate(pack, "standard", "red_flag") == SHOWN
-    # one judge of another family is still needed
-    assert _gate(pack, "strong", judges=("alpha-2",)) == (sc.UNVERIFIED, sc.SAME_FAMILY_JUDGE)
-
-
-def test_listed_ids_replace_the_two_for_status_and_basis(tmp_path: Path) -> None:
+def test_listed_ids_are_added_to_the_two_for_status_and_basis(tmp_path: Path) -> None:
     pack = load_scope_pack(_scope(tmp_path, ["standard"]))
-    assert _gate(pack, "strong") == SHOWN
+    assert sc.two_judge_ids(pack.rubric) == {"strong", "red_flag", "standard"}
+    assert _gate(pack, "strong") == _gate(pack, "red_flag") == NEEDS  # D-017: never waived
     assert _gate(pack, "standard") == _gate(pack, "weak", "standard") == NEEDS
+    assert _gate(pack, "weak") == SHOWN
     assert _gate(pack, "standard", judges=("beta-1", "gamma:7b")) == SHOWN
 
 
+def _validate(scope: Path):
+    return CliRunner().invoke(cli.app, ["validate", "--scope", str(scope)])
+
+
 def test_validate_names_file_field_and_unknown_id(tmp_path: Path) -> None:
-    scope = _scope(tmp_path, ["strong", "nope"])
-    result = CliRunner().invoke(cli.app, ["validate", "--scope", str(scope)])
+    result = _validate(_scope(tmp_path, ["strong", "nope"]))
     assert result.exit_code == 1, result.output
-    assert "rubric.yaml: two_judge_statuses references unknown id(s): nope" in result.output
-    good = CliRunner().invoke(cli.app, ["validate", "--scope", str(_scope(tmp_path, ["weak"]))])
+    assert "rubric.yaml: further_two_judge_statuses references unknown id(s): nope" in result.output
+    good = _validate(_scope(tmp_path, ["weak"]))
     assert good.exit_code == 0, good.output
+
+
+def test_validate_refuses_statuses_that_are_never_published(tmp_path: Path) -> None:
+    assert sc._NOT_PUBLISHABLE == {"silent", "na", "not_stated"}
+    for status in sorted(sc._NOT_PUBLISHABLE):
+        scope = _scope(tmp_path, ["weak", status])
+        path = scope / "rubric.yaml"
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if status not in {s["id"] for s in data["status_scale"]}:
+            data["status_scale"].append(
+                {"id": status, "label": "None", "value": None, "color": "white"}
+            )
+            path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        result = _validate(scope)
+        assert result.exit_code == 1, result.output
+        assert (
+            f"rubric.yaml: further_two_judge_statuses lists {status}, which is never published"
+            in result.output
+        )
 
 
 def test_field_changes_no_hash_key_prompt_or_version(tmp_path: Path, engine) -> None:  # noqa: F811
@@ -130,8 +146,8 @@ def test_export_gate_goes_by_the_pack(tmp_path: Path, engine, monkeypatch, fmt: 
         }
 
     assert publish(None) == {"one": NEEDS, "pub": SHOWN}
-    assert publish([]) == {"one": SHOWN, "pub": SHOWN}
-    assert publish(["standard"]) == {"one": SHOWN, "pub": NEEDS}
+    assert publish([]) == {"one": NEEDS, "pub": SHOWN}
+    assert publish(["standard"]) == {"one": NEEDS, "pub": NEEDS}
 
 
 def test_entity_merge_goes_by_the_pack(tmp_path: Path, engine, monkeypatch) -> None:  # noqa: F811
@@ -153,7 +169,8 @@ def test_entity_merge_goes_by_the_pack(tmp_path: Path, engine, monkeypatch) -> N
         return line.split(" kept ")[1].split(" ")[0]
 
     assert kept(None) == "source"  # strong has one judge only, so the standard cell is stronger
-    assert kept([]) == "target"
+    assert kept([]) == "source"
+    assert kept(["standard"]) == "target"  # neither is published, so the stronger status counts
     assert em.merge_entities(engine, "example", source, target).conflicts[0].kept == "source"
 
 

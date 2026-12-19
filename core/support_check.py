@@ -1545,16 +1545,15 @@ WITHHELD_REASONS: Final = (
 )
 # PA-01: a presence ``not_stated`` cell states no claim, like silent.
 _NOT_PUBLISHABLE: Final = frozenset({"silent", "na", PRESENCE_NOT_STATED})
-# D-017: statuses that need two-judge agreement (status or basis) when the pack names none.
+# D-017: statuses that always need two-judge agreement (status or basis); a pack can add others.
 TWO_JUDGE: Final = frozenset({"strong", "red_flag"})
 
 
 def two_judge_ids(rubric: Rubric) -> frozenset[str]:
-    """The status ids that need a second judge: the pack's ``two_judge_statuses``, else
-    :data:`TWO_JUDGE` (GAPS-782). Callers: the publish gate of ``landscape export`` and
+    """The status ids that need a second judge: :data:`TWO_JUDGE` and the pack's
+    ``further_two_judge_statuses`` (GAPS-782). Callers: the publish gate of ``landscape export`` and
     ``landscape entity-merge``."""
-    listed = rubric.two_judge_statuses
-    return TWO_JUDGE if listed is None else frozenset(listed)
+    return TWO_JUDGE.union(rubric.further_two_judge_statuses)
 
 
 def publish_decision(

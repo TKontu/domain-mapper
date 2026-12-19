@@ -2081,6 +2081,15 @@ def _run_spend(llm: LLM, engine: Engine, run_id: int) -> float:
     return llm.spent if isinstance(llm, BudgetedLLM) else cost_estimate.run_cost(engine, run_id)
 
 
+def _layer_countries(pack: ScopePack, layer: str) -> tuple[str, ...]:
+    """:func:`core.screen.layer_countries`; an unknown layer exits 2."""
+    try:
+        return screen_mod.layer_countries(pack, layer)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+
+
 class _ScreenBudgetStop(Exception):
     """Raised by the screen handler so StageRunner records the unit failed and stops."""
 
@@ -2117,8 +2126,9 @@ def run_screen(
     ``layer`` (GAPS-782) tells the model the countries of that layer
     (:func:`core.screen.layer_countries`; a layer with ``*`` adds nothing, an unknown one exits 2).
     They join the unit digest, so a verdict counts only for the same countries: with
-    ``rescreen_changed`` an entity screened for others, or for none, is asked again. Without the
-    flag it keeps its verdict, like after any other change; one stderr line says so.
+    ``rescreen_changed`` an entity screened for others, or for none, is asked again. An entity has
+    one status for the whole scope: the last screening decides, whatever layer it was for, and a
+    later run without the flag keeps it. One stderr line of a run with countries says so.
 
     ``cloud`` (``screen --cloud``, SC-06) screens on the cloud model via
     :func:`_make_screen_cloud_llm`: the CS-01 ledger guard refuses before any call or run row
@@ -2135,16 +2145,14 @@ def run_screen(
         raise typer.Exit(2)
     settings = _load(scope)
     if dry_run:
+        if layer is not None:
+            _layer_countries(_load_pack_or_exit(scope), layer)  # exits 2 like the run itself
         _print_plan("screen", scope, layer, limit, settings)
         if cloud or extractor_model:
             typer.echo(f"output limit per call: {_screen_paid_max_tokens(settings)} tokens")
         return
     pack = _load_pack_or_exit(scope)
-    try:
-        countries = () if layer is None else screen_mod.layer_countries(pack, layer)
-    except ValueError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(2) from None
+    countries = () if layer is None else _layer_countries(pack, layer)
     named: model_routing.NamedModel | None = None
     if extractor_model:
         if settings.llm_budget_usd <= 0:
@@ -2169,9 +2177,15 @@ def run_screen(
             raise typer.Exit(2)
     named_extractor = None if named is None else f"{named.provider}/{named.model}"
     if countries:
-        line = f"countries of this run: {', '.join(countries)}"
+        line = (
+            f"countries of this run: {', '.join(countries)}; an entity has one status for the"
+            " whole scope, from its last screening"
+        )
         if not rescreen_changed:
-            line += "; entities already screened keep their verdict (--rescreen-changed asks again)"
+            line += (
+                "; entities already screened keep theirs, whatever layer it was for"
+                " (--rescreen-changed asks again)"
+            )
         typer.echo(line, err=True)
     digest_extra: dict[str, Any] = {}  # joined only when set
     if named_extractor is not None:
@@ -12234,8 +12248,9 @@ def screen(
         typer.Option(
             "--layer",
             help="Market layer to run: its countries are told to the model (none for a layer with"
-            " '*'). Entities are not filtered; add --rescreen-changed to ask again for entities"
-            " screened for other countries.",
+            " '*'). Entities are not filtered. An entity has one status for the whole scope, from"
+            " its last screening, whatever layer that was for; a later run keeps it unless"
+            " --rescreen-changed is given.",
         ),
     ] = None,
     limit: LimitOpt = None,

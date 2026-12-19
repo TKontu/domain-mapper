@@ -79,6 +79,7 @@ def test_prompt_with_countries_adds_the_rule_before_the_evidence() -> None:
     assert prompt.replace(line + "\n", "") == _prompt()
     assert "XA, XB" in line and RUN_FOR not in evidence
     assert "itself shows that the entity belongs elsewhere, in_scope is false" in line
+    assert "worldwide, or in a region that contains one of these countries, is such a link" in line
     assert "does not tell where the entity belongs, the country must not decide" in line
 
 
@@ -160,21 +161,33 @@ def test_reset_entity_is_asked_again_in_both_directions(
     assert entity_status(engine, eid) == "in_scope"
 
 
-def test_run_with_countries_says_that_stored_verdicts_stay(engine, monkeypatch) -> None:  # noqa: F811
+def test_run_with_countries_says_that_the_last_verdict_counts_for_the_scope(
+    engine, monkeypatch
+) -> None:  # noqa: F811
     seed_entity(engine, "Acme", [[(0, "page text")]])
     use_llm(monkeypatch, FakeLLM({"Acme": answer()}))
     assert "countries" not in invoke().output
     plain = invoke("--layer", "home")
     assert "screened 0 skipped 0 errors 0" in plain.output
-    assert "countries of this run: XA" in plain.stderr and "--rescreen-changed" in plain.stderr
+    assert "countries of this run: XA; " in plain.stderr
+    one = "an entity has one status for the whole scope, from its last screening"
+    assert one in plain.stderr
+    assert "entities already screened keep theirs, whatever layer it was for" in plain.stderr
+    assert "--rescreen-changed" in plain.stderr
+    again = invoke("--layer", "home", "--rescreen-changed")
+    assert one in again.stderr and "keep theirs" not in again.stderr
 
 
 def test_unknown_layer_is_refused_before_any_run(engine, monkeypatch) -> None:  # noqa: F811
     eid = seed_entity(engine, "Acme", [[(0, "page text")]])
     use_llm(monkeypatch, FakeLLM({}))
-    result = invoke("--layer", "nope")
-    assert result.exit_code == 2, result.output
-    assert "error: unknown layer id: nope" in result.output
+    for args in ((), ("--dry-run",)):
+        result = invoke("--layer", "nope", *args)
+        assert result.exit_code == 2, result.output
+        assert "error: unknown layer id: nope" in result.output
+        assert "stage: screen" not in result.output
+    plan = invoke("--layer", "home", "--dry-run")
+    assert plan.exit_code == 0 and "layer: home" in plan.output
     with Session(engine) as session:
         assert session.scalars(sa.select(Run)).all() == []
     assert entity_status(engine, eid) == STATUS_UNSCREENED
