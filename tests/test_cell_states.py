@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
 import pytest
 
@@ -21,10 +20,11 @@ from core.cell_state import (
     row_cell_state,
 )
 from core.scope_pack import Rubric, load_scope_pack
+from tests._small_example import small_example
 from tests.test_aggregate import assessment, criterion, status, topic
 from tests.test_mosaic_why import EXPORT, SCORES
 
-EXAMPLE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
+EXAMPLE = small_example()
 
 
 @pytest.mark.parametrize(

@@ -20,8 +20,9 @@ from core.presence_store import record_presence
 from core.runs import Run, create_all
 from core.screen_store import ScreenResultRow
 from core.verify import Route
+from tests._small_example import small_example
 
-EXAMPLE_SCOPE = str(Path(__file__).resolve().parent.parent / "scopes" / "_example")
+EXAMPLE_SCOPE = str(small_example())
 VERSION = "0.0.1"  # scopes/_example/scope.yaml version
 
 

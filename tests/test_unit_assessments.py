@@ -15,8 +15,9 @@ from app import cli
 from app.mosaic import entity_slug
 from core import unit_rows
 from core.unit_rows import UnitRow
+from tests._small_example import small_example
 
-EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
+EXAMPLE_SCOPE = small_example()
 GROUP = "https://acme.example/services"
 OWN = "https://acme.example/fi"
 LISTED = "https://acme.example/north/"

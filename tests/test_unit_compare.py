@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from app import cli
 from app.mosaic import entity_slug
 from core import unit_rows
+from tests._small_example import small_example
 from tests.test_unit_assessments import GONE, GROUP, LISTED, OWN, _ev, _row, _run
 from tests.test_unit_rows import _args as _map_args
 
@@ -42,7 +43,7 @@ def _compare(tmp_path: Path, *extra: str, declare: bool = True, pair: str = "12"
     return CliRunner().invoke(cli.app, [*args, *extra])
 
 
-EXAMPLE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
+EXAMPLE = small_example()
 
 
 def _page(tmp_path: Path, *extra: str, **kw: Any) -> str:
