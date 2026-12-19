@@ -19,3 +19,25 @@ human_tasks = "(D) decisions and (H) items belong to the operator/domain expert;
 [supervisor]
 # Herdr names are global across repos; keeps the planner at round-planner-domain-mapper
 name = "domain-mapper"
+
+# Models by role (scripts/loop_models.py). The loop names a model at every launch and refuses any
+# other, so nothing inherits the user's own default. The first of a list is the default.
+# planner: rounds. increment: implementation, fixes, reviews. watch: CI polling, small chores.
+# consult: one deliberate question through the fable-consult agent, when the loop is badly stuck or
+# a critical question is open (operator ruling, 2026-12-19); never a round, a lane or a review.
+[supervisor.models.claude]
+planner = "claude-opus-5-5"
+increment = ["claude-opus-5-5", "claude-sonnet-5-5"]
+watch = ["claude-haiku-5-5", "claude-sonnet-5-5"]
+consult = "claude-fable-5-2"
+
+[supervisor.models.agy]
+planner = "claude-opus-5-5-high"
+increment = ["claude-opus-5-5-medium", "claude-sonnet-5-5-medium"]
+watch = "claude-sonnet-5-5-low"
+consult = "gemini-4-carbon-high"
+
+# Codex has no watch model yet: name one here before using it for that role.
+[supervisor.models.codex]
+planner = "gpt-6.2-astra"
+increment = "gpt-6.2-astra"

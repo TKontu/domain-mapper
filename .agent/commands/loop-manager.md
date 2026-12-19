@@ -51,6 +51,16 @@ At handoff, rewrite `.agent-runs/loop-manager/HANDOFF.md` with the same four top
 
 If the operator says not to record something, write nothing anywhere.
 
+## Consulting the strongest model
+
+This session runs on the planner's model. The `fable-consult` agent is the one deliberate way to the
+`consult` model, for two cases only: the loop or a task is badly stuck and a normal diagnosis on the
+default model has already failed; or an epistemic or critical open question affects much of the project
+downstream. Ask one bounded question, state which case it is, and put its one-line reason in the
+project's record. It is advisory: pass the outcome to the loop as a ruling. Never schedule it, and if
+its limit is out use the default model instead of waiting. A `Models outside the table` issue on the
+dashboard means a loop session ran on something else: find the launch that did not name its model.
+
 ## Checking the loop's work
 
 - Counts and green checks are not quality. For a data-producing lane, read a fixed random sample of
