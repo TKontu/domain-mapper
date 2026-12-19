@@ -29,19 +29,19 @@ Round 784, 2026-12-19, 0 USD. Aggregates only (D-003); cells, texts, readings an
 
 ## What it shows
 
-- **Second scope:** of the 6 answers with quotes, 1 meets its rule by the quotes and 4 do with their passage. The judge had refuted all 4.
-- **No verdict moved away from "meets"** when the passage was added. 7 cells meet their rule only with it. 3 cells of the sample fell from "partly" to "fails", because the passage shows that the words speak of something else.
-- **Why 16 right cells are not confirmed:** 5 need words of the passage; 4 had no usable judge answer (`JUDGERETRY-783`); 7 meet their rule by the quotes alone and were refuted or left unsure all the same. A judge that counts the passage can directly win the first group only.
+- **Second scope:** of the 6 answers with quotes, 1 meets its rule by the quotes and 4 do with their passage. The engine shows all 4 as refuted, but in 3 of them one quote was never judged; by the rule of GP-783 these 3 are unchecked.
+- **No verdict moved away from "meets"** when the passage was added. 7 cells meet their rule only with it. 3 cells of the sample fell from "partly" to "fails": in 1 both readers, in 2 only one of them, saw that the passage speaks of something else.
+- **Why 16 right cells are not confirmed:** 5 need words of the passage, 11 meet their rule by the quotes alone. Apart from that, in 8 of the 16 at least one quote never got an answer from the judge (`JUDGERETRY-783`): 2 of the 5 and 6 of the 11. In one of these the unanswered quote is the one that proves the rule. The other 5 of the 11 were refuted or left unsure although every quote was judged. A judge that counts the passage can directly win the 5 only.
 - **Not stated:** in 1 of the 6 cells the pages do meet the rule, in 1 partly, in 4 there is nothing. So for 5 of the 12 cells on what the products do, the proof stands on the stored pages, and none was published.
 
 ## Limits
 
 - 92 cells, of which only 6 are from the second scope: its 4 of 6 is a sign, not a rate.
 - The readers saw the same cell twice, so step 2 is not independent of step 1. Step 1 could not be influenced by step 2.
-- 60 of the cells were read before, in round 781, from the quotes alone: 52 of 60 verdicts are the same now, 6 went from "partly" to "meets". Readers differ between rounds by about as much as the passage adds in this set, so compare a new judge only with the readings of this round.
+- 76 of the cells were read before from the quotes alone: 16 in round 782 (15 verdicts the same now) and 60 in round 781, of which 52 are the same now and 6 went from "partly" to "meets". Readers differ between rounds by about as much as the passage adds in this set, so compare a new judge only with the readings of this round.
 - The sample holds only answers that had been withheld before round 781. The published cells of the first scope are not in it.
 - The passages are what the judge is already shown. Other pages of the same site were not counted.
 
 ## Next
 
-The pass rule for a judge that also accepts words copied from the passage and the heading (`COREQ-783` c), fixed before any call, with these readings as its reference: it has to confirm more than 24 of the 40 and at most 4 of the 52. Then one paid run, estimate first.
+The pass rule for a judge that also accepts words copied from the passage and the heading (`COREQ-783` c) is fixed before any call, with these readings as its reference. One stored run of today's judge confirms 24 of the 40 and 4 of the 52. That is not a firm bar: a second run of the same judge on the 26 example cells (round 783) confirmed 13 instead of 12 right ones and 6 instead of 4 others. So today's judge runs again beside the new one, on the same 92 cells and with the same handling of calls without an answer. The new judge has to confirm more of the 40 by a margin larger than the difference between two runs of today's judge, and no more of the 52. The 5 cells that need the passage are reported separately. The estimate covers both judges.
