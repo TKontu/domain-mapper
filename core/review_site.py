@@ -164,10 +164,14 @@ JS, OPERATOR_JS = _asset("review_site.js")
 
 
 def topbar(active: str, *, title: str = PRODUCT, href: Href = served_href) -> str:
-    """The sticky top bar: title, tabs, search and theme toggle."""
+    """The sticky top bar: title, tabs, search and theme toggle.
+
+    A tab whose ``href`` is empty is left out: the site has no such page (MAPNAV-779).
+    """
     tabs = "".join(
-        f'<a class="tab{" on" if pid == active else ""}" href="{_e(href(pid))}">{_e(label)}</a>'
+        f'<a class="tab{" on" if pid == active else ""}" href="{_e(target)}">{_e(label)}</a>'
         for pid, label in TABS
+        if (target := href(pid))
     )
     return (
         f'<header class="site-bar"><span class="brand">{_e(title)}</span><nav>{tabs}</nav>'
