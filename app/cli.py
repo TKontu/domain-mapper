@@ -165,6 +165,8 @@ from adapters.llm import (
     DbTarget,
     LlmBudgetExceeded,
     LlmError,
+    LlmNoText,
+    LlmSchemaError,
     LlmTruncated,
     Reasoning,
     ReasoningEffort,
@@ -5361,6 +5363,7 @@ def _export_object(
     support: tuple[str, str, tuple[str, ...]] | None = None,
     votes: Sequence[str] = (),
     conditions: Mapping[int, list[dict[str, object]]] | None = None,
+    unjudged: Collection[int] | None = None,
 ) -> dict[str, object]:
     """One JSON Lines object for a current assessment, with its evidence nested per row.
 
@@ -5370,8 +5373,11 @@ def _export_object(
     ``None`` writes ``support`` ``unchecked`` and ``support_judge`` null.
     ``conditions`` (PARTLY-781, :func:`core.support_check.condition_answers`) holds the answers per
     evidence id: such a quote gains ``conditions``, any other has no such key.
+    ``unjudged`` (JUDGERETRY-783, :func:`_quotes_not_judged`): these evidence ids gain
+    ``not_judged`` true, any other has no such key; ``quotes_not_judged`` is their number.
     """
     told = conditions or {}
+    missed = unjudged or ()
     return {
         "id": row.id,
         "entity_id": row.entity_id,
@@ -5397,6 +5403,7 @@ def _export_object(
                 "source_tier": ev.source_tier,
                 "page_kind": ev.page_kind,
                 **({"conditions": told[ev.id]} if ev.id is not None and ev.id in told else {}),
+                **({"not_judged": True} if ev.id in missed else {}),
             }
             for ev in row.evidence
         ],
@@ -5408,6 +5415,7 @@ def _export_object(
         "receipt": None if receipt is None else receipt.to_dict(),
         "support": support[0] if support else support_check_mod.UNCHECKED,
         "support_judge": support[1] if support else None,
+        "quotes_not_judged": None if unjudged is None else len(unjudged),
         "own_abstain_reason": row.own_abstain_reason,  # SA-11: SA-07 extractor reason
         "vote_statuses": list(votes),  # SA-09: per-sample statuses, [] when unvoted
     }
@@ -5446,6 +5454,7 @@ EXPORT_CSV_HEADER = (
     "support",
     "support_judge",
     "own_abstain_reason",
+    "quotes_not_judged",
     "vote_statuses",
 )
 
@@ -5546,6 +5555,7 @@ def _export_csv_row(
     receipt: Receipt | None = None,
     support: tuple[str, str, tuple[str, ...]] | None = None,
     votes: Sequence[str] = (),
+    unjudged: Collection[int] | None = None,
 ) -> list[str]:
     """Flatten one current assessment into the XP-04 CSV row (``EXPORT_CSV_HEADER`` order)."""
     first = row.evidence[0] if row.evidence else None
@@ -5568,9 +5578,31 @@ def _export_csv_row(
         support[0] if support else support_check_mod.UNCHECKED,
         support[1] if support else None,
         row.own_abstain_reason,
+        None if unjudged is None else len(unjudged),
         ";".join(votes),
     ]
     return [_csv_cell(value) for value in values]
+
+
+def _quotes_not_judged(
+    conn: Connection,
+    rows: Sequence[CurrentAssessment],
+    supports: Mapping[int, tuple[str, str, tuple[str, ...]]],
+    versions: Mapping[str, tuple[str, str]],
+) -> dict[int, list[int]]:
+    """JUDGERETRY-783: per cell with a verdict, its grounded quotes (evidence ids) that the judge
+    in ``support_judge`` never answered (:func:`core.support_check.judged_quotes`)."""
+    judges = {r.id: supports[r.id][1] for r in rows if r.id in supports}
+    judged = support_check_mod.judged_quotes(conn, judges, versions)
+    return {
+        r.id: [
+            ev.id
+            for ev in r.evidence
+            if ev.grounded and ev.id is not None and ev.id not in judged.get(r.id, ())
+        ]
+        for r in rows
+        if r.id in judges
+    }
 
 
 def _vote_statuses(conn: Connection) -> dict[int, list[str]]:
@@ -5682,6 +5714,11 @@ def run_export(
     (:func:`core.support_check.condition_answers`), at the current wording only. The key is absent
     where no such answers are stored, also when only another judge than ``support_judge`` answered
     for that quote; CSV, one row per cell, is unchanged.
+
+    JUDGERETRY-783: the verdict rests on the judged quotes only. Both formats carry
+    ``quotes_not_judged``: how many grounded quotes that judge never
+    answered at the current wording (null/empty without a verdict); in JSON each such quote has
+    ``not_judged`` true. It changes no publish decision.
 
     RD-00 ``publish_gate`` (Op r493 precision first; flag removed, then default, once the operator
     records Op r493): each row gains ``publish`` and ``withheld_reason``
@@ -5817,6 +5854,7 @@ def run_export(
                         },
                         versions,
                     )
+                    unjudged = _quotes_not_judged(conn, batch, supports, versions)
                     checks = latest_checks(conn, [r.id for r in batch])
                     facts: dict[int, dict[str, Any]] = {}
                     with Session(bind=conn) as track_session:  # TENDER-MATCH (r581)
@@ -5861,7 +5899,9 @@ def run_export(
                             None if releases is None else releases.get(row.criterion_id, UNGATED)
                         )
                         if writer is not None:
-                            cells = _export_csv_row(row, receipt, support, votes.get(row.id, ()))
+                            cells = _export_csv_row(
+                                row, receipt, support, votes.get(row.id, ()), unjudged.get(row.id)
+                            )
                             if label is not None:
                                 cells.append(_csv_cell(label))
                             if gate is not None:
@@ -5878,7 +5918,10 @@ def run_export(
                             cells.append(_csv_cell(stale))
                             writer.writerow(cells)
                         else:
-                            obj = _export_object(row, receipt, support, votes.get(row.id, ()), told)
+                            obj = _export_object(
+                                row, receipt, support, votes.get(row.id, ()), told,
+                                unjudged.get(row.id),
+                            )  # fmt: skip
                             if label is not None:
                                 obj["release"] = label
                             if gate is not None:
@@ -15124,6 +15167,25 @@ def _preflight_named(
         raise typer.Exit(2)
 
 
+REPEAT_REASONING: Final = "low"
+"""JUDGERETRY-783: setting of the one repeat of a judge call without a usable answer; at this
+setting no call of docs/runs/JUDGECUT-783.md was left without one."""
+
+
+def _documents_repeat(
+    named: model_routing.NamedModel, reasoning: Reasoning | ReasoningEffort | None
+) -> bool:
+    """Whether a run at ``reasoning`` can repeat a call at :data:`REPEAT_REASONING`: not when it
+    is that setting already, nor when the judge's provider does not document it."""
+    if reasoning == REPEAT_REASONING:
+        return False
+    try:
+        reasoning_fields(named.provider, REPEAT_REASONING)
+    except ValueError:
+        return False
+    return True
+
+
 class _NoCallLLM:
     """Judge stand-in when every pending quote was withheld (same family): never called."""
 
@@ -15188,6 +15250,13 @@ def run_support_check(
     ``out`` and on each ``llm_call`` row of the run, which ``support_check.run_id`` names, so the
     answers of both settings can be told apart. It is no part of the resume rule or of any verdict:
     a quote answered with either setting is skipped, and both count alike.
+    JUDGERETRY-783: a call of a named judge that was cut at the output limit, or whose reply cannot
+    be used, is repeated once, at once, with ``low`` (:class:`core.support_check.Repeat`), when the
+    judge's provider documents it and the run does not use it already. The repeats are a run of
+    their own (``repeat.run_id`` in ``out``), so each answer's setting stays readable as above; they
+    count against the same cap, and costs, counts and verdicts cover both runs. The count line gives
+    ``repeated N repeat_answered M``; one line per cell names a verdict of this judge that the first
+    calls alone would not have given (``confirmed`` is the one that :func:`run_export` can publish).
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -15257,6 +15326,10 @@ def run_support_check(
     family_fn = (lambda m: model_routing.family_of(settings, m)) if named is not None else None
     pre_counts = support_check_mod.Counts()
     reasoning_note = f"; reasoning {reasoning or 'model default'}" if named is not None else ""
+    repeating = named is not None and _documents_repeat(named, reasoning)
+    repeat_runs: list[int] = []  # at most one run; opened by the first repeat
+    changed: list[tuple[int, str, str, str]] = []
+    repeat_cost = 0.0
     judge_label = (
         support_check_mod.JUDGE_LABEL
         if cloud
@@ -15316,6 +15389,13 @@ def run_support_check(
                 )
                 + "".join(f"; {j.setting} {j.model} on provider {j.provider}" for j in judges)
                 + reasoning_note
+                + (
+                    f"; a call without a usable answer is repeated once with reasoning"
+                    f" {REPEAT_REASONING}: not in the estimate, as their number is known only"
+                    " afterwards, but under the cap"
+                    if repeating
+                    else ""
+                )
             )
             if estimate > max_usd:  # type: ignore[operator]
                 typer.echo(
@@ -15330,6 +15410,12 @@ def run_support_check(
         no_call = named is not None and calls == 0
         if named is not None and not no_call:
             _preflight_named(settings, engine, judges, budget_usd=cap, spend=spend)
+        repeat: support_check_mod.Repeat | None = None
+
+        def open_repeat_run() -> int:
+            repeat_runs.append(_open_run(engine, support_check_mod.STAGE))
+            return repeat_runs[-1]
+
         try:
             if no_call:
                 assert named is not None
@@ -15339,6 +15425,14 @@ def run_support_check(
                     settings, engine, named, budget_usd=cap, spend=spend,
                     max_tokens=judge_max_tokens, reasoning=reasoning,
                 )  # fmt: skip
+                if repeating:  # the same ``spend``: one cap for both
+                    again = _make_support_check_named_llm(
+                        settings, engine, named, budget_usd=cap, spend=spend,
+                        max_tokens=judge_max_tokens, reasoning=REPEAT_REASONING,
+                    )  # fmt: skip
+                    repeat = support_check_mod.Repeat(
+                        again, open_repeat_run, (LlmSchemaError, LlmNoText)
+                    )
             elif cloud:
                 llm = _make_support_check_cloud_llm(
                     settings, engine, budget_usd=cap, max_tokens=judge_max_tokens
@@ -15373,13 +15467,16 @@ def run_support_check(
                     if named is not None
                     else support_check_mod.DECIDED_BY_JUDGE
                 ),
+                repeat=repeat,
             )
         except SQLAlchemyError:
             raise
         except BaseException as exc:
-            _close_run_aborting(engine, run_id, exc)
+            for open_id in (run_id, *repeat_runs):
+                _close_run_aborting(engine, open_id, exc)
             raise
-        _close_run(engine, run_id, FAILED if counts.not_done else FINISHED)
+        for open_id in (run_id, *repeat_runs):
+            _close_run(engine, open_id, FAILED if counts.not_done else FINISHED)
         run_cap = cap if (cloud or named is not None) else settings.llm_budget_usd
         spent = _run_spend(llm, engine, run_id) if counts.not_done else 0.0
         summary = support_check_mod.summarise(
@@ -15389,14 +15486,30 @@ def run_support_check(
         prompt_versions = support_check_mod.run_prompt_versions(engine, run_id)
         if cloud or named is not None:
             cost = cost_estimate.run_cost(engine, run_id)
+        for repeat_id in repeat_runs:
+            repeat_cost += cost_estimate.run_cost(engine, repeat_id)
+            cost = (cost or 0.0) + repeat_cost
+            used = support_check_mod.run_prompt_versions(engine, repeat_id)
+            prompt_versions = sorted({*prompt_versions, *used})
+            changed = support_check_mod.repeat_changes(
+                engine, llm.model, repeat_id, versions=support_check_mod.judge_versions(pack.rubric)
+            )
     except SQLAlchemyError as exc:
+        for repeat_id in repeat_runs:
+            with contextlib.suppress(SQLAlchemyError):  # reported once, for the first run
+                _close_run(engine, repeat_id, FAILED)
         _exit_database_unavailable(engine, run_id, exc)
     finally:
         engine.dispose()
     typer.echo(counts.line())
     typer.echo(summary.line())
     if cloud or named is not None:
-        typer.echo(f"judge: {judge_label}; run cost {cost or 0.0:.4f} USD{reasoning_note}")
+        of_it = f" ({repeat_cost:.4f} USD of it for repeats)" if repeat_runs else ""
+        typer.echo(f"judge: {judge_label}; run cost {cost or 0.0:.4f} USD{of_it}{reasoning_note}")
+    if repeat_runs:
+        typer.echo(f"verdicts changed by repeats: {len(changed)}")
+    for aid, crit, before, after in changed:
+        typer.echo(f"changed by repeat: assessment {aid} criterion {crit} {before} -> {after}")
     for aid, crit in summary.refuted:
         typer.echo(f"refuted assessment {aid} criterion {crit}")
     if out is not None:
@@ -15429,6 +15542,19 @@ def run_support_check(
             "cells": summary.cells,
             "verdicts": summary.verdicts,
             "refuted": [{"assessment_id": a, "criterion_id": c} for a, c in summary.refuted],
+            "repeat": {  # JUDGERETRY-783; its answers and cost are in the figures above
+                "reasoning": REPEAT_REASONING,
+                "run_id": repeat_runs[0] if repeat_runs else None,
+                "repeated": counts.repeated or 0,
+                "answered": counts.repeat_answered,
+                "cost_usd": repeat_cost,
+                "verdicts_changed": [
+                    {"assessment_id": a, "criterion_id": c, "first_pass": b, "with_repeats": w}
+                    for a, c, b, w in changed
+                ],
+            }
+            if repeating
+            else None,
         }
         if counts.yes_without_words is not None:
             record["yes_without_words"] = counts.yes_without_words
@@ -15464,7 +15590,8 @@ def run_support_check(
 def support_check(
     scope: ScopeOpt,
     limit: Annotated[
-        int | None, typer.Option("--limit", min=0, help="Cap on model calls this run.")
+        int | None,
+        typer.Option("--limit", min=0, help="Cap on model calls this run, repeats not counted."),
     ] = None,
     rubric_version: Annotated[
         str | None, typer.Option("--rubric-version", help="Only this rubric version.")
@@ -15517,7 +15644,8 @@ def support_check(
             help="Control the named judge's reasoning (on, off, low); requires --judge model or"
             " model2. Default: not sent, so the model's own default applies. Refused when the"
             " judge's provider does not document the value. Quotes this judge has already"
-            " answered are not asked again.",
+            " answered are not asked again. Where the provider documents low, a call without a"
+            " usable answer is repeated once with it.",
         ),
     ] = None,
 ) -> None:

@@ -27,6 +27,7 @@ EXAMPLE_SCOPE = fact_free_example()
 KEYS = {
     "support",
     "support_judge",
+    "quotes_not_judged",
     "own_abstain_reason",
     "vote_statuses",
     "origin",
@@ -158,6 +159,7 @@ def test_writes_json_lines_with_key_set_and_view_order(engine, tmp_path) -> None
         "receipt": None,
         "support": "unchecked",
         "support_judge": None,
+        "quotes_not_judged": None,
         "own_abstain_reason": None,
         "vote_statuses": [],
         "origin": None,
