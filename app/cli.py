@@ -361,6 +361,7 @@ from core.links import (
 )
 from core.llm_calls import CostSummaryRow, summarise_llm_calls
 from core.log import configure_logging
+from core.migrate import migrate_or_read
 from core.page_repeats import MAX_REPEATS_IN_A_ROW, TakenPages
 from core.parse_chunk import parse_and_chunk
 from core.presence_extract import CompiledTerms, compile_terms, extract_presence
@@ -885,7 +886,7 @@ def _open_engine(settings: Settings) -> Engine:
     """Create the schema on the configured database; any failure exits 2, URL never echoed."""
     try:
         engine = create_db_engine(settings.database_url)
-        create_all(engine)
+        migrate_or_read(engine)
     except Exception as exc:  # noqa: BLE001 - never echo the database URL
         typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
         raise typer.Exit(2) from None
@@ -1787,7 +1788,7 @@ def run_resolve(
     try:
         engine = create_db_engine(settings.database_url)
         try:
-            create_all(engine)
+            migrate_or_read(engine)
             summary = group_candidates(
                 engine,
                 channel=channel_value,
@@ -5318,6 +5319,7 @@ def _export_object(
     receipt: Receipt | None = None,
     support: tuple[str, str, tuple[str, ...]] | None = None,
     votes: Sequence[str] = (),
+    conditions: Mapping[int, list[dict[str, object]]] | None = None,
 ) -> dict[str, object]:
     """One JSON Lines object for a current assessment, with its evidence nested per row.
 
@@ -5325,7 +5327,10 @@ def _export_object(
     ``support`` is the RD-00 ``(verdict, judge, confirming)``
     (:func:`core.support_check.cell_supports`);
     ``None`` writes ``support`` ``unchecked`` and ``support_judge`` null.
+    ``conditions`` (PARTLY-781, :func:`core.support_check.condition_answers`) holds the answers per
+    evidence id: such a quote gains ``conditions``, any other has no such key.
     """
+    told = conditions or {}
     return {
         "id": row.id,
         "entity_id": row.entity_id,
@@ -5350,6 +5355,7 @@ def _export_object(
                 "fetched_at": ev.fetched_at.isoformat() if ev.fetched_at else None,
                 "source_tier": ev.source_tier,
                 "page_kind": ev.page_kind,
+                **({"conditions": told[ev.id]} if ev.id is not None and ev.id in told else {}),
             }
             for ev in row.evidence
         ],
@@ -5630,6 +5636,12 @@ def run_export(
     ``cloud_interim:<model>`` and lose to local answers; a cell without answers is ``unchecked``
     with an empty judge.
 
+    PARTLY-781: in JSON, each quote that the judge of ``support_judge`` was asked about condition by
+    condition has ``conditions``: number, text, the answer that counts and the copied words
+    (:func:`core.support_check.condition_answers`), at the current wording only. The key is absent
+    where no such answers are stored, also when only another judge than ``support_judge`` answered
+    for that quote; CSV, one row per cell, is unchanged.
+
     RD-00 ``publish_gate`` (Op r493 precision first; flag removed, then default, once the operator
     records Op r493): each row gains ``publish`` and ``withheld_reason``
     (:func:`core.support_check.publish_decision`, CSV: two final columns); a withheld row's
@@ -5698,6 +5710,7 @@ def run_export(
     sectioned = any(v is not None for v in sections.values())
     criterion_hashes = {c.id: c.canonical_sha256() for t in rubric.topics for c in t.criteria}
     versions = support_check_mod.judge_versions(rubric)  # ASSESS-725: which verdicts count
+    conditioned = {c.id for t in rubric.topics for c in t.criteria if c.conditions}
     units: set[int] = set()
     unit_reasons: dict[int, str | None] = {}
     if unit_rows is not None:
@@ -5753,6 +5766,15 @@ def run_export(
                         receipts = search_receipts(conn, silent, hints)
                     supports = support_check_mod.cell_supports(
                         conn, [r.id for r in batch], versions
+                    )
+                    told = support_check_mod.condition_answers(
+                        conn,
+                        {
+                            r.id: supports[r.id][1]
+                            for r in batch
+                            if writer is None and r.criterion_id in conditioned and r.id in supports
+                        },
+                        versions,
                     )
                     checks = latest_checks(conn, [r.id for r in batch])
                     facts: dict[int, dict[str, Any]] = {}
@@ -5815,7 +5837,7 @@ def run_export(
                             cells.append(_csv_cell(stale))
                             writer.writerow(cells)
                         else:
-                            obj = _export_object(row, receipt, support, votes.get(row.id, ()))
+                            obj = _export_object(row, receipt, support, votes.get(row.id, ()), told)
                             if label is not None:
                                 obj["release"] = label
                             if gate is not None:

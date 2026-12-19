@@ -92,7 +92,12 @@ Required: `status_scale` (at least one `Status`) and `topics` (at least one `Top
   when all are met; the chunk only tells who and what the quote is about, and the stored value does
   not change this. So write conditions that one quote can show in its own words. The extractor does
   not read them: after adding or rewording one, run `support-check` again; nothing has to be
-  assessed again.
+  assessed again. The store keeps the judge's answer and the copied words per condition, and
+  `landscape export --format json` gives them with each judged quote (`evidence[].conditions`: the
+  number and `text` of the condition, the `answer` that counts, the `words`), for the current
+  wording and the judge named in `support_judge`. A quote has no `conditions` when no
+  such answers are stored for it, or when only another judge than that one answered for it. Only
+  the words of a "yes" are sure to stand in the quote.
 
 Segment and status references must name ids declared in `scope.yaml` and `status_scale`.
 
