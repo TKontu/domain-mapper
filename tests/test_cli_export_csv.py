@@ -52,6 +52,7 @@ HEADER = [
     "support",
     "support_judge",
     "own_abstain_reason",
+    "quotes_not_judged",
     "vote_statuses",
     *cli.EXPORT_ORIGIN_HEADER,
     "criterion_stale",  # SA-08
@@ -169,6 +170,7 @@ def test_csv_rows_with_counts_first_source_and_escaping(engine, tmp_path) -> Non
         "",
         "",
         "",
+        "",
     ]
     assert second[0] == str(b)
     assert second[13:-11] == [
@@ -184,6 +186,7 @@ def test_csv_rows_with_counts_first_source_and_escaping(engine, tmp_path) -> Non
         "",
         "",
         "unchecked",
+        "",
         "",
         "",
         "",
@@ -209,6 +212,7 @@ def test_csv_first_source_empty_when_snapshot_missing(engine, tmp_path) -> None:
         "",
         "",
         "unchecked",
+        "",
         "",
         "",
         "",
