@@ -390,18 +390,28 @@ def carried_evidence(engine: Engine, entity_id: int, criterion_id: str) -> list[
 
 def chunk_labels(engine: Engine, ids: Sequence[int]) -> dict[int, ChunkLabel]:
     """Heading path and snapshot ``final_url`` per chunk id for prompt labels (EQ-02,
-    EQ-03 rank 4); one query joining chunk to snapshot, empty for no ids."""
+    EQ-03 rank 4), and its place on the page (COREQ-783); one query joining chunk to snapshot,
+    empty for no ids."""
     validated_ids = _validate_positive_int_sequence("ids", ids)
     if not validated_ids:
         return {}
     with Session(engine) as session:
         rows = session.execute(
-            sa.select(ChunkRow.id, ChunkRow.heading_path, SnapshotRow.final_url)
+            sa.select(
+                ChunkRow.id,
+                ChunkRow.heading_path,
+                ChunkRow.snapshot_id,
+                ChunkRow.seq,
+                SnapshotRow.final_url,
+            )
             .outerjoin(SnapshotRow, SnapshotRow.id == ChunkRow.snapshot_id)
             .where(ChunkRow.id.in_(validated_ids))
         )
         return {
-            row.id: ChunkLabel(tuple(row.heading_path or ()), row.final_url or None) for row in rows
+            row.id: ChunkLabel(
+                tuple(row.heading_path or ()), row.final_url or None, (row.snapshot_id, row.seq)
+            )
+            for row in rows
         }
 
 

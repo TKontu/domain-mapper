@@ -231,7 +231,7 @@ from core import understand_mapreduce as mapreduce_mod
 from core import unit_rows as unit_rows_mod
 from core import verify as verify_mod
 from core.aggregate import TopicScore, criterion_applies, score_topics
-from core.assess import SILENT, AssessError, extract_criterion
+from core.assess import SILENT, AssessError, extract_criterion, moved_count
 from core.assessment_store import (
     BASIS_ASSERTED,
     BASIS_STATED,
@@ -6894,11 +6894,12 @@ def _run_assess_batch(
     Gated-out criteria are stored with their abstain reason and no call; units already ``done``
     for their (batch) hash are skipped. Prints ``criterion ID skipped|failed``, ``criterion ID
     deferred: ...`` (stale brief, ASSESS-719: nothing asked or stored, not failed) or ``criterion ID
-    status S route KIND assessment N`` per criterion, then ``skipped N``, with ``deferred M`` when
-    M > 0. Returns ``(failed, adjudicated, deferred, not_done)``: the failed-unit count, the count
-    of stored outcomes whose checks failed or that route ``adjudicate``, the count of deferred
-    criteria, and the ids of the criteria the spend cap left undone; a
-    batch ``AssessError``/``LlmError``/``EmbeddingError`` fails every gated-in unit.
+    status S route KIND assessment N omitted N`` per criterion, with ``moved N`` when N quotes were
+    stored with another section than the cited one (COREQ-783), then ``skipped N``, with
+    ``deferred M`` when M > 0. Returns ``(failed, adjudicated, deferred, not_done)``: the
+    failed-unit count, the count of stored outcomes whose checks failed or that route
+    ``adjudicate``, the count of deferred criteria, and the ids of the criteria the spend cap left
+    undone; a batch ``AssessError``/``LlmError``/``EmbeddingError`` fails every gated-in unit.
 
     With ``segments`` (GAPS-782) the criteria that do not apply to them get no unit and no line;
     ``not_applicable N`` on the last line counts them. Their stored answers stay.
@@ -6986,6 +6987,7 @@ def _run_assess_batch(
         typer.echo(
             f"criterion {criterion.id} status {extraction.status} route {routed.kind} "
             f"assessment {assessment_id} omitted {extraction.omitted}"
+            + (f" moved {moved}" if (moved := moved_count(extraction)) else "")
         )
     typer.echo(
         f"skipped {skipped}"
@@ -7558,7 +7560,10 @@ def run_assess(
     )
     for quote in extraction.quotes:
         grounded = "grounded" if quote.grounded else "ungrounded"
-        typer.echo(f'quote chunk {quote.chunk_id} {grounded} {quote.method or "-"} "{quote.text}"')
+        moved = "" if quote.cited_chunk_id is None else f" moved from chunk {quote.cited_chunk_id}"
+        typer.echo(
+            f'quote chunk {quote.chunk_id} {grounded} {quote.method or "-"} "{quote.text}"{moved}'
+        )
     for failure in extraction.failures:
         typer.echo(f"failure {failure}")
     typer.echo(f"rationale {extraction.rationale}")
