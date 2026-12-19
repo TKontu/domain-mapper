@@ -277,16 +277,16 @@ def test_max_chars_must_be_positive() -> None:
 
 # (GR-01) precomputed grounding path
 def test_content_maps_computed_once_per_cited_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
-    import core.assess as assess
+    import core.quote_section as section
 
     seen: list[str] = []
-    real = assess.precompute_content_maps
+    real = section.precompute_content_maps
 
     def counting(content: str) -> Any:
         seen.append(content)
         return real(content)
 
-    monkeypatch.setattr(assess, "precompute_content_maps", counting)
+    monkeypatch.setattr(section, "precompute_content_maps", counting)
     quotes = [
         {"chunk_id": 11, "quote": "general terms are published"},
         {"chunk_id": 11, "quote": "published on this page"},

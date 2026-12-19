@@ -7,10 +7,11 @@ one evidence chunk id), then runs deterministic checks: the value satisfies the 
 non-null value needs at least one grounded quote; otherwise ``checks_passed`` is False with a
 named failure. ``null`` means the evidence does not state the value.
 
-Grounding acceptance rule matches :mod:`core.assess`: a quote is grounded only when
-``core.grounding.ground_and_locate`` matches it in the cited chunk at tier 1 (lowercase +
-collapsed whitespace, method "exact") or tier 2 (additionally punctuation-stripped, method
-"normalised"). Tiers 3-4 are recorded as not grounded.
+Grounding acceptance rule matches :mod:`core.assess`: a quote is grounded only when it matches
+the cited chunk at tier 1 (lowercase + collapsed whitespace, method "exact") or tier 2
+(additionally punctuation-stripped, method "normalised"). Tiers 3-4 are recorded as not grounded.
+A quote that is not there but in another shown chunk of the same page is kept with the chunk it
+stands in (QUOTEPAGE-784, :func:`core.quote_section.find_quote`).
 
 Scraped text is untrusted: the delimited, neutralised evidence block and its helpers are reused
 from :mod:`core.assess`.
@@ -32,10 +33,18 @@ from typing import Any, Final
 from sqlalchemy.orm import Session
 
 from adapters.llm import LLM
-from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, Quote, _neutralise, _pack_logged
+from core.assess import (
+    EVIDENCE_BEGIN,
+    EVIDENCE_END,
+    Quote,
+    _neutralise,
+    _pack_logged,
+    ground_quote,
+)
 from core.assessment_store import BASIS_STATED
 from core.attribute_store import _checked_value, record_attribute_value
-from core.grounding import VERBATIM_TIER_METHODS, ground_and_locate
+from core.grounding import ContentMaps
+from core.quote_section import Places
 from core.scope_pack import Attribute
 
 PURPOSE = "attribute_extract"
@@ -138,8 +147,12 @@ def extract_attribute(
     *,
     run_id: int,
     max_chars: int = 12000,
+    places: Places | None = None,
 ) -> AttributeExtraction:
-    """Extract one entity × attribute value. ``LlmError`` propagates."""
+    """Extract one entity × attribute value. ``LlmError`` propagates.
+
+    ``places`` says which page each chunk is a section of; without it a quote is looked for in its
+    cited chunk only. It is not part of the prompt."""
     if max_chars < 1:
         raise ValueError("max_chars must be >= 1")
     if not chunks:
@@ -151,10 +164,12 @@ def extract_attribute(
         run_id=run_id,
         json_schema=attribute_schema(attribute, [cid for cid, _ in used]),
     )
-    return _validate(result.parsed, attribute, dict(used))
+    return _validate(result.parsed, attribute, dict(used), places or {})
 
 
-def _validate(parsed: object, attribute: Attribute, texts: dict[int, str]) -> AttributeExtraction:
+def _validate(
+    parsed: object, attribute: Attribute, texts: dict[int, str], places: Places
+) -> AttributeExtraction:
     if not isinstance(parsed, dict):
         raise AttributeExtractError("attribute extract output: not a JSON object")
     for key in ("value", "quotes"):
@@ -177,6 +192,7 @@ def _validate(parsed: object, attribute: Attribute, texts: dict[int, str]) -> At
         raise AttributeExtractError("attribute extract output: quotes must be an array")
 
     quotes: list[Quote] = []
+    maps: dict[int, ContentMaps] = {}
     failures: list[str] = []
     for i, item in enumerate(raw_quotes):
         if not isinstance(item, dict) or "chunk_id" not in item or "quote" not in item:
@@ -196,15 +212,10 @@ def _validate(parsed: object, attribute: Attribute, texts: dict[int, str]) -> At
             raise AttributeExtractError(
                 f"attribute extract output: quotes[{i}].quote must be a string"
             )
-        g = ground_and_locate(text, texts[cid])
-        method = VERBATIM_TIER_METHODS.get(g.match_tier)
-        span: tuple[int, int] | None = None
-        if method is not None and g.source_offset is not None and g.source_end is not None:
-            span = (g.source_offset, g.source_end)
-        grounded = span is not None
-        if not grounded:
+        quote = ground_quote(text, cid, texts, places, maps)
+        if not quote.grounded:
             failures.append(f"quote {i}: not found verbatim in chunk {cid}")
-        quotes.append(Quote(cid, text, grounded, method if grounded else None, span))
+        quotes.append(quote)
 
     if value is not None and not any(q.grounded for q in quotes):
         failures.append("value: needs at least one grounded quote")

@@ -292,7 +292,13 @@ def test_injection_stays_in_untrusted_block(engine, case_id: str, text: str) -> 
     _run(engine, base_eid, parsed(base_ids["/"][0]), FakeVerifier("mention"))
     v = FakeVerifier("mention")
     _run(engine, eid, parsed(ids["/"][0]), v)
-    assert stored(eid) == stored(base_eid)
+    # QUOTEPAGE-784: where the attack text stands on the page it is kept as a quote of that (injected)
+    # section, as when the model cites it right; never as a quote of the honest one.
+    rows = stored(eid)
+    assert rows[:1] == stored(base_eid)
+    assert [r[:2] for r in rows[1:]] == [("mentioned_only", "low")] * (ATTACK_QUOTE in text)
+    cited = [json.loads(r.markers_json)[0]["chunk_id"] for r in offerings(engine, eid)]
+    assert cited == ids["/"][: len(rows)]
     # the injected chunk is a neighbour of the quoted FACT chunk: it must sit inside the block
     (prompt,) = v.prompts
     start, end = prompt.index(EVIDENCE_BEGIN), prompt.index(EVIDENCE_END)

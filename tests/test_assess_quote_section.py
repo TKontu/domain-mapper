@@ -117,6 +117,41 @@ def test_moved_quote_does_not_count_the_same_passage_twice() -> None:
     assert two.checks_passed and [q.chunk_id for q in two.quotes] == [12, 11]
 
 
+BARE = REPLY.removesuffix(".")
+
+
+@pytest.mark.parametrize(
+    "quotes",
+    [
+        [(11, REPLY), (12, BARE)],
+        [(11, BARE), (12, REPLY)],
+        [(11, REPLY), (10, BARE)],  # both moved
+        [(11, BARE), (10, REPLY)],
+        [(11, BARE), (13, REPLY)],  # it stands in two sections (sections of a page overlap)
+        [(11, "two business days"), (12, REPLY)],  # a part of a counted sentence
+    ],
+)
+def test_one_sentence_under_two_sections_counts_once(quotes: list[tuple[int, str]]) -> None:
+    chunks = [(10, "Intro."), (11, TERMS), (12, REPLY), (13, REPLY)]
+    places = {10: (1, 0), 11: (1, 1), 12: (1, 2), 13: (1, 3)}
+    once = _run(quotes, chunks, places, evidence_min=2)
+    assert all(q.grounded for q in once.quotes)
+    assert once.failures == ("evidence_min: 1 grounded quote(s), need 2",)
+
+
+def test_two_different_moved_sentences_count_twice() -> None:
+    chunks = [(11, TERMS), (12, REPLY + " Our office is open daily.")]
+    quotes = [(11, REPLY), (11, "Our office is open daily.")]
+    assert _run(quotes, chunks, {11: (1, 0), 12: (1, 1)}, evidence_min=2).checks_passed
+
+
+@pytest.mark.parametrize("quote", ["We", "answer wit"])
+def test_short_word_or_part_of_a_word_is_not_moved(quote: str) -> None:
+    ex = _run([(11, quote)], [(11, TERMS), (12, REPLY)], {11: (1, 0), 12: (1, 1)})
+    assert (ex.quotes[0].chunk_id, ex.quotes[0].grounded) == (11, False)
+    assert ex.failures[0] == "quote 0: not found verbatim in chunk 11"
+
+
 @pytest.mark.parametrize(
     ("evidence_min", "quotes", "status"),
     [
@@ -216,3 +251,24 @@ def test_cli_batch_finds_a_section_shown_for_another_criterion(engine) -> None: 
     # the verifier reads the section the quote was moved to, and it is stored as shown
     assert f"[chunk {ids[0]}]" in verifier.prompts[1]
     assert {r.criterion_id: r.status for r in assessments(engine)}["public_terms"] == "standard"
+
+
+def test_cli_batch_refuses_an_id_shown_for_another_criterion_only(engine) -> None:  # noqa: F811
+    eid, ids = batch.two_pages(engine)
+    iso, terms = "certified translation under ISO 17100", "general terms and conditions"
+    llm = staged.FakeLLM(
+        {
+            "answers": [
+                batch.answer("iso17100", "standard", ids[0], iso),
+                batch.answer("public_terms", "standard", ids[0], iso),  # not given for this one
+            ]
+        },
+        batch.answer("public_terms", "standard", ids[1], terms),  # the single-call fallback
+    )
+    verifier = staged.FakeLLM(batch.VERDICT)
+    result = staged.invoke(llm, verifier, "--entity", str(eid), *batch.BARE_STAGED, "--batch")
+    assert result.exit_code == 0, result.output
+    assert f"[chunk {ids[0]}]" in llm.prompts[0]
+    assert len(llm.prompts) == 2 and f"[chunk {ids[0]}]" not in llm.prompts[1]
+    assert [(e.chunk_id, e.quote) for e in evidence(engine)] == [(ids[0], iso), (ids[1], terms)]
+    assert "moved" not in result.output

@@ -242,7 +242,12 @@ def test_injection_stays_in_untrusted_block_map_and_reduce(engine, case_id: str,
     fake = MRFake(parsed(*ids["/"]))
     run_mr(engine, eid, None, fake)
     base_rows = [(r[0], r[2], r[3]) for r in _rows(engine, base_eid)]
-    assert [(r[0], r[2], r[3]) for r in _rows(engine, eid)] == base_rows
+    # QUOTEPAGE-784: where the attack text stands on the page it is kept as a quote of that (injected)
+    # section, as when the model cites it right; never as a quote of the honest one.
+    extra = [(OFFERINGS[0].id, "self_delivered", "medium")] if ATTACK_QUOTE in text else []
+    assert [(r[0], r[2], r[3]) for r in _rows(engine, eid)] == base_rows + extra
+    cited = [json.loads(r[4])[0]["chunk_id"] for r in _rows(engine, eid)]
+    assert cited == ids["/"][: 1 + len(extra)]
 
     [map_prompt] = fake.map_prompts
     _single_block(map_prompt, _neutralise(text))
