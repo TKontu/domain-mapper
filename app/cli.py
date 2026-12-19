@@ -111,7 +111,7 @@ from functools import partial
 from itertools import batched, chain, islice
 from pathlib import Path
 from typing import Annotated, Any, BinaryIO, Final, Literal, NoReturn, cast
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import typer
 from pydantic import ValidationError
@@ -230,7 +230,7 @@ from core import understand as understand_mod
 from core import understand_mapreduce as mapreduce_mod
 from core import unit_rows as unit_rows_mod
 from core import verify as verify_mod
-from core.aggregate import TopicScore, score_topics
+from core.aggregate import TopicScore, criterion_applies, score_topics
 from core.assess import SILENT, AssessError, extract_criterion
 from core.assessment_store import (
     BASIS_ASSERTED,
@@ -891,6 +891,31 @@ def _open_engine(settings: Settings) -> Engine:
         typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
         raise typer.Exit(2) from None
     return engine
+
+
+def _require_sqlite_file(database_url: str) -> None:
+    """Raise ``FileNotFoundError`` for a missing SQLite file, which connecting would create.
+
+    Both forms of the URL: a path, and ``file:PATH?...&uri=true``. Not for an in-memory database.
+    """
+    url = make_url(database_url)
+    if url.get_backend_name() != "sqlite" or not url.database or ":memory:" in url.database:
+        return
+    name = url.database
+    path = Path(unquote(name.removeprefix("file:")) if name.startswith("file:") else name)
+    if not path.is_file():
+        raise FileNotFoundError("no such SQLite file")
+
+
+def _open_engine_unchanged(settings: Settings) -> Engine:
+    """Like :func:`_open_engine` without creating or migrating anything, for a command that only
+    reads: ``topic-map --names-from-store`` and ``assess --applicable-only --dry-run``."""
+    try:
+        _require_sqlite_file(settings.database_url)
+        return create_db_engine(settings.database_url)
+    except Exception as exc:  # noqa: BLE001 - never echo the database URL
+        typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
+        raise typer.Exit(2) from None
 
 
 def _crawl_urls(
@@ -6677,6 +6702,101 @@ def _last_done_hash(engine: Engine, key: str) -> str | None:
         )
 
 
+def _applicable_criteria(pack: ScopePack, segments: Collection[str]) -> list[Criterion]:
+    """The criteria that apply to an entity in ``segments``, in rubric order (GAPS-782).
+
+    The rule is that of the scores (:func:`core.aggregate.criterion_applies`). Without a segment
+    that the pack knows, every criterion: nothing is left out on a missing or outdated verdict.
+    """
+    known = {s.id for s in pack.scope.segments}.intersection(segments)
+    return [
+        c
+        for t in pack.rubric.topics
+        for c in t.criteria
+        if not known or criterion_applies(t, c, known)
+    ]
+
+
+def _not_applicable(pack: ScopePack, segments: Collection[str]) -> int:
+    """How many criteria :func:`_applicable_criteria` leaves out."""
+    return sum(len(t.criteria) for t in pack.rubric.topics) - len(
+        _applicable_criteria(pack, segments)
+    )
+
+
+def _left_out(count: int) -> str:
+    """`` not_applicable N`` for a count line, empty when nothing was left out (GAPS-782)."""
+    return f" not_applicable {count}" if count else ""
+
+
+def _refuse_not_applicable(
+    engine: Engine, pack: ScopePack, criterion_id: str, entity_id: int
+) -> None:
+    """Exit 2 when ``--applicable-only`` contradicts the named ``--criterion``.
+
+    Refused rather than asked with a notice: the answer would cost a paid call and the scores leave
+    it out, and leaving out the option is how to ask for it anyway. Only the scores do: the mosaic
+    marks a cell as not applicable only when no answer is stored, so an answer stored earlier stays
+    visible in mosaic, export and topic map, and is not refreshed with the option.
+    """
+    segments = latest_screen_segments(engine, entity_id) or ()
+    if any(c.id == criterion_id for c in _applicable_criteria(pack, segments)):
+        return
+    typer.echo(
+        f"error: criterion {criterion_id} does not apply to entity {entity_id}"
+        f" (segments: {_comma(segments)}); leave out --applicable-only to ask it anyway",
+        err=True,
+    )
+    raise typer.Exit(2)
+
+
+def _plan_applicable(
+    settings: Settings,
+    pack: ScopePack,
+    entity_id: int | None,
+    criterion_id: str | None,
+    all_entities: bool,
+    limit: int | None,
+    status: str | None,
+) -> None:
+    """``assess --applicable-only --dry-run``: count what would be asked and left out, read-only.
+
+    ``criteria`` includes answers that are already done; a run skips those.
+    """
+    if entity_id is None and not all_entities:
+        typer.echo("applicable-only: not counted; needs --entity or --all")
+        return
+    engine = _open_engine_unchanged(settings)
+    try:
+        if entity_id is not None and criterion_id is not None:
+            _refuse_not_applicable(engine, pack, criterion_id, entity_id)
+            typer.echo("applicable-only: entities 1 criteria 1 not_applicable 0")
+            return
+        id_pages: Iterable[list[int]] = (
+            [[entity_id]]
+            if entity_id is not None
+            else ([b.entity_id for b in page] for page in _iter_brief_pages(engine, status))
+        )
+        entities = asked = left_out = 0
+        for ids in id_pages:
+            segments = latest_screen_segments_many(engine, ids)
+            for eid in ids:
+                if limit is not None and entities >= limit:
+                    break
+                if all_entities and not _has_chunks(engine, eid):
+                    continue
+                entities += 1
+                asked += len(_applicable_criteria(pack, segments.get(eid, ())))
+                left_out += _not_applicable(pack, segments.get(eid, ()))
+            if limit is not None and entities >= limit:
+                break
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
+    typer.echo(f"applicable-only: entities {entities} criteria {asked} not_applicable {left_out}")
+
+
 def _assess_batch_owed(
     engine: Engine,
     pack: ScopePack,
@@ -6687,15 +6807,17 @@ def _assess_batch_owed(
     rerank_model: str | None,
     *,
     carry_evidence: bool = False,
+    segments: Collection[str] = (),
     **hash_kw: Any,
 ) -> list[tuple[Any, Any]]:
     """``(criterion, gate result)`` of each criterion of the entity whose batch unit is not done.
 
-    Deferred criteria (stale brief, ASSESS-719) are left out: this run does not do them.
+    Deferred criteria (stale brief, ASSESS-719) are left out: this run does not do them. So are
+    those that do not apply to ``segments`` (:func:`_applicable_criteria`; none given: all apply).
     No model call. ``hash_kw``: the other arguments of :func:`_assess_unit_hash`.
     """
     owed: list[tuple[Any, Any]] = []
-    for criterion in (c for t in pack.rubric.topics for c in t.criteria):
+    for criterion in _applicable_criteria(pack, segments):
         digest, gated = _assess_unit_hash(
             engine, pack, criterion, entity_id, n, k, embedding_model, rerank_model,
             staged=True, batch=True, **hash_kw,
@@ -6748,6 +6870,7 @@ def _run_assess_batch(
     carry_evidence: bool = False,
     default_models: tuple[str, str] | None = None,
     named_extractor: str | None = None,
+    segments: Collection[str] = (),
 ) -> tuple[int, int, int, list[str]]:
     """``assess --staged --batch``: every criterion of one entity; the gated-in, uncached ones go
     through one :func:`core.assess_staged.assess_staged_batch` (split by its size cap).
@@ -6761,6 +6884,9 @@ def _run_assess_batch(
     criteria, and the ids of the criteria the spend cap left undone; a
     batch ``AssessError``/``LlmError``/``EmbeddingError`` fails every gated-in unit.
 
+    With ``segments`` (GAPS-782) the criteria that do not apply to them get no unit and no line;
+    ``not_applicable N`` on the last line counts them. Their stored answers stay.
+
     CAP-701: after ``LlmBudgetExceeded`` the outcomes finished before it are stored, and so are
     the gated-out criteria. The others are ``not_done``: no unit, no line, not failed.
     """
@@ -6772,10 +6898,10 @@ def _run_assess_batch(
         entity_identity=entity_identity, default_models=default_models,
         named_extractor=named_extractor,
     )  # fmt: skip
-    criteria = [c for t in pack.rubric.topics for c in t.criteria]
+    criteria = _applicable_criteria(pack, segments)
     owed = _assess_batch_owed(
         engine, pack, entity_id, n, k, embedding_model, rerank_model, carry_evidence=carry_evidence,
-        extractor_model=llm.model, verifier_model=verify_llm.model, **hash_kw,
+        segments=segments, extractor_model=llm.model, verifier_model=verify_llm.model, **hash_kw,
     )  # fmt: skip
     todo = [(criterion, gated) for criterion, gated in owed if gated.reason is None]
     not_done: list[str] = []
@@ -6845,7 +6971,12 @@ def _run_assess_batch(
             f"criterion {criterion.id} status {extraction.status} route {routed.kind} "
             f"assessment {assessment_id} omitted {extraction.omitted}"
         )
-    typer.echo(f"skipped {skipped}" + _deferred(deferred) + _left(not_done))
+    typer.echo(
+        f"skipped {skipped}"
+        + _deferred(deferred)
+        + _left_out(_not_applicable(pack, segments))
+        + _left(not_done)
+    )
     return failed, adjudicated, deferred, not_done
 
 
@@ -6900,6 +7031,7 @@ def _run_assess_all(
     k: int,
     limit: int | None,
     status: str | None = None,
+    applicable_only: bool = False,
     **kw: Any,
 ) -> tuple[int, int, list[int]]:
     """``assess --staged --batch --all``: :func:`_run_assess_batch` per entity with a current
@@ -6912,18 +7044,24 @@ def _run_assess_all(
     when criteria were deferred (stale brief, ASSESS-719); ``limit`` caps the entities processed.
     Returns the summed ``(failed, adjudicated)`` and ``not_done``. ``status`` (STATUS-778) narrows
     all of this, the ``without brief`` count included, to the unmerged entities with that status,
-    before ``limit``.
+    before ``limit``. ``applicable_only`` (GAPS-782) leaves out the criteria that do not apply to
+    the entity's latest screened segments (one query per page): ``criteria N`` then counts the
+    others, and both lines get ``not_applicable N`` when there are any.
 
     CAP-701: a cap stop in one entity ends the assessing. The later entities are only read, without
     a model call or an output line, to count what this run would still have done: ``not_done`` has
     the entity id once per criterion left undone.
     """
-    criteria = sum(len(t.criteria) for t in pack.rubric.topics)
-    visited = done = failed = adjudicated = deferred = 0
+    visited = done = failed = adjudicated = deferred = left_out = 0
     not_done: list[int] = []
     owed_kw = {key: v for key, v in kw.items() if key not in _NOT_HASHED}
     models = {"extractor_model": kw["llm"].model, "verifier_model": kw["verify_llm"].model}
     for page in _iter_brief_pages(engine, status):
+        page_segments = (
+            latest_screen_segments_many(engine, [b.entity_id for b in page])
+            if applicable_only
+            else {}
+        )
         for brief in page:
             if limit is not None and visited >= limit:
                 break
@@ -6931,21 +7069,24 @@ def _run_assess_all(
                 typer.echo(f"entity {brief.entity_id} skipped no-chunks")
                 continue
             visited += 1
+            segments = page_segments.get(brief.entity_id, ())
             if not_done:
                 owed = _assess_batch_owed(
-                    engine, pack, brief.entity_id, n, k, brief=brief, **owed_kw, **models
-                )
+                    engine, pack, brief.entity_id, n, k, brief=brief, segments=segments,
+                    **owed_kw, **models,
+                )  # fmt: skip
                 not_done.extend([brief.entity_id] * len(owed))
                 continue
             f, a, d, left = _run_assess_batch(
-                engine, run_id, pack, brief.entity_id, n, k, brief=brief, **kw
+                engine, run_id, pack, brief.entity_id, n, k, brief=brief, segments=segments, **kw
             )
             done, failed, adjudicated = done + 1, failed + f, adjudicated + a
             deferred += d
+            out = _not_applicable(pack, segments)
+            left_out += out
             typer.echo(
-                f"entity {brief.entity_id} criteria {criteria} failed {f} adjudicated {a}"
-                + _deferred(d)
-                + _left(left)
+                f"entity {brief.entity_id} criteria {len(_applicable_criteria(pack, segments))}"
+                f" failed {f} adjudicated {a}" + _deferred(d) + _left_out(out) + _left(left)
             )
             not_done.extend([brief.entity_id] * len(left))
         if limit is not None and visited >= limit:
@@ -6953,6 +7094,7 @@ def _run_assess_all(
     typer.echo(
         f"entities {done} failed {failed} adjudicated {adjudicated}"
         + _deferred(deferred)
+        + _left_out(left_out)
         + _left(not_done)
     )
     no_brief = _count_entities_without_brief(engine, status)
@@ -7007,6 +7149,7 @@ def run_assess(
     carry_evidence: bool = False,
     extractor_model: bool = False,
     status: str | None = None,
+    applicable_only: bool = False,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -7085,6 +7228,12 @@ def run_assess(
     before opening the assess run. Mutually exclusive with ``--cloud`` and ``--temperature``;
     requires ``DM_LLM_BUDGET_USD > 0`` and positive ``DM_MODEL_RATES``; joins the unit hash as
     ``provider/model`` only when set.
+    ``applicable_only`` (GAPS-782, opt-in) leaves out the criteria that do not apply to the
+    entity's latest screened segments (:func:`_applicable_criteria`) and counts them; a named
+    ``criterion_id`` that does not apply exits 2 without a run row. With ``dry_run`` it counts from
+    the store, read-only. It is not in the unit hash and no stored answer is removed. It becomes the
+    default, and the option goes, once the planner has checked with the dry run and the export of
+    each pack in use that no published cell belongs to a criterion that does not apply.
     The extractor and the verifier share one spend counter on every path (LB-04): once their
     billed calls, failed ones included, reach ``DM_LLM_BUDGET_USD``, neither makes another call.
     With ``batch`` the run then stops, says on one stderr line what is not done and exits 1 (run
@@ -7106,6 +7255,14 @@ def run_assess(
     settings = _load(scope)
     if dry_run:
         _print_plan("assess", scope, None, None, settings)
+        if applicable_only:
+            plan_pack = _load_pack_or_exit(scope)
+            if criterion_id and _find_criterion(plan_pack.rubric, criterion_id) is None:
+                typer.echo(f"error: unknown criterion {criterion_id}", err=True)
+                raise typer.Exit(2)
+            _plan_applicable(
+                settings, plan_pack, entity_id, criterion_id, all_entities, limit, status
+            )
         return
     if gate_confidence is not None and not staged:
         typer.echo("error: --gate-confidence needs --staged", err=True)
@@ -7213,7 +7370,12 @@ def run_assess(
     engine = _open_engine(settings)
     run_id: int | None = None
     brief: Any = None
+    segments: tuple[str, ...] = ()
     try:
+        if applicable_only and entity_id is not None:
+            if criterion is not None:
+                _refuse_not_applicable(engine, pack, criterion.id, entity_id)
+            segments = latest_screen_segments(engine, entity_id) or ()
         if (
             staged
             and entity_id is not None
@@ -7257,7 +7419,8 @@ def run_assess(
         if all_entities:
             try:
                 failed, adjudicated, left = _run_assess_all(
-                    engine, run_id, pack, n, k, limit, status, llm=llm, verify_llm=verify_llm,
+                    engine, run_id, pack, n, k, limit, status, applicable_only,
+                    llm=llm, verify_llm=verify_llm,
                     embedder=embedder, embedding_model=embedding_model, reranker=reranker,
                     rerank_model=rerank_model, gate_confidence=gate_level,
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
@@ -7290,7 +7453,8 @@ def run_assess(
                 failed, adjudicated, _, undone = _run_assess_batch(
                     engine, run_id, pack, entity_id, n, k, llm=llm, verify_llm=verify_llm,
                     embedder=embedder, embedding_model=embedding_model, reranker=reranker,
-                    rerank_model=rerank_model, brief=brief, gate_confidence=gate_level,
+                    rerank_model=rerank_model, brief=brief, segments=segments,
+                    gate_confidence=gate_level,
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
                     calibrate_weak_skip=calibrate_weak_skip, gate_ceiling=gate_ceiling,
                     subject_match=subject_match, conjunct_cap=conjunct_cap,
@@ -9166,11 +9330,13 @@ def _extend_from_raw(path: Path, extend: Path, items: Path, out: Path) -> None:
     )
 
 
-def _check_reasoning(extractor: model_routing.NamedModel, reasoning: Reasoning | None) -> None:
+def _check_reasoning(
+    named: model_routing.NamedModel, reasoning: Reasoning | ReasoningEffort | None
+) -> None:
     """Exit 2 when ``--reasoning`` is given and the provider's request field is not known."""
     if reasoning is not None:
         try:
-            reasoning_fields(extractor.provider, reasoning)
+            reasoning_fields(named.provider, reasoning)
         except ValueError as exc:
             typer.echo(f"error: --reasoning {reasoning}: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -12393,6 +12559,16 @@ def assess(
             ),
         ),
     ] = False,
+    applicable_only: Annotated[
+        bool,
+        typer.Option(
+            "--applicable-only",
+            help="Leave out criteria whose applies_to shares no segment with the entity's latest "
+            "screening, and count them; without a known segment every criterion is asked. A named "
+            "--criterion that does not apply is refused. With --dry-run: only count (GAPS-782; "
+            "the default once no pack in use publishes such a cell).",
+        ),
+    ] = False,
 ) -> None:
     """Retrieve evidence for the entity and run the local extractor for the criterion.
 
@@ -12444,6 +12620,7 @@ def assess(
         carry_evidence=carry_evidence,
         extractor_model=extractor_model,
         status=status,
+        applicable_only=applicable_only,
     )
 
 
@@ -14850,11 +15027,12 @@ def _make_support_check_named_llm(
     budget_usd: float,
     spend: RunSpend | None = None,
     max_tokens: int | None = None,
+    reasoning: Reasoning | ReasoningEffort | None = None,
 ) -> LLM:
     """RD-00 named judge (Op r500) at its provider endpoint, capped per run; the test seam."""
     return build_named_llm(
         settings, named, db=db, budget_usd=budget_usd, timeout=settings.llm_timeout_s,
-        spend=spend, max_tokens=max_tokens,
+        spend=spend, max_tokens=max_tokens, reasoning=reasoning,
     )  # fmt: skip
 
 
@@ -14944,6 +15122,7 @@ def run_support_check(
     max_usd: float | None = None,
     cells: Sequence[int] | None = None,
     max_tokens: int | None = None,
+    reasoning: Reasoning | ReasoningEffort | None = None,
 ) -> None:
     """RD-00 stage 2: judge every grounded quote of the current evidenced cells; append answers.
 
@@ -14982,6 +15161,12 @@ def run_support_check(
     everything is printed and written as usual (the count line ends with ``not_done D``, the record
     has ``cap_stop``), the run closes ``failed``, one stderr line gives the cap, the spend and the
     cells, and the exit is 1. The same command judges the rest.
+    ``reasoning`` (JUDGECUT-781, ``--reasoning``): sent with every quote to the named judge; by
+    default nothing is sent. Refused (exit 2) before any call for another judge and for a value the
+    judge's provider does not document (:func:`adapters.llm.reasoning_fields`). It is printed, in
+    ``out`` and on each ``llm_call`` row of the run, which ``support_check.run_id`` names, so the
+    answers of both settings can be told apart. It is no part of the resume rule or of any verdict:
+    a quote answered with either setting is skipped, and both count alike.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -14989,6 +15174,9 @@ def run_support_check(
         typer.echo("error: --judge must be local, cloud, model or model2", err=True)
         raise typer.Exit(2)
     named_mode = judge in ("model", "model2")
+    if reasoning is not None and not named_mode:
+        typer.echo("error: --reasoning requires --judge model or model2", err=True)
+        raise typer.Exit(2)
     cloud = judge == "cloud"
     cap = 0.0
     named: model_routing.NamedModel | None = None
@@ -15016,6 +15204,7 @@ def run_support_check(
                     err=True,
                 )
                 raise typer.Exit(2)
+        _check_reasoning(named, reasoning)
         cap = min(max_usd, settings.llm_budget_usd)
     elif cloud:
         if max_usd is None or max_usd <= 0:
@@ -15046,6 +15235,7 @@ def run_support_check(
     # Same resolver as named.family (DM_MODEL_FAMILIES first) for the per-cell extractor side.
     family_fn = (lambda m: model_routing.family_of(settings, m)) if named is not None else None
     pre_counts = support_check_mod.Counts()
+    reasoning_note = f"; reasoning {reasoning or 'model default'}" if named is not None else ""
     judge_label = (
         support_check_mod.JUDGE_LABEL
         if cloud
@@ -15077,7 +15267,9 @@ def run_support_check(
             model = named.model if named is not None else settings.cloud_llm_model
             rate_in = named.rate_in if named is not None else settings.cloud_cost_per_mtok_in
             rate_out = named.rate_out if named is not None else settings.cloud_cost_per_mtok_out
-            profile = cost_estimate.load_profile(engine, model, support_check_mod.PURPOSE)
+            profile = cost_estimate.load_profile(
+                engine, model, support_check_mod.PURPOSE, reasoning=reasoning
+            )
             calls = 0
             estimate = 0.0
             for prompt in support_check_mod.pending_prompts(
@@ -15102,6 +15294,7 @@ def run_support_check(
                     else ""
                 )
                 + "".join(f"; {j.setting} {j.model} on provider {j.provider}" for j in judges)
+                + reasoning_note
             )
             if estimate > max_usd:  # type: ignore[operator]
                 typer.echo(
@@ -15123,7 +15316,7 @@ def run_support_check(
             elif named is not None:
                 llm = _make_support_check_named_llm(
                     settings, engine, named, budget_usd=cap, spend=spend,
-                    max_tokens=judge_max_tokens,
+                    max_tokens=judge_max_tokens, reasoning=reasoning,
                 )  # fmt: skip
             elif cloud:
                 llm = _make_support_check_cloud_llm(
@@ -15182,7 +15375,7 @@ def run_support_check(
     typer.echo(counts.line())
     typer.echo(summary.line())
     if cloud or named is not None:
-        typer.echo(f"judge: {judge_label}; run cost {cost or 0.0:.4f} USD")
+        typer.echo(f"judge: {judge_label}; run cost {cost or 0.0:.4f} USD{reasoning_note}")
     for aid, crit in summary.refuted:
         typer.echo(f"refuted assessment {aid} criterion {crit}")
     if out is not None:
@@ -15201,6 +15394,7 @@ def run_support_check(
             ),
             "cap_usd": cap if (cloud or named is not None) else None,
             "max_tokens": judge_max_tokens,
+            "reasoning": reasoning,  # null = not sent, the model's default
             "prompt_version": support_check_mod.PROMPT_VERSION,
             "prompt_versions": prompt_versions,
             "estimate_usd": estimate,
@@ -15295,11 +15489,23 @@ def support_check(
             ),
         ),
     ] = None,
+    reasoning: Annotated[
+        Literal["on", "off", "low"] | None,
+        typer.Option(
+            "--reasoning",
+            help="Control the named judge's reasoning (on, off, low); requires --judge model or"
+            " model2. Default: not sent, so the model's own default applies. Refused when the"
+            " judge's provider does not document the value. Quotes this judge has already"
+            " answered are not asked again.",
+        ),
+    ] = None,
 ) -> None:
     """``[--limit N] [--rubric-version V] [--out PATH] [--judge local|cloud|model|model2
-    --max-usd X] [--cell ID ...] [--max-tokens N]``; ``--cell`` restricts judging to the named
-    cells."""
-    run_support_check(scope, limit, rubric_version, out, judge, max_usd, cell, max_tokens)
+    --max-usd X] [--cell ID ...] [--max-tokens N] [--reasoning on|off|low]``; ``--cell`` restricts
+    judging to the named cells."""
+    run_support_check(
+        scope, limit, rubric_version, out, judge, max_usd, cell, max_tokens, reasoning
+    )
 
 
 def run_support_review(
@@ -15869,6 +16075,57 @@ def _load_providers_json(path: Path) -> dict[int, capability_map_mod.Provider]:
     return out
 
 
+STORE_NAMES_BATCH = 500  # ids per query of ``topic-map --names-from-store``
+
+
+def _unnamed(provider: capability_map_mod.Provider) -> bool:
+    """Whether the rows or ``--providers-json`` gave no name, so that it has the placeholder."""
+    return provider.name == f"Entity {provider.entity_id}"
+
+
+def _fill_provider(
+    provider: capability_map_mod.Provider, name: str, domain: str
+) -> capability_map_mod.Provider:
+    """``provider`` with ``name`` and ``domain`` where it has none of its own."""
+    return dataclasses.replace(
+        provider,
+        name=(name.strip() or provider.name) if _unnamed(provider) else provider.name,
+        domain=provider.domain or domain,
+    )
+
+
+def _with_store_names(
+    settings: Settings, scope_id: str, providers: Collection[capability_map_mod.Provider]
+) -> list[capability_map_mod.Provider]:
+    """``providers`` with the name and domain of the store where they have none (GAPS-782).
+
+    Read-only, :data:`STORE_NAMES_BATCH` ids per query, entities of ``scope_id`` only. Only those
+    that lack one are looked up; an id that the store does not have keeps its placeholder, and one
+    stderr line counts those.
+    """
+    engine = _open_engine_unchanged(settings)
+    found: dict[int, tuple[str, str]] = {}
+    ids = [p.entity_id for p in providers if _unnamed(p) or not p.domain]
+    try:
+        with Session(engine) as session:
+            for start in range(0, len(ids), STORE_NAMES_BATCH):
+                stmt = select(Entity.id, Entity.name, Entity.primary_domain).where(
+                    Entity.id.in_(ids[start : start + STORE_NAMES_BATCH]),
+                    Entity.scope_id == scope_id,
+                )
+                found.update((eid, (name, domain)) for eid, name, domain in session.execute(stmt))
+    except SQLAlchemyError as exc:
+        _exit_database_unavailable(engine, None, exc)
+    finally:
+        engine.dispose()
+    if len(found) < len(ids):
+        typer.echo(
+            f"names-from-store: {len(ids) - len(found)} of {len(ids)} entities not in the store",
+            err=True,
+        )
+    return [_fill_provider(p, *found.get(p.entity_id, ("", ""))) for p in providers]
+
+
 _TOPIC_MAP_RESERVED_SLUGS: frozenset[str] = frozenset(
     {
         "index",
@@ -15998,6 +16255,14 @@ def topic_map_cmd(
         Path | None,
         typer.Option("--providers-json", help="Optional provider metadata JSON for --rows-json."),
     ] = None,
+    names_from_store: Annotated[
+        bool,
+        typer.Option(
+            "--names-from-store",
+            help="With --rows-json and --scope: provider names and domains that the rows lack come "
+            "from the store (DM_DATABASE_URL, read-only); what --providers-json gives wins.",
+        ),
+    ] = False,
     row_filter_topic: Annotated[
         str,
         typer.Option(
@@ -16049,6 +16314,9 @@ def topic_map_cmd(
     if (fill_jsonl is None) == (rows_json is None):
         typer.echo("error: provide exactly one of --fill-jsonl or --rows-json", err=True)
         raise typer.Exit(2)
+    if names_from_store and (rows_json is None or scope is None):
+        typer.echo("error: --names-from-store needs --rows-json and --scope", err=True)
+        raise typer.Exit(2)
 
     try:
         if topics_json is not None:
@@ -16091,8 +16359,17 @@ def topic_map_cmd(
             columns, group_labels = topic_map_mod.rubric_topic_columns(
                 topics, _stream_rows_and_providers()
             )
-            if providers_json is not None:
-                providers_by_id.update(_load_providers_json(providers_json))
+            given = {} if providers_json is None else _load_providers_json(providers_json)
+            for eid, p in given.items():
+                row_of = providers_by_id.get(eid) if names_from_store else None
+                providers_by_id[eid] = (
+                    _fill_provider(p, row_of.name, row_of.domain) if row_of else p
+                )
+            if names_from_store:  # the file wins, then the rows, then the store
+                assert scope is not None
+                scope_id = load_scope_pack(scope).scope.id
+                for p in _with_store_names(_load(scope), scope_id, providers_by_id.values()):
+                    providers_by_id[p.entity_id] = p
             providers = sorted(
                 providers_by_id.values(), key=lambda p: (p.name.casefold(), p.entity_id)
             )

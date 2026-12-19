@@ -65,7 +65,8 @@ def criterion_applies(topic: Topic, criterion: Criterion, segments: Collection[s
     """Whether ``criterion`` of ``topic`` applies to an entity in ``segments``.
 
     The segment part of *applicable* (module docstring), without the "does not apply" status.
-    Callers: :func:`score_topics` and the pages of ``landscape mosaic`` (XP-307).
+    Callers: :func:`score_topics`, the pages of ``landscape mosaic`` (XP-307) and ``landscape
+    assess --applicable-only`` (GAPS-782).
     """
     if not isinstance(topic, Topic):
         raise ValueError(f"topic must be a Topic, got {type(topic).__name__}")

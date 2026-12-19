@@ -497,6 +497,84 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("merge-round", "".join(lines[1:]))
 
 
+class RoleModelTests(unittest.TestCase):
+    MODELS = {
+        "supervisor": {
+            "models": {
+                "claude": {
+                    "planner": "claude-opus-5-5",
+                    "increment": ["claude-opus-5-5", "claude-sonnet-5-5"],
+                    "consult": "claude-fable-5-2",
+                },
+                "agy": {"planner": "claude-opus-5-5-high"},
+            }
+        }
+    }
+
+    def pinned(self, config, extra=(), **kw):
+        with mock.patch.object(rs, "CONFIG", config):
+            sup = rs.Supervisor(CFG, extra, rs.Herdr(lambda _c, _t: (0, "{}")), **kw)
+            sup.pin_model()
+        return sup
+
+    def test_the_planner_is_pinned_to_the_tables_model(self):
+        for extra in ((), ("--model=opus",), ("--model", "opus")):
+            with self.subTest(extra=extra):
+                sup = self.pinned(self.MODELS, extra, agent_kind="claude")
+                self.assertEqual(sup.model, "claude-opus-5-5")
+                self.assertEqual(sup.extra.count("--model"), 1)
+                self.assertIn("Agent(model:fable)", sup.extra[sup.extra.index("--settings") + 1])
+        agy = self.pinned(self.MODELS, agent_kind="agy")
+        self.assertEqual(agy.extra[-2:], ("--model", "claude-opus-5-5-high"))
+
+    def test_an_unnamed_or_unlisted_planner_model_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "name the model"):
+            self.pinned({}, agent_kind="claude")
+        for extra in (("--model", "fable"), ("--model=sonnet",)):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                self.pinned(self.MODELS, extra, agent_kind="claude")
+
+    def test_the_round_audit_posts_one_issue_and_covers_the_time_between_rounds(self):
+        sup = self.pinned(self.MODELS, agent_kind="claude")
+        since, posted = [], []
+
+        def fake(_table, start, **_kw):
+            since.append(start)
+            return [("claude-fable-5-2", "planner", 7)] if len(since) == 1 else []
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(rs, "STATE", Path(tmp)),
+            mock.patch.object(rs, "CONFIG", self.MODELS),
+            mock.patch.object(rs, "news", lambda *a, **_k: posted.append(a)),
+            mock.patch.object(rs.loop_models, "audit", fake),
+            mock.patch.object(rs.loop_models, "lane_paths", lambda _r: []),
+        ):
+            sup.t.started = 5.0
+            sup.audit_models(100.0)
+            sup.audit_models(200.0)
+        self.assertEqual(since, [5.0, 100.0])
+        self.assertEqual([p[0] for p in posted], ["issue"])
+        self.assertIn("claude-fable-5-2", posted[0][1])
+
+
+class AdoptOtherCliTests(unittest.TestCase):
+    def test_a_model_given_for_one_cli_does_not_block_adopting_a_round_of_another(self):
+        table = {"claude": {"planner": "claude-opus-5-5"}, "agy": {"planner": "agy-high"}}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rs, "STATE", Path(tmp)):
+            current = {"round": 3, "session": "s", "tab": "t", "started": 1.0, "agent_kind": "agy"}
+            (Path(tmp) / "current.json").write_text(json.dumps(current))
+            herdr = mock.Mock()
+            herdr.agent.return_value = {"cwd": str(rs.ROOT), "agent": "agy"}
+            with mock.patch.object(rs, "CONFIG", {"supervisor": {"models": table}}):
+                extra = ("--model", "opus", "--verbose")
+                sup = rs.Supervisor(rs.Config(), extra, herdr, agent_kind="claude")
+                sup.pin_model()
+                self.assertTrue(sup.adopt())
+        self.assertEqual(sup.model, "agy-high")
+        self.assertIn("--verbose", sup.extra)
+
+
 if __name__ == "__main__":
     unittest.main()
 
