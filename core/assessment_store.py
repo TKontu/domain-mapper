@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Final
 
@@ -686,6 +686,9 @@ class CurrentEvidence:
     # SO-04: as stored (CV-08); None is unknown.
     source_tier: str | None = None
     page_kind: str | None = None
+    id: int | None = field(default=None, compare=False)
+    """``evidence.id``, which tells two equal quotes of a cell apart (PARTLY-781); None where the
+    reader does not set it. Consumer: ``landscape export``, which does not print it."""
 
 
 @dataclass(frozen=True)
@@ -883,6 +886,7 @@ def _evidence_for(session: Session, ids: Sequence[int]) -> dict[int, list[Curren
                     fetched_at,
                     ev.source_tier,
                     ev.page_kind,
+                    ev.id,
                 )
             )
     return found

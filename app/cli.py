@@ -361,6 +361,7 @@ from core.links import (
 )
 from core.llm_calls import CostSummaryRow, summarise_llm_calls
 from core.log import configure_logging
+from core.migrate import migrate_or_read
 from core.page_repeats import MAX_REPEATS_IN_A_ROW, TakenPages
 from core.parse_chunk import parse_and_chunk
 from core.presence_extract import CompiledTerms, compile_terms, extract_presence
@@ -885,12 +886,7 @@ def _open_engine(settings: Settings) -> Engine:
     """Create the schema on the configured database; any failure exits 2, URL never echoed."""
     try:
         engine = create_db_engine(settings.database_url)
-        try:
-            create_all(engine)
-        except SQLAlchemyError:
-            # PARTLY-781: a store made before this table, opened read-only, can still be read.
-            if not support_check_mod.lacks_only_condition_answers(engine):
-                raise
+        migrate_or_read(engine)
     except Exception as exc:  # noqa: BLE001 - never echo the database URL
         typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
         raise typer.Exit(2) from None
@@ -1792,7 +1788,7 @@ def run_resolve(
     try:
         engine = create_db_engine(settings.database_url)
         try:
-            create_all(engine)
+            migrate_or_read(engine)
             summary = group_candidates(
                 engine,
                 channel=channel_value,
@@ -5323,7 +5319,7 @@ def _export_object(
     receipt: Receipt | None = None,
     support: tuple[str, str, tuple[str, ...]] | None = None,
     votes: Sequence[str] = (),
-    conditions: Mapping[tuple[int, str], list[dict[str, object]]] | None = None,
+    conditions: Mapping[int, list[dict[str, object]]] | None = None,
 ) -> dict[str, object]:
     """One JSON Lines object for a current assessment, with its evidence nested per row.
 
@@ -5332,9 +5328,9 @@ def _export_object(
     (:func:`core.support_check.cell_supports`);
     ``None`` writes ``support`` ``unchecked`` and ``support_judge`` null.
     ``conditions`` (PARTLY-781, :func:`core.support_check.condition_answers`) holds the answers per
-    ``(chunk id, quote)``: such a quote gains ``conditions``, any other has no such key.
+    evidence id: such a quote gains ``conditions``, any other has no such key.
     """
-    conditions = conditions or {}
+    told = conditions or {}
     return {
         "id": row.id,
         "entity_id": row.entity_id,
@@ -5359,11 +5355,7 @@ def _export_object(
                 "fetched_at": ev.fetched_at.isoformat() if ev.fetched_at else None,
                 "source_tier": ev.source_tier,
                 "page_kind": ev.page_kind,
-                **(
-                    {"conditions": conditions[ev.chunk_id, ev.quote]}
-                    if (ev.chunk_id, ev.quote) in conditions
-                    else {}
-                ),
+                **({"conditions": told[ev.id]} if ev.id is not None and ev.id in told else {}),
             }
             for ev in row.evidence
         ],
@@ -5647,7 +5639,8 @@ def run_export(
     PARTLY-781: in JSON, each quote that the judge of ``support_judge`` was asked about condition by
     condition has ``conditions``: number, text, the answer that counts and the copied words
     (:func:`core.support_check.condition_answers`), at the current wording only. The key is absent
-    where no such answers are stored; CSV, one row per cell, is unchanged.
+    where no such answers are stored, also when only another judge than ``support_judge`` answered
+    for that quote; CSV, one row per cell, is unchanged.
 
     RD-00 ``publish_gate`` (Op r493 precision first; flag removed, then default, once the operator
     records Op r493): each row gains ``publish`` and ``withheld_reason``
@@ -5844,9 +5837,7 @@ def run_export(
                             cells.append(_csv_cell(stale))
                             writer.writerow(cells)
                         else:
-                            obj = _export_object(
-                                row, receipt, support, votes.get(row.id, ()), told.get(row.id)
-                            )
+                            obj = _export_object(row, receipt, support, votes.get(row.id, ()), told)
                             if label is not None:
                                 obj["release"] = label
                             if gate is not None:

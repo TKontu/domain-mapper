@@ -54,7 +54,7 @@ from core.assessment_store import (
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
 from core.grounding import VERBATIM_TIER_METHODS, ground_and_locate
-from core.migrate import plan_additive
+from core.migrate import READABLE_WITHOUT
 from core.runs import Base
 from core.scope_pack import PRESENCE_NOT_STATED, Criterion, Offering, Rubric
 
@@ -144,6 +144,7 @@ class ConditionAnswerRow(Base):
             "answer IN (" + ", ".join(f"'{a}'" for a in ANSWERS) + ")",
             name="ck_support_check_condition_answer",
         ),
+        {"info": {READABLE_WITHOUT: True}},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -161,16 +162,6 @@ class ConditionAnswerRow(Base):
     run_id: Mapped[int] = mapped_column(sa.ForeignKey("run.id"), index=True)
     decided_by: Mapped[str] = mapped_column(sa.String(128), default=DECIDED_BY_JUDGE)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=lambda: datetime.now(UTC))
-
-
-def lacks_only_condition_answers(engine: Engine) -> bool:
-    """Whether the store has every table and column but, at most, ``support_check_condition``.
-
-    Such a store can be read although the table cannot be added to it (opened read-only).
-    Caller: ``_open_engine`` (:mod:`app.cli`)."""
-    missing = set(Base.metadata.tables) - set(sa.inspect(engine).get_table_names())
-    plan = plan_additive(engine)
-    return missing <= {ConditionAnswerRow.__tablename__} and not (plan.statements or plan.refused)
 
 
 class _Result(Protocol):
@@ -1114,44 +1105,40 @@ def condition_answers(
     conn: sa.Connection,
     judges: Mapping[int, str],
     versions: Mapping[str, tuple[str, str]],
-) -> dict[int, dict[tuple[int, str], list[dict[str, object]]]]:
-    """The conditions as judged (PARTLY-781), per assessment id and quote ``(chunk id, text)``.
+) -> dict[int, list[dict[str, object]]]:
+    """The conditions as judged (PARTLY-781), per evidence id of the judged quotes.
 
     ``judges`` maps each assessment id to the judge of its verdict as :func:`cell_supports` names
     it; only answers of that judge at the cell's current prompt version (``versions`` of
     :func:`judge_versions`, so of the current wording) are read, the latest per quote and condition.
     Each is ``{"condition", "text", "answer", "words"}`` in the order of the conditions, with the
-    answer that counts (:func:`_counted`). A quote without stored answers is absent, and so is
-    everything in a store without the table. The caller bounds ``judges``: ``landscape export``
-    (:func:`app.cli.run_export`) passes the judged cells with ``conditions`` of one batch."""
+    answer that counts (:func:`_counted`). A quote is absent when nothing was stored for it or when
+    only another judge than that one answered; so is every quote in a store without the table. The
+    caller bounds ``judges``: ``landscape export`` (:func:`app.cli.run_export`) passes the judged
+    cells with ``conditions`` of one batch."""
     if not judges or not sa.inspect(conn).has_table(ConditionAnswerRow.__tablename__):
         return {}
     row = ConditionAnswerRow
     stmt = (
         sa.select(
-            row.assessment_id, EvidenceRow.chunk_id, EvidenceRow.quote, row.condition,
-            row.condition_text, row.answer, row.words, row.words_in_quote, row.judge_model,
-            row.decided_by,
+            row.assessment_id, row.evidence_id, row.condition, row.condition_text, row.answer,
+            row.words, row.words_in_quote, row.judge_model, row.decided_by,
         )
         .join(AssessmentRow, AssessmentRow.id == row.assessment_id)
-        .join(EvidenceRow, EvidenceRow.id == row.evidence_id)
         .where(
             row.assessment_id.in_(list(judges)),
             row.prompt_version == _current_version(versions),
         )
         .order_by(row.id)
     )  # fmt: skip
-    latest: dict[int, dict[tuple[int, str], dict[int, dict[str, object]]]] = {}
-    for aid, chunk, quote, n, text, answer, words, stands, model, by in conn.execute(stmt):
+    latest: dict[int, dict[int, dict[str, object]]] = {}
+    for aid, eid, n, text, answer, words, stands, model, by in conn.execute(stmt):
         if _judge_label(model, by == CLOUD_INTERIM) != judges[aid]:
             continue
-        latest.setdefault(aid, {}).setdefault((chunk, quote), {})[n] = {
+        latest.setdefault(eid, {})[n] = {
             "condition": n, "text": text, "answer": _counted(answer, stands), "words": words,
         }  # fmt: skip
-    return {
-        aid: {quote: [told[n] for n in sorted(told)] for quote, told in quotes.items()}
-        for aid, quotes in latest.items()
-    }
+    return {eid: [told[n] for n in sorted(told)] for eid, told in latest.items()}
 
 
 SAME_FAMILY: Final = "SAME_FAMILY"

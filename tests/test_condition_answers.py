@@ -13,9 +13,11 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
-from app import cli
+from app import cli, review_server
+from core import cell_flag
 from core import support_check as sc
 from core.assessment_store import EvidenceRow
+from core.entity_store import Entity
 from core.migrate import migrate_additive
 from core.scope_pack import Rubric
 from tests.test_support_check import (
@@ -221,6 +223,33 @@ def test_an_old_store_opened_read_only_is_still_exported(
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
+def test_resolve_dry_run_reads_an_old_store_opened_read_only(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _drop(engine)
+    _read_only(monkeypatch, engine)
+    scope = str(_scope(tmp_path, CONDITIONS))
+    res = CliRunner().invoke(cli.app, ["resolve", "--scope", scope])
+    assert res.exit_code == 0, res.output
+    assert "domains 0 candidates 0" in res.output
+
+
+def test_the_flag_store_opens_on_an_old_store_opened_read_only(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _fixture(engine, cells=1)
+    with Session(engine) as s:
+        scope_id = str(s.scalar(sa.select(Entity.scope_id).limit(1)))
+    cell_flag.add_flag(engine, scope_id, "e0", CRIT.id, {CRIT.id}, "wrong page")
+    _drop(engine)
+    _read_only(monkeypatch, engine)
+    store = review_server._open_flag_store(_scope(tmp_path, CONDITIONS))
+    try:
+        assert [f.reason for f in cell_flag.queue(store.engine, scope_id)] == ["wrong page"]
+    finally:
+        store.engine.dispose()
+
+
 def test_a_read_only_store_that_lacks_another_table_is_still_refused(
     monkeypatch, tmp_path: Path, engine  # noqa: F811
 ) -> None:  # fmt: skip
@@ -291,6 +320,19 @@ def test_cli_support_check_then_export_gives_the_conditions(
         assert _shown(rows[aid]) == [None]
     withheld = _export(tmp_path, CONDITIONS, "--publish-gate")
     assert withheld[two]["evidence"] == rows[two]["evidence"]
+
+
+def test_two_equal_quotes_of_one_cell_show_their_own_answers(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    (aid,) = _fixture(engine, cells=1)
+    _second_quote(engine, aid, TEXT)  # the same chunk and the same words
+    _cli_env(monkeypatch, tmp_path, engine)
+    _check(engine, [_reply("yes", "yes"), _reply("no", "no")], _with())
+    row = _export(tmp_path, CONDITIONS)[aid]
+    assert row["support"] == sc.CONFIRMED
+    assert _shown(row) == [[(1, "yes", WORDS), (2, "yes", WORDS)], [(1, "no", ""), (2, "no", "")]]
+    assert "id" not in row["evidence"][0]
 
 
 def test_only_the_current_wording_is_exported(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
