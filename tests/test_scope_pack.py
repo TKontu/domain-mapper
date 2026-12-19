@@ -36,6 +36,7 @@ class ExamplePackTest(unittest.TestCase):
         self.assertEqual([la.countries for la in real], [["IE"]])
         self.assertIn("real country", real[0].label or "")
         self.assertEqual({c for la in pack.scope.layers for c in la.countries}, invented | {"IE"})
+        # Segment and country format only: the ``*`` layer lets any two capital letters pass.
         for segment in pack.scope.segments:
             validate_request(pack, segment=segment.id, country="IE", limit=1)
         self.assertEqual((pack.scope.crawl.max_pages, pack.scope.crawl.max_documents), (8, 0))

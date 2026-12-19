@@ -36,6 +36,7 @@ topics:
         conditions:
           - The standard that is named is ISO 17100.
           - The provider is certified to it; working in line with it or planning it is not enough.
+          - A certificate is referenced, such as its number or the body that issued it.
       - id: second_linguist_revision
         question: Does a second linguist, not the translator, revise translations before delivery?
         applies_to: [agency, freelancer_network]
@@ -57,6 +58,7 @@ topics:
           strong:   Full terms published, dated, covering liability and confidentiality.
           standard: Terms published but incomplete or undated.
           weak:     Terms only on request.
+          silent:   Not stated; terms of use of the website itself are not terms for the provider's services.
         retrieval_hints: ["terms", "conditions", "liability", "confidentiality"]
         evidence_min: 1
         conditions:

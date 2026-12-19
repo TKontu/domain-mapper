@@ -6,6 +6,7 @@ without conditions, use this copy, so that their subject stays the engine and no
 
 from __future__ import annotations
 
+import atexit
 import shutil
 import tempfile
 from functools import cache
@@ -21,6 +22,7 @@ LAYERS = ("home", "region", "global")
 @cache
 def small_example() -> Path:
     root = Path(tempfile.mkdtemp(prefix="dm-small-example-")) / "_example"
+    atexit.register(shutil.rmtree, root.parent, ignore_errors=True)
     shutil.copytree(EXAMPLE, root)
     scope = yaml.safe_load((root / "scope.yaml").read_text(encoding="utf-8"))
     scope["layers"] = [la for la in scope["layers"] if la["id"] in LAYERS]
