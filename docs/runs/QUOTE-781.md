@@ -59,6 +59,16 @@ Reading more pages settled 6 of the 12, and only 2 need an assessment instead of
 
 With a plain model name the model server picks the card, and the gateway unloads only the exact card id; the plain name gets HTTP 404. The model of round 780 was still loaded 30 minutes later (not gone, as first recorded) and was unloaded by its exact id. With PR #1597 the development run above ended with `unloaded c0.gemma-26b` after a claim on the plain name. Not seen live: the model on both cards, and another holder.
 
+## What carries over to another scope pack
+
+- **Carries over (engine and method):** `conditions` as an optional field of any criterion, one answer and the proving words per condition, the check in code, the prompt text (it names no domain), and the way of testing: two blind readers, "partly" defined beforehand, pass rule and wording frozen before one paid run.
+- **Tuned to this pack:** the text of the conditions, worded and reworded on this pack's cells in round 780. A new pack has to write its own.
+- **Not known:** whether the percentages hold elsewhere. They come from one pack and one paid judge. `GP-04` measures the same figures on `scopes/_example`.
+
 ## Next
 
-`PARTLY-781`: keep the answer and the words per condition, and show on the map which conditions are proven and by which words, instead of one "confirmed".
+The operator asked on 2026-12-19 not to dig into one case if the work does not generalise. So:
+
+1. `GP-04`: a small end-to-end run of `scopes/_example` without any change to `core/`.
+2. `PARTLY-781`, engine part only: keep the answer and the words per condition, and show on the map which conditions are proven and by which words, instead of one "confirmed".
+3. Judging the private scope's cells again, its 2 new `in_scope` entities and the older `borderline` ones wait until `GP-04` has been read.
