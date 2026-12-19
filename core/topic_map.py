@@ -51,6 +51,11 @@ def _rule_text(criterion: Criterion, scale: Sequence[Status]) -> str:
     return " | ".join(" ".join(part.split()) for part in (criterion.question, *texts))
 
 
+def _id_heading(topic_id: str) -> str:
+    """The column heading of a topic without a label: its id with spaces."""
+    return topic_id.replace("_", " ").strip() or topic_id
+
+
 def rubric_topics_from_pack(pack: ScopePack) -> list[TopicSpec]:
     """Convert ``pack.rubric.topics`` and their criteria into :class:`TopicSpec` entries.
 
@@ -58,8 +63,7 @@ def rubric_topics_from_pack(pack: ScopePack) -> list[TopicSpec]:
     specs: list[TopicSpec] = []
     for topic in pack.rubric.topics:
         for criterion in topic.criteria:
-            label = criterion.label or criterion.id.replace("_", " ")
-            label = label.strip() or criterion.id
+            label = (criterion.label or "").strip() or _id_heading(criterion.id)
             specs.append(
                 TopicSpec(
                     id=criterion.id,
@@ -180,6 +184,10 @@ def _topic_lookup(
         exact.setdefault(topic.label, pair)
         folded[topic.id.casefold()] = pair
         folded.setdefault(topic.label.casefold(), pair)
+    # GAPS-782: the heading of a topic without a label is its id with spaces; rows written before
+    # it got one still match. Last and only folded, so that an id or a label of any topic wins.
+    for topic, col in zip(topics, columns, strict=True):
+        folded.setdefault(_id_heading(topic.id).casefold(), (topic, col))
     return columns, group_labels, exact, folded
 
 

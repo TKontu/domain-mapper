@@ -393,7 +393,7 @@ def test_topic_map_names_from_store(tmp_path: Path, store: sa.Engine) -> None:
     assert names["entity-3"] == "From file"  # --providers-json wins
     assert names["entity-4"] == "Entity 4"  # an entity of another scope is not named
     assert names["entity-99"] == "Entity 99"
-    assert "names-from-store: 2 of 4 entities not in the store" in result.stderr
+    assert "names-from-store: 2 of 5 entities not in the store" in result.stderr
     assert json.loads(result.stdout)["providers"] == 5
     assert (tmp_path / "dm.sqlite").read_bytes() == before  # read only
     cards = (tmp_path / "out" / "capability-map.html").read_text(encoding="utf-8")
@@ -411,6 +411,65 @@ def test_topic_map_names_from_store_gives_the_domain(
     )
     assert result.exit_code == 0, result.output
     assert {p.entity_id: p.domain for p in seen} == {1: "1.example", 2: "2.example"}
+
+
+def test_topic_map_store_fills_what_an_entry_of_the_file_lacks(
+    tmp_path: Path, store: sa.Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[cm.Provider] = []
+    real = cli._assign_provider_slugs
+    monkeypatch.setattr(cli, "_assign_provider_slugs", lambda ps: (seen.extend(ps), real(ps))[1])
+    providers_path = tmp_path / "providers.json"
+    entries: list[dict[str, object]] = [
+        {"entity_id": 1, "name": "From file"},
+        {"entity_id": 2, "domain": "file.example", "page": "two.html"},
+        {"entity_id": 3, "domain": "file.example"},
+    ]
+    providers_path.write_text(json.dumps(entries), encoding="utf-8")
+    rows: list[dict[str, object]] = [
+        {"entity_id": 1, "name": "Own name"},
+        {"entity_id": 2},
+        {"entity_id": 3, "name": "Own name"},
+    ]
+    args = _names_args(tmp_path, rows, "--providers-json", str(providers_path))
+    result = runner.invoke(app, [*args, "--names-from-store"])
+    assert result.exit_code == 0, result.output
+    assert {p.entity_id: (p.name, p.domain, p.page) for p in seen} == {
+        1: ("From file", "1.example", ""),
+        2: ("Beta Ltd", "file.example", "two.html"),
+        3: ("Own name", "file.example", ""),  # the rows come before the store
+    }
+
+
+@pytest.mark.parametrize("uri", [False, True])
+@pytest.mark.parametrize("command", ["topic-map", "assess"])
+def test_missing_sqlite_store_is_refused_and_not_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, uri: bool
+) -> None:
+    missing = tmp_path / "secret.sqlite"
+    url = f"sqlite:///file:{missing}?uri=true" if uri else f"sqlite:///{missing}"
+    monkeypatch.setenv("DM_DATABASE_URL", url)
+    if command == "topic-map":
+        args = _names_args(tmp_path, [{"entity_id": 1}], "--names-from-store")
+    else:
+        args = ["assess", "--scope", str(EXAMPLE_PACK), "--batch", "--all", "--applicable-only"]
+        args.append("--dry-run")
+    result = runner.invoke(app, args)
+    assert result.exit_code == 2, result.output
+    assert "database unavailable (FileNotFoundError)" in result.stderr
+    assert "secret" not in result.stderr
+    assert not missing.exists()
+
+
+def test_sqlite_store_named_by_uri_is_read(
+    tmp_path: Path, store: sa.Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "dm.sqlite").rename(tmp_path / "d m.sqlite")
+    url = f"sqlite:///file:{tmp_path}/d%20m.sqlite?mode=ro&uri=true"
+    monkeypatch.setenv("DM_DATABASE_URL", url)
+    result = runner.invoke(app, _names_args(tmp_path, [{"entity_id": 2}], "--names-from-store"))
+    assert result.exit_code == 0, result.output
+    assert _page_names(tmp_path)["entity-2"] == "Beta Ltd"
 
 
 def test_topic_map_names_are_read_in_bounded_queries(

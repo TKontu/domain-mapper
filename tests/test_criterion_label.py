@@ -12,7 +12,12 @@ from core import support_check as sc
 from core.brief_store import current_briefs
 from core.review_site import entity_page
 from core.scope_pack import Criterion, Rubric, ScopePack, Status, load_scope_pack
-from core.topic_map import rubric_topic_columns, rubric_topics_from_pack
+from core.topic_map import (
+    TopicSpec,
+    fill_jsonl_columns,
+    rubric_topic_columns,
+    rubric_topics_from_pack,
+)
 from tests.test_assess_staged import offering, store_brief
 from tests.test_cli_assess import EXAMPLE_SCOPE, engine, seed  # noqa: F401
 
@@ -99,3 +104,22 @@ def test_rule_text_of_the_pack_is_escaped_on_the_page() -> None:
     escaped = "&lt;script&gt;alert(1)&lt;/script&gt;"
     assert f"rule: Q {escaped}? | Strong: S {escaped}" in page
     assert f"L {escaped}" in page
+
+
+@pytest.mark.parametrize("name", ["public_terms", "public terms", "Public Terms", "Terms online"])
+def test_rows_with_the_heading_from_before_the_label_still_match(name: str) -> None:
+    specs = [TopicSpec(id="public_terms", label="Terms online", category="t", category_label="T")]
+    fill = {"entity_id": 1, "topic": name, "state": "known", "quote": "Q."}
+    columns, _, _ = fill_jsonl_columns(specs, [fill])
+    assert 1 in columns[0].cells
+
+
+def test_an_id_or_a_label_wins_over_the_old_heading_of_another_topic() -> None:
+    specs = [
+        TopicSpec(id="public_terms", label="Terms online", category="t", category_label="T"),
+        TopicSpec(id="other", label="Public terms", category="t", category_label="T"),
+    ]
+    for name in ("Public terms", "public terms"):
+        fill = {"entity_id": 1, "topic": name, "state": "known", "quote": "Q."}
+        columns, _, _ = fill_jsonl_columns(specs, [fill])
+        assert [1 in c.cells for c in columns] == [False, True]

@@ -82,10 +82,13 @@ Required: `status_scale` (at least one `Status`) and `topics` (at least one `Top
   description); optional `label`, `retrieval_hints`, `verify_with`, `evidence_min` (default 1), `core`.
 - `label` (a non-blank single line): the column heading of the criterion in `landscape topic-map`;
   without it the heading is the id with spaces. It is display only: adding or changing one makes no
-  stored answer stale. The map also shows the criterion's rule with each value: the question and the
-  text of each status, under the status labels of `status_scale`.
-- `applies_to`: the segments that the criterion is for. The scores and the mosaic leave the criterion
-  out for an entity in none of them (a topic's `segments` narrows it in the same way).
+  stored answer stale, and topic-fill rows with the old heading still match. The map also shows the
+  criterion's rule with each value: the question and the text of each status, under the status labels
+  of `status_scale`.
+- `applies_to`: the segments that the criterion is for. The scores leave the criterion out for an
+  entity in none of them (a topic's `segments` narrows it in the same way). The mosaic marks the cell
+  as not applicable only when no answer is stored; an answer stored earlier stays visible in mosaic,
+  export and topic map and is not refreshed with `--applicable-only`.
   `landscape assess` still asks every criterion of every entity by default; with `--applicable-only` it
   leaves out those that do not apply to the segments of the entity's latest screening and prints how
   many (`not_applicable N`). An entity without a segment that the pack knows is asked everything, a
@@ -154,7 +157,8 @@ Copy the shape from the matching file in `scopes/_example/`, then replace its co
 
 The rows of `landscape export` carry only entity ids. `landscape topic-map --scope <dir> --rows-json
 <rows> --names-from-store --out <dir>` takes the providers' names and domains from the store
-(`DM_DATABASE_URL`, read-only). A name in the rows stays, and an entry of `--providers-json` wins.
+(`DM_DATABASE_URL`, read-only) where they are missing: what `--providers-json` gives wins, then the
+rows, then the store.
 
 ### Verification source
 

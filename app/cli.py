@@ -111,7 +111,7 @@ from functools import partial
 from itertools import batched, chain, islice
 from pathlib import Path
 from typing import Annotated, Any, BinaryIO, Final, Literal, NoReturn, cast
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import typer
 from pydantic import ValidationError
@@ -893,10 +893,25 @@ def _open_engine(settings: Settings) -> Engine:
     return engine
 
 
+def _require_sqlite_file(database_url: str) -> None:
+    """Raise ``FileNotFoundError`` for a missing SQLite file, which connecting would create.
+
+    Both forms of the URL: a path, and ``file:PATH?...&uri=true``. Not for an in-memory database.
+    """
+    url = make_url(database_url)
+    if url.get_backend_name() != "sqlite" or not url.database or ":memory:" in url.database:
+        return
+    name = url.database
+    path = Path(unquote(name.removeprefix("file:")) if name.startswith("file:") else name)
+    if not path.is_file():
+        raise FileNotFoundError("no such SQLite file")
+
+
 def _open_engine_unchanged(settings: Settings) -> Engine:
     """Like :func:`_open_engine` without creating or migrating anything, for a command that only
     reads: ``topic-map --names-from-store`` and ``assess --applicable-only --dry-run``."""
     try:
+        _require_sqlite_file(settings.database_url)
         return create_db_engine(settings.database_url)
     except Exception as exc:  # noqa: BLE001 - never echo the database URL
         typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
@@ -6719,8 +6734,10 @@ def _refuse_not_applicable(
 ) -> None:
     """Exit 2 when ``--applicable-only`` contradicts the named ``--criterion``.
 
-    Refused rather than asked with a notice: the answer would cost a paid call and no score or
-    mosaic cell would show it, and leaving out the option is how to ask for it anyway.
+    Refused rather than asked with a notice: the answer would cost a paid call and the scores leave
+    it out, and leaving out the option is how to ask for it anyway. Only the scores do: the mosaic
+    marks a cell as not applicable only when no answer is stored, so an answer stored earlier stays
+    visible in mosaic, export and topic map, and is not refreshed with the option.
     """
     segments = latest_screen_segments(engine, entity_id) or ()
     if any(c.id == criterion_id for c in _applicable_criteria(pack, segments)):
@@ -16030,17 +16047,34 @@ def _load_providers_json(path: Path) -> dict[int, capability_map_mod.Provider]:
 STORE_NAMES_BATCH = 500  # ids per query of ``topic-map --names-from-store``
 
 
+def _unnamed(provider: capability_map_mod.Provider) -> bool:
+    """Whether the rows or ``--providers-json`` gave no name, so that it has the placeholder."""
+    return provider.name == f"Entity {provider.entity_id}"
+
+
+def _fill_provider(
+    provider: capability_map_mod.Provider, name: str, domain: str
+) -> capability_map_mod.Provider:
+    """``provider`` with ``name`` and ``domain`` where it has none of its own."""
+    return dataclasses.replace(
+        provider,
+        name=(name.strip() or provider.name) if _unnamed(provider) else provider.name,
+        domain=provider.domain or domain,
+    )
+
+
 def _with_store_names(
     settings: Settings, scope_id: str, providers: Collection[capability_map_mod.Provider]
 ) -> list[capability_map_mod.Provider]:
-    """``providers`` with the name and domain of the store where the rows gave none (GAPS-782).
+    """``providers`` with the name and domain of the store where they have none (GAPS-782).
 
-    Read-only, :data:`STORE_NAMES_BATCH` ids per query, entities of ``scope_id`` only. An id that
-    the store does not have keeps its placeholder; one stderr line counts those.
+    Read-only, :data:`STORE_NAMES_BATCH` ids per query, entities of ``scope_id`` only. Only those
+    that lack one are looked up; an id that the store does not have keeps its placeholder, and one
+    stderr line counts those.
     """
     engine = _open_engine_unchanged(settings)
     found: dict[int, tuple[str, str]] = {}
-    ids = [p.entity_id for p in providers]
+    ids = [p.entity_id for p in providers if _unnamed(p) or not p.domain]
     try:
         with Session(engine) as session:
             for start in range(0, len(ids), STORE_NAMES_BATCH):
@@ -16058,16 +16092,7 @@ def _with_store_names(
             f"names-from-store: {len(ids) - len(found)} of {len(ids)} entities not in the store",
             err=True,
         )
-    out: list[capability_map_mod.Provider] = []
-    for p in providers:
-        name, domain = found.get(p.entity_id, ("", ""))
-        unnamed = p.name == f"Entity {p.entity_id}"
-        out.append(
-            dataclasses.replace(
-                p, name=name.strip() or p.name if unnamed else p.name, domain=p.domain or domain
-            )
-        )
-    return out
+    return [_fill_provider(p, *found.get(p.entity_id, ("", ""))) for p in providers]
 
 
 _TOPIC_MAP_RESERVED_SLUGS: frozenset[str] = frozenset(
@@ -16204,7 +16229,7 @@ def topic_map_cmd(
         typer.Option(
             "--names-from-store",
             help="With --rows-json and --scope: provider names and domains that the rows lack come "
-            "from the store (DM_DATABASE_URL, read-only); an entry of --providers-json wins.",
+            "from the store (DM_DATABASE_URL, read-only); what --providers-json gives wins.",
         ),
     ] = False,
     row_filter_topic: Annotated[
@@ -16304,13 +16329,16 @@ def topic_map_cmd(
                 topics, _stream_rows_and_providers()
             )
             given = {} if providers_json is None else _load_providers_json(providers_json)
-            if names_from_store:
+            for eid, p in given.items():
+                row_of = providers_by_id.get(eid) if names_from_store else None
+                providers_by_id[eid] = (
+                    _fill_provider(p, row_of.name, row_of.domain) if row_of else p
+                )
+            if names_from_store:  # the file wins, then the rows, then the store
                 assert scope is not None
-                rest = [p for eid, p in providers_by_id.items() if eid not in given]
                 scope_id = load_scope_pack(scope).scope.id
-                for p in _with_store_names(_load(scope), scope_id, rest):
+                for p in _with_store_names(_load(scope), scope_id, providers_by_id.values()):
                     providers_by_id[p.entity_id] = p
-            providers_by_id.update(given)
             providers = sorted(
                 providers_by_id.values(), key=lambda p: (p.name.casefold(), p.entity_id)
             )
