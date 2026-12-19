@@ -310,6 +310,7 @@ from core.entity_store import (
     Entity,
     EntityRef,
     count_entities_by_status,
+    entity_ids_with_status,
     iter_entities,
     not_merged_entity,
     scope_entity_ids,
@@ -583,6 +584,14 @@ CrawlStatusOpt = Annotated[
     ),
 ]
 
+AllStatusOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--status",
+        help="With --all: only entities with this screening status, merged ones left out.",
+    ),
+]
+
 USER_AGENT = "research-crawler/1.0 (automated page reader, follows robots.txt)"
 """Sent with every page, document, sitemap and robots.txt request; the part before ``/`` is the
 product token looked up in robots.txt. Generic: names no project, person or contact."""
@@ -640,6 +649,23 @@ def _mask_database_url(url: str) -> str:
         return "(unparsable database URL; value hidden)"
 
 
+def _check_status(status: str | None) -> None:
+    """Exit 2 unless ``status`` is unset or a screening status (CR-762, STATUS-778)."""
+    valid_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED}
+    if status is not None and status not in valid_statuses:
+        valid = ", ".join(sorted(valid_statuses))
+        typer.echo(f"error: invalid --status {status!r}; valid statuses: {valid}", err=True)
+        raise typer.Exit(2)
+
+
+def _check_all_status(status: str | None, all_entities: bool) -> None:
+    """Exit 2 on ``--status`` without ``--all`` or with an unknown value (STATUS-778)."""
+    if status is not None and not all_entities:
+        typer.echo("error: --status needs --all", err=True)
+        raise typer.Exit(2)
+    _check_status(status)
+
+
 def run_crawl(
     scope: Path,
     layer: str | None,
@@ -672,12 +698,7 @@ def run_crawl(
     if urls and status is not None:
         typer.echo("error: --status cannot be combined with --url", err=True)
         raise typer.Exit(2)
-    if status is not None:
-        valid_statuses = {*SCREENED_STATUSES, STATUS_UNSCREENED}
-        if status not in valid_statuses:
-            valid = ", ".join(sorted(valid_statuses))
-            typer.echo(f"error: invalid --status {status!r}; valid statuses: {valid}", err=True)
-            raise typer.Exit(2)
+    _check_status(status)
     scheme = (entity_scheme or EntityScheme.https).value
     settings = _load(scope)
     if dry_run:
@@ -6810,24 +6831,21 @@ def _has_chunks(engine: Engine, entity_id: int) -> bool:
         return bool(conn.execute(stmt).scalar())
 
 
-def _iter_brief_pages(engine: Engine) -> Iterator[list[Any]]:
+def _iter_brief_pages(engine: Engine, status: str | None = None) -> Iterator[list[Any]]:
     """Current briefs in entity-id order, one page of :data:`ASSESS_ALL_PAGE` entities at a time.
 
     Each page is read through :func:`core.brief_store.current_briefs` and fully consumed before
-    it is yielded, so no read cursor stays open while the caller writes (CV-07-ALL).
+    it is yielded, so no read cursor stays open while the caller writes (CV-07-ALL). With
+    ``status``, only unmerged entities with that status, filtered in the page query (STATUS-778).
     """
     last = 0
     while True:
+        stmt = select(EntityBriefRow.entity_id).where(EntityBriefRow.entity_id > last)
+        if status is not None:
+            stmt = stmt.where(EntityBriefRow.entity_id.in_(entity_ids_with_status(status)))
+        stmt = stmt.distinct().order_by(EntityBriefRow.entity_id).limit(ASSESS_ALL_PAGE)
         with Session(engine) as session:
-            ids = list(
-                session.scalars(
-                    select(EntityBriefRow.entity_id)
-                    .where(EntityBriefRow.entity_id > last)
-                    .distinct()
-                    .order_by(EntityBriefRow.entity_id)
-                    .limit(ASSESS_ALL_PAGE)
-                )
-            )
+            ids = list(session.scalars(stmt))
         if not ids:
             return
         yield list(current_briefs(engine, ids))
@@ -6835,7 +6853,14 @@ def _iter_brief_pages(engine: Engine) -> Iterator[list[Any]]:
 
 
 def _run_assess_all(
-    engine: Engine, run_id: int, pack: ScopePack, n: int, k: int, limit: int | None, **kw: Any
+    engine: Engine,
+    run_id: int,
+    pack: ScopePack,
+    n: int,
+    k: int,
+    limit: int | None,
+    status: str | None = None,
+    **kw: Any,
 ) -> tuple[int, int, list[int]]:
     """``assess --staged --batch --all``: :func:`_run_assess_batch` per entity with a current
     brief, streamed in entity-id order inside one run (CV-07-ALL).
@@ -6845,7 +6870,9 @@ def _run_assess_all(
     (omitted when N is 0). Per entity prints ``entity ID criteria N failed F
     adjudicated A``, at the end ``entities N failed F adjudicated A``, both with ``deferred D``
     when criteria were deferred (stale brief, ASSESS-719); ``limit`` caps the entities processed.
-    Returns the summed ``(failed, adjudicated)`` and ``not_done``.
+    Returns the summed ``(failed, adjudicated)`` and ``not_done``. ``status`` (STATUS-778) narrows
+    all of this, the ``without brief`` count included, to the unmerged entities with that status,
+    before ``limit``.
 
     CAP-701: a cap stop in one entity ends the assessing. The later entities are only read, without
     a model call or an output line, to count what this run would still have done: ``not_done`` has
@@ -6856,7 +6883,7 @@ def _run_assess_all(
     not_done: list[int] = []
     owed_kw = {key: v for key, v in kw.items() if key not in _NOT_HASHED}
     models = {"extractor_model": kw["llm"].model, "verifier_model": kw["verify_llm"].model}
-    for page in _iter_brief_pages(engine):
+    for page in _iter_brief_pages(engine, status):
         for brief in page:
             if limit is not None and visited >= limit:
                 break
@@ -6888,16 +6915,19 @@ def _run_assess_all(
         + _deferred(deferred)
         + _left(not_done)
     )
-    no_brief = _count_entities_without_brief(engine)
+    no_brief = _count_entities_without_brief(engine, status)
     if no_brief:
         typer.echo(f"entities without brief {no_brief}")
     return failed, adjudicated, not_done
 
 
-def _count_entities_without_brief(engine: Engine) -> int:
-    """Entities with no ``entity_brief`` row (one COUNT query; CV-07-ALL residual)."""
+def _count_entities_without_brief(engine: Engine, status: str | None = None) -> int:
+    """Entities with no ``entity_brief`` row (one COUNT query; CV-07-ALL residual), of ``status``
+    when set (STATUS-778)."""
     has_brief = select(EntityBriefRow.entity_id).where(EntityBriefRow.entity_id == Entity.id)
     stmt = select(func.count()).select_from(Entity).where(~has_brief.exists(), not_merged_entity())
+    if status is not None:
+        stmt = stmt.where(Entity.status == status)
     with engine.connect() as conn:
         return int(conn.execute(stmt).scalar_one())
 
@@ -6936,6 +6966,7 @@ def run_assess(
     entity_identity: bool = False,
     carry_evidence: bool = False,
     extractor_model: bool = False,
+    status: str | None = None,
 ) -> None:
     """Retrieve evidence and run the extractor for one entity × criterion inside an ``assess`` run.
 
@@ -6999,6 +7030,8 @@ def run_assess(
     ``--criterion`` (exit 2, no run row) and runs :func:`_run_assess_all` in one run: exit 1
     after every entity when any unit failed (run ``failed``) or any outcome is adjudicated (run
     ``finished``). ``limit`` (>= 1) needs ``--all`` and caps the entities processed.
+    ``status`` (STATUS-778) needs ``--all`` (exit 2) and visits only the unmerged entities with
+    that screening status; it is not in the unit hash.
     ``temperature`` (CV-10-DT, 0.0..1.0, opt-in) is sent by the extractor and verifier LLMs
     (local and ``--cloud``); unset sends none. It joins the unit hash only when set.
     ``carry_evidence`` (RETR-735, opt-in) needs ``--staged`` (exit 2 otherwise): the current chunks
@@ -7017,6 +7050,7 @@ def run_assess(
     With ``batch`` the run then stops, says on one stderr line what is not done and exits 1 (run
     ``failed``, CAP-701); a single criterion fails.
     """
+    _check_all_status(status, all_entities)
     if cloud and extractor_model:
         typer.echo("error: --extractor-model is not combined with --cloud", err=True)
         raise typer.Exit(2)
@@ -7182,7 +7216,7 @@ def run_assess(
         if all_entities:
             try:
                 failed, adjudicated, left = _run_assess_all(
-                    engine, run_id, pack, n, k, limit, llm=llm, verify_llm=verify_llm,
+                    engine, run_id, pack, n, k, limit, status, llm=llm, verify_llm=verify_llm,
                     embedder=embedder, embedding_model=embedding_model, reranker=reranker,
                     rerank_model=rerank_model, gate_confidence=gate_level,
                     calibrate_weak=calibrate_weak, gate_own_service=gate_own_service,
@@ -12270,6 +12304,7 @@ def assess(
     limit: Annotated[
         int | None, typer.Option("--limit", help="With --all: at most N entities.")
     ] = None,
+    status: AllStatusOpt = None,
     temperature: Annotated[
         float | None,
         typer.Option(
@@ -12367,6 +12402,7 @@ def assess(
         entity_identity=entity_identity,
         carry_evidence=carry_evidence,
         extractor_model=extractor_model,
+        status=status,
     )
 
 
@@ -14058,6 +14094,7 @@ def run_understand(
     cloud_verifier: bool = False,
     checklist: bool = False,
     extractor_model: bool = False,
+    status: str | None = None,
 ) -> None:
     """Steps 7a+7b, long path: one cloud call per entity over its digest (CV-05).
 
@@ -14108,7 +14145,10 @@ def run_understand(
     a verifier is built; ``--no-verify`` runs without. After the budget pre-flight the model and
     its provider are printed and one tiny call checks the endpoint (``preflight`` run, as
     ``support-check``); failure exits 2.
+    ``status`` (STATUS-778) needs ``--all`` (exit 2): the pre-flight and the run take only the
+    unmerged entities with that screening status; it is not in the cache key.
     """
+    _check_all_status(status, all_entities)
     if (entity_id is None) == (not all_entities):
         typer.echo("error: give --entity ID or --all", err=True)
         raise typer.Exit(2)
@@ -14163,7 +14203,7 @@ def run_understand(
         if entity_id is not None:
             yield build_digest(engine, entity_id, cap=cap)
         else:
-            yield from iter_digests(engine, cap=cap)
+            yield from iter_digests(engine, cap=cap, status=status)
 
     try:
         spend = RunSpend()  # LB-03: one budget for the extractor and the verifier
@@ -14465,6 +14505,7 @@ def understand(
     all_entities: Annotated[
         bool, typer.Option("--all", help="Every entity with snapshots, one at a time.")
     ] = False,
+    status: AllStatusOpt = None,
     cap: Annotated[int, typer.Option("--cap", min=0, help="Digest character cap.")] = (
         DIGEST_DEFAULT_CAP
     ),
@@ -14520,7 +14561,7 @@ def understand(
     """``--entity ID`` or ``--all``; writes entity_brief + offering rows."""
     run_understand(
         scope, entity_id, all_entities, cap, path.value, verify, cloud_verifier, checklist,
-        extractor_model,
+        extractor_model, status,
     )  # fmt: skip
 
 

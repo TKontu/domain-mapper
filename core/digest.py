@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 
 from core.assess import ChunkLabel, chunk_header
 from core.chunk_store import ChunkRow, present_chunk
+from core.entity_store import entity_ids_with_status
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 
 DEFAULT_CAP = 240_000
@@ -145,14 +146,21 @@ def same_content_as_built(
 
 
 def iter_digests(
-    engine: Engine, *, cap: int = DEFAULT_CAP, batch_size: int = DEFAULT_BATCH
+    engine: Engine,
+    *,
+    cap: int = DEFAULT_CAP,
+    batch_size: int = DEFAULT_BATCH,
+    status: str | None = None,
 ) -> Iterator[SiteDigest]:
     """Yield the digest of every entity with snapshots, by id, one at a time.
 
-    Entity ids are read by keyset in batches of ``batch_size``."""
+    Entity ids are read by keyset in batches of ``batch_size``. With ``status``, only unmerged
+    entities with that screening status (STATUS-778)."""
     after = None
     while True:
         stmt = sa.select(SnapshotRow.entity_id).where(SnapshotRow.entity_id.is_not(None))
+        if status is not None:
+            stmt = stmt.where(SnapshotRow.entity_id.in_(entity_ids_with_status(status)))
         if after is not None:
             stmt = stmt.where(SnapshotRow.entity_id > after)
         stmt = stmt.distinct().order_by(SnapshotRow.entity_id).limit(batch_size)
