@@ -26,7 +26,9 @@ The judge is a structural :class:`LLM` (core does not import adapters, D-006); t
 caller ``landscape support-check`` (:func:`app.cli.run_support_check`) builds the local verifier
 model (another family than the extractor, ARCHITECTURE.md §6). Work is read and written in
 bounded batches; a quote already answered for the same judge model and prompt version is skipped,
-so a rerun resumes.
+so a rerun resumes. With a :class:`Repeat` a quote whose call gave no usable answer is asked once
+more, in a run of its own (JUDGERETRY-783). A verdict rests on the judged quotes only:
+:func:`judged_quotes` tells which those are.
 """
 
 from __future__ import annotations
@@ -183,6 +185,22 @@ class LLM(Protocol):
         run_id: int,
         json_schema: Mapping[str, object] | None = None,
     ) -> _Result: ...
+
+
+@dataclass(frozen=True)
+class Repeat:
+    """Second try for a quote whose first call gave no usable answer (JUDGERETRY-783).
+
+    Built by ``landscape support-check`` for a named judge (:func:`app.cli.run_support_check`)."""
+
+    llm: LLM
+    """The same judge model at another setting; it must count against the same spend cap."""
+    open_run: Callable[[], int]
+    """Opens the run of the repeats and gives its id; called once, before the first repeat. Their
+    own run keeps the setting of every answer readable: one run never mixes two settings."""
+    unusable: tuple[type[Exception], ...]
+    """Exceptions of a call that was answered without a usable answer. Any other exception, such
+    as a timeout, is not repeated."""
 
 
 @dataclass(frozen=True)
@@ -394,6 +412,10 @@ class Counts:
     yes_without_words: int | None = None
     """QUOTE-780: "yes" answers to a condition counted as "no" because their words do not stand in
     the quote; None until the judge replied about a criterion with ``conditions``."""
+    repeated: int | None = None
+    """JUDGERETRY-783: quotes asked a second time; None without a :class:`Repeat`."""
+    repeat_answered: int = 0
+    """Of these, the quotes whose second call gave an answer; the others count in ``errors``."""
     answers: dict[str, dict[str, int]] = field(
         default_factory=lambda: {q: dict.fromkeys(ANSWERS, 0) for q in QUESTIONS}
     )
@@ -404,6 +426,8 @@ class Counts:
             parts.append(q + " " + " ".join(f"{a} {self.answers[q][a]}" for a in ANSWERS))
         if self.yes_without_words is not None:
             parts.append(f"yes_without_words {self.yes_without_words}")
+        if self.repeated is not None:
+            parts.append(f"repeated {self.repeated} repeat_answered {self.repeat_answered}")
         if self.family_checked:
             parts.append(
                 f"skipped same_family {self.same_family} extractor_unknown {self.extractor_unknown}"
@@ -815,6 +839,26 @@ def pending_prompts(
     )
 
 
+def _ask(
+    llm: LLM,
+    prompt: str,
+    criterion: Criterion,
+    quote: str,
+    run_id: int,
+    unusable: tuple[type[Exception], ...],
+) -> tuple[_Result | None, tuple[dict[str, str], int] | None]:
+    """One judge call: the reply and its answers (:func:`parse`). The answers are ``None`` when
+    the reply cannot be used, the reply too after an exception in ``unusable``."""
+    conditions = len(criterion.conditions)
+    try:
+        result = llm.complete(
+            prompt, purpose=PURPOSE, run_id=run_id, json_schema=response_schema(conditions)
+        )
+    except unusable:
+        return None, None
+    return result, parse(result.parsed, conditions, quote)
+
+
 def check(
     engine: Engine,
     llm: LLM,
@@ -831,6 +875,7 @@ def check(
     exclude_family: str | None = None,
     family: Callable[[str], str] | None = None,
     cells: Collection[int] | None = None,
+    repeat: Repeat | None = None,
 ) -> Counts:
     """Judge every unanswered grounded quote of the current evidenced cells; append answers.
 
@@ -847,6 +892,10 @@ def check(
     :func:`model_family`) resolves each cell extractor's family; it must match how
     ``exclude_family`` was resolved. ``cells`` (optional assessment ids) restricts judging to
     quotes of those cells; :func:`pending_prompts` filters identically.
+    ``repeat`` (JUDGERETRY-783): a quote whose reply cannot be used is asked once more, at once,
+    with ``repeat.llm``; an answer it gives is stored under the run of ``repeat.open_run``. A quote
+    counts once in ``quotes``, and in ``errors`` only when the second call gave no answer either.
+    ``limit`` does not count the repeats.
     """
     if not isinstance(rubric, Rubric):
         raise ValueError(f"rubric must be a Rubric, got {type(rubric).__name__}")
@@ -862,7 +911,14 @@ def check(
     validated_exclude_family = _validate_optional_non_blank_str("exclude_family", exclude_family)
     _validate_optional_callable("family", family)
     validated_cells = _validate_optional_positive_int_collection("cells", cells)
-    counts = Counts()
+    unusable: tuple[type[Exception], ...] = ()
+    if repeat is not None:
+        if getattr(repeat.llm, "model", None) != validated_model:
+            raise ValueError(f"repeat.llm must be the judge model {validated_model!r}")
+        _validate_exception_tuple("repeat.unusable", repeat.unusable)
+        unusable = repeat.unusable
+    counts = Counts(repeated=None if repeat is None else 0)
+    repeat_run: int | None = None
     crits = {c.id: c for t in rubric.topics for c in t.criteria}
     if any(c.conditions for c in crits.values()):
         # An old store may lack the table: add it before a call is paid for, not after.
@@ -877,22 +933,26 @@ def check(
         rows: list[SupportCheckRow | ConditionAnswerRow] = []
         for item, prompt in batch:
             crit = crits[item.criterion_id]  # _pending yields only criteria of the rubric
+            result: _Result | None = None
+            reply: tuple[dict[str, str], int] | None = None
+            answer_run = validated_run_id
+            repeating = False
             if not stopped:
                 if on_item is not None:
                     on_item(item)
                 try:
-                    result = llm.complete(
-                        prompt,
-                        purpose=PURPOSE,
-                        run_id=validated_run_id,
-                        json_schema=response_schema(len(crit.conditions)),
-                    )
+                    result, reply = _ask(llm, prompt, crit, item.quote, answer_run, unusable)
+                    if reply is None and repeat is not None:
+                        if repeat_run is None:
+                            repeat_run = _validate_positive_int("repeat run id", repeat.open_run())
+                        answer_run, repeating = repeat_run, True
+                        result, reply = _ask(
+                            repeat.llm, prompt, crit, item.quote, answer_run, unusable
+                        )
                 except validated_stop:
                     stopped = True
                 except validated_catch:
-                    counts.quotes += 1
-                    counts.errors += 1
-                    continue
+                    result = reply = None
             if stopped:
                 counts.not_done.append(item.assessment_id)
                 if exclude_family is not None and not _extractor_family(
@@ -901,10 +961,12 @@ def check(
                     counts.extractor_unknown -= 1  # _pending counted it as sent
                 continue
             counts.quotes += 1
-            if crit.conditions and counts.yes_without_words is None:
+            if repeating:
+                counts.repeated = (counts.repeated or 0) + 1
+                counts.repeat_answered += reply is not None
+            if crit.conditions and result is not None and counts.yes_without_words is None:
                 counts.yes_without_words = 0
-            reply = parse(result.parsed, len(crit.conditions), item.quote)
-            if reply is None:
+            if result is None or reply is None:
                 counts.errors += 1
                 continue
             answers, turned_down = reply
@@ -922,7 +984,7 @@ def check(
                         answer=a,
                         judge_model=validated_model,
                         prompt_version=version,
-                        run_id=validated_run_id,
+                        run_id=answer_run,
                         decided_by=validated_decided_by,
                     )
                 )
@@ -943,7 +1005,7 @@ def check(
                         words_in_quote=stands,
                         judge_model=validated_model,
                         prompt_version=version,
-                        run_id=validated_run_id,
+                        run_id=answer_run,
                         decided_by=validated_decided_by,
                     )
                 )
@@ -997,6 +1059,78 @@ def run_prompt_versions(engine: Engine, run_id: int) -> list[str]:
         return sorted(conn.execute(stmt).scalars())
 
 
+def _judge_answers(
+    engine: Engine,
+    ids: Sequence[int],
+    judge_model: str,
+    versions: Mapping[str, tuple[str, str]] | None,
+) -> dict[int, list[tuple[int, str, str, int | None]]]:
+    """Per assessment id the answers of one judge model at the cell's prompt version, oldest
+    first: ``(evidence_id, question, answer, run_id)``."""
+    stmt = (
+        sa.select(
+            SupportCheckRow.value_id,
+            SupportCheckRow.evidence_id,
+            SupportCheckRow.question,
+            SupportCheckRow.answer,
+            SupportCheckRow.run_id,
+        )
+        .join(AssessmentRow, AssessmentRow.id == SupportCheckRow.value_id)
+        .where(
+            SupportCheckRow.value_table == VALUE_TABLE,
+            SupportCheckRow.value_id.in_(ids),
+            SupportCheckRow.judge_model == judge_model,
+            _version_matches(versions),
+        )
+        .order_by(SupportCheckRow.id)
+    )
+    rows: dict[int, list[tuple[int, str, str, int | None]]] = {}
+    with engine.connect() as conn:
+        for vid, eid, q, a, run_id in conn.execute(stmt):
+            rows.setdefault(int(vid), []).append((int(eid or 0), str(q), str(a), run_id))
+    return rows
+
+
+def repeat_changes(
+    engine: Engine,
+    judge_model: str,
+    repeat_run_id: int,
+    *,
+    batch_size: int = BATCH,
+    versions: Mapping[str, tuple[str, str]] | None = None,
+) -> list[tuple[int, str, str, str]]:
+    """``(assessment id, criterion id, verdict without, verdict with)`` of each cell whose verdict
+    by ``judge_model`` is another one without the answers of the run ``repeat_run_id``
+    (:class:`Repeat`), in id order; ``versions`` as in :func:`_version_matches`. Only the cells
+    with an answer of that run are read. Caller: ``landscape support-check``."""
+    validated_judge_model = _validate_non_blank_str("judge_model", judge_model)
+    validated_run_id = _validate_positive_int("repeat_run_id", repeat_run_id)
+    validated_batch_size = _validate_positive_int("batch_size", batch_size)
+    validated_versions = _validate_optional_versions("versions", versions)
+    stmt = (
+        sa.select(AssessmentRow.id, AssessmentRow.criterion_id)
+        .join(SupportCheckRow, SupportCheckRow.value_id == AssessmentRow.id)
+        .where(
+            SupportCheckRow.value_table == VALUE_TABLE, SupportCheckRow.run_id == validated_run_id
+        )
+        .distinct()
+        .order_by(AssessmentRow.id)
+    )
+    with engine.connect() as conn:
+        cells = [(int(i), str(c)) for i, c in conn.execute(stmt)]
+    out: list[tuple[int, str, str, str]] = []
+    for batch in batched(cells, validated_batch_size):
+        ids = [i for i, _ in batch]
+        rows = _judge_answers(engine, ids, validated_judge_model, validated_versions)
+        for aid, criterion_id in batch:
+            answers = rows.get(aid, [])
+            before = cell_verdict([r[:3] for r in answers if r[3] != validated_run_id])
+            after = cell_verdict([r[:3] for r in answers])
+            if before != after:
+                out.append((aid, criterion_id, before, after))
+    return out
+
+
 def summarise(
     engine: Engine,
     judge_model: str,
@@ -1020,29 +1154,11 @@ def summarise(
         if any(e.grounded for e in c.evidence)
     )
     for batch in batched(cells, validated_batch_size):
-        ids = [c.id for c in batch]
-        stmt = (
-            sa.select(
-                SupportCheckRow.value_id,
-                SupportCheckRow.evidence_id,
-                SupportCheckRow.question,
-                SupportCheckRow.answer,
-            )
-            .join(AssessmentRow, AssessmentRow.id == SupportCheckRow.value_id)
-            .where(
-                SupportCheckRow.value_table == VALUE_TABLE,
-                SupportCheckRow.value_id.in_(ids),
-                SupportCheckRow.judge_model == validated_judge_model,
-                _version_matches(validated_versions),
-            )
-            .order_by(SupportCheckRow.id)
+        rows = _judge_answers(
+            engine, [c.id for c in batch], validated_judge_model, validated_versions
         )
-        rows: dict[int, list[tuple[int, str, str]]] = {}
-        with engine.connect() as conn:
-            for vid, eid, q, a in conn.execute(stmt):
-                rows.setdefault(int(vid), []).append((int(eid or 0), str(q), str(a)))
         for c in batch:
-            v = cell_verdict(rows.get(c.id, []))
+            v = cell_verdict([r[:3] for r in rows.get(c.id, [])])
             out.cells += 1
             out.verdicts[v] += 1
             if v == REFUTED:
@@ -1098,6 +1214,27 @@ def cell_supports(
         else:
             verdict = cell_verdict([r[:3] for r in rows])
         out[vid] = (verdict, _judge_label(rows[-1][3], interim), confirming)
+    return out
+
+
+def judged_quotes(
+    conn: sa.Connection,
+    judges: Mapping[int, str],
+    versions: Mapping[str, tuple[str, str]] | None = None,
+) -> dict[int, set[int]]:
+    """Per assessment id the evidence ids that the judge of its verdict answered in full.
+
+    ``judges`` maps each assessment id to that judge as :func:`cell_supports` names it, and
+    ``versions`` is the same as there. A grounded quote of the cell outside the set was never judged
+    by it, or only at another prompt version: the verdict does not rest on it (JUDGERETRY-783).
+    The caller bounds ``judges``: ``landscape export`` passes the judged cells of one batch."""
+    out: dict[int, set[int]] = {}
+    for aid, (interim, rows) in _chosen(conn, list(judges), versions).items():
+        asked: dict[int, set[str]] = {}
+        for eid, question, _, model in rows:
+            if _judge_label(model, interim) == judges[aid]:
+                asked.setdefault(eid, set()).add(question)
+        out[aid] = {eid for eid, questions in asked.items() if questions == set(QUESTIONS)}
     return out
 
 

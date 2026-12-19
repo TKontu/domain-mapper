@@ -132,6 +132,10 @@ class LlmTruncated(LlmError):
     """
 
 
+class LlmNoText(LlmError):
+    """The endpoint answered and billed the call, but the reply holds no text (JUDGERETRY-783)."""
+
+
 class LlmBudgetExceeded(LlmError):
     """The run's accumulated LLM cost reached its budget; no further call was made."""
 
@@ -648,7 +652,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         if content is None and first.get("finish_reason") == "length":
             raise LlmTruncated("response cut before any text (finish_reason length)")
         if not isinstance(content, str):
-            raise LlmError("response has no text content")
+            raise LlmNoText("response has no text content")
         return content
 
 
