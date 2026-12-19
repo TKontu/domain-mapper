@@ -171,25 +171,31 @@ def plain_name(model: str) -> str:
     return match[1] if match else model
 
 
-def leased(lease: dict[str, Any]) -> set[str]:
-    """Model ids of one lease. Only ``resolved`` has the card that was chosen for a plain name."""
-    claims = lease.get("resolved")
-    if claims is None:
-        claims = lease["claims"] + [f"llm={model}" for model in lease.get("models") or []]
+def llm_ids(claims: object) -> set[str]:
     if not isinstance(claims, list):
         raise TypeError("lease claims must be a list")
     return {match[1] for claim in claims if (match := LLM_CLAIM.fullmatch(claim.strip()))}
 
 
+def leased(lease: dict[str, Any]) -> set[str]:
+    """Model ids of one lease. Only ``resolved`` has the card that was chosen for a plain name."""
+    if lease.get("resolved") is not None:
+        return llm_ids(lease["resolved"])
+    return llm_ids(lease["claims"]) | set(lease.get("models") or [])
+
+
 def holders(model: str, state: dict[str, Any]) -> set[str]:
     """Ids of the granted leases that may use ``model``: by its exact id, or by its plain name while
-    the card is not known. Any answer that is not understood raises."""
-    names = {model, plain_name(model)}
-    return {
-        lease["id"]
-        for lease in state["leases"]
-        if lease["state"] == "granted" and leased(lease) & names
-    }
+    the card is not known for sure. Any answer that is not understood raises."""
+    plain = plain_name(model)
+    ids = loaded(plain, state)
+    sure = ids is not None and len(ids) < 2  # else ``resolved`` can name the wrong card
+    found = set()
+    for lease in state["leases"]:
+        held = leased(lease) if sure else leased(lease) | llm_ids(lease["claims"])
+        if lease["state"] == "granted" and held & {model, plain}:
+            found.add(lease["id"])
+    return found
 
 
 def loaded(name: str, state: dict[str, Any]) -> list[str] | None:
@@ -212,18 +218,27 @@ def exact_id(name: str, lease: str | None, state: dict[str, Any]) -> tuple[str, 
     """The id ``name`` is loaded under and "", or "" and why there is none ("": it has left)."""
     if CARD_ID.fullmatch(name):
         return name, ""
+    rows = [row for row in state["leases"] if row["id"] == lease and row["state"] == "granted"]
     ours = {
         model
-        for row in state["leases"]
-        if row["id"] == lease and row["state"] == "granted"
+        for row in rows
         for model in leased(row)
         if model != name and plain_name(model) == name
     }
     ids = loaded(name, state)
     if ids is None:
         ids = sorted(ours)
+        # gq grants a plain name under the id of a card; granted as it stands, the name is exact.
+        if any(
+            claim.get("key") == name for row in rows for claim in row.get("granted_claims") or []
+        ):
+            ids = [name]
         if not ids:
-            return "", f"the broker cannot tell which card has it. {by_hand(name)}"
+            return "", (
+                "the broker cannot tell which card has it. By hand, once `gq status` shows the "
+                f"loaded models and no lease on it: python3 scripts/llm_run.py --unload {name}, "
+                "or the same with the exact id"
+            )
     if len(ids) > 1:
         return "", f"it is loaded as {' and '.join(ids)}, one may not be ours. {by_hand(*ids)}"
     if ids and ours and ids[0] not in ours:

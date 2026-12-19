@@ -171,7 +171,10 @@ def lease(ident, *claims, state="granted", models=None, resolved=None):
 
 def plain(ident, resolved="small-model", **more):
     """A lease on the plain name: ``models`` keeps it, ``resolved`` names the card once known."""
-    return lease(ident, "llm=small-model", models=["small-model"], resolved=[resolved], **more)
+    row = lease(ident, "llm=small-model", models=["small-model"], resolved=[resolved], **more)
+    key = "c0.small-model" if resolved == "small-model" else resolved
+    claim = {"t": "svc", "name": "llm", "key": key, "model": "small-model", "external": 1}
+    return row | {"granted_claims": [claim]}
 
 
 @pytest.fixture
@@ -740,6 +743,22 @@ def test_who_else_holds_the_model(fake, env, claim, theirs, holds):
     assert (f"NOT unloaded: {MODEL}: another lease" in done.stderr) is holds
 
 
+@pytest.mark.parametrize("seen", [[OTHER, MODEL], None], ids=["both loaded", "nothing visible"])
+@pytest.mark.parametrize("by_hand", [False, True], ids=["run", "by hand"])
+def test_the_card_noted_for_another_lease_can_be_wrong(fake, mod, capsys, seen, by_hand):
+    """Their plain claim is noted on the other card, but our card may be the one that serves it."""
+    mine = lease("mine", f"llm={MODEL}", models=[MODEL], resolved=[MODEL])
+    fake.leases, fake.loaded = [plain("theirs", OTHER)] + [mine] * (not by_hand), seen
+    assert mod.unload(MODEL, None if by_hand else "mine") is False
+    assert fake.posts == [] and "another lease holds it" in capsys.readouterr().err
+
+
+def test_an_exact_claim_on_the_other_card_is_never_in_doubt(fake, mod):
+    mine = lease("mine", f"llm={MODEL}", resolved=[MODEL])
+    fake.leases, fake.loaded = [mine, lease("theirs", f"llm={OTHER}", resolved=[OTHER])], None
+    assert mod.unload(MODEL, "mine") is True
+
+
 def test_a_model_that_has_already_left_is_done(fake, mod, monkeypatch, capsys):
     monkeypatch.setattr(mod, "LOADED_LIST_AGE_S", 0)
     fake.leases, fake.loaded = [plain("mine", MODEL)], ["c0.other"]
@@ -752,9 +771,18 @@ def test_a_model_that_has_already_left_is_done(fake, mod, monkeypatch, capsys):
 def test_a_model_loaded_a_moment_ago_is_looked_for_again(fake, mod, monkeypatch):
     """The broker reads the loaded models every 10 s: a short run can end before it sees its own."""
     fake.leases, fake.loaded = [plain("mine")], []
-    monkeypatch.setattr(mod.time, "sleep", lambda _s: fake.loaded.append(MODEL))
+    waits = []
+    monkeypatch.setattr(mod.time, "sleep", lambda s: (waits.append(s), fake.loaded.append(MODEL)))
     assert mod.unload("small-model", "mine") is True
-    assert fake.posts == [f"POST {UNLOAD}/{MODEL}"]
+    assert waits == [12.0]
+    assert fake.log == ["GET /state", "GET /state", f"POST {UNLOAD}/{MODEL}"]
+
+
+def test_an_exact_id_is_not_looked_for_again(fake, mod, monkeypatch):
+    fake.leases, fake.loaded = [lease("mine", f"llm={MODEL}", resolved=[MODEL])], []
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: pytest.fail("waited"))
+    assert mod.unload(MODEL, "mine") is True
+    assert fake.log == ["GET /state", f"POST {UNLOAD}/{MODEL}"]
 
 
 def test_a_broker_that_cannot_see_the_gateway_leaves_the_lease_to_name_the_id(fake, plain_env):
@@ -768,6 +796,15 @@ def test_a_plain_name_that_nothing_resolves_unloads_nothing(fake, plain_env):
     done = run(plain_env, "llm=small-model")
     assert done.returncode == 0 and fake.posts == []
     assert "NOT unloaded: small-model" in done.stderr and "--unload small-model" in done.stderr
+    assert "shows the loaded models" in done.stderr and "exact id" in done.stderr
+
+
+def test_an_exact_id_without_a_card_needs_no_loaded_list(fake, env):
+    mine = lease("mine", "llm=both-cards", resolved=["both-cards"])
+    mine["granted_claims"] = [{"t": "svc", "name": "llm", "key": "both-cards"}]
+    fake.leases = [mine]
+    run(env, "llm=both-cards")
+    assert fake.posts == [f"POST {UNLOAD}/both-cards"]
 
 
 def test_a_plain_claim_with_the_broker_down(fake, plain_env):
