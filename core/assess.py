@@ -11,6 +11,11 @@ Grounding acceptance rule: a quote is grounded only when
 whitespace, method "exact") or tier 2 (additionally punctuation-stripped, method "normalised").
 Tiers 3-4 (markdown stripping, fuzzy word overlap) are recorded as not grounded.
 
+A quote that is not in its cited chunk is looked for, by the same rule, in the other chunks of the
+same page (snapshot) that the prompt showed; it is then stored with the chunk it stands in
+(COREQ-783, :func:`_other_section`). Chunks that were not shown, not-quotable neighbour context
+and other pages are never searched: the model can only have copied a sentence it was shown.
+
 Scraped text is untrusted: it sits in a delimited evidence block that the prompt labels as
 data; delimiter look-alikes inside chunk text are neutralised.
 
@@ -22,7 +27,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Final
 
 from adapters.llm import LLM
@@ -55,7 +60,10 @@ class Quote:
     text: str
     grounded: bool
     method: str | None  # "exact" | "normalised" when grounded, else None
-    span: tuple[int, int] | None  # offsets in the cited chunk's (possibly truncated) text
+    span: tuple[int, int] | None  # offsets in ``chunk_id``'s (possibly truncated) text
+    cited_chunk_id: int | None = None
+    """The id the model gave, when the quote stands in another section of that page (COREQ-783);
+    ``chunk_id`` is then the section it stands in. ``None`` for a quote that was not moved."""
 
 
 @dataclass(frozen=True)
@@ -112,6 +120,9 @@ class ChunkLabel:
 
     heading_path: tuple[str, ...] = ()
     url: str | None = None
+    place: tuple[int, int] | None = field(default=None, compare=False)
+    """``(snapshot_id, seq)``: which page the chunk is a section of (COREQ-783); never shown in a
+    prompt, so it is not part of the label's equality."""
 
 
 # A bare heading sequence is the EQ-02 form (no URL).
@@ -318,13 +329,73 @@ def extract_criterion(
         run_id=run_id,
         json_schema=extraction_schema(rubric, ids),
     )
-    extraction = _validate(result.parsed, rubric, criterion, dict(used))
+    extraction = _validate(result.parsed, rubric, criterion, dict(used), headings)
     return replace(extraction, omitted=omitted)
 
 
+def _ground(
+    text: str, cid: int, texts: Mapping[int, str], maps: dict[int, ContentMaps]
+) -> tuple[str, tuple[int, int]] | None:
+    """``(method, span)`` of ``text`` in chunk ``cid`` at a verbatim tier, else ``None``."""
+    if cid not in maps:
+        maps[cid] = precompute_content_maps(texts[cid])
+    g = ground_and_locate_precomputed(text, texts[cid], maps[cid])
+    method = VERBATIM_TIER_METHODS.get(g.match_tier)
+    if method is None or g.source_offset is None or g.source_end is None:
+        return None
+    return method, (g.source_offset, g.source_end)
+
+
+def _other_section(
+    text: str,
+    cid: int,
+    texts: Mapping[int, str],
+    headings: Headings | None,
+    maps: dict[int, ContentMaps],
+) -> tuple[int, str, tuple[int, int]] | None:
+    """``(chunk_id, method, span)`` of ``text`` in another chunk of the page of ``cid``.
+
+    Searches ``texts`` only; the nearest chunk by ``seq`` wins, then the lower ``seq``. ``None``
+    when no chunk holds it verbatim or the page of ``cid`` is unknown (no :class:`ChunkLabel`)."""
+    places: dict[int, tuple[int, int]] = {}
+    for other in texts:
+        label = (headings or {}).get(other)
+        if isinstance(label, ChunkLabel) and label.place is not None:
+            places[other] = label.place
+    if cid not in places:
+        return None
+    page, at = places.pop(cid)
+    near = sorted((abs(seq - at), seq, other) for other, (p, seq) in places.items() if p == page)
+    for _, _, other in near:
+        found = _ground(text, other, texts, maps)
+        if found is not None:
+            return (other, *found)
+    return None
+
+
+def grounded_count(quotes: Sequence[Quote]) -> int:
+    """Grounded quotes for ``evidence_min``. A moved quote counts only when no other quote stands
+    at the same place, so one sentence cited under two sections is one piece of evidence."""
+    kept = [q for q in quotes if q.grounded and q.cited_chunk_id is None]
+    moved = {(q.chunk_id, q.span) for q in quotes if q.grounded and q.cited_chunk_id is not None}
+    return len(kept) + len(moved - {(q.chunk_id, q.span) for q in kept})
+
+
+def moved_count(extraction: Extraction) -> int:
+    """Quotes stored with another section than the one the model cited (COREQ-783)."""
+    return sum(q.cited_chunk_id is not None for q in extraction.quotes)
+
+
 def _validate(
-    parsed: object, rubric: Rubric, criterion: Criterion, texts: dict[int, str]
+    parsed: object,
+    rubric: Rubric,
+    criterion: Criterion,
+    texts: dict[int, str],
+    headings: Headings | None = None,
+    shown: Mapping[int, str] | None = None,
 ) -> Extraction:
+    """Check an answer. Only ids in ``texts`` may be cited; ``shown`` adds the chunks that the same
+    prompt showed elsewhere (a batch's other criteria), for :func:`_other_section` only."""
     if not isinstance(parsed, dict):
         raise AssessError("assess output: not a JSON object")
     for key in ("status", "quotes", "rationale"):
@@ -344,6 +415,7 @@ def _validate(
         raise AssessError("assess output: quotes must be an array")
 
     quotes: list[Quote] = []
+    page_texts = {**(shown or {}), **texts}
     maps: dict[int, ContentMaps] = {}
     failures: list[str] = []
     for i, item in enumerate(raw_quotes):
@@ -356,19 +428,19 @@ def _validate(
             raise AssessError(f"assess output: quotes[{i}].chunk_id not a given id")
         if not isinstance(text, str):
             raise AssessError(f"assess output: quotes[{i}].quote must be a string")
-        if cid not in maps:
-            maps[cid] = precompute_content_maps(texts[cid])
-        g = ground_and_locate_precomputed(text, texts[cid], maps[cid])
-        method = VERBATIM_TIER_METHODS.get(g.match_tier)
-        span: tuple[int, int] | None = None
-        if method is not None and g.source_offset is not None and g.source_end is not None:
-            span = (g.source_offset, g.source_end)
-        grounded = span is not None
-        if not grounded:
-            failures.append(f"quote {i}: not found verbatim in chunk {cid}")
-        quotes.append(Quote(cid, text, grounded, method if grounded else None, span))
+        found = _ground(text, cid, page_texts, maps)
+        if found is not None:
+            quotes.append(Quote(cid, text, True, *found))
+            continue
+        moved = _other_section(text, cid, page_texts, headings, maps)
+        if moved is not None:
+            other, method, span = moved
+            quotes.append(Quote(other, text, True, method, span, cited_chunk_id=cid))
+            continue
+        failures.append(f"quote {i}: not found verbatim in chunk {cid}")
+        quotes.append(Quote(cid, text, False, None, None))
 
-    n_grounded = sum(q.grounded for q in quotes)
+    n_grounded = grounded_count(quotes)
     if status != SILENT and n_grounded < criterion.evidence_min:
         failures.append(
             f"evidence_min: {n_grounded} grounded quote(s), need {criterion.evidence_min}"

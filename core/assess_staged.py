@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final, Literal
 
@@ -46,6 +46,7 @@ from core.assess import (
     _validate,
     extraction_schema,
     format_evidence,
+    grounded_count,
     pack_chunks,
 )
 from core.assessment_store import AssessmentRetrievalRow, AssessmentRow
@@ -845,7 +846,7 @@ def assess_staged(
     for _ in range(quote_vote):
         result = llm.complete(prompt, purpose=PURPOSE, run_id=run_id, json_schema=schema)
         subject = parse_subject(result.parsed) if subject_match else None
-        extracted = _validate(result.parsed, rubric, criterion, dict(used))
+        extracted = _validate(result.parsed, rubric, criterion, dict(used), headings)
         samples.append((extracted, subject, result.parsed))
     extraction, subject, parsed = samples[vote(rubric, [e for e, _, _ in samples])]
     extraction, attribution, why = _attributed(extraction, parsed, identity)
@@ -934,14 +935,14 @@ def assess_presence(
         run_id=run_id,
         json_schema=schema,
     )
-    extraction = _validate(result.parsed, rubric, criterion, dict(used))
+    extraction = _validate(result.parsed, rubric, criterion, dict(used), headings)
     extraction, attribution, why = _attributed(extraction, result.parsed, identity)
     grounded = tuple(q for q in extraction.quotes if q.grounded)
     if why is not None:
         outcome = _not_stated(extraction, why, extraction.rationale)
     elif extraction.status != PRESENCE_STATED:
         outcome = _not_stated(extraction, NOT_ADDRESSED, extraction.rationale)
-    elif len(grounded) < max(1, criterion.evidence_min):
+    elif grounded_count(grounded) < max(1, criterion.evidence_min):
         note = "; ".join(extraction.failures) or "no grounded quote"
         outcome = _not_stated(extraction, NOT_GROUNDED, f"Not stated: {note}.")
     else:
@@ -1190,6 +1191,16 @@ def parse_batch(parsed: object, ids: Sequence[str]) -> dict[str, dict[str, objec
     return out
 
 
+def _with_moved(
+    used: Sequence[tuple[int, str]], extraction: Extraction, shown: Mapping[int, str]
+) -> list[tuple[int, str]]:
+    """``used`` plus the chunks its quotes were moved to (COREQ-783) that the batch showed for
+    another criterion only: the verifier must read them, and they are stored as shown."""
+    have = {cid for cid, _ in used}
+    extra = dict.fromkeys(q.chunk_id for q in extraction.quotes if q.chunk_id not in have)
+    return [*used, *((cid, shown[cid]) for cid in extra)]
+
+
 def assess_staged_batch(
     llm: LLM,
     verify_llm: LLM,
@@ -1282,6 +1293,7 @@ def assess_staged_batch(
             else:
                 answers = parse_batch(result.parsed, ids)
             sampled.append(answers)
+        shown = {cid: text for _, chunks in group for cid, text in chunks}
         for unit, used in group:
             c = unit.criterion
             picked: list[tuple[Extraction, str | None, dict[str, object]]] = []
@@ -1291,7 +1303,8 @@ def assess_staged_batch(
                     break
                 try:
                     subject = parse_subject(entry) if subject_match else None
-                    picked.append((_validate(entry, rubric, c, dict(used)), subject, entry))
+                    checked = _validate(entry, rubric, c, dict(used), headings, shown)
+                    picked.append((checked, subject, entry))
                 except AssessError as exc:
                     _log.info("%s: criterion %s unparseable: %s", BATCH_PURPOSE, c.id, exc)
                     break
@@ -1318,6 +1331,7 @@ def assess_staged_batch(
                     stored, routed, reason, None, tuple(used), subject, dropped[c.id], votes=votes
                 )
                 continue
+            used = _with_moved(used, extraction, shown)
             done = _finish(
                 verify_llm, rubric, c, extraction, used, unit.items, run_id, headings, subject,
                 conjunct_cap=conjunct_cap,
