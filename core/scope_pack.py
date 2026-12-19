@@ -259,8 +259,15 @@ class Offering(_Model):
     not_this: str | None = None
 
 
+def _is_single_line(text: str) -> bool:
+    return bool(text.strip()) and text.splitlines() == [text]
+
+
 class Criterion(_Model):
     id: str
+    # GAPS-782: display only, the column label of ``landscape topic-map`` (the id when unset); a
+    # non-blank single line. Never part of the canonical JSON: changing it makes no answer stale.
+    label: str | None = None
     question: str
     applies_to: list[str] = Field(min_length=1)
     statuses: dict[str, str]
@@ -298,11 +305,18 @@ class Criterion(_Model):
     # and does not make them stale. The judge's prompt version identifies the text instead.
     conditions: list[str] = Field(default_factory=list)
 
+    @field_validator("label")
+    @classmethod
+    def _valid_label(cls, label: str | None) -> str | None:
+        if label is not None and not _is_single_line(label):
+            raise ValueError(f"a label must be a non-blank single line: {label!r}")
+        return label
+
     @field_validator("conditions")
     @classmethod
     def _valid_conditions(cls, conditions: list[str]) -> list[str]:
         for text in conditions:
-            if not text.strip() or text.splitlines() != [text]:
+            if not _is_single_line(text):
                 raise ValueError(f"a condition must be a non-blank single line: {text!r}")
         return conditions
 
@@ -312,9 +326,9 @@ class Criterion(_Model):
 
     def canonical_json(self) -> str:
         """Canonical JSON for unit hashes; ``requires``/``delivery`` are left out at defaults so
-        a criterion without them hashes as it did before CV-03. ``conditions`` are always left
-        out (read by the support judge only)."""
-        data = self.model_dump(mode="json", exclude={"conditions"})
+        a criterion without them hashes as it did before CV-03. Always left out: ``conditions``
+        (read by the support judge only) and ``label`` (display only)."""
+        data = self.model_dump(mode="json", exclude={"conditions", "label"})
         if not self.requires:
             data.pop("requires")
         if self.delivery == _DEFAULT_DELIVERY:

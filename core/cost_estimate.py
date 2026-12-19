@@ -9,7 +9,9 @@ applies :data:`SAFETY_MARGIN` to both and never exceeds the worst case, part by 
 Only calls with status ``ok`` that were no cache hit and carry usage counters count, and only
 the newest :data:`MAX_ROWS` of them, so memory is bounded. The input part also needs
 ``llm_call.prompt_bytes`` (NULL on rows older than BG-03). A part with fewer than
-:data:`MIN_ROWS` rows keeps the worst case.
+:data:`MIN_ROWS` rows keeps the worst case. The output part reads only calls made with the same
+reasoning setting (JUDGECUT-781): cheap calls with limited reasoning must not lower the figure of a
+run without the limit.
 
 This is an estimate, not a bound: the hard limit of a run is ``adapters.llm.BudgetedLLM``.
 Production caller: ``landscape understand`` (:func:`app.cli.run_understand`), once per model and
@@ -109,8 +111,13 @@ def _upper_quantile[T: (int, float)](values: list[T]) -> T:
     return sorted(values)[math.ceil(QUANTILE * len(values)) - 1]
 
 
-def load_profile(engine: Engine, model: str, purpose: str) -> CostProfile:
-    """Read the newest usable rows of ``(model, purpose)``; two queries of at most MAX_ROWS."""
+def load_profile(
+    engine: Engine, model: str, purpose: str, *, reasoning: str | None = None
+) -> CostProfile:
+    """Read the newest usable rows of ``(model, purpose)``; two queries of at most MAX_ROWS.
+
+    ``reasoning`` is the setting the planned calls send (``llm_call.reasoning``; None = not sent)
+    and selects the rows of the output part; the input part does not depend on it."""
     _require_line("model", model)
     _require_line("purpose", purpose)
     usable = (
@@ -125,7 +132,10 @@ def load_profile(engine: Engine, model: str, purpose: str) -> CostProfile:
     with Session(engine) as session:
         outputs = list(
             session.scalars(
-                sa.select(LlmCall.tokens_out).where(*usable).order_by(*newest).limit(MAX_ROWS)
+                sa.select(LlmCall.tokens_out)
+                .where(*usable, LlmCall.reasoning.is_not_distinct_from(reasoning))
+                .order_by(*newest)
+                .limit(MAX_ROWS)
             )
         )
         ratios = [
