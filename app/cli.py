@@ -16453,6 +16453,14 @@ def topic_map_cmd(
             "from the store (DM_DATABASE_URL, read-only); what --providers-json gives wins.",
         ),
     ] = False,
+    show_some_proven: Annotated[
+        bool,
+        typer.Option(
+            "--show-some-proven",
+            help="With --rows-json: also show withheld cells with at least one proven condition, "
+            "as 'some conditions proven' with the open conditions; never counted as filled.",
+        ),
+    ] = False,
     row_filter_topic: Annotated[
         str,
         typer.Option(
@@ -16497,7 +16505,12 @@ def topic_map_cmd(
         ),
     ] = False,
 ) -> None:
-    """Build and write a static rubric-topic review site under ``--out``."""
+    """Build and write a static rubric-topic review site under ``--out``.
+
+    PARTLY-781 ``--show-some-proven``: off because most of such cells do not meet their rule
+    (docs/runs/QUOTE-781.md). It goes, or becomes the default, once the operator has chosen on the
+    map version of PARTLY-781 (c).
+    """
     if topics_json is None and scope is None:
         typer.echo("error: provide --topics-json or --scope", err=True)
         raise typer.Exit(2)
@@ -16506,6 +16519,9 @@ def topic_map_cmd(
         raise typer.Exit(2)
     if names_from_store and (rows_json is None or scope is None):
         typer.echo("error: --names-from-store needs --rows-json and --scope", err=True)
+        raise typer.Exit(2)
+    if show_some_proven and rows_json is None:
+        typer.echo("error: --show-some-proven needs --rows-json", err=True)
         raise typer.Exit(2)
 
     try:
@@ -16547,7 +16563,7 @@ def topic_map_cmd(
                     yield row
 
             columns, group_labels = topic_map_mod.rubric_topic_columns(
-                topics, _stream_rows_and_providers()
+                topics, _stream_rows_and_providers(), some_proven=show_some_proven
             )
             given = {} if providers_json is None else _load_providers_json(providers_json)
             for eid, p in given.items():

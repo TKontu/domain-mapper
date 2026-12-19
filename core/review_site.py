@@ -28,11 +28,12 @@ import html
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Final
 
 from core.capability_map import (
+    CONDITIONS_DETAIL,
     FILTERS,
     GROUP_LABELS,
     GROUPS,
@@ -47,6 +48,7 @@ from core.capability_map import (
     PROFILE_MARKER,
     SCOPE_GROUP,
     SITE_COLUMN_KEYS,
+    SOME_PROVEN,
     UNCLEAR,
     VIEWPORT,
     Cell,
@@ -55,6 +57,7 @@ from core.capability_map import (
     cell_kind,
     cell_kinds,
     fill_counts,
+    has_conditions,
     has_operator,
     has_parent_group,
     is_parent_group,
@@ -63,6 +66,7 @@ from core.capability_map import (
     provider_facets,
     register_hosts,
     safe_url,
+    some_proven_count,
     square_state,
 )
 from core.scope_lines import LinkCheck
@@ -101,6 +105,7 @@ OPERATOR_KINDS: Final[Mapping[str, str]] = {
     OPERATOR: "Operator statement",
     NOT_OFFERED: "Not offered (operator)",
 }
+CONDITION_KINDS: Final[Mapping[str, str]] = {SOME_PROVEN: "Held back: some conditions proven"}
 _ALWAYS: Final = frozenset(KIND_WORDS) - {
     "other",
     "value",
@@ -145,19 +150,25 @@ def _e(value: object) -> str:
 
 # --- style and behaviour ----------------------------------------------------------------------
 
-_OPTIONAL_RE: Final = re.compile(r"/\*op\[\*/(.*?)/\*\]op\*/(\n?)", re.S)
+_PART_RE: Final = re.compile(r"/\*(op|cp)\[\*/(.*?)/\*\]\1\*/(\n?)", re.S)
 
 
-def _asset(name: str) -> tuple[str, str]:
-    """A shared file without and with its parts for operator statements (``/*op[*/../*]op*/``)."""
+def _asset(name: str, parts: Collection[str]) -> str:
+    """A shared file with only the optional ``parts`` of it, each marked ``/*op[*/../*]op*/``:
+    ``op`` for operator statements, ``cp`` for the conditions of a rule (PARTLY-781)."""
     text = (_HERE / name).read_text(encoding="utf-8")
     text = text.replace("__KIND_WORDS__", json.dumps(KIND_WORDS))
     text = text.replace("__OPERATOR_KINDS__", json.dumps(OPERATOR_KINDS))
-    return _OPTIONAL_RE.sub("", text), _OPTIONAL_RE.sub(r"\1\2", text)
+    text = text.replace("__CONDITION_KINDS__", json.dumps(CONDITION_KINDS))
+    return _PART_RE.sub(lambda m: m[2] + m[3] if m[1] in parts else "", text)
 
 
-CSS, OPERATOR_CSS = _asset("review_site.css")
-JS, OPERATOR_JS = _asset("review_site.js")
+_ASSETS: Final[Mapping[tuple[str, ...], tuple[str, str]]] = {
+    parts: (_asset("review_site.css", parts), _asset("review_site.js", parts))
+    for parts in ((), ("op",), ("cp",), ("op", "cp"))
+}
+CSS, JS = _ASSETS[()]
+OPERATOR_CSS, OPERATOR_JS = _ASSETS[("op",)]
 
 
 # --- shell ------------------------------------------------------------------------------------
@@ -190,13 +201,15 @@ def wrap(
     title: str = PRODUCT,
     href: Href = served_href,
     operator: bool = False,
+    conditions: bool = False,
     banner: str = "",
 ) -> str:
     """``page_html`` with the site style, top bar and script injected (earlier copies replaced).
 
-    ``operator``: the page shows operator statements, so it gets the parts for them too.
+    ``operator``: the page shows operator statements, so it gets the parts for them too;
+    ``conditions``: the same for proven conditions.
     """
-    css, js = (OPERATOR_CSS, OPERATOR_JS) if operator else (CSS, JS)
+    css, js = _ASSETS[(*["op"] * operator, *["cp"] * conditions)]
     text = re.sub(re.escape(SITE_MARK) + ".*?" + re.escape(SITE_MARK), "", page_html, flags=re.S)
     viewport = "" if _VIEWPORT_RE.search(text) else VIEWPORT  # a page rendered before it had one
     style = f"{SITE_MARK}{viewport}<style>{css}{NARROW_TABLE_CSS}</style>{SITE_MARK}"
@@ -223,6 +236,7 @@ def _page(
     href: Href,
     product: str,
     operator: bool = False,
+    conditions: bool = False,
     banner: str = "",
 ) -> str:
     doc = (
@@ -230,7 +244,15 @@ def _page(
         f"<title>{_e(title)}</title></head>"
         f"<body><main class='site-main'>{body}</main></body></html>"
     )
-    return wrap(doc, active, title=product, href=href, operator=operator, banner=banner)
+    return wrap(
+        doc,
+        active,
+        title=product,
+        href=href,
+        operator=operator,
+        conditions=conditions,
+        banner=banner,
+    )
 
 
 # --- data -------------------------------------------------------------------------------------
@@ -271,7 +293,7 @@ def topic_groups(columns: Sequence[Column]) -> list[tuple[str, str, list[int]]]:
 
 def _json_script(obj: object) -> str:
     raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
-    raw = raw.replace("</", "<\\/").replace("<!--", "<\\!--")
+    raw = raw.replace("</", "<\\/").replace("<!--", "\\u003c!--")
     return f'<script type="application/json" id="cap-data">{raw}</script>'
 
 
@@ -341,7 +363,7 @@ def _search_text(
     words = [p.name]
     for i, c in enumerate(columns):
         cell = c.cells.get(p.entity_id)
-        if cell is not None and cell.state not in (NOT_DISCLOSED, NOT_OFFERED):
+        if cell is not None and cell.state not in (NOT_DISCLOSED, NOT_OFFERED, SOME_PROVEN):
             words += [c.label, labels[i]]
     return " ".join(dict.fromkeys(words))
 
@@ -366,7 +388,7 @@ def _filter_select(columns: Sequence[Column], providers: Sequence[Provider]) -> 
 
 def _kind_words(counts: Mapping[str, int]) -> dict[str, str]:
     """The entries of a legend: the usual ones, and the others where a cell has them."""
-    words = {**KIND_WORDS, **OPERATOR_KINDS}
+    words = {**KIND_WORDS, **OPERATOR_KINDS, **CONDITION_KINDS}
     order = [k for k in words if k != "blank"] + ["blank"]
     return {k: words[k] for k in order if k in _ALWAYS or counts.get(k)}
 
@@ -423,7 +445,7 @@ def _overview_row(
     *,
     gate_col: Column | None = None,
 ) -> str:
-    words = {**KIND_WORDS, **OPERATOR_KINDS}
+    words = {**KIND_WORDS, **OPERATOR_KINDS, **CONDITION_KINDS}
     cells: list[str] = []
     filled = 0
     for rid, _label, idxs in groups:
@@ -556,6 +578,7 @@ def render_cards(
         href=href,
         product=product,
         operator=has_operator(columns),
+        conditions=has_conditions(columns),
         banner=banner,
     )
 
@@ -610,7 +633,13 @@ def matrix_page(
         text = _inject_matrix_gate(text, gate_col, providers)
     text = text.replace("</body>", _json_script(site_data(columns, providers)) + "</main></body>")
     return wrap(
-        text, MATRIX_ID, title=product, href=href, operator=has_operator(columns), banner=banner
+        text,
+        MATRIX_ID,
+        title=product,
+        href=href,
+        operator=has_operator(columns),
+        conditions=has_conditions(columns),
+        banner=banner,
     )
 
 
@@ -648,6 +677,7 @@ def render_compare(
         href=href,
         product=product,
         operator=has_operator(columns),
+        conditions=has_conditions(columns),
         banner=banner,
     )
 
@@ -694,6 +724,7 @@ def render_method(
         + (f"<li>{_e(SITE_COLUMNS_NOTE)}</li>" if _has_site_columns(columns) else "")
         + (f"<li>{_e(NOT_DISCLOSED_NOTE)}</li>" if not_disclosed_count(columns, providers) else "")
         + (f"<li>{_e(OPERATOR_NOTE)}</li>" if has_operator(columns) else "")
+        + (f"<li>{_e(CONDITIONS_NOTE)}</li>" if has_conditions(columns) else "")
         + (f"<li>{_e(link_check_note(check))}</li>" if check is not _NO_LINKS else "")
         + f"</ul><p>Selection rule: {_e(report.get('rule', ''))}.</p>"
         + f"<p>{_e(STATEMENTS_NOTE)}</p>"
@@ -716,6 +747,7 @@ def render_method(
         href=href,
         product=product,
         operator=has_operator(columns),
+        conditions=has_conditions(columns),
         banner=banner,
     )
 
@@ -811,6 +843,8 @@ def fill_note(
     """GRID-708: the fill of the map as three counts, in words; ``brief`` about the operator."""
     n = fill_counts(columns, providers)
     named = not_disclosed_count(columns, providers)
+    held = some_proven_count(columns, providers)
+    blank = n["blank"] - held  # as in the legend, which counts them apart
     said, refused = n.get("operator_statement", 0), n.get("not_offered", 0)
     operator = ""
     if has_operator(columns):
@@ -820,13 +854,20 @@ def fill_note(
         operator = (
             f" Apart from these, {said} rest{'s' if said == 1 else ''} only on an operator"
             f" statement and {refused} say{'s' if refused == 1 else ''} 'not offered' on the"
-            f" operator's word; without the operator's statements {n['blank'] + said + refused}"
+            f" operator's word; without the operator's statements {blank + said + refused}"
             f" cells are blank. Cells with evidence that also have an operator statement: {noted}."
         )
     return (
         f"Of {sum(n.values())} cells, {n['value_or_listed']} show a value or a register listing,"
-        f" {n['checked_not_listed']} say 'checked, not listed' and {n['blank']} are blank"
+        f" {n['checked_not_listed']} say 'checked, not listed' and {blank} are blank"
         + (f", {named} of them marked 'not disclosed'." if named else ".")
+        + (
+            f" {held} more {'is' if held == 1 else 'are'} held back and"
+            f" {'shows' if held == 1 else 'show'} for which conditions of the rule a quote has"
+            " words."
+            if held
+            else ""
+        )
         + operator
     )
 
@@ -849,6 +890,16 @@ OPERATOR_NOTE: Final = (
     "An operator statement is what the operator of this map says about a provider, shown with its"
     " date and the digest of the file it came in; it is not evidence found by a model. It does not"
     " count when the columns are chosen, and evidence that says otherwise stays visible beside it."
+)
+# PARTLY-781: shown only when a cell shows proven conditions.
+CONDITIONS_NOTE: Final = (
+    "Where the rule of a topic is split into conditions, a judge model copied from each quote the"
+    " words that meet each condition; they count only if they stand in the quote. 'Words for every"
+    " condition' under a quote says no more than that. The judge also answers whether each quote is"
+    " about this provider: at least one quote of a published cell passed both, and these pages do"
+    " not show which. 'All conditions proven' is therefore said of a cell, never of a quote. The"
+    " conditions and the answers are LLM-built; no expert has checked them. A cell that names no"
+    " conditions was not checked condition by condition."
 )
 # PAGE-715: shown only when the map was built with --scope-lines, whose rules link lines to columns.
 LINK_CHECK_LABEL: Final = "Check of the links between accredited scope lines and columns"
@@ -909,6 +960,8 @@ _KIND_MEANING: Final[Mapping[str, str]] = {
     "blank": "no accepted source states it, or the column does not apply",
     OPERATOR: "only the operator of this map states it",
     NOT_OFFERED: "the operator of this map says that the provider does not offer it",
+    SOME_PROVEN: "not published and not counted as filled: a quote has words for at least one"
+    " condition of the rule, but the cell did not pass the check",
 }
 _GROUP_SOURCE: Final[Mapping[str, str]] = {
     "services": "dossier items accepted by a judge model and grounded verbatim in a quote,"
@@ -923,6 +976,20 @@ _GROUP_SOURCE: Final[Mapping[str, str]] = {
 
 
 # --- entity page ------------------------------------------------------------------------------
+
+
+def _proof_block(quote: Mapping[str, object]) -> str:
+    """PARTLY-781: the conditions for which a quote has words, each with these words."""
+    proof = quote.get("proof")
+    if not isinstance(proof, Mapping):
+        return ""
+    met = proof.get("met")
+    lines = "".join(
+        f"<div>{_e(m.get('n'))}. {_e(m.get('text'))} <q>{_e(m.get('words'))}</q></div>"
+        for m in (met if isinstance(met, list) else [])
+        if isinstance(m, Mapping)
+    )
+    return f'<div class="cond"><b>{_e(proof.get("head"))}</b>{lines}</div>'
 
 
 def _evidence_section(
@@ -955,6 +1022,7 @@ def _evidence_section(
                 f'<span class="src">{_link(q.get("url"))}'
                 f"{' · snapshot ' + _e(str(q.get('date'))[:10]) if q.get('date') else ''}"
                 f"{' · ' + _e(q.get('tier')) if q.get('tier') else ''}</span></blockquote>"
+                + _proof_block(q)
                 for q in quotes
                 if isinstance(q, Mapping)
             )
@@ -1009,6 +1077,8 @@ def _evidence_section(
             if receipt:
                 how = f"{how} · {receipt}" if how else receipt
             unverified = _unverified_llm_note(cell)
+            told = d.get(CONDITIONS_DETAIL)
+            note = told.get("note") if isinstance(told, Mapping) else None
             out.append(
                 f'<li><span class="chip"><span class="sq" data-c="{kind}"></span>'
                 f"{_e(c.label)}</span>"
@@ -1019,6 +1089,7 @@ def _evidence_section(
                     else ""
                 )
                 + (f'<div class="src">{_e(unverified)}</div>' if unverified else "")
+                + (f'<div class="src">{_e(note)}</div>' if note else "")
                 + (f'<div class="src">{how}</div>' if how else "")
                 + _operator_block(cell)
                 + (
@@ -1138,4 +1209,12 @@ def entity_page(
             marker=OFF_MAP_MARKER,
         )
     has_op = has_operator(columns, entity_id) or has_operator(off_map_columns, entity_id)
-    return wrap(text, "", title=product, href=href, operator=has_op, banner=banner)
+    return wrap(
+        text,
+        "",
+        title=product,
+        href=href,
+        operator=has_op,
+        conditions=has_conditions([*columns, *off_map_columns], entity_id),
+        banner=banner,
+    )

@@ -78,6 +78,9 @@ UNCLEAR: Final = "unclear"  # cell state (COLUMNS-732): mentioned in source, but
 OPERATOR: Final = "operator"  # the value rests only on the operator's statement
 NOT_OFFERED: Final = "not_offered"  # the operator says that the provider does not offer it
 OPERATOR_DETAIL: Final = "operator"
+# PARTLY-781: a withheld cell whose quotes prove some conditions of its rule; a blank in every count
+SOME_PROVEN: Final = "some_proven"
+CONDITIONS_DETAIL: Final = "conditions"  # what the answers per condition show (core.topic_map)
 # COLUMNS-732: evidence from a parent group's pages
 PARENT_GROUP_DETAIL: Final = "parent_group"
 PARENT_GROUP_NOTE: Final = "Evidence from a parent group's pages"
@@ -829,12 +832,13 @@ def _group_order(columns: Sequence[Column]) -> list[str]:
 def fill_counts(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, int]:
     """The three counts of the map's cells: value or listed; checked, not listed; blank.
 
-    'Not disclosed' is a part of blank: see :func:`not_disclosed_count`. Cells that are unclear or
+    'Not disclosed' is a part of blank: see :func:`not_disclosed_count`; so is a withheld cell that
+    shows its proven conditions: see :func:`some_proven_count`. Cells that are unclear or
     rest only on an operator statement are in none of the three: they have counts of their own,
     which are there only when such a cell is.
     """
     cells = [c.cells.get(p.entity_id) for c in columns for p in providers]
-    blank = sum(1 for c in cells if c is None or c.state == NOT_DISCLOSED)
+    blank = sum(1 for c in cells if c is None or c.state in (NOT_DISCLOSED, SOME_PROVEN))
     absent = sum(1 for c in cells if c is not None and c.state == "not_listed")
     states = [c.state for c in cells if c is not None]
     extra = {
@@ -856,13 +860,19 @@ def not_disclosed_count(columns: Sequence[Column], providers: Sequence[Provider]
     return sum(1 for c in cells if c is not None and c.state == NOT_DISCLOSED)
 
 
+def some_proven_count(columns: Sequence[Column], providers: Sequence[Provider]) -> int:
+    """How many of the blank cells are withheld ones shown with some conditions proven."""
+    cells = (c.cells.get(p.entity_id) for c in columns for p in providers)
+    return sum(1 for c in cells if c is not None and c.state == SOME_PROVEN)
+
+
 def fill(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, object]:
     """Cells per state, overall and per column group (GRID-708): see :func:`fill_counts`.
 
     ``filled`` and ``pct`` are the figure of earlier rounds, kept to compare with them: every
     non-blank cell, so "checked, not listed" is in it. ``not_disclosed`` is there only when such a
-    cell is, and is a part of ``blank``; so are the counts of operator statements, which are apart
-    from ``value_or_listed``.
+    cell is, and is a part of ``blank``, like ``some_conditions_proven``; so
+    are the counts of operator statements, which are apart from ``value_or_listed``.
     """
 
     def rate(cols: Sequence[Column]) -> dict[str, object]:
@@ -878,6 +888,8 @@ def fill(columns: Sequence[Column], providers: Sequence[Provider]) -> dict[str, 
         }
         if named := not_disclosed_count(cols, providers):
             out["not_disclosed"] = named
+        if held := some_proven_count(cols, providers):
+            out["some_conditions_proven"] = held
         return out
 
     out: dict[str, object] = {"providers": len(providers), "overall": rate(columns)}
@@ -1038,6 +1050,7 @@ def square_state(cell: Cell | None) -> str:
         "unverified": "unverified",
         OPERATOR: OPERATOR,
         NOT_OFFERED: NOT_OFFERED,
+        SOME_PROVEN: SOME_PROVEN,
     }.get(cell.state, "offers")
 
 
@@ -1072,7 +1085,7 @@ def cell_kind(column: Column, entity_id: int, domain: str, registers: Collection
     cell = column.cells.get(entity_id)
     if cell is None or cell.state == "na":
         return "blank"
-    if cell.state in ("not_listed", NOT_DISCLOSED, UNCLEAR, OPERATOR, NOT_OFFERED):
+    if cell.state in ("not_listed", NOT_DISCLOSED, UNCLEAR, OPERATOR, NOT_OFFERED, SOME_PROVEN):
         return cell.state
     detail = cell.detail
     if (
@@ -1149,6 +1162,16 @@ def has_parent_group(columns: Iterable[Column], entity_id: int | None = None) ->
     )
 
 
+def has_conditions(columns: Iterable[Column], entity_id: int | None = None) -> bool:
+    """Whether a cell (of ``entity_id``) shows proven conditions of its rule."""
+    return any(
+        CONDITIONS_DETAIL in cell.detail
+        for c in columns
+        for e, cell in c.cells.items()
+        if entity_id is None or e == entity_id
+    )
+
+
 def _attr(values: Iterable[str]) -> str:
     """Facet values as an escaped JSON array: labels may contain any separator."""
     return html.escape(
@@ -1171,7 +1194,7 @@ def provider_facets(columns: Sequence[Column]) -> dict[str, dict[int, set[str]]]
     facets: dict[str, dict[int, set[str]]] = {k: {} for k in FILTERS}
     for c in columns:
         for eid, cell in c.cells.items():
-            if cell.state in (NOT_OFFERED, UNCLEAR):
+            if cell.state in (NOT_OFFERED, UNCLEAR, SOME_PROVEN):
                 continue
             if c.group == "services":
                 facets["service"].setdefault(eid, set()).add(c.label)
@@ -1322,7 +1345,8 @@ def render_map(
                 if fid:
                     states = [c.cells[p.entity_id].state for c in cs if p.entity_id in c.cells]
                     said = states.count(OPERATOR)
-                    n = len(states) - said - states.count(NOT_OFFERED) - states.count(UNCLEAR)
+                    n = len(states) - said
+                    n -= sum(states.count(s) for s in (NOT_OFFERED, UNCLEAR, SOME_PROVEN))
                     shown = " + ".join([str(n)] * bool(n) + [f"{said} operator"] * bool(said))
                     out.append(f'<td class="famsum famhidden"{mark}>{shown}</td>')
         out.append("</tr>")

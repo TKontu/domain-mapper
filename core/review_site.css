@@ -149,3 +149,7 @@ td.cell[style]{filter:saturate(.6) brightness(1.08)}
 .mx td .op{top:3px;right:3px}.legend .key .sq{--e:var(--edge)}
 .tip .said{margin:6px 0 0;padding-top:5px;border-top:1px solid var(--line);color:var(--ink)}
 /*]op*/
+/*cp[*/:root{--k-some:#0e7f86}:root[data-theme=dark]{--k-some:#35aab2}
+[data-c=some_proven]{--f:linear-gradient(to top,var(--k-some) 45%,transparent 45%);--e:var(--k-some);--t:color-mix(in srgb,var(--k-some) 14%,var(--panel))}
+.cond{font-size:12px;margin:-4px 0 10px;padding:0 10px}.cond b{display:block;color:var(--muted)}
+/*]cp*/

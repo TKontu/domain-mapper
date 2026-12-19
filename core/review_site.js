@@ -8,6 +8,11 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 var WORDS=__KIND_WORDS__;
 /*op[*/(function(w){for(var k in w)WORDS[k]=w[k];})(__OPERATOR_KINDS__);/*]op*/
+/*cp[*/(function(w){for(var k in w)WORDS[k]=w[k];})(__CONDITION_KINDS__);
+// the conditions of the rule for which a quote has words, each with these words
+function proof(q){var p=q.proof;if(!p)return '';
+  return '<div class="cond"><b>'+esc(p.head)+'</b>'+(p.met||[]).map(function(m){
+    return '<div>'+esc(m.n)+'. '+esc(m.text)+' <q>'+esc(m.words)+'</q></div>';}).join('')+'</div>';}/*]cp*/
 var D=null;var el=document.getElementById('cap-data');if(el){D=JSON.parse(el.textContent);}
 window.rsTheme=function(){var d=root.dataset.theme==='dark'?'light':'dark';root.dataset.theme=d;
   try{localStorage.setItem('rs-theme',d);}catch(e){}};
@@ -53,6 +58,7 @@ function openKey(k){
   h+=row('Support',esc(d.support||''));h+=row('Run id',esc(d.run_id||o.run_id||''));h+=row('Item',esc(d.item||''));
   h+=row('Checked',esc(d.check_date||(o.assessed_at?String(o.assessed_at).slice(0,10):'')));h+=row('Register sha',esc(d.register_sha256||''));
   h+=row('Unit rule',esc(d.unit_reason||''));
+/*cp[*/  h+=row('Conditions',esc(d.conditions&&d.conditions.note||''));/*]cp*/
   h+='</dl>';
   (d.matches||[]).forEach(function(m){h+='<blockquote><b>'+esc(m.register)+'</b> '+esc(m.register_id||'')+' '+esc(m.status||'')
     +'<br>'+esc(m.scope||'')+'<br>'+link(m.source_url)+'</blockquote>';});
@@ -70,8 +76,8 @@ function openKey(k){
 /*]op*/
   var qs=d.quotes||[];
   if(qs.length){h+='<h3>Quotes'+(d.shown?': '+esc(d.shown):' ('+qs.length+')')+'</h3>';}
-  qs.forEach(function(q){h+='<blockquote>\u201c'+marked(q.quote,d.statement||c.v)+'\u201d<br><small>'+link(q.url)
-    +(q.date?' \u00b7 snapshot '+esc(String(q.date).slice(0,10)):'')+(q.tier?' \u00b7 '+esc(q.tier):'')+'</small></blockquote>';});
+  qs.forEach(function(q){h+='<blockquote>\u201c'+marked(q.quote,/*cp[*/kind==='some_proven'?'':/*]cp*/d.statement||c.v)+'\u201d<br><small>'+link(q.url)
+    +(q.date?' \u00b7 snapshot '+esc(String(q.date).slice(0,10)):'')+(q.tier?' \u00b7 '+esc(q.tier):'')+'</small></blockquote>';/*cp[*/h+=proof(q);/*]cp*/});
   if(!qs.length&&!(d.matches||[]).length){h+='<p class="lede">'+esc(d.why||c.t||'No source supports a value here.')+'</p>';}
   if(d.criterion&&p){h+='<form class="flag" method="post" action="'+esc(D.flag)+'"><input type="hidden" name="entity" value="'+esc(p.id)
     +'"><input type="hidden" name="criterion" value="'+esc(d.criterion)+'"><input name="reason" required placeholder="what is wrong?"><button>flag</button></form>';}
@@ -81,7 +87,7 @@ window.rsOpen=openKey;
 function showTip(t){if(!t||!D){tip.style.display='none';mark(null);return;}
   var k=t.getAttribute('data-k'),c=cellOf(k)||{},col=colOf(k),p=provOf(k),d=c.d||{},q=(d.quotes||[])[0],kind=kindOf(c),v=shown(c);
   tip.innerHTML='<b>'+esc(col.label)+'</b>'+(p?'<div>'+esc(p.name)+'</div>':'')
-    +'<span class="sq" data-c="'+esc(kind)+'"></span> '+esc(WORDS[kind])+(v&&kind!=='not_listed'?': '+esc(v):'')
+    +'<span class="sq" data-c="'+esc(kind)+'"></span> '+esc(WORDS[kind])+(v&&kind!=='not_listed'/*cp[*/&&kind!=='some_proven'/*]cp*/?': '+esc(v):'')
     +(c.s==='inferred'||c.s==='unverified'?' \u00b7 '+c.s:'')+(d.statements?' \u00b7 '+esc(d.statements):'')
     +(q?'<q>\u201c'+esc(String(q.quote).slice(0,160))+'\u201d</q><small>'+esc(host(q.url))+'</small>':'')
     +(!q&&!d.matches/*op[*/&&!d.operator/*]op*/&&d.why?'<small>'+esc(d.why)+'</small>':'')
