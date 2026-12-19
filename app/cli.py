@@ -99,6 +99,7 @@ import json
 import math
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import time
@@ -214,6 +215,7 @@ from core import capability_map as capability_map_mod
 from core import cell_flag as cell_flag_mod
 from core import document_owner as document_owner_mod
 from core import dossier_extract as dossier_extract_mod
+from core import entity_duplicates as entity_duplicates_mod
 from core import entity_merge as entity_merge_mod
 from core import label_judge as label_judge_mod
 from core import operator_statements as operator_statements_mod
@@ -15385,6 +15387,79 @@ def entity_merge(
     typer.echo(f"conflicts {len(plan.conflicts)}")
     if out is not None:
         _write_atomic(out, json.dumps(plan.as_dict(), indent=2) + "\n")
+
+
+@app.command(
+    name="entity-duplicates", help="List pairs of entities with the same page text (read-only)."
+)
+def entity_duplicates(
+    scope: ScopeOpt,
+    status: Annotated[
+        str | None, typer.Option("--status", help="Only pairs where a side has this status.")
+    ] = None,
+    min_shared: Annotated[
+        int, typer.Option("--min-shared", help="Fewest distinct texts both must have.")
+    ] = entity_duplicates_mod.DEFAULT_MIN_SHARED,
+    min_share: Annotated[
+        float, typer.Option("--min-share", help="Least share of the smaller entity's texts, 0-1.")
+    ] = entity_duplicates_mod.DEFAULT_MIN_SHARE,
+    out: Annotated[Path | None, typer.Option("--out", help="Also write the pairs as JSON.")] = None,
+) -> None:
+    """DEDUPE-778 report (:mod:`core.entity_duplicates`); merges nothing.
+
+    Two lines per pair, strongest first: ids, statuses, shared and distinct text counts and share,
+    then the dry-run ``entity-merge`` command that folds the side with less text. The last line is
+    ``pairs N``. The database is opened as it is: no table or column is created, so a missing or
+    older store exits 2, like a bad argument.
+    """
+    try:
+        entity_duplicates_mod.check_options(min_shared, min_share, status)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from None
+    settings = _load(scope)
+    scope_id = _load_pack_or_exit(scope).scope.id
+    try:
+        url = make_url(settings.database_url)
+        path = url.database if url.get_backend_name() == "sqlite" else None
+        # SQLite would create a missing file; a ``file:`` URI says itself whether it may.
+        if path and not path.startswith("file:") and not Path(path).exists():
+            typer.echo("error: the database file does not exist", err=True)
+            raise typer.Exit(2)
+        engine = create_db_engine(settings.database_url)
+        try:
+            pairs = entity_duplicates_mod.find_duplicates(
+                engine, scope_id, min_shared=min_shared, min_share=min_share, status=status
+            )
+        finally:
+            engine.dispose()
+    except SQLAlchemyError as exc:  # URL never echoed
+        typer.echo(f"error: database unavailable ({type(exc).__name__})", err=True)
+        raise typer.Exit(2) from None
+    records: list[dict[str, Any]] = []
+    for p in pairs:
+        hint = (
+            f"uv run landscape entity-merge --scope {shlex.quote(str(scope))}"
+            f" --source {p.source} --into {p.into}"
+        )
+        typer.echo(
+            f"entities {p.first} {p.second} status {p.first_status} {p.second_status}"
+            f" shared {p.shared} distinct {p.first_texts} {p.second_texts} share {p.share:.3f}"
+        )
+        typer.echo(f"  dry run: {hint}")
+        records.append(
+            {
+                "entities": [p.first, p.second],
+                "statuses": [p.first_status, p.second_status],
+                "shared": p.shared,
+                "distinct": [p.first_texts, p.second_texts],
+                "share": p.share,
+                "merge_dry_run": hint,
+            }
+        )
+    typer.echo(f"pairs {len(pairs)}")
+    if out is not None:
+        _write_atomic(out, json.dumps({"pairs": records}, indent=2) + "\n")
 
 
 # --- certificate-lookup (CERT-715) ------------------------------------------------------------
