@@ -57,7 +57,7 @@ Reading more pages settled 6 of the 12, and only 2 need an assessment instead of
 
 ## Unloading the local model (`LLMUNLOAD-780`)
 
-With a plain model name the model server picks the card, and the gateway unloads only the exact card id; the plain name gets HTTP 404. The model of round 780 was still loaded 30 minutes later (not gone, as first recorded) and was unloaded by its exact id. With PR #1597 the development run above ended with `unloaded c0.gemma-26b` after a claim on the plain name. Not seen live: the model on both cards, and another holder.
+With a plain model name the model server picks the card, and the gateway unloads only the exact card id; the plain name gets HTTP 404. The model of round 780 was still loaded 30 minutes later (not gone, as first recorded) and was unloaded by its exact id. With the first version of PR #1597 the development run above ended with `unloaded c0.gemma-26b` after a claim on the plain name. The review then found that another project's copy could be unloaded when the model is on both cards; the merged version fixes this. The merged version has passed its tests (with fakes) but has not been seen live yet: lane `unload781` is queued for a card. The model on both cards and another holder have not been seen live at all.
 
 ## What carries over to another scope pack
 
