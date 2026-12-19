@@ -79,6 +79,7 @@ class Fake:
         self.hang = threading.Event()
         self.hang.set()
         self.leases = None  # None: the lease just granted, and nothing else
+        self.loaded = None  # ids in the broker's view of llama-swap; None: it cannot see it
         self.state_body = None
         self.claims = []
         self.held = {"theirs"}  # "released" is logged when a lease in here ends
@@ -107,7 +108,10 @@ class Fake:
                     leases = fake.leases
                     if leases is None:
                         leases = [lease("mine", *fake.claims)]
-                    body = json.dumps({"leases": leases}).encode()
+                    ok = fake.loaded is not None
+                    rows = [{"model": ident, "state": "ready"} for ident in fake.loaded or []]
+                    swap = {"ok": ok, "models": rows}
+                    body = json.dumps({"leases": leases, "llamaswap": swap}).encode()
                 self.answer(200, body)
 
             def do_DELETE(self):
@@ -156,11 +160,21 @@ class Fake:
         return [line for line in self.log if line.startswith("POST")]
 
 
-def lease(ident, *claims, state="granted", models=None):
+def lease(ident, *claims, state="granted", models=None, resolved=None):
     row = {"id": ident, "state": state, "claims": list(claims)}
     if models is not None:
         row["models"] = list(models)
+    if resolved is not None:
+        row["resolved"] = [f"llm={model}" for model in resolved]
     return row
+
+
+def plain(ident, resolved="small-model", **more):
+    """A lease on the plain name: ``models`` keeps it, ``resolved`` names the card once known."""
+    row = lease(ident, "llm=small-model", models=["small-model"], resolved=[resolved], **more)
+    key = "c0.small-model" if resolved == "small-model" else resolved
+    claim = {"t": "svc", "name": "llm", "key": key, "model": "small-model", "external": 1}
+    return row | {"granted_claims": [claim]}
 
 
 @pytest.fixture
@@ -661,34 +675,171 @@ def test_a_run_killed_in_the_queue_does_not_start_later(fake, env, tmp_path):
     assert over.exists() and not mark.exists()
 
 
-# GQ-745: card-less llm= claims resolve to $GQ_MODELS / $GQ_MODEL and lease.models.
-def test_cardless_claim_unloads_granted_gq_model(fake, env):
-    env.update(FAKE_GQ_MODEL="c2.plain-model", FAKE_GQ_MODELS="c2.plain-model")
-    fake.leases = [lease("mine", "llm=plain-model", models=["c2.plain-model"])]
-    done = run(env, "llm=plain-model")
-    assert done.returncode == 0
-    assert fake.log == ["granted", "GET /state", f"POST {UNLOAD}/c2.plain-model", "released"]
+# GQ-745, LLMUNLOAD-780: $GQ_MODEL(S) and lease.models keep the plain name of a card-less claim; the
+# gateway unloads only the exact id, which the loaded list and lease.resolved give.
+OTHER = "c0.small-model"
 
 
-def test_multi_model_claim_unloads_gq_models_in_order_and_deduped(fake, env):
-    env["FAKE_GQ_MODELS"] = "c2.m1,c0.m2,c2.m1"
-    fake.leases = [lease("mine", "llm=m1", "llm=m2", models=["c2.m1", "c0.m2"])]
+@pytest.fixture
+def plain_env(env):
+    return dict(env, FAKE_GQ_MODEL="small-model", FAKE_GQ_MODELS="small-model")
+
+
+@pytest.mark.parametrize("resolved", ["small-model", MODEL], ids=["card unknown", "card known"])
+def test_a_plain_claim_unloads_the_exact_id_that_is_loaded(fake, plain_env, resolved):
+    fake.leases = [plain("mine", resolved)]
+    fake.loaded = ["c0.small-model-hq", MODEL, "c0.other"]
+    done = run(plain_env, "llm=small-model")
+    assert done.returncode == 0 and f"llm_run: unloaded {MODEL}" in done.stderr
+    assert fake.log == ["granted", "GET /state", f"POST {UNLOAD}/{MODEL}", "released"]
+
+
+def test_two_plain_claims_are_unloaded_in_order_and_once(fake, env):
+    env["FAKE_GQ_MODELS"] = "m1,m2,m1"
+    mine = lease("mine", "llm=m1", "llm=m2", models=["m1", "m2"], resolved=["c2.m1", "c0.m2"])
+    fake.leases, fake.loaded = [mine], ["c0.m2", "c2.m1"]
     done = run(env, "llm=m1", "llm=m2")
     assert done.returncode == 0
     assert fake.posts == [f"POST {UNLOAD}/c2.m1", f"POST {UNLOAD}/c0.m2"]
 
 
-def test_another_granted_lease_holding_resolved_model_prevents_unload(fake, env, mod):
-    env.update(FAKE_GQ_MODEL="c2.plain-model", FAKE_GQ_MODELS="c2.plain-model")
-    fake.leases = [
-        lease("mine", "llm=plain-model", models=["c2.plain-model"]),
-        lease("theirs", "llm=plain-model", models=["c2.plain-model"]),
-        lease("queued", "llm=plain-model", state="queued", models=["c2.plain-model"]),
-    ]
-    assert mod.holders("c2.plain-model") == {"mine", "theirs"}
-    done = run(env, "llm=plain-model")
+def test_a_lease_and_a_loaded_list_that_disagree_unload_nothing(fake, plain_env):
+    fake.leases, fake.loaded = [plain("mine", OTHER)], [MODEL]
+    done = run(plain_env, "llm=small-model", cmd=py("raise SystemExit(7)"))
+    assert done.returncode == 7 and fake.posts == []
+    assert "NOT unloaded: small-model" in done.stderr
+    assert OTHER in done.stderr and f"--unload {MODEL}" in done.stderr
+
+
+@pytest.mark.parametrize("resolved", ["small-model", MODEL], ids=["card unknown", "card known"])
+def test_a_plain_name_loaded_on_both_cards_stays_on_both(fake, plain_env, resolved):
+    fake.leases, fake.loaded = [plain("mine", resolved)], [OTHER, MODEL]
+    done = run(plain_env, "llm=small-model")
     assert done.returncode == 0 and fake.posts == []
-    assert "NOT unloaded: c2.plain-model: another lease holds it" in done.stderr
+    assert "NOT unloaded: small-model" in done.stderr
+    assert f"--unload {OTHER}" in done.stderr and f"--unload {MODEL}" in done.stderr
+
+
+@pytest.mark.parametrize(
+    ("theirs", "holds"),
+    [
+        (plain("theirs"), True),
+        (plain("theirs", MODEL), True),
+        (plain("theirs", OTHER), False),
+        (plain("theirs", state="queued"), False),
+        (lease("theirs", f"llm={MODEL}", models=[MODEL], resolved=[MODEL]), True),
+        (lease("theirs", f"llm={OTHER}", models=[OTHER], resolved=[OTHER]), False),
+    ],
+    ids=["plain", "plain, same card", "plain, other card", "queued", "exact", "exact, other card"],
+)
+@pytest.mark.parametrize("claim", ["small-model", MODEL], ids=["claim plain", "claim exact"])
+def test_who_else_holds_the_model(fake, env, claim, theirs, holds):
+    env.update(FAKE_GQ_MODEL=claim, FAKE_GQ_MODELS=claim)
+    mine = lease("mine", f"llm={claim}", models=[claim], resolved=[MODEL])
+    fake.leases, fake.loaded = [mine, theirs], [MODEL]
+    done = run(env, f"llm={claim}")
+    assert done.returncode == 0
+    assert fake.posts == ([] if holds else [f"POST {UNLOAD}/{MODEL}"])
+    assert (f"NOT unloaded: {MODEL}: another lease" in done.stderr) is holds
+
+
+@pytest.mark.parametrize("seen", [[OTHER, MODEL], None], ids=["both loaded", "nothing visible"])
+@pytest.mark.parametrize("by_hand", [False, True], ids=["run", "by hand"])
+def test_the_card_noted_for_another_lease_can_be_wrong(fake, mod, capsys, seen, by_hand):
+    """Their plain claim is noted on the other card, but our card may be the one that serves it."""
+    mine = lease("mine", f"llm={MODEL}", models=[MODEL], resolved=[MODEL])
+    fake.leases, fake.loaded = [plain("theirs", OTHER)] + [mine] * (not by_hand), seen
+    assert mod.unload(MODEL, None if by_hand else "mine") is False
+    assert fake.posts == [] and "another lease holds it" in capsys.readouterr().err
+
+
+def test_an_exact_claim_on_the_other_card_is_never_in_doubt(fake, mod):
+    mine = lease("mine", f"llm={MODEL}", resolved=[MODEL])
+    fake.leases, fake.loaded = [mine, lease("theirs", f"llm={OTHER}", resolved=[OTHER])], None
+    assert mod.unload(MODEL, "mine") is True
+
+
+def test_a_model_that_has_already_left_is_done(fake, mod, monkeypatch, capsys):
+    monkeypatch.setattr(mod, "LOADED_LIST_AGE_S", 0)
+    fake.leases, fake.loaded = [plain("mine", MODEL)], ["c0.other"]
+    assert mod.unload("small-model", "mine") is True
+    err = capsys.readouterr().err
+    assert "small-model" in err and "already left" in err and "NOT unloaded" not in err
+    assert fake.posts == []
+
+
+def test_a_model_loaded_a_moment_ago_is_looked_for_again(fake, mod, monkeypatch):
+    """The broker reads the loaded models every 10 s: a short run can end before it sees its own."""
+    fake.leases, fake.loaded = [plain("mine")], []
+    waits = []
+    monkeypatch.setattr(mod.time, "sleep", lambda s: (waits.append(s), fake.loaded.append(MODEL)))
+    assert mod.unload("small-model", "mine") is True
+    assert waits == [12.0]
+    assert fake.log == ["GET /state", "GET /state", f"POST {UNLOAD}/{MODEL}"]
+
+
+def test_an_exact_id_is_not_looked_for_again(fake, mod, monkeypatch):
+    fake.leases, fake.loaded = [lease("mine", f"llm={MODEL}", resolved=[MODEL])], []
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: pytest.fail("waited"))
+    assert mod.unload(MODEL, "mine") is True
+    assert fake.log == ["GET /state", f"POST {UNLOAD}/{MODEL}"]
+
+
+def test_a_broker_that_cannot_see_the_gateway_leaves_the_lease_to_name_the_id(fake, plain_env):
+    fake.leases = [plain("mine", MODEL)]
+    run(plain_env, "llm=small-model")
+    assert fake.posts == [f"POST {UNLOAD}/{MODEL}"]
+
+
+def test_a_plain_name_that_nothing_resolves_unloads_nothing(fake, plain_env):
+    fake.leases = [plain("mine")]
+    done = run(plain_env, "llm=small-model")
+    assert done.returncode == 0 and fake.posts == []
+    assert "NOT unloaded: small-model" in done.stderr and "--unload small-model" in done.stderr
+    assert "shows the loaded models" in done.stderr and "exact id" in done.stderr
+
+
+def test_an_exact_id_without_a_card_needs_no_loaded_list(fake, env):
+    mine = lease("mine", "llm=both-cards", resolved=["both-cards"])
+    mine["granted_claims"] = [{"t": "svc", "name": "llm", "key": "both-cards"}]
+    fake.leases = [mine]
+    run(env, "llm=both-cards")
+    assert fake.posts == [f"POST {UNLOAD}/both-cards"]
+
+
+def test_a_plain_claim_with_the_broker_down(fake, plain_env):
+    plain_env["GQ_URL"] = "http://127.0.0.1:9"
+    done = run_quick(plain_env, 1, "llm=small-model", cmd=py("raise SystemExit(5)"))
+    assert done.returncode == 5 and fake.posts == []
+    assert "broker" in done.stderr and "--unload small-model" in done.stderr
+
+
+def test_a_plain_claim_whose_lease_has_ended_unloads_nothing(fake, plain_env):
+    fake.leases, fake.loaded = [], [MODEL]
+    done = run(plain_env, "llm=small-model")
+    assert "NOT unloaded" in done.stderr and f"--unload {MODEL}" in done.stderr
+    assert fake.posts == []
+
+
+def test_an_exact_id_without_a_card_is_unloaded_under_its_own_name(fake, env):
+    fake.leases, fake.loaded = (
+        [lease("mine", "llm=both-cards", resolved=["both-cards"])],
+        ["both-cards"],
+    )
+    run(env, "llm=both-cards")
+    assert fake.posts == [f"POST {UNLOAD}/both-cards"]
+
+
+def test_manual_unload_of_a_plain_name(fake, mod, capsys):
+    fake.leases, fake.loaded = [], [OTHER, MODEL]
+    assert mod.main(["--unload", "small-model"]) == 1 and fake.posts == []
+    err = capsys.readouterr().err
+    assert f"--unload {OTHER}" in err and f"--unload {MODEL}" in err
+    fake.leases, fake.loaded = [plain("theirs")], [MODEL]
+    assert mod.main(["--unload", "small-model"]) == 1 and fake.posts == []
+    fake.leases = []
+    assert mod.main(["--unload", "small-model"]) == 0
+    assert fake.posts == [f"POST {UNLOAD}/{MODEL}"]
 
 
 def test_inherited_gq_model_and_gq_models_are_stripped(fake, env):

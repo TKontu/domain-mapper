@@ -67,9 +67,13 @@ python3 scripts/llm_run.py -c llm=<model-id> -e 40m -n "<what>" -- bash run_swee
 
 - When the command ends (success, failure, SIGINT, SIGTERM), it unloads each `llm=` model of the
   lease before gq releases it, and returns the command's exit code (128 + N after signal N).
+- With a plain model name the model server chooses the card, and the gateway unloads only the exact id
+  (`c0.<model-id>`). The script finds that id in the broker's state. A model that has already left
+  needs no unload, and the run says so.
 - It leaves the model loaded, and says so, when another lease holds the same model (its last holder
-  unloads), when the broker does not answer, or when the lease is gone. A failed unload prints
-  `NOT unloaded` with the manual step; a run is not done until that step is.
+  unloads), when the broker does not answer or cannot tell the card, when a plain name is loaded on
+  both cards, or when the lease is gone. A failed unload prints `NOT unloaded` with the manual step;
+  a run is not done until that step is.
 - The gateway address and key come from the environment or the `.env` of this or the main checkout.
 - **No idle lease:** when the model server is down, or the run is only waiting (for another service,
   a decision, a retry much later), stop the run so that its lease is released, and start it again
@@ -84,7 +88,7 @@ python3 scripts/llm_run.py -c llm=<model-id> -e 40m -n "<what>" -- bash run_swee
 - SIGKILL cannot be caught. After a killed run, check `gq status`; when no lease holds the model:
 
 ```sh
-python3 scripts/llm_run.py --unload <model-id>   # your own model's exact id, never empty
+python3 scripts/llm_run.py --unload <model-id>   # your own model, best its exact id; never empty
 ```
 
 Never call the gateway's unload address yourself: **without a model id it unloads the models of
