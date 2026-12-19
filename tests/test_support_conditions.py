@@ -1,4 +1,6 @@
-"""TOPICQ-779: ``landscape support-check`` judges each condition of a criterion's rule separately."""
+"""TOPICQ-779: ``landscape support-check`` judges each condition of a criterion's rule separately.
+
+QUOTE-780: a "yes" counts only with words that stand in the judged quote."""
 
 from __future__ import annotations
 
@@ -26,6 +28,7 @@ from tests.test_support_check import (
     DEFINED,
     OFFERING,
     RUBRIC,
+    TEXT,
     YES,
     SeqLLM,
     _answers,
@@ -41,6 +44,8 @@ from tests.test_understand import EXAMPLE_SCOPE, engine, seed  # noqa: F401
 
 CONDITIONS = ["The terms are published in full.", "The terms carry a date."]
 REWORDED = [CONDITIONS[0], "The terms carry a date of issue."]
+WORDS = "general terms are published"  # stands in TEXT, the quote of every fixture cell
+NOT_IN_QUOTE = "dated 1 March"
 
 
 def _rubric(conditions: list[Any], cid: str = CRIT.id) -> Rubric:
@@ -61,8 +66,19 @@ def _with() -> Rubric:
     return _rubric(CONDITIONS)
 
 
-def _reply(*conditions: str, about: str = "yes") -> dict[str, Any]:
-    return {**{f"condition_{n}": a for n, a in enumerate(conditions, 1)}, sc.ABOUT: about}
+def _reply(*conditions: str, about: str = "yes", words: str = WORDS) -> dict[str, Any]:
+    """A reply that copies ``words`` for every "yes"."""
+    out: dict[str, Any] = {}
+    for n, answer in enumerate(conditions, 1):
+        out[f"condition_{n}_words"] = words if answer == "yes" else ""
+        out[f"condition_{n}"] = answer
+    return {**out, sc.ABOUT: about}
+
+
+def _v1(version: str) -> str:
+    """The version the same answers had before the judge copied words."""
+    assert version.count("-cond-v2-") == 1
+    return version.replace("-cond-v2-", "-cond-v1-")
 
 
 def _check(engine, replies: list[object], rubric: Rubric, **kw: Any) -> sc.Counts:  # noqa: F811
@@ -116,11 +132,25 @@ def test_prompt_lists_numbered_conditions_outside_the_untrusted_block() -> None:
     assert "QUOTE" in evidence and CONDITIONS[0] not in evidence
 
 
-def test_schema_asks_one_answer_per_condition() -> None:
+def test_prompt_asks_for_the_words_of_the_quote_and_lets_only_them_decide() -> None:
+    rubric = _with()
+    prompt = sc.build_prompt(_crit(rubric), "strong", "E", _item(), rubric.offerings)
+    head = " ".join(prompt.partition(sc.EVIDENCE_BEGIN)[0].split())
+    assert "condition_1_words" in head and "condition_2_words" in head
+    assert "shortest continuous stretch of the quote that by itself shows" in head
+    assert "word for word" in head and "in the language of the quote" in head
+    assert "not from the chunk or the context" in head
+    assert "The chunk only tells who and what the quote is about." in head
+    assert "read in its chunk" not in head  # it let the text around the quote decide
+
+
+def test_schema_asks_one_answer_and_its_words_per_condition() -> None:
     schema: Any = sc.response_schema(2)
-    keys = ["condition_1", "condition_2", sc.ABOUT]
+    keys = ["condition_1_words", "condition_1", "condition_2_words", "condition_2", sc.ABOUT]
     assert list(schema["properties"]) == keys and schema["required"] == keys
     assert schema["additionalProperties"] is False
+    assert schema["properties"]["condition_1_words"] == {"type": "string"}
+    assert schema["properties"]["condition_1"]["enum"] == list(sc.ANSWERS)
 
 
 def test_criterion_without_conditions_is_unchanged_byte_for_byte() -> None:
@@ -155,6 +185,8 @@ def test_requires_and_conditions_show_both() -> None:
     prompt = sc.build_prompt(_crit(rubric, DEFINED.id), "strong", "E", _item(), rubric.offerings)
     assert f"What the service is: {OFFERING.definition}\n" in prompt
     assert f"1. {CONDITIONS[0]}\n" in prompt and "every part of the definition" in prompt
+    # the definition says what the quote must be about; the conditions are met by its words
+    assert "only if the quote, read in its chunk, is about this service" in prompt
     assert sc.SUPPORTS not in prompt
 
 
@@ -174,7 +206,85 @@ def test_requires_and_conditions_show_both() -> None:
 )
 @pytest.mark.parametrize("about", sc.ANSWERS)
 def test_code_combines_the_condition_answers(answers, supports, about) -> None:
-    assert sc.parse(_reply(*answers, about=about), 2) == {sc.SUPPORTS: supports, sc.ABOUT: about}
+    combined = {sc.SUPPORTS: supports, sc.ABOUT: about}
+    assert sc.parse(_reply(*answers, about=about), 2, TEXT) == (combined, 0)
+
+
+QUOTE = "Response within 24 hours - guaranteed,\nalso on public holidays."
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "within 24 hours",
+        QUOTE,
+        "WITHIN 24 Hours",  # case
+        "  hours -  guaranteed, also on ",  # spacing
+        '"24 hours guaranteed also on"',  # punctuation
+        f"24 hours {chr(0x2013)} guaranteed...",  # another dash, trailing dots
+    ],
+)
+def test_a_yes_counts_with_words_that_stand_in_the_quote(words) -> None:
+    assert sc.parse(_reply("yes", words=words), 1, QUOTE) == (YES, 0)
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "",
+        " \n",
+        "...",
+        "-",  # stands in the quote, but is no word
+        "_",
+        "within 48 hours",
+        "hours within 24 guaranteed, also on public holidays",  # its words in another order
+        "Response within 24 hours also on public holidays",  # not continuous
+        "They answer in one day",  # a paraphrase
+    ],
+)
+def test_a_yes_without_words_of_the_quote_counts_as_no(words) -> None:
+    refused = {sc.SUPPORTS: "no", sc.ABOUT: "yes"}
+    assert sc.parse(_reply("yes", words=words), 1, QUOTE) == (refused, 1)
+    assert sc.parse(_reply("yes", "unsure", words=words), 2, QUOTE) == (refused, 1)
+
+
+@pytest.mark.parametrize("answer", ["no", "unsure"])
+@pytest.mark.parametrize("words", ["within 24 hours", "within 48 hours"])
+def test_words_given_without_a_yes_are_ignored(answer, words) -> None:
+    reply = {**_reply(answer), "condition_1_words": words}
+    assert sc.parse(reply, 1, QUOTE) == ({sc.SUPPORTS: answer, sc.ABOUT: "yes"}, 0)
+
+
+def test_words_that_stand_only_in_the_chunk_do_not_count(engine) -> None:  # noqa: F811
+    (aid,) = _fixture(engine, cells=1)
+    with Session(engine) as s, s.begin():
+        s.execute(sa.update(EvidenceRow).values(quote="terms page of this site"))
+    counts = _check(engine, [_reply("yes", "yes")], _with())  # WORDS stand in the chunk, TEXT
+    assert (counts.errors, counts.yes_without_words) == (0, 2)
+    assert [(r[2], r[3]) for r in _answers(engine)] == [(sc.SUPPORTS, "no"), (sc.ABOUT, "yes")]
+    assert _verdict(engine, aid, _with()) == sc.REFUTED
+
+
+def test_count_line_names_the_yes_answers_without_words(engine) -> None:  # noqa: F811
+    _fixture(engine, cells=3)
+    half = {**_reply("yes", "yes"), "condition_2_words": NOT_IN_QUOTE}
+    invalid = _reply("yes", "yes", about="maybe", words=NOT_IN_QUOTE)
+    counts = _check(engine, [_reply("yes", "yes"), half, invalid], _with())
+    assert counts.yes_without_words == 1
+    assert counts.line() == (
+        "quotes 3 skipped 0 errors 1 supports_value yes 1 no 1 unsure 0"
+        " about_entity yes 2 no 0 unsure 0 yes_without_words 1"
+    )
+
+
+def test_count_line_is_unchanged_without_conditions(engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    counts = _check(engine, [YES], RUBRIC)
+    assert counts.yes_without_words is None
+    assert counts.line() == (
+        "quotes 1 skipped 0 errors 0 supports_value yes 1 no 0 unsure 0"
+        " about_entity yes 1 no 0 unsure 0"
+    )
 
 
 @pytest.mark.parametrize(
@@ -188,7 +298,12 @@ def test_code_combines_the_condition_answers(answers, supports, about) -> None:
         _reply("yes", "maybe"),
         {**_reply("yes"), "condition_2": True},
         {**_reply("yes", "yes"), sc.SUPPORTS: "yes"},
-        {"condition_1": "yes", "condition_2": "yes"},  # about_entity missing
+        {k: v for k, v in _reply("yes", "yes").items() if k != sc.ABOUT},
+        {"condition_1": "yes", "condition_2": "yes", sc.ABOUT: "yes"},  # no words asked: v1
+        {k: v for k, v in _reply("yes", "no").items() if k != "condition_2_words"},
+        {**_reply("yes", "no"), "condition_2_words": None},  # not excused by the "no"
+        {**_reply("yes", "yes"), "condition_1_words": [WORDS]},
+        {**_reply("yes", "yes"), "condition_3_words": ""},
         _reply("no", "Yes"),  # a "no" does not excuse an invalid answer
     ],
 )
@@ -280,6 +395,40 @@ def test_reader_without_the_pack_never_mixes_answers(engine, capped) -> None:  #
     assert _verdict(engine, aid, None) == sc.REFUTED
 
 
+@pytest.mark.parametrize("capped", [False, True])
+def test_answers_given_without_words_no_longer_count(engine, capped) -> None:  # noqa: F811
+    (aid,) = _fixture(engine, cells=1)
+    if capped:
+        _capped(engine, aid)
+    rubric, versions = _with(), sc.judge_versions(_with())
+    _old(engine, aid, YES, _v1(versions[CRIT.id][capped]))
+    assert _verdict(engine, aid, rubric) == sc.UNCHECKED
+    summary = sc.summarise(engine, "judge-model", versions=versions)
+    assert summary.verdicts[sc.UNCHECKED] == 1
+    assert list(sc.iter_review(engine, sc.CONFIRMED, versions=versions)) == []
+    counts = _check(engine, [_reply("yes", "yes")], rubric)  # asked again
+    assert (counts.quotes, counts.skipped) == (1, 0)
+    assert _verdict(engine, aid, rubric) == sc.CONFIRMED
+
+
+@pytest.mark.parametrize("capped", [False, True])
+def test_reader_without_the_pack_knows_both_condition_versions(engine, capped) -> None:  # noqa: F811
+    """Two quotes; the run with words stops after the first."""
+    (aid,) = _fixture(engine, cells=1)
+    if capped:
+        _capped(engine, aid)
+    with Session(engine) as s, s.begin():
+        cid = s.scalar(sa.select(EvidenceRow.chunk_id).where(EvidenceRow.assessment_id == aid))
+        s.add(EvidenceRow(assessment_id=aid, chunk_id=cid, quote="second", grounded=True))
+    old = _v1(sc.judge_versions(_with())[CRIT.id][capped])
+    _old(engine, aid, YES, old)
+    assert _verdict(engine, aid, None) == sc.CONFIRMED  # v1 only
+    _check(engine, [_reply("no", "yes")], _with(), limit=1)
+    assert _verdict(engine, aid, None) == sc.REFUTED  # v1 does not fill in the second quote
+    _old(engine, aid, YES, old)
+    assert _verdict(engine, aid, None) == sc.CONFIRMED  # the newest answer decides
+
+
 def test_reader_without_the_pack_keeps_capped_and_uncapped_apart(engine) -> None:  # noqa: F811
     (aid,) = _fixture(engine, cells=1)
     _check(engine, [_reply("yes", "yes")], _with())
@@ -331,6 +480,8 @@ def test_cli_support_check_review_and_export(monkeypatch, tmp_path: Path, engine
         s.execute(sa.update(AssessmentRow).values(status="standard", extractor_model="alpha-1"))
     _cli_env(monkeypatch, tmp_path, engine)
     _check(engine, [YES] * 3, RUBRIC)
+    version = sc.judge_versions(_with())[CRIT.id][0]
+    _old(engine, confirmed, YES, _v1(version))
     scope = _scope(tmp_path, CONDITIONS)
 
     def run(*args: str) -> str:
@@ -351,17 +502,33 @@ def test_cli_support_check_review_and_export(monkeypatch, tmp_path: Path, engine
     unchecked, yes = ("unchecked", "unverified"), ("confirmed", "published")
     assert published() == {confirmed: unchecked, refuted: unchecked, other: yes}
     record = tmp_path / "o.json"
-    llm = SeqLLM([_reply("yes", "yes"), _reply("yes", "no")])
+    # the second quote does not hold the words copied for its second condition
+    without = {**_reply("yes", "yes"), "condition_2_words": NOT_IN_QUOTE}
+    llm = SeqLLM([_reply("yes", "yes"), without])
     with mock.patch.object(cli, "_make_support_check_llm", return_value=llm):
         output = run("support-check", "--out", str(record))
     assert "quotes 2 skipped 1 errors 0" in output
+    assert "about_entity yes 2 no 0 unsure 0 yes_without_words 1\n" in output
     assert "cells 3 confirmed 2 refuted 1 unsure 0 unchecked 0" in output
     assert f"refuted assessment {refuted} criterion {CRIT.id}" in output
-    version = sc.judge_versions(_with())[CRIT.id][0]
-    assert json.loads(record.read_text())["prompt_versions"] == [version]
+    written = json.loads(record.read_text())
+    assert written["prompt_versions"] == [version] and written["yes_without_words"] == 1
     assert published() == {confirmed: yes, refuted: ("refuted", "unverified"), other: yes}
     review = ("support-review", "--out", str(tmp_path / "r.md"))
     assert "cells 1 verdict refuted" in run(*review)
     _scope(tmp_path, REWORDED)
     assert published() == {confirmed: unchecked, refuted: unchecked, other: yes}
     assert "cells 0 verdict refuted" in run(*review)
+
+
+def test_cli_output_is_unchanged_without_conditions(monkeypatch, tmp_path: Path, engine) -> None:  # noqa: F811
+    _fixture(engine, cells=1)
+    _cli_env(monkeypatch, tmp_path, engine)
+    record = tmp_path / "o.json"
+    with mock.patch.object(cli, "_make_support_check_llm", return_value=SeqLLM([YES])):
+        res = CliRunner().invoke(
+            cli.app, ["support-check", "--scope", str(EXAMPLE_SCOPE), "--out", str(record)]
+        )
+    assert res.exit_code == 0, res.output
+    assert "yes_without_words" not in res.output
+    assert "yes_without_words" not in json.loads(record.read_text())
