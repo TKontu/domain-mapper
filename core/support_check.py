@@ -34,7 +34,13 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
 
 from core.assess import EVIDENCE_BEGIN, EVIDENCE_END, format_evidence
-from core.assessment_store import AssessmentRow, EvidenceRow, UtcDateTime, iter_current_assessments
+from core.assessment_store import (
+    AssessmentRow,
+    CurrentAssessment,
+    EvidenceRow,
+    UtcDateTime,
+    iter_current_assessments,
+)
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
 from core.runs import Base
@@ -294,14 +300,33 @@ class Counts:
         return " ".join(parts)
 
 
+def _evidenced_cells(
+    engine: Engine, *, rubric_version: str | None, batch_size: int
+) -> Iterator[CurrentAssessment]:
+    """Current cells with a grounded quote, in the order of :func:`iter_current_assessments`.
+
+    Read one entity at a time (keyset on the entity id), each read finished before its cells are
+    yielded: the caller writes between two items, and an open read locks SQLite (SUPPORT-778)."""
+    entity_id: int | None = None
+    while True:
+        following = sa.select(sa.func.min(AssessmentRow.entity_id))
+        if entity_id is not None:
+            following = following.where(AssessmentRow.entity_id > entity_id)
+        with engine.connect() as conn:
+            entity_id = conn.scalar(following)
+        if entity_id is None:
+            return
+        yield from [
+            c
+            for c in iter_current_assessments(
+                engine, entity_id=entity_id, rubric_version=rubric_version, batch_size=batch_size
+            )
+            if any(e.grounded for e in c.evidence)
+        ]
+
+
 def _iter_items(engine: Engine, *, rubric_version: str | None, batch_size: int) -> Iterator[Item]:
-    cells = (
-        c
-        for c in iter_current_assessments(
-            engine, rubric_version=rubric_version, batch_size=batch_size
-        )
-        if any(e.grounded for e in c.evidence)
-    )
+    cells = _evidenced_cells(engine, rubric_version=rubric_version, batch_size=batch_size)
     for batch in batched(cells, batch_size):
         by_id = {c.id: c for c in batch}
         stmt = (
@@ -324,7 +349,10 @@ def _iter_items(engine: Engine, *, rubric_version: str | None, batch_size: int) 
 def iter_items(
     engine: Engine, *, rubric_version: str | None = None, batch_size: int = BATCH
 ) -> Iterator[Item]:
-    """Yield grounded quotes of current evidenced cells, ``batch_size`` cells at a time."""
+    """Yield grounded quotes of current evidenced cells, ``batch_size`` cells at a time.
+
+    No database read is open while an item is with the caller. Held at once: ``batch_size`` cells
+    with their quotes and chunk texts, and the current cells of one entity."""
     validated_rubric_version = _validate_optional_non_blank_str("rubric_version", rubric_version)
     validated_batch_size = _validate_positive_int("batch_size", batch_size)
     return _iter_items(
