@@ -15,9 +15,11 @@ from dataclasses import dataclass
 from typing import Final
 
 from core.capability_map import (
+    CONDITIONS_DETAIL,
     MAX_QUOTES,
     OPERATOR,
     OPERATOR_DETAIL,
+    SOME_PROVEN,
     Cell,
     Column,
     Provider,
@@ -30,6 +32,8 @@ _BLANK_STATUSES: Final = frozenset({"", "silent", "not_stated", "na", "nothing f
 _WITHHELD_PUBLISH_VALUES: Final = frozenset({"unverified", "withheld"})
 _FILL_STATES: Final = frozenset({"known", "unclear", "operator", "nothing found"})
 _UNVERIFIED_LLM_NOTE: Final = "Read by an LLM; not through the answer check"
+_ALL_PROVEN: Final = "all conditions proven"
+_SOME_PROVEN_TEXT: Final = "some conditions proven"
 
 
 @dataclass(frozen=True)
@@ -202,20 +206,80 @@ def _match_topic(
     return exact.get(key) or folded.get(key.casefold())
 
 
-def _normalize_quotes(row: Mapping[str, object]) -> list[dict[str, str]]:
+def _grounded_evidence(row: Mapping[str, object]) -> list[Mapping[str, object]]:
+    """The quotes of a row except those marked as not grounded."""
     raw = row.get("quotes")
     if raw is None:
         raw = row.get("evidence")
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         return []
+    return [i for i in raw if isinstance(i, Mapping) and i.get("grounded") is not False]
+
+
+def _condition_words(item: Mapping[str, object]) -> dict[int, tuple[str, str]]:
+    """PARTLY-781: per condition number its text and the words of the quote that prove it, "" while
+    it is open. Empty unless the numbers are 1, 2, 3 and so on: a lost answer is never taken for a
+    proven one."""
+    raw = item.get("conditions")
+    out: dict[int, tuple[str, str]] = {}
+    for entry in raw if isinstance(raw, list) else []:
+        number = entry.get("condition") if isinstance(entry, Mapping) else None
+        if number != len(out) + 1:
+            return {}
+        yes = str(entry.get("answer") or "").strip().casefold() == "yes"
+        words = str(entry.get("words") or "").strip() if yes else ""
+        out[len(out) + 1] = (str(entry.get("text") or "").strip(), words)
+    return out
+
+
+def _proven_conditions(
+    row: Mapping[str, object], evidence: Sequence[Mapping[str, object]], *, withheld: bool
+) -> tuple[list[Mapping[str, object]], list[dict[str, object]], dict[str, object]]:
+    """PARTLY-781: the quotes to show, the proof beside each and what they show of the cell's rule.
+
+    At most ``MAX_QUOTES`` quotes; those that prove the most conditions stay, in the order of the
+    row, and a withheld cell shows only quotes that prove one. "All conditions proven" needs one
+    quote that meets every condition, a cell that is not withheld and the verdict ``confirmed``:
+    conditions met by different quotes do not prove the rule. Without a proven condition the quotes
+    are the first ones and the last two parts are empty.
+    """
+    answers = [_condition_words(item) for item in evidence]
+    texts = {n: text for a in reversed(answers) for n, (text, _words) in a.items()}
+    numbers = range(1, len(texts) + 1)
+    met = [[n for n in numbers if n in a and a[n][1]] for a in answers]
+    most = max(map(len, met), default=0)
+    if not most:
+        return list(evidence[:MAX_QUOTES]), [], {}
+    confirmed = str(row.get("support") or "").strip().casefold() == "confirmed"
+    proven = most == len(numbers) and confirmed and not withheld
+
+    chosen = [i for i in range(len(met)) if met[i] or not withheld]
+    chosen = sorted(sorted(chosen, key=lambda i: -len(met[i]))[:MAX_QUOTES])
+    proofs: list[dict[str, object]] = []
+    for i in chosen:
+        whole = proven and len(met[i]) == len(numbers)
+        head = _ALL_PROVEN if whole else f"{len(met[i])} of {len(numbers)} conditions proven"
+        listed = [{"n": n, "text": texts[n], "words": answers[i][n][1]} for n in met[i]]
+        proofs.append({"proof": {"head": head, "met": listed}} if listed else {})
+
+    if proven:
+        return [evidence[i] for i in chosen], proofs, {"state": "all"}
+    parts = ["Some conditions proven."]
+    if withheld:
+        reason = str(row.get("withheld_reason") or "").strip().replace("_", " ") or "not published"
+        parts.insert(0, f"Held back ({reason}), not counted as filled.")
+    if still := [n for n in numbers if not any(n in m for m in met)]:
+        parts.append("Open: " + "; ".join(f"{n}. {texts[n]}" for n in still))
+    elif most < len(numbers):
+        parts.append("No single quote meets every condition.")
+    else:
+        parts.append("One quote meets every condition, but the cell did not pass the whole check.")
+    return [evidence[i] for i in chosen], proofs, {"state": "some", "note": " ".join(parts)}
+
+
+def _normalize_quotes(evidence: Sequence[Mapping[str, object]]) -> list[dict[str, str]]:
     quotes: list[dict[str, str]] = []
-    for item in raw:
-        if len(quotes) >= MAX_QUOTES:
-            break
-        if not isinstance(item, Mapping):
-            continue
-        if item.get("grounded") is False:
-            continue
+    for item in evidence:
         url = safe_url(item.get("url") or item.get("source_url"))
         date = str(
             item.get("date")
@@ -331,6 +395,7 @@ def rubric_topic_columns(
     rows: Iterable[Mapping[str, object]],
     *,
     strict: bool = False,
+    some_proven: bool = False,
 ) -> tuple[list[Column], dict[str, str]]:
     """Build topic :class:`Column` objects and ``group_labels`` from rubric assessment/export rows.
 
@@ -341,6 +406,10 @@ def rubric_topic_columns(
     filter out evidence entries explicitly marked ``grounded=False`` and preserve
     non-empty ``support``, ``support_judge``, ``unit_reason``, and ``origin``
     metadata in ``cell.detail``.
+
+    PARTLY-781: where the quotes carry answers per condition, the detail names the proven ones
+    (:func:`_proven_conditions`). With ``some_proven`` a withheld row with at least one proven
+    condition becomes a cell in the state ``SOME_PROVEN``, never in place of a published one.
     """
     columns, group_labels, exact, folded = _topic_lookup(topics)
 
@@ -358,19 +427,26 @@ def rubric_topic_columns(
             continue
         topic, col = matched
 
-        if _is_withheld(row):
+        withheld = _is_withheld(row)
+        if withheld and not some_proven:
             continue
 
         raw_status = row.get("status")
-        if raw_status is None:
-            continue
-        status = str(raw_status).strip()
+        status = "" if withheld or raw_status is None else str(raw_status).strip()
         status_folded = status.casefold()
-        if status_folded in _BLANK_STATUSES:
+        if status_folded in _BLANK_STATUSES and not withheld:
+            continue
+
+        evidence, proofs, conditions = _proven_conditions(
+            row, _grounded_evidence(row), withheld=withheld
+        )
+        if withheld and (
+            not conditions or (eid in col.cells and col.cells[eid].state != SOME_PROVEN)
+        ):
             continue
 
         parent_group = _is_parent_group(row)
-        quotes = _normalize_quotes(row)
+        quotes = _normalize_quotes(evidence)
         href = _first_href(quotes, row.get("url"))
 
         if status_folded == "operator":
@@ -386,7 +462,10 @@ def rubric_topic_columns(
             continue
 
         basis = str(row.get("basis") or "stated").strip().casefold() or "stated"
-        if status_folded == "unclear":
+        if withheld:
+            cell_state = SOME_PROVEN
+            cell_text = _SOME_PROVEN_TEXT
+        elif status_folded == "unclear":
             cell_state = "unclear"
             cell_text = "unclear"
         else:
@@ -396,8 +475,12 @@ def rubric_topic_columns(
         detail = {
             "status": status,
             "basis": basis,
-            "quotes": quotes,
+            "quotes": [{**q, **p} for q, p in zip(quotes, proofs, strict=True)]
+            if proofs
+            else quotes,
         }
+        if conditions:
+            detail[CONDITIONS_DETAIL] = conditions
         if parent_group:
             detail["parent_group"] = True
         if topic.question:
