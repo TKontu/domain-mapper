@@ -13397,7 +13397,7 @@ def _make_recall_named_llm(
     resolved_max_tokens = (
         max_tokens
         if max_tokens is not None
-        else (settings.local_max_tokens if named.provider == "local" else None)
+        else (settings.local_max_tokens if named.provider == GATEWAY_PROVIDER else None)
     )
     return build_named_llm(
         settings,

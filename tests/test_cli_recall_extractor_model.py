@@ -22,7 +22,7 @@ from adapters.llm import HttpResponse, RunSpend
 from app import cli
 from core import model_routing
 from core.candidate_store import Candidate
-from core.config import load_settings
+from core.config import GATEWAY_PROVIDER, load_settings
 from core.llm_calls import LlmCall
 from core.runs import FAILED, FINISHED, Run, create_all
 
@@ -346,7 +346,7 @@ def test_make_recall_named_llm_provider_aware_default_max_tokens(
     local_named = model_routing.NamedModel(
         role="extractor",
         setting="DM_EXTRACTOR_MODEL",
-        provider="local",
+        provider=GATEWAY_PROVIDER,
         model="local-model",
         family="local",
         base_url="http://127.0.0.1:8000/v1",
@@ -367,10 +367,67 @@ def test_make_recall_named_llm_provider_aware_default_max_tokens(
         cloud_llm = cli._make_recall_named_llm(settings, cloud_named, engine)
         local_llm = cli._make_recall_named_llm(settings, local_named, engine)
 
-    assert passed == [("deepseek", None), ("local", 777)]
+    assert passed == [("deepseek", None), (GATEWAY_PROVIDER, 777)]
     # Underlying OpenAICompatibleLLM resolved max_tokens from cloud_max_tokens vs local_max_tokens.
     assert cloud_llm.inner.inner._max_tokens == 2048  # type: ignore[attr-defined]
     assert local_llm.inner._max_tokens == 777  # type: ignore[attr-defined]
+
+
+GATEWAY_SPEC = f"{GATEWAY_PROVIDER}/{NAMED_MODEL}"
+GATEWAY_BASE_URL = "http://gateway.example/v1"
+
+
+@pytest.mark.parametrize(
+    ("env", "args", "expected"),
+    [
+        ({"DM_EXTRACTOR_MODEL": GATEWAY_SPEC, "DM_LOCAL_MAX_TOKENS": "777"}, (), 777),
+        ({"DM_EXTRACTOR_MODEL": GATEWAY_SPEC}, (), 2048),
+        ({"DM_EXTRACTOR_MODEL": NAMED_SPEC, "DM_LOCAL_MAX_TOKENS": "777"}, (), 2048),
+        (
+            {"DM_EXTRACTOR_MODEL": GATEWAY_SPEC, "DM_LOCAL_MAX_TOKENS": "777"},
+            ("--max-tokens", "4096"),
+            4096,
+        ),
+        (
+            {"DM_EXTRACTOR_MODEL": NAMED_SPEC, "DM_LOCAL_MAX_TOKENS": "777"},
+            ("--max-tokens", "4096"),
+            4096,
+        ),
+    ],
+    ids=[
+        "gateway-local-limit",
+        "gateway-local-limit-unset",
+        "other-provider-cloud-limit",
+        "gateway-explicit-wins",
+        "other-provider-explicit-wins",
+    ],
+)
+def test_recall_extractor_model_request_max_tokens(
+    engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    args: tuple[str, ...],
+    expected: int,
+) -> None:
+    """RECALL-779: the limit in the request body, for a provider named by the resolver."""
+    _named_env(monkeypatch, DM_LLM_GATEWAY_URL=GATEWAY_BASE_URL, DM_CLOUD_MAX_TOKENS="2048", **env)
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def transport(url: str, *, headers: Any, body: bytes, timeout: float) -> HttpResponse:
+        sent.append((url, json.loads(body)))
+        if len(sent) == 1:
+            return _ok_response({"ok": True})
+        return _ok_response(_proposals(("Acme", "https://acme.example/")))
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    result = _recall_cli("--extractor-model", *args)
+
+    assert result.exit_code == 0, result.output
+    assert len(sent) == 2  # preflight, then recall
+    url, body = sent[1]
+    on_gateway = env["DM_EXTRACTOR_MODEL"] == GATEWAY_SPEC
+    assert url.startswith(GATEWAY_BASE_URL if on_gateway else "https://ds.example/v1")
+    assert body["max_tokens"] == expected
 
 
 # --- 7. --reasoning (RECALL-761) -------------------------------------------------------------
