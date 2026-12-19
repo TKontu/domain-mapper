@@ -99,6 +99,9 @@ Required: `status_scale` (at least one `Status`) and `topics` (at least one `Top
   "incomplete", "undated" or "without a reference", so such a cell cannot be confirmed. Ask for what
   is stated ("terms are published and give a date") and leave the rest to the status for not stated.
   The reason, with the cells where this went wrong: [runs/GP-782.md](runs/GP-782.md).
+- **Ask what the provider mainly does.** Each segment needs at least one question on the main
+  function of its typical provider; without it the map cannot show what a provider is chosen for
+  (seen in [runs/GP-783.md](runs/GP-783.md)).
 - Optional `accepts_formal_notices` (boolean, default `false`) and `formal_notice_max_age_years`
   (integer ≥ 1, default 5; read only with the flag) (SO-09): for the offerings the criterion
   `requires`, a `third_party` quote whose source date is at most that many years old may establish
