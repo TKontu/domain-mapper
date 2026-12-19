@@ -15263,6 +15263,9 @@ def run_support_check(
     rule and the verdicts printed and written here are then those of that setting; every other
     reader stays on ``quote``. ``out`` names the setting; with ``passage`` the estimate and count
     lines do too, and ``met_outside_quote N`` counts the conditions met by words outside the quote.
+    Quotes of criteria without ``conditions`` are then neither estimated, sent nor stored
+    (``without_conditions N``; the verdict lines still show today's answers for them), and a
+    ``--cell`` of such a criterion refuses (exit 2) before any call or run row.
     Removed after the comparison run of COREQ-783 (c), with the wording that loses.
     """
     settings = _load(scope)
@@ -15348,14 +15351,23 @@ def run_support_check(
     try:
         if cells:
             known = {
-                i.assessment_id
+                i.assessment_id: i.criterion_id
                 for i in support_check_mod.iter_items(engine, rubric_version=rubric_version)
             }
-            unknown = sorted(set(cells) - known)
+            unknown = sorted(set(cells) - known.keys())
             if unknown:
                 typer.echo(
                     "error: --cell not a current cell with a grounded quote: "
                     + " ".join(str(u) for u in unknown),
+                    err=True,
+                )
+                raise typer.Exit(2)
+            plain = {c.id for t in pack.rubric.topics for c in t.criteria if not c.conditions}
+            left_out = sorted(i for i in set(cells) if known[i] in plain)
+            if proof == support_check_mod.PASSAGE_PROOF and left_out:
+                typer.echo(
+                    f"error: --proof {proof} asks about conditions only; --cell whose criterion has"
+                    " no conditions: " + " ".join(str(i) for i in left_out),
                     err=True,
                 )
                 raise typer.Exit(2)
@@ -15397,7 +15409,11 @@ def run_support_check(
                 )
                 + "".join(f"; {j.setting} {j.model} on provider {j.provider}" for j in judges)
                 + reasoning_note
-                + (f"; proof {proof}" if proof == support_check_mod.PASSAGE_PROOF else "")
+                + (
+                    f"; proof {proof}, without_conditions {pre_counts.without_conditions} not asked"
+                    if proof == support_check_mod.PASSAGE_PROOF
+                    else ""
+                )
                 + (
                     f"; a call without a usable answer is repeated once with reasoning"
                     f" {REPEAT_REASONING}: not in the estimate, as their number is known only"
@@ -15570,6 +15586,7 @@ def run_support_check(
             record["yes_without_words"] = counts.yes_without_words
         if counts.met_outside_quote is not None:
             record["met_outside_quote"] = counts.met_outside_quote
+            record["without_conditions"] = counts.without_conditions
         if counts.not_done:
             record["cap_stop"] = {
                 "cap_usd": run_cap,
@@ -15666,7 +15683,8 @@ def support_check(
             "--proof",
             help="For criteria with conditions: where the words that meet a condition may stand."
             " quote (default): in the quote. passage (a trial): in the quote, its chunk or the"
-            " context before it; its answers count in this command only, so export and"
+            " context before it; criteria without conditions are not asked, and a --cell of one"
+            " refuses (exit 2); its answers count in this command only, so export and"
             " support-review do not change. Removed after the comparison run of COREQ-783 (c),"
             " when one of the two wordings goes.",
         ),

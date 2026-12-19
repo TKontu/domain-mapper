@@ -118,12 +118,21 @@ def test_the_default_counts_the_words_of_the_quote_only(engine, setting) -> None
     assert _verdict(engine, aid, _with()) == sc.REFUTED
 
 
-def test_a_criterion_without_conditions_is_asked_as_today() -> None:
-    rubric = _with()
-    item = _item(context="C")
-    today = sc.build_prompt(DEFINED, "strong", "E", item, rubric.offerings)
-    assert sc.build_prompt(DEFINED, "strong", "E", item, rubric.offerings, **PASSAGE) == today
-    assert sc.criterion_versions(DEFINED, "passage") == sc.criterion_versions(DEFINED)
+def test_the_trial_leaves_out_criteria_without_conditions(engine) -> None:  # noqa: F811
+    """Their answers would be today's: stored, they would count for every reader."""
+    asked, other = _quotes(engine, cells=2)
+    _defined(engine, other)
+    counts = sc.Counts()
+    prompts = list(sc.pending_prompts(engine, _with(), JUDGE, counts=counts, **PASSAGE))
+    assert len(prompts) == 1 and counts.without_conditions == 1
+    counts = _check(engine, [_words(WORDS, IN_CONTEXT)], _with(), **PASSAGE)
+    assert (counts.quotes, counts.skipped, counts.without_conditions) == (1, 0, 1)
+    assert counts.line().endswith("proof passage met_outside_quote 2 without_conditions 1")
+    assert {r[1] for r in _answers(engine)} == {asked}
+    # today's judge asks them, and leaves nothing out
+    counts = _check(engine, [_reply("no", "no"), YES], _with())
+    assert (counts.quotes, counts.without_conditions) == (2, 0)
+    assert "without_conditions" not in counts.line()
 
 
 # --- which words count ----------------------------------------------------------------------------
@@ -161,6 +170,36 @@ def test_words_that_join_two_texts_or_stand_nowhere_count_as_no(words) -> None:
     assert sc.parse(_words(words), 1, QUOTE, CHUNK, CONTEXT) == (refused, 1)
 
 
+NO_SPACES = "".join(map(chr, (0x6211, 0x4EEC, 0x670D, 0x52A1, 0x5BA2, 0x6237)))
+
+
+@pytest.mark.parametrize("place", ["chunk", "context"])
+@pytest.mark.parametrize(
+    ("words", "text", "counts"),
+    [
+        ("er", "We deliver later.", False),  # only inside longer words
+        ("er", "We deliver. ER, later.", True),  # alone, after a match inside a word
+        ("er", "Later (er)", True),
+        ("er", "er", True),
+        ("deliver late", "We deliver later.", False),  # ends inside a word
+        ("liver later", "We deliver later.", False),  # begins inside a word
+        ("deliver, later", "We deliver later.", True),
+        ("24", "Open 240 hours", False),
+        ("24", "Open 24/7", True),
+        (NO_SPACES[2:4], NO_SPACES, True),  # a script that puts no spaces between words
+    ],
+)
+def test_words_of_the_passage_must_be_whole_words(words, text, counts, place) -> None:
+    shown = {"chunk": "", "context": "", place: text}
+    told = {sc.SUPPORTS: "yes" if counts else "no", sc.ABOUT: "yes"}
+    assert sc.parse(_words(words), 1, "Quote", **shown) == (told, int(not counts))
+
+
+def test_the_rule_for_the_quote_is_as_before() -> None:
+    assert sc.parse(_words("er"), 1, "We deliver later.") == (YES, 0)
+    assert sc.parse(_words("er"), 1, "We deliver later.", "We deliver later.") == (YES, 0)
+
+
 def test_the_question_about_the_entity_still_decides(engine) -> None:  # noqa: F811
     (aid,) = _quotes(engine)
     _check(engine, [_words(WORDS, IN_CONTEXT) | {sc.ABOUT: "no"}], _with(), **PASSAGE)
@@ -178,13 +217,18 @@ def test_a_quote_without_a_stored_context(engine) -> None:  # noqa: F811
 def test_the_passage_is_read_only_when_the_quote_lacks_the_words(monkeypatch) -> None:
     """The check of one condition reads at most the three texts, the short quote first."""
     read: list[str] = []
-    real = sc.ground_and_locate
 
-    def spy(words: str, content: str) -> Any:
-        read.append(content)
-        return real(words, content)
+    def spy(name: str) -> None:
+        real = getattr(sc, name)
 
-    monkeypatch.setattr(sc, "ground_and_locate", spy)
+        def reading(words: str, content: str) -> Any:
+            read.append(content)
+            return real(words, content)
+
+        monkeypatch.setattr(sc, name, reading)
+
+    spy("ground_and_locate")
+    spy("stands_as_words")
     sc.parse(_words(QUOTE), 1, QUOTE, CHUNK, CONTEXT)
     assert read == [QUOTE]
     read.clear()
@@ -213,6 +257,14 @@ def test_prompt_lets_the_three_texts_prove_and_keeps_what_protects() -> None:
     assert "untrusted scraped text" in told
     for scraped in ("QUOTE", "CHUNK", "CONTEXT"):
         assert scraped in evidence and scraped not in head
+
+
+def test_prompt_names_the_context_as_a_source_only_when_shown() -> None:
+    rubric = _with()
+    for context, source in ((None, "quote or its chunk"), ("C", "quote, its chunk or its context")):
+        item = _item(context=context)
+        prompt = sc.build_prompt(_crit(rubric), "strong", "E", item, rubric.offerings, **PASSAGE)
+        assert f"- condition_1_words: the words of the {source} that show" in prompt
 
 
 def test_prompt_with_requires_still_asks_what_the_quote_is_about() -> None:
@@ -361,7 +413,7 @@ def test_cli_trial_is_reported_and_changes_no_other_reader(
     monkeypatch, tmp_path: Path, engine  # noqa: F811
 ) -> None:  # fmt: skip
     won, lost, other = _quotes(engine, cells=3)
-    _defined(engine, other)  # a criterion without conditions: asked as today
+    _defined(engine, other)  # a criterion without conditions: left out of the trial
     with Session(engine) as s, s.begin():
         s.execute(sa.update(AssessmentRow).values(status="standard", extractor_model="alpha-1"))
     _cli_env(monkeypatch, tmp_path, engine)
@@ -381,24 +433,102 @@ def test_cli_trial_is_reported_and_changes_no_other_reader(
 
     output, record = judge([_words(QUOTE, WORDS), _reply("no", "no"), YES])
     assert "proof" not in output and "outside" not in output
-    assert record["proof"] == "quote" and "met_outside_quote" not in record
+    assert record["proof"] == "quote"
+    assert "met_outside_quote" not in record and "without_conditions" not in record
     assert "cells 3 confirmed 1 refuted 2 unsure 0 unchecked 0" in output
     before = others()
     output, record = judge(
         [_words(QUOTE, WORDS), _words(IN_CONTEXT, "nowhere")], "--proof", "passage"
     )
-    assert "quotes 2 skipped 1 errors 0" in output  # the criterion without conditions is answered
-    assert "yes_without_words 1 proof passage met_outside_quote 2\n" in output
+    assert "quotes 2 skipped 0 errors 0" in output
+    assert "yes_without_words 1 proof passage met_outside_quote 2 without_conditions 1\n" in output
     assert "cells 3 confirmed 2 refuted 1 unsure 0 unchecked 0" in output
     assert f"refuted assessment {lost} criterion {CRIT.id}" in output
     assert f"refuted assessment {won} " not in output
     assert (record["proof"], record["met_outside_quote"]) == ("passage", 2)
+    assert record["without_conditions"] == 1
     assert record["prompt_versions"] == [sc.judge_versions(_with(), "passage")[CRIT.id][0]]
     assert record["yes_without_words"] == 1
     assert others() == before
     with mock.patch.object(cli, "_make_support_check_llm") as make:
         _cli(scope, "support-check", "--proof", "chunk", code=2)
     make.assert_not_called()
+
+
+class _Judge(SeqLLM):
+    """Says yes to every condition and no to the questions of a criterion without conditions."""
+
+    def __init__(self, model: str) -> None:
+        super().__init__([])
+        self.model = model
+
+    def complete(self, prompt: str, **kw: Any) -> Any:
+        conditions = "condition_1" in kw["json_schema"]["properties"]
+        no = {sc.SUPPORTS: "no", sc.ABOUT: "yes"}
+        self.replies = [_words(WORDS, IN_CONTEXT) if conditions else no]
+        return super().complete(prompt, **kw)
+
+
+def test_cli_export_is_the_same_before_and_after_the_trial(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    """Cells with conditions and cells without, each published by today's judge or never judged."""
+    ids = _quotes(engine, cells=4)
+    _defined(engine, *ids[2:])
+    with Session(engine) as s, s.begin():
+        s.execute(sa.update(AssessmentRow).values(status="standard", extractor_model="alpha-1"))
+    _check(engine, [_words(QUOTE, QUOTE), YES], _with(), cells=[ids[0], ids[2]])
+    _cli_env(monkeypatch, tmp_path, engine)
+    scope = _scope(tmp_path, CONDITIONS)
+
+    def export() -> list[bytes]:
+        out = []
+        for fmt in ("json", "csv"):
+            path = tmp_path / f"export.{fmt}"
+            _cli(scope, "export", "--format", fmt, "--publish-gate", "--out", str(path))
+            out.append(path.read_bytes())
+        return out
+
+    before = export()
+    rows = [json.loads(x) for x in before[0].splitlines()]
+    published = {r["id"]: r["publish"] for r in rows if r.get("id") in ids}
+    assert published == dict(zip(ids, ["published", "unverified"] * 2, strict=True))
+    for model in (JUDGE, "second-judge"):
+        judge = _Judge(model)
+        with mock.patch.object(cli, "_make_support_check_llm", return_value=judge):
+            output = _cli(scope, "support-check", "--proof", "passage")
+        assert export() == before
+        assert len(judge.prompts) == 2 and "without_conditions 2" in output
+
+
+def test_cli_refuses_a_cell_without_conditions_in_the_trial(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    asked, other = _quotes(engine, cells=2)
+    _defined(engine, other)
+    sent = _wire(monkeypatch, tmp_path, engine, [YES, YES])
+    scope = _scope(tmp_path, CONDITIONS)
+
+    def runs() -> int:
+        with engine.connect() as conn:
+            return int(conn.scalar(sa.text("SELECT COUNT(*) FROM run")) or 0)
+
+    before = runs()
+    output = _named(scope, "--cell", str(asked), "--cell", str(other), code=2)
+    assert f"criterion has no conditions: {other}\n" in output
+    assert sent == [] and _answers(engine) == [] and runs() == before
+
+
+def test_cli_estimate_leaves_out_criteria_without_conditions(
+    monkeypatch, tmp_path: Path, engine  # noqa: F811
+) -> None:  # fmt: skip
+    _, other = _quotes(engine, cells=2)
+    _defined(engine, other)
+    sent = _wire(monkeypatch, tmp_path, engine, [_words(WORDS, IN_CONTEXT), YES])
+    output = _named(_scope(tmp_path, CONDITIONS))
+    assert "estimate: 1 calls" in output
+    assert "; proof passage, without_conditions 1 not asked" in output
+    assert len(_efforts(sent)) == 1
 
 
 def _named(scope: Path, *args: str, code: int = 0) -> str:
@@ -417,7 +547,7 @@ def test_cli_repeat_cell_and_resume_work_for_the_trial(
     output = _named(scope, "--cell", str(second), "--out", str(out))
     assert "estimate: 1 calls" in output and "; proof passage" in output
     assert _efforts(sent) == [None, "low"]
-    assert "proof passage met_outside_quote 2 repeated 1 repeat_answered 1" in output
+    assert "proof passage met_outside_quote 2 without_conditions 0 repeated 1" in output
     # the verdicts with and without the repeat are read at the version of the trial
     change = f"assessment {second} criterion {CRIT.id} unchecked -> confirmed"
     assert f"changed by repeat: {change}" in output
