@@ -87,9 +87,12 @@ Required: `status_scale` (at least one `Status`) and `topics` (at least one `Top
   validation.
 - Optional `conditions` (list of non-blank single-line strings): the conditions of the criterion's
   rule. `landscape support-check` then has the judge answer each condition separately for every
-  quote, and a quote supports the cell only when all are met by that quote in its chunk; the stored
-  value does not change this. The extractor does not read them: after adding or rewording one, run
-  `support-check` again; nothing has to be assessed again.
+  quote and copy the words of the quote that meet it. A condition without words that stand in the
+  quote (case, spacing and punctuation may differ) is not met, and a quote supports the cell only
+  when all are met; the chunk only tells who and what the quote is about, and the stored value does
+  not change this. So write conditions that one quote can show in its own words. The extractor does
+  not read them: after adding or rewording one, run `support-check` again; nothing has to be
+  assessed again.
 
 Segment and status references must name ids declared in `scope.yaml` and `status_scale`.
 

@@ -14950,10 +14950,12 @@ def run_support_check(
     that is not a current cell with a grounded quote refuses (exit 2) before any call or run row.
     One run row of stage ``support_check``; answers go to ``support_check`` (append-only); a
     quote already answered by this judge and prompt version is skipped. A criterion with
-    ``conditions`` has each condition answered separately; code combines them. Prints the answer
-    counts, the cell verdict counts and one ``refuted assessment A criterion C`` line per refuted
-    cell for review; no assessment changes. With ``out`` writes the counts and the refuted
-    list as JSON atomically after the run closes.
+    ``conditions`` has each condition answered separately, with the words of the quote that meet it;
+    code turns down a "yes" without such words and combines the answers (QUOTE-780: such a run's
+    count line and record give ``yes_without_words N``). Prints the answer counts, the cell verdict
+    counts and one ``refuted assessment A criterion C`` line per refuted cell for review; no
+    assessment changes. With ``out`` writes the counts and the refuted list as JSON atomically
+    after the run closes.
     CAP-700: when the spend cap stops the run with quotes undone, the answers so far are kept and
     everything is printed and written as usual (the count line ends with ``not_done D``, the record
     has ``cap_stop``), the run closes ``failed``, one stderr line gives the cap, the spend and the
@@ -15191,6 +15193,8 @@ def run_support_check(
             "verdicts": summary.verdicts,
             "refuted": [{"assessment_id": a, "criterion_id": c} for a, c in summary.refuted],
         }
+        if counts.yes_without_words is not None:
+            record["yes_without_words"] = counts.yes_without_words
         if counts.not_done:
             record["cap_stop"] = {
                 "cap_usd": run_cap,
