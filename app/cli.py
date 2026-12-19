@@ -9166,11 +9166,13 @@ def _extend_from_raw(path: Path, extend: Path, items: Path, out: Path) -> None:
     )
 
 
-def _check_reasoning(extractor: model_routing.NamedModel, reasoning: Reasoning | None) -> None:
+def _check_reasoning(
+    named: model_routing.NamedModel, reasoning: Reasoning | ReasoningEffort | None
+) -> None:
     """Exit 2 when ``--reasoning`` is given and the provider's request field is not known."""
     if reasoning is not None:
         try:
-            reasoning_fields(extractor.provider, reasoning)
+            reasoning_fields(named.provider, reasoning)
         except ValueError as exc:
             typer.echo(f"error: --reasoning {reasoning}: {exc}", err=True)
             raise typer.Exit(2) from None
@@ -14850,11 +14852,12 @@ def _make_support_check_named_llm(
     budget_usd: float,
     spend: RunSpend | None = None,
     max_tokens: int | None = None,
+    reasoning: Reasoning | ReasoningEffort | None = None,
 ) -> LLM:
     """RD-00 named judge (Op r500) at its provider endpoint, capped per run; the test seam."""
     return build_named_llm(
         settings, named, db=db, budget_usd=budget_usd, timeout=settings.llm_timeout_s,
-        spend=spend, max_tokens=max_tokens,
+        spend=spend, max_tokens=max_tokens, reasoning=reasoning,
     )  # fmt: skip
 
 
@@ -14944,6 +14947,7 @@ def run_support_check(
     max_usd: float | None = None,
     cells: Sequence[int] | None = None,
     max_tokens: int | None = None,
+    reasoning: Reasoning | ReasoningEffort | None = None,
 ) -> None:
     """RD-00 stage 2: judge every grounded quote of the current evidenced cells; append answers.
 
@@ -14982,6 +14986,12 @@ def run_support_check(
     everything is printed and written as usual (the count line ends with ``not_done D``, the record
     has ``cap_stop``), the run closes ``failed``, one stderr line gives the cap, the spend and the
     cells, and the exit is 1. The same command judges the rest.
+    ``reasoning`` (JUDGECUT-781, ``--reasoning``): sent with every quote to the named judge; by
+    default nothing is sent. Refused (exit 2) before any call for another judge and for a value the
+    judge's provider does not document (:func:`adapters.llm.reasoning_fields`). It is printed, in
+    ``out`` and on each ``llm_call`` row of the run, which ``support_check.run_id`` names, so the
+    answers of both settings can be told apart. It is no part of the resume rule or of any verdict:
+    a quote answered with either setting is skipped, and both count alike.
     """
     settings = _load(scope)
     pack = _load_pack_or_exit(scope)
@@ -14989,6 +14999,9 @@ def run_support_check(
         typer.echo("error: --judge must be local, cloud, model or model2", err=True)
         raise typer.Exit(2)
     named_mode = judge in ("model", "model2")
+    if reasoning is not None and not named_mode:
+        typer.echo("error: --reasoning requires --judge model or model2", err=True)
+        raise typer.Exit(2)
     cloud = judge == "cloud"
     cap = 0.0
     named: model_routing.NamedModel | None = None
@@ -15016,6 +15029,7 @@ def run_support_check(
                     err=True,
                 )
                 raise typer.Exit(2)
+        _check_reasoning(named, reasoning)
         cap = min(max_usd, settings.llm_budget_usd)
     elif cloud:
         if max_usd is None or max_usd <= 0:
@@ -15046,6 +15060,7 @@ def run_support_check(
     # Same resolver as named.family (DM_MODEL_FAMILIES first) for the per-cell extractor side.
     family_fn = (lambda m: model_routing.family_of(settings, m)) if named is not None else None
     pre_counts = support_check_mod.Counts()
+    reasoning_note = f"; reasoning {reasoning or 'model default'}" if named is not None else ""
     judge_label = (
         support_check_mod.JUDGE_LABEL
         if cloud
@@ -15077,7 +15092,9 @@ def run_support_check(
             model = named.model if named is not None else settings.cloud_llm_model
             rate_in = named.rate_in if named is not None else settings.cloud_cost_per_mtok_in
             rate_out = named.rate_out if named is not None else settings.cloud_cost_per_mtok_out
-            profile = cost_estimate.load_profile(engine, model, support_check_mod.PURPOSE)
+            profile = cost_estimate.load_profile(
+                engine, model, support_check_mod.PURPOSE, reasoning=reasoning
+            )
             calls = 0
             estimate = 0.0
             for prompt in support_check_mod.pending_prompts(
@@ -15102,6 +15119,7 @@ def run_support_check(
                     else ""
                 )
                 + "".join(f"; {j.setting} {j.model} on provider {j.provider}" for j in judges)
+                + reasoning_note
             )
             if estimate > max_usd:  # type: ignore[operator]
                 typer.echo(
@@ -15123,7 +15141,7 @@ def run_support_check(
             elif named is not None:
                 llm = _make_support_check_named_llm(
                     settings, engine, named, budget_usd=cap, spend=spend,
-                    max_tokens=judge_max_tokens,
+                    max_tokens=judge_max_tokens, reasoning=reasoning,
                 )  # fmt: skip
             elif cloud:
                 llm = _make_support_check_cloud_llm(
@@ -15182,7 +15200,7 @@ def run_support_check(
     typer.echo(counts.line())
     typer.echo(summary.line())
     if cloud or named is not None:
-        typer.echo(f"judge: {judge_label}; run cost {cost or 0.0:.4f} USD")
+        typer.echo(f"judge: {judge_label}; run cost {cost or 0.0:.4f} USD{reasoning_note}")
     for aid, crit in summary.refuted:
         typer.echo(f"refuted assessment {aid} criterion {crit}")
     if out is not None:
@@ -15201,6 +15219,7 @@ def run_support_check(
             ),
             "cap_usd": cap if (cloud or named is not None) else None,
             "max_tokens": judge_max_tokens,
+            "reasoning": reasoning,  # null = not sent, the model's default
             "prompt_version": support_check_mod.PROMPT_VERSION,
             "prompt_versions": prompt_versions,
             "estimate_usd": estimate,
@@ -15295,11 +15314,23 @@ def support_check(
             ),
         ),
     ] = None,
+    reasoning: Annotated[
+        Literal["on", "off", "low"] | None,
+        typer.Option(
+            "--reasoning",
+            help="Control the named judge's reasoning (on, off, low); requires --judge model or"
+            " model2. Default: not sent, so the model's own default applies. Refused when the"
+            " judge's provider does not document the value. Quotes this judge has already"
+            " answered are not asked again.",
+        ),
+    ] = None,
 ) -> None:
     """``[--limit N] [--rubric-version V] [--out PATH] [--judge local|cloud|model|model2
-    --max-usd X] [--cell ID ...] [--max-tokens N]``; ``--cell`` restricts judging to the named
-    cells."""
-    run_support_check(scope, limit, rubric_version, out, judge, max_usd, cell, max_tokens)
+    --max-usd X] [--cell ID ...] [--max-tokens N] [--reasoning on|off|low]``; ``--cell`` restricts
+    judging to the named cells."""
+    run_support_check(
+        scope, limit, rubric_version, out, judge, max_usd, cell, max_tokens, reasoning
+    )
 
 
 def run_support_review(
