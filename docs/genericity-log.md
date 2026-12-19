@@ -57,8 +57,8 @@ What was missing:
 | 1 | Web search | search terms per segment and language from `vocabulary.yaml` | no command reads the vocabulary; the caller copies each term into `--query` | app/cli.py:13248 (only a count in `validate`, 13211) |
 | 2 | Web search | the country as a filter | `--country` only sets the search locale, and only together with `--language`; the caller writes the country's name into the query | adapters/searxng.py:200-208 |
 | 3 | Screen and later | the country or layer that the run is for | the prompt names no country, and `--layer` of `crawl` and `screen` is only printed by a dry run; a provider from another country can become `in_scope` | core/screen.py:67, app/cli.py:669, 2046 |
-| 4 | Assess | `applies_to` of the criterion | not read: every criterion is asked of every entity, also one for another segment; the scores and, for a cell without a stored answer, the mosaic apply it later | app/cli.py:6753, core/aggregate.py:77, app/mosaic.py:154 |
-| 5 | Support check | conditions per status | one list per criterion, for every status: a `weak` answer that says the opposite of the rule (`public_terms`: "terms only on request"; `iso17100`: a claim without a certificate reference, and the `red_flag` of a withdrawn certificate) can never be confirmed, a `red_flag` stored wrongly on a quote that meets the conditions could be, and what `strong` asks beyond `standard` is not checked | core/scope_pack.py:299, core/support_check.py:521 |
+| 4 | Assess | `applies_to` of the criterion | not read: every criterion is asked of every entity, also one for another segment; the scores and, for a cell without a status, the mosaic apply it later | app/cli.py:6753, core/aggregate.py:77, app/mosaic.py:154 |
+| 5 | Support check | conditions per status | one list per criterion, for every status: a `weak` answer that says the opposite of the rule (`public_terms`: "terms only on request"; `iso17100`: a claim without a certificate reference) can never be confirmed, and what `strong` asks beyond `standard` is not checked | core/scope_pack.py:299, core/support_check.py:521 |
 | 6 | Support check | `requires` as a gate only | it also puts the offering's definition in front of the judge: a quote on a provider's certificate must then be about the required service "with every part of the definition", or the answer is unsure (`iso17100`) | core/support_check.py:475-495 |
 | 7 | Export | which statuses need a second judge | fixed in the code by the ids `strong` and `red_flag`; a scale with other ids never gets the rule, one with these ids always needs `DM_JUDGE2_MODEL` | core/support_check.py:1278 |
 | 8 | Topic map | a label per criterion, the status labels and colours, the rule | the column is the criterion id with spaces, the cell shows the status id, and the rule is left out | core/topic_map.py:47-62, 375 |
@@ -66,9 +66,3 @@ What was missing:
 | 10 | Recall | a refusal of a country that no layer names | a layer with `*` lets any two capital letters pass, so the `global` layer of this pack switches the check off | core/recall.py:76-87 |
 
 No. 3 to 6 change which cells are published or what they mean, so they matter when the run is read.
-
-After the run (2026-12-19, docs/runs/GP-782.md): no step failed and `core/` was not changed. The caller had to
-work around no. 1, 2, 7 and 9. No. 5 cost one of the five published cells that do not fully meet their rule:
-"published but incomplete or undated" states that something is missing, and no quote can show that. No. 8 is
-visible on the map. No. 3, 4, 6 and 10 did not visibly cost a cell; the withheld cells were not read.
-`GAPS-782` (todo.md) takes up no. 3, 4, 7, 8 and 9.
