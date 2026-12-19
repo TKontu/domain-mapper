@@ -10,16 +10,16 @@ from datetime import UTC, datetime
 from unittest import mock
 
 import sqlalchemy as sa
+from typer.testing import CliRunner
+
+from app.cli import app
+from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.recapture import (
     POOLED,
     chapman,
     iter_candidate_observations,
     recapture_estimates,
 )
-from typer.testing import CliRunner
-
-from app.cli import app
-from core.candidate_store import Candidate, NewCandidate, record_candidates
 from core.runs import create_all
 
 FOUND_AT = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
@@ -202,7 +202,7 @@ class RecallEstimateCliTest(unittest.TestCase):
         with engine.begin() as conn:
             conn.execute(sa.text("DROP TABLE candidate"))
         engine.dispose()
-        with mock.patch("app.cli.create_all"):
+        with mock.patch("app.cli.migrate_or_read"):
             res = self.runner.invoke(app, ["recall-estimate"])
         self.assertEqual(res.exit_code, 2)
         self.assertEqual(res.stderr, "error: database unavailable (OperationalError)\n")

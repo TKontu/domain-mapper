@@ -22,6 +22,7 @@ from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.schema import CreateColumn
 
 from core.runs import Base
@@ -112,6 +113,28 @@ def plan_additive(engine: Engine, metadata: sa.MetaData | None = None) -> Migrat
             added.add(column.name)
         plan.indexes.extend(idx for idx in table.indexes if added & {c.name for c in idx.columns})
     return plan
+
+
+READABLE_WITHOUT = "readable_without"
+"""``Table.info`` key of a table whose readers take its absence for "nothing stored"."""
+
+
+def migrate_or_read(engine: Engine) -> None:
+    """:func:`migrate_additive` for a caller that may only read.
+
+    A store that cannot be changed (opened read-only) is accepted when all it lacks is tables marked
+    :data:`READABLE_WITHOUT` (PARTLY-781); otherwise the error of the migration is raised. Callers:
+    ``_open_engine`` and ``landscape resolve`` without ``--apply`` (:mod:`app.cli`), and the flag
+    store of :mod:`app.review_server`."""
+    try:
+        migrate_additive(engine)
+    except SQLAlchemyError:
+        present = set(sa.inspect(engine).get_table_names())
+        missing = [t for t in Base.metadata.tables.values() if t.name not in present]
+        plan = plan_additive(engine)
+        needed = [t for t in missing if not t.info.get(READABLE_WITHOUT)]
+        if needed or plan.statements or plan.refused:
+            raise
 
 
 def migrate_additive(engine: Engine, metadata: sa.MetaData | None = None) -> MigrationPlan:

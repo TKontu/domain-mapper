@@ -74,12 +74,13 @@ def _open_flag_store(scope: Path) -> FlagStore:
     """The flag store of the scope pack at ``scope`` on the configured database."""
     import core.attribute_store  # noqa: F401  # registers attribute_value (evidence FK target)
     from core.config import load_settings
-    from core.runs import create_all, create_db_engine
+    from core.migrate import migrate_or_read
+    from core.runs import create_db_engine
     from core.scope_pack import load_scope_pack
 
     pack = load_scope_pack(scope)
     engine = create_db_engine(load_settings().database_url)
-    create_all(engine)
+    migrate_or_read(engine)
     criteria = frozenset(c.id for t in pack.rubric.topics for c in t.criteria)
     return FlagStore(engine, pack.scope.id, criteria)
 
