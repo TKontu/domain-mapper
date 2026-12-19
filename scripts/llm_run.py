@@ -15,6 +15,10 @@ only place that builds the address and it refuses an id that is empty or malform
 loaded, and the run says so, when another lease holds it (the last holder unloads), when the broker
 cannot tell, or when our own lease is gone. A failed unload never changes the exit code.
 
+A plain name (``llm=gemma``) lets the model server choose the card, and the gateway unloads only the
+exact id (``c0.gemma``). The broker's state gives it: the loaded models, checked against the card it
+noted for our lease. With the model on both cards that note can be wrong, so both stay loaded.
+
 gq tries to release the lease once. The outer part waits for gq and the inner part, then asks the
 broker to release this run's own lease, again and again for RELEASE_FOR_S at most (GQ-723); asking
 for a lease that has ended changes nothing. If that fails, or a signal ends it, the run prints
@@ -60,8 +64,11 @@ CHILDREN_WAIT_S = 30.0
 RELEASE_FOR_S = 120.0
 RELEASE_PAUSE_S = 3.0
 RELEASE_REASON = "llm_run"
+# The broker reads the list of loaded models every 10 s: a newer one is not in it yet.
+LOADED_LIST_AGE_S = 12.0
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+-]*")
 LLM_CLAIM = re.compile(r"llm(?:#\d+)?=(.*)", re.DOTALL)
+CARD_ID = re.compile(r"c\d+\.(.+)")  # a plain name with the card in front
 FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
 
@@ -152,51 +159,112 @@ def setting(name: str) -> str | None:
     return None
 
 
-def holders(model: str) -> set[str]:
-    """Ids of the granted leases on ``model``; any answer that is not understood raises."""
+def broker_state() -> dict[str, Any]:
     broker = os.environ.get("GQ_URL", DEFAULT_BROKER).rstrip("/")
     with OPENER.open(broker + "/state", timeout=BROKER_TIMEOUT_S) as answer:
-        state = json.loads(answer.read())
-    found = set()
-    for lease in state["leases"]:
-        ident, status, claims = lease["id"], lease["state"], lease["claims"]
-        granted_models = lease.get("models")
-        if granted_models is not None:
-            if not isinstance(granted_models, list):
-                raise TypeError("lease models must be a list")
-            if status == "granted" and any(item.strip() == model for item in granted_models):
-                found.add(ident)
-        for claim in claims:
-            match = LLM_CLAIM.fullmatch(claim.strip())
-            if status == "granted" and match and match[1] == model:
-                found.add(ident)
-    return found
+        state: dict[str, Any] = json.loads(answer.read())
+    return state
 
 
-def unload(model: str, lease: str | None) -> bool:
-    """Unload ``model`` unless someone else may be using it; say what happened, never raise.
+def plain_name(model: str) -> str:
+    match = CARD_ID.fullmatch(model)
+    return match[1] if match else model
+
+
+def leased(lease: dict[str, Any]) -> set[str]:
+    """Model ids of one lease. Only ``resolved`` has the card that was chosen for a plain name."""
+    claims = lease.get("resolved")
+    if claims is None:
+        claims = lease["claims"] + [f"llm={model}" for model in lease.get("models") or []]
+    if not isinstance(claims, list):
+        raise TypeError("lease claims must be a list")
+    return {match[1] for claim in claims if (match := LLM_CLAIM.fullmatch(claim.strip()))}
+
+
+def holders(model: str, state: dict[str, Any]) -> set[str]:
+    """Ids of the granted leases that may use ``model``: by its exact id, or by its plain name while
+    the card is not known. Any answer that is not understood raises."""
+    names = {model, plain_name(model)}
+    return {
+        lease["id"]
+        for lease in state["leases"]
+        if lease["state"] == "granted" and leased(lease) & names
+    }
+
+
+def loaded(name: str, state: dict[str, Any]) -> list[str] | None:
+    """Loaded ids of a plain name; None when the broker cannot see what is loaded."""
+    view = state.get("llamaswap") or {}
+    if not view.get("ok"):
+        return None
+    ids = {row["model"] for row in view["models"]}
+    return sorted(model for model in ids if name in (model, plain_name(model)))
+
+
+def by_hand(*models: str) -> str:
+    commands = [
+        f"python3 scripts/llm_run.py --unload {shlex.quote(str(model))}" for model in models
+    ]
+    return f"By hand, once `gq status` shows no lease on it: {' or '.join(commands)}"
+
+
+def exact_id(name: str, lease: str | None, state: dict[str, Any]) -> tuple[str, str]:
+    """The id ``name`` is loaded under and "", or "" and why there is none ("": it has left)."""
+    if CARD_ID.fullmatch(name):
+        return name, ""
+    ours = {
+        model
+        for row in state["leases"]
+        if row["id"] == lease and row["state"] == "granted"
+        for model in leased(row)
+        if model != name and plain_name(model) == name
+    }
+    ids = loaded(name, state)
+    if ids is None:
+        ids = sorted(ours)
+        if not ids:
+            return "", f"the broker cannot tell which card has it. {by_hand(name)}"
+    if len(ids) > 1:
+        return "", f"it is loaded as {' and '.join(ids)}, one may not be ours. {by_hand(*ids)}"
+    if ids and ours and ids[0] not in ours:
+        noted = " and ".join(sorted(ours))
+        return "", f"this run's lease names {noted}, but {ids[0]} is loaded. {by_hand(ids[0])}"
+    return (ids[0] if ids else ""), ""
+
+
+def unload(name: str, lease: str | None) -> bool:
+    """Unload ``name`` unless someone else may be using it; say what happened, never raise.
 
     ``lease`` is our own lease, which must still be granted; None is the manual call without one.
     """
-    by_hand = (
-        f"By hand, once `gq status` shows no lease on it: "
-        f"python3 scripts/llm_run.py --unload {shlex.quote(str(model))}"
-    )
+    model = name
     try:
-        check_model(model)
+        check_model(name)
         try:
-            found = holders(model)
+            state = broker_state()
+            if not CARD_ID.fullmatch(name) and loaded(name, state) == []:
+                time.sleep(LOADED_LIST_AGE_S)
+                state = broker_state()
+            exact, problem = exact_id(name, lease, state)
+            found = holders(exact, state)
         except Exception as error:  # noqa: BLE001  down, slow or unreadable: all mean "unknown"
             say(
-                f"NOT unloaded: {model}: the broker did not say who uses it "
-                f"({type(error).__name__}). {by_hand}"
+                f"NOT unloaded: {name}: the broker did not say who uses it "
+                f"({type(error).__name__}). {by_hand(name)}"
             )
             return False
+        if problem:
+            say(f"NOT unloaded: {name}: {problem}")
+            return False
+        if not exact:
+            say(f"{name} had already left: it is not loaded any more")
+            return True
+        model = exact
         if found - {lease}:
             say(f"NOT unloaded: {model}: another lease holds it; its last holder unloads it")
             return False
         if lease is not None and lease not in found:
-            say(f"NOT unloaded: {model}: this run has no lease on it any more. {by_hand}")
+            say(f"NOT unloaded: {model}: this run has no lease on it any more. {by_hand(model)}")
             return False
         headers = {}
         if key := setting(KEY_NAME):
@@ -207,10 +275,13 @@ def unload(model: str, lease: str | None) -> bool:
         with OPENER.open(request, timeout=UNLOAD_TIMEOUT_S):
             pass
     except urllib.error.HTTPError as error:
-        say(f"NOT unloaded: {model}: the gateway answered HTTP {error.code}. {by_hand}")
+        say(f"NOT unloaded: {model}: the gateway answered HTTP {error.code}. {by_hand(model)}")
         return False
     except Exception as error:  # noqa: BLE001  the text could hold the address or the key
-        say(f"NOT unloaded: {model}: the unload call failed ({type(error).__name__}). {by_hand}")
+        say(
+            f"NOT unloaded: {model}: the unload call failed ({type(error).__name__}). "
+            f"{by_hand(model)}"
+        )
         return False
     say(f"unloaded {model}")
     return True
