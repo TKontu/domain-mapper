@@ -17,9 +17,10 @@ is ``unsure``; a cell without stored answers is ``unchecked``.
 For a criterion with ``conditions`` the judge is not asked ``supports_value`` but each condition of
 the rule on its own, and code combines the answers into ``supports_value`` (:func:`parse`): the same
 two questions are stored. The judge also copies, per condition, the words of the quote that meet
-it; a "yes" whose words do not stand in the quote counts as "no" (QUOTE-780). The words are not
-stored. Each quote is judged alone, so conditions met by two different quotes of one cell do not
-confirm it.
+it; a "yes" whose words do not stand in the quote counts as "no" (QUOTE-780). The judge's own answer
+and the words are kept per condition in ``support_check_condition`` (PARTLY-781), in the same
+transaction; no verdict reads them, ``landscape export`` shows them (:func:`condition_answers`).
+Each quote is judged alone, so conditions met by two different quotes of one cell do not confirm it.
 
 The judge is a structural :class:`LLM` (core does not import adapters, D-006); the production
 caller ``landscape support-check`` (:func:`app.cli.run_support_check`) builds the local verifier
@@ -53,6 +54,7 @@ from core.assessment_store import (
 from core.chunk_store import ChunkRow
 from core.entity_store import Entity
 from core.grounding import VERBATIM_TIER_METHODS, ground_and_locate
+from core.migrate import READABLE_WITHOUT
 from core.runs import Base
 from core.scope_pack import PRESENCE_NOT_STATED, Criterion, Offering, Rubric
 
@@ -79,9 +81,9 @@ wording, no longer count. Bump it when the conditions part of the prompt changes
 CONDITIONS_VERSIONS: Final = ("-cond-v1-", CONDITIONS_VERSION)
 """Every conditions version so far, for a reader without the pack (:func:`_version_matches`)."""
 CONDITION: Final = "condition_"
-"""Reply key of condition N is ``condition_N``, numbered from 1 as in the prompt; never stored."""
+"""Reply key of condition N is ``condition_N``, numbered from 1 as in the prompt."""
 WORDS: Final = "_words"
-"""Reply key of the words copied for condition N is ``condition_N_words``; never stored."""
+"""Reply key of the words copied for condition N is ``condition_N_words``."""
 VALUE_TABLE: Final = "assessment"
 SUPPORTS: Final = "supports_value"
 ABOUT: Final = "about_entity"
@@ -125,6 +127,39 @@ class SupportCheckRow(Base):
     prompt_version: Mapped[str] = mapped_column(sa.String(64))
     run_id: Mapped[int | None] = mapped_column(sa.ForeignKey("run.id"), index=True)
     # RD-00 named judges store their model name here (Op r500), so 128 like ``judge_model``.
+    decided_by: Mapped[str] = mapped_column(sa.String(128), default=DECIDED_BY_JUDGE)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=lambda: datetime.now(UTC))
+
+
+class ConditionAnswerRow(Base):
+    """One answer of one judge to one condition about one quote (PARTLY-781); append-only.
+
+    Written with the two :class:`SupportCheckRow` answers of the same reply, which stay what every
+    verdict and the resume rule read. A new table, so ``create_all`` adds it to an existing
+    database; answers given before it have no rows. Reader: :func:`condition_answers`."""
+
+    __tablename__ = "support_check_condition"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "answer IN (" + ", ".join(f"'{a}'" for a in ANSWERS) + ")",
+            name="ck_support_check_condition_answer",
+        ),
+        {"info": {READABLE_WITHOUT: True}},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    assessment_id: Mapped[int] = mapped_column(sa.ForeignKey("assessment.id"), index=True)
+    evidence_id: Mapped[int] = mapped_column(sa.ForeignKey("evidence.id"), index=True)
+    condition: Mapped[int] = mapped_column()
+    """Number of the condition, from 1 as in the prompt."""
+    condition_text: Mapped[str] = mapped_column(sa.Text)
+    answer: Mapped[str] = mapped_column(sa.String(16))
+    """As the judge gave it; :func:`_counted` gives the answer that counts."""
+    words: Mapped[str] = mapped_column(sa.Text)
+    words_in_quote: Mapped[bool] = mapped_column()
+    judge_model: Mapped[str] = mapped_column(sa.String(128))
+    prompt_version: Mapped[str] = mapped_column(sa.String(64))
+    run_id: Mapped[int] = mapped_column(sa.ForeignKey("run.id"), index=True)
     decided_by: Mapped[str] = mapped_column(sa.String(128), default=DECIDED_BY_JUDGE)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime(), default=lambda: datetime.now(UTC))
 
@@ -282,6 +317,27 @@ def prompt_version_for(
     return capped if precap_status else uncapped
 
 
+def _is_capped() -> sa.ColumnElement[bool]:
+    return sa.func.coalesce(AssessmentRow.precap_status, "") != ""
+
+
+def _current_version(versions: Mapping[str, tuple[str, str]]) -> sa.ColumnElement[str]:
+    """Prompt version of an ``assessment`` row's current answers: :func:`prompt_version_for` with
+    its criterion's pair of ``versions`` (:func:`judge_versions`), in SQL."""
+    capped = _is_capped()
+
+    def by_cap(pair: tuple[str, str]) -> sa.ColumnElement[str]:
+        return sa.case((capped, pair[1]), else_=pair[0])
+
+    expected = by_cap(DEFAULT_VERSIONS)
+    if not versions:
+        return expected
+    return sa.case(
+        *((AssessmentRow.criterion_id == cid, by_cap(p)) for cid, p in versions.items()),
+        else_=expected,
+    )
+
+
 def _version_matches(versions: Mapping[str, tuple[str, str]] | None) -> sa.ColumnElement[bool]:
     """``support_check.prompt_version`` equals its cell's version (needs a join to
     ``assessment`` on ``value_id``).
@@ -292,19 +348,9 @@ def _version_matches(versions: Mapping[str, tuple[str, str]] | None) -> sa.Colum
     of its latest answer, among the versions for a cell that is, or is not, capped. Old and new
     answers of one cell are mixed in neither case, but only a reader with the versions sees a cell
     with nothing but old answers as unchecked."""
-    capped = sa.func.coalesce(AssessmentRow.precap_status, "") != ""
-
-    def by_cap(pair: tuple[str, str]) -> sa.ColumnElement[str]:
-        return sa.case((capped, pair[1]), else_=pair[0])
-
     if versions is not None:
-        expected = by_cap(DEFAULT_VERSIONS)
-        if versions:
-            expected = sa.case(
-                *((AssessmentRow.criterion_id == cid, by_cap(p)) for cid, p in versions.items()),
-                else_=expected,
-            )
-        return SupportCheckRow.prompt_version == expected
+        return SupportCheckRow.prompt_version == _current_version(versions)
+    capped = _is_capped()
     latest = aliased(SupportCheckRow)
 
     def known(position: int) -> sa.ColumnElement[bool]:
@@ -580,33 +626,53 @@ def _stands_in(words: str, quote: str) -> bool:
     )
 
 
+def _storable(words: str) -> str:
+    """``words`` without what a database refuses: no NUL, a lone surrogate as ``?``."""
+    return words.replace("\0", "").encode("utf-8", "replace").decode("utf-8")
+
+
+def _counted(answer: str, words_in_quote: bool) -> str:
+    """The answer to a condition that counts: a "yes" only with words that stand in the quote."""
+    return "no" if answer == "yes" and not words_in_quote else answer
+
+
+def _condition_replies(
+    parsed: Mapping[str, object], conditions: int, quote: str
+) -> list[tuple[str, str, bool]] | None:
+    """Per condition the judge's answer, the copied words and whether they stand in ``quote``
+    (:func:`_stands_in`); ``None`` unless the reply holds exactly one valid answer and one string
+    of words per condition plus ``about_entity``."""
+    keys = _condition_keys(conditions)
+    if set(parsed) != {*keys, *(k + WORDS for k in keys), ABOUT}:
+        return None
+    replies: list[tuple[str, str, bool]] = []
+    for key in keys:
+        answer, words = parsed[key], parsed[key + WORDS]
+        if not (isinstance(answer, str) and answer in ANSWERS and isinstance(words, str)):
+            return None
+        replies.append((answer, words, _stands_in(words, quote)))
+    return replies
+
+
 def parse(
     parsed: object, conditions: int = 0, quote: str = ""
 ) -> tuple[dict[str, str], int] | None:
     """Both answers from one parsed reply and the number of "yes" answers turned down, or ``None``
     if an answer is missing or invalid.
 
-    With ``conditions`` (their number) the reply must hold exactly one valid answer and one string
-    of copied words per condition plus ``about_entity``. A ``yes`` whose words do not stand in
-    ``quote`` (:func:`_stands_in`) is turned down: it counts as ``no``. ``supports_value`` is then
-    ``no`` if any condition is ``no``, ``yes`` if all are ``yes``, else ``unsure``."""
+    With ``conditions`` (their number) the reply is read by :func:`_condition_replies`. A ``yes``
+    whose words do not stand in ``quote`` is turned down: it counts as ``no`` (:func:`_counted`).
+    ``supports_value`` is then ``no`` if any condition is ``no``, ``yes`` if all are ``yes``, else
+    ``unsure``."""
     if not isinstance(parsed, Mapping):
         return None
     turned_down = 0
     if conditions:
-        keys = _condition_keys(conditions)
-        if set(parsed) != {*keys, *(k + WORDS for k in keys), ABOUT}:
+        replies = _condition_replies(parsed, conditions, quote)
+        if replies is None:
             return None
-        met = [parsed[k] for k in keys]
-        words = [parsed[k + WORDS] for k in keys]
-        if not all(isinstance(a, str) and a in ANSWERS for a in met):
-            return None
-        if not all(isinstance(w, str) for w in words):
-            return None
-        for n, copied in enumerate(words):
-            if met[n] == "yes" and not _stands_in(copied, quote):
-                met[n] = "no"
-                turned_down += 1
+        met = [_counted(answer, stands) for answer, _, stands in replies]
+        turned_down = sum(met[n] != answer for n, (answer, _, _) in enumerate(replies))
         supports = "no" if "no" in met else "unsure" if "unsure" in met else "yes"
         parsed = {SUPPORTS: supports, ABOUT: parsed[ABOUT]}
     out = {q: parsed.get(q) for q in QUESTIONS}
@@ -772,7 +838,8 @@ def check(
     ``LlmError``) and unparseable replies count as errors and store nothing. After an exception in
     ``stop`` (CAP-700: the caller passes ``LlmBudgetExceeded``; checked before ``catch``) no call
     is made: that quote and the later ones this run would have judged go to ``not_done``, not to
-    ``quotes`` or ``errors``. Answers of one batch are committed together. ``decided_by`` labels
+    ``quotes`` or ``errors``. Answers of one batch are committed together, those to the conditions
+    (:class:`ConditionAnswerRow`) with the rest. ``decided_by`` labels
     every stored answer (:data:`CLOUD_INTERIM` for the RD-02 cloud judge).
     ``exclude_family`` (the named judge's family) withholds quotes of cells whose stored extractor
     shares it (counted ``same_family``); cells with no recorded
@@ -797,13 +864,17 @@ def check(
     validated_cells = _validate_optional_positive_int_collection("cells", cells)
     counts = Counts()
     crits = {c.id: c for t in rubric.topics for c in t.criteria}
+    if any(c.conditions for c in crits.values()):
+        # An old store may lack the table: add it before a call is paid for, not after.
+        table = Base.metadata.tables[ConditionAnswerRow.__tablename__]
+        Base.metadata.create_all(engine, tables=[table])
     stopped = False
     for batch in _pending(
         engine, rubric, validated_model, rubric_version=validated_rubric_version,
         limit=validated_limit, batch_size=validated_batch_size, counts=counts,
         exclude_family=validated_exclude_family, family=family, cells=validated_cells,
     ):  # fmt: skip
-        rows: list[SupportCheckRow] = []
+        rows: list[SupportCheckRow | ConditionAnswerRow] = []
         for item, prompt in batch:
             crit = crits[item.criterion_id]  # _pending yields only criteria of the rubric
             if not stopped:
@@ -839,6 +910,7 @@ def check(
             answers, turned_down = reply
             if counts.yes_without_words is not None:
                 counts.yes_without_words += turned_down
+            version = prompt_version_for(item.precap_status, criterion_versions(crit))
             for q, a in answers.items():
                 counts.answers[q][a] += 1
                 rows.append(
@@ -849,9 +921,28 @@ def check(
                         question=q,
                         answer=a,
                         judge_model=validated_model,
-                        prompt_version=prompt_version_for(
-                            item.precap_status, criterion_versions(crit)
-                        ),
+                        prompt_version=version,
+                        run_id=validated_run_id,
+                        decided_by=validated_decided_by,
+                    )
+                )
+            replies: list[tuple[str, str, bool]] = []
+            if crit.conditions and result.parsed is not None:
+                replies = _condition_replies(result.parsed, len(crit.conditions), item.quote) or []
+            for n, (text, (answer, words, stands)) in enumerate(
+                zip(crit.conditions, replies, strict=True), 1
+            ):
+                rows.append(
+                    ConditionAnswerRow(
+                        assessment_id=item.assessment_id,
+                        evidence_id=item.evidence_id,
+                        condition=n,
+                        condition_text=text,
+                        answer=answer,
+                        words=_storable(words),
+                        words_in_quote=stands,
+                        judge_model=validated_model,
+                        prompt_version=version,
                         run_id=validated_run_id,
                         decided_by=validated_decided_by,
                     )
@@ -963,6 +1054,10 @@ def summarise(
 JUDGE_DISAGREEMENT: Final = "judge_disagreement"
 
 
+def _judge_label(model: str, interim: bool) -> str:
+    return f"{CLOUD_INTERIM}:{model}" if interim else model
+
+
 def cell_supports(
     conn: sa.Connection, ids: Sequence[int], versions: Mapping[str, tuple[str, str]] | None = None
 ) -> dict[int, tuple[str, str, tuple[str, ...]]]:
@@ -989,12 +1084,11 @@ def cell_supports(
         return {}
     out: dict[int, tuple[str, str, tuple[str, ...]]] = {}
     for vid, (interim, rows) in _chosen(conn, validated_ids, validated_versions).items():
-        label = (lambda m: f"{CLOUD_INTERIM}:{m}") if interim else (lambda m: m)
         per_judge: dict[str, list[tuple[int, str, str]]] = {}
         for eid, q, a, model in rows:
             per_judge.setdefault(model, []).append((eid, q, a))
         verdicts = {m: cell_verdict(r) for m, r in per_judge.items()}
-        confirming = tuple(label(m) for m, v in verdicts.items() if v == CONFIRMED)
+        confirming = tuple(_judge_label(m, interim) for m, v in verdicts.items() if v == CONFIRMED)
         if len(verdicts) > 1 and confirming and REFUTED in verdicts.values():
             verdict = JUDGE_DISAGREEMENT
         elif len(verdicts) > 1 and confirming and UNSURE in verdicts.values():
@@ -1003,8 +1097,48 @@ def cell_supports(
             verdict = REFUTED
         else:
             verdict = cell_verdict([r[:3] for r in rows])
-        out[vid] = (verdict, label(rows[-1][3]), confirming)
+        out[vid] = (verdict, _judge_label(rows[-1][3], interim), confirming)
     return out
+
+
+def condition_answers(
+    conn: sa.Connection,
+    judges: Mapping[int, str],
+    versions: Mapping[str, tuple[str, str]],
+) -> dict[int, list[dict[str, object]]]:
+    """The conditions as judged (PARTLY-781), per evidence id of the judged quotes.
+
+    ``judges`` maps each assessment id to the judge of its verdict as :func:`cell_supports` names
+    it; only answers of that judge at the cell's current prompt version (``versions`` of
+    :func:`judge_versions`, so of the current wording) are read, the latest per quote and condition.
+    Each is ``{"condition", "text", "answer", "words"}`` in the order of the conditions, with the
+    answer that counts (:func:`_counted`). A quote is absent when nothing was stored for it or when
+    only another judge than that one answered; so is every quote in a store without the table. The
+    caller bounds ``judges``: ``landscape export`` (:func:`app.cli.run_export`) passes the judged
+    cells with ``conditions`` of one batch."""
+    if not judges or not sa.inspect(conn).has_table(ConditionAnswerRow.__tablename__):
+        return {}
+    row = ConditionAnswerRow
+    stmt = (
+        sa.select(
+            row.assessment_id, row.evidence_id, row.condition, row.condition_text, row.answer,
+            row.words, row.words_in_quote, row.judge_model, row.decided_by,
+        )
+        .join(AssessmentRow, AssessmentRow.id == row.assessment_id)
+        .where(
+            row.assessment_id.in_(list(judges)),
+            row.prompt_version == _current_version(versions),
+        )
+        .order_by(row.id)
+    )  # fmt: skip
+    latest: dict[int, dict[int, dict[str, object]]] = {}
+    for aid, eid, n, text, answer, words, stands, model, by in conn.execute(stmt):
+        if _judge_label(model, by == CLOUD_INTERIM) != judges[aid]:
+            continue
+        latest.setdefault(eid, {})[n] = {
+            "condition": n, "text": text, "answer": _counted(answer, stands), "words": words,
+        }  # fmt: skip
+    return {eid: [told[n] for n in sorted(told)] for eid, told in latest.items()}
 
 
 SAME_FAMILY: Final = "SAME_FAMILY"
