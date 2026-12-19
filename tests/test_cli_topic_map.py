@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from app.cli import app
+from app.cli import _relink_entity_page, app
 from app.mosaic import render_entity_page
 from core import capability_map as cm
 from core import review_site as rs
@@ -782,3 +783,49 @@ def test_site_bar_of_other_commands_keeps_the_mosaic_tab() -> None:
     bar = rs.topbar("mosaic")
     assert _tabs(bar) == ["Capability map", "Mosaic", "Matrix", "Compare", "Method"]
     assert '<a class="tab on" href="mosaic">Mosaic</a>' in bar
+
+
+_FILLER = '<p class="x">Some text of the page.</p>\n'
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        '<a href="compare.html">' + _FILLER * 5000,
+        ('<a href="old.html">' + _FILLER) * 2000,
+        '<a href="' * 20000,
+        "<a " * 60000,
+        "<script>" * 20000,
+        '<p><a href="' * 20000,
+    ],
+    ids=["one", "many", "open-quotes", "open-tags", "open-scripts", "open-paragraphs"],
+)
+def test_relink_is_linear_on_unclosed_markup(page: str) -> None:
+    """Linear work takes milliseconds here; a backtracking pattern takes far over the bound."""
+    start = time.process_time()
+    _relink_entity_page(page, {"compare"}, "")
+    assert time.process_time() - start < 3
+
+
+@pytest.mark.parametrize(
+    ("markup", "expected"),
+    [
+        ('<a href="compare.html">x', '<a href="compare">x'),
+        ('<a href="old.html">x<p>y</p>', "x<p>y</p>"),
+        ('<a href="old.html">x <a href="compare.html">y</a>', 'x <a href="compare">y</a>'),
+        ("<a class=c href=compare.html>x</a>", "<a class=c href=compare>x</a>"),
+        ('<a href = "compare.html">x</a>', '<a href = "compare">x</a>'),
+        ("<A HREF='compare.html#k'>x</A>", "<A HREF='compare#k'>x</A>"),
+        (
+            '<a title="a < b, href=old.html" href="compare.html">x</a>',
+            '<a title="a < b, href=old.html" href="compare">x</a>',
+        ),
+        ('<a name="k">x</a>', '<a name="k">x</a>'),
+        (
+            '<script>s=\'<a href="old.html">x</a>\'</script><a href="old.html">x</a>',
+            "<script>s='<a href=\"old.html\">x</a>'</script>x",
+        ),
+    ],
+)
+def test_relink_rewrites_only_local_links(markup: str, expected: str) -> None:
+    assert _relink_entity_page(markup, {"compare"}, "") == expected

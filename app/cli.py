@@ -15869,10 +15869,14 @@ def _assign_provider_slugs(
 
 
 _BACK_TO_MOSAIC_RE = re.compile(r'<p><a href="[^"]*">back to mosaic</a></p>\n?')
-_ANCHOR_RE = re.compile(
-    r"<script\b.*?</script>"
-    r"""|<a\b(?P<pre>[^>]*?)\shref=(?P<q>["'])(?P<url>.*?)(?P=q)(?P<post>[^>]*)>(?P<text>.*?)</a>""",
-    re.S | re.I,
+# One tag at a time, never a pair: an unclosed element must not make the search rescan the page.
+_LINK_TAG_RE = re.compile(
+    r"(?P<script><script\b)|(?P<endscript></script\b)"
+    r"|(?P<a><a(?=[\s/>])[^>]*(?:>|\Z))|(?P<enda></a\s*>)",
+    re.I,
+)
+_ATTR_RE = re.compile(
+    r"""(?P<name>[^\s"'>/=]+)(?:\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)'|(?P<bare>[^\s"'>]+)))?"""
 )
 _EXTERNAL_URL_RE = re.compile(r"[a-z][a-z0-9+.-]*:|//|#", re.I)
 _SITE_PAGE_RE = re.compile(r"(?:/p/|(?:\.\.?/)*)([^/?#]+?)(?:\.html)?([?#].*)?")
@@ -15883,19 +15887,36 @@ def _relink_entity_page(page_html: str, page_ids: Collection[str], suffix: str) 
 
     A link to a page in ``page_ids`` gets this site's form (``<id><suffix>``); any other local link
     keeps only its text, and the link back to the mosaic, which this site lacks, goes entirely.
+    Scripts are left alone. The time is linear in the page, also with unclosed tags.
     """
+    in_script = dropped = False  # dropped: the open anchor lost its tag, so its </a> goes too
+
+    def _open_anchor(tag: str) -> str:
+        attrs = _ATTR_RE.finditer(tag, 2)
+        attr = next((a for a in attrs if a["name"].lower() == "href"), None)
+        group = attr and next((g for g in ("dq", "sq", "bare") if attr[g] is not None), None)
+        if not attr or not group or _EXTERNAL_URL_RE.match(attr[group]):
+            return tag  # not a link to a page here
+        page = _SITE_PAGE_RE.fullmatch(attr[group])
+        if page is None or page[1] not in page_ids:
+            return ""
+        target = f"{page[1]}{suffix}{page[2] or ''}"
+        return tag[: attr.start(group)] + target + tag[attr.end(group) :]
 
     def _fix(m: re.Match[str]) -> str:
-        url = m["url"]
-        if url is None or _EXTERNAL_URL_RE.match(url):  # a script, or not a link to a page here
-            return m[0]
-        page = _SITE_PAGE_RE.fullmatch(url)
-        if page is None or page[1] not in page_ids:
-            return m["text"]
-        target = f"{page[1]}{suffix}{page[2] or ''}"
-        return f"<a{m['pre']} href={m['q']}{target}{m['q']}{m['post']}>{m['text']}</a>"
+        nonlocal in_script, dropped
+        if m["script"] or m["endscript"]:
+            in_script = bool(m["script"])
+        elif not in_script and m["a"]:
+            tag = _open_anchor(m[0])
+            dropped = not tag
+            return tag
+        elif not in_script and dropped:
+            dropped = False
+            return ""
+        return m[0]
 
-    return _ANCHOR_RE.sub(_fix, _BACK_TO_MOSAIC_RE.sub("", page_html))
+    return _LINK_TAG_RE.sub(_fix, _BACK_TO_MOSAIC_RE.sub("", page_html))
 
 
 @app.command(
