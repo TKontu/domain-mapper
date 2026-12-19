@@ -13,6 +13,10 @@ status_scale:
   - {id: silent,   label: Not stated,     value: null, color: white}
   - {id: na,       label: Does not apply, value: null, color: hatched}
 
+# `conditions` are read by `landscape support-check` only, each worded so that one quote can show it in
+# its own words. A criterion with one valued status (standard) asks whether something is stated: its
+# conditions are its whole rule. For a graded one they are what strong and standard have in common.
+# They are written from the rule before a run and are not reworded on its results.
 topics:
   - id: certification
     label: Certification & quality
@@ -29,6 +33,20 @@ topics:
         retrieval_hints: ["ISO 17100", "certified", "certificate"]
         verify_with: certification_register
         evidence_min: 1
+        conditions:
+          - The standard that is named is ISO 17100.
+          - The provider is certified to it; working in line with it or planning it is not enough.
+      - id: second_linguist_revision
+        question: Does a second linguist, not the translator, revise translations before delivery?
+        applies_to: [agency, freelancer_network]
+        statuses:
+          standard: A second linguist, not the translator, revises translations, always or as an option.
+          silent:   Not stated; a general promise of quality or checking is not a statement.
+        retrieval_hints: ["revision", "proofreading", "second linguist", "reviewed", "editor"]
+        evidence_min: 1
+        conditions:
+          - Translations are revised, edited, reviewed or proofread.
+          - A second linguist does this, a person other than the translator.
   - id: terms
     label: Terms & commercial
     criteria:
@@ -41,3 +59,52 @@ topics:
           weak:     Terms only on request.
         retrieval_hints: ["terms", "conditions", "liability", "confidentiality"]
         evidence_min: 1
+        conditions:
+          - General terms for the provider's services are named or quoted, not the terms of use of its website.
+          - The terms are open to the public, published or quoted; terms sent only on request are not.
+      - id: stated_turnaround
+        question: Does the provider state in figures how long a translation takes?
+        applies_to: [agency, freelancer_network]
+        statuses:
+          standard: A figure for delivering a translation, such as hours, working days or words per day.
+          silent:   Not stated; "fast" without a figure, or the time to answer an enquiry, is not a statement.
+        retrieval_hints: ["turnaround", "delivery time", "working days", "hours", "words per day"]
+        evidence_min: 1
+        conditions:
+          - A time or a daily output is given as a figure, such as hours, working days or words per day.
+          - The figure is for delivering a translation, not for answering an enquiry or sending a quote.
+      - id: confidentiality_commitment
+        question: Does the provider commit to keeping its clients' documents confidential?
+        applies_to: [agency, freelancer_network]
+        statuses:
+          standard: A commitment to confidentiality or non-disclosure that covers clients' documents or information.
+          silent:   Not stated; a notice on the data of website visitors is not a statement.
+        retrieval_hints: ["confidentiality", "confidential", "non-disclosure agreement", "NDA"]
+        evidence_min: 1
+        conditions:
+          - The provider commits to confidentiality or non-disclosure.
+          - The commitment covers clients' documents or information, not only data of website visitors.
+  - id: translation_offer
+    label: Translation offer
+    criteria:
+      - id: official_use_certification
+        question: Does the provider offer certified translations for official use?
+        applies_to: [agency, freelancer_network]
+        statuses:
+          standard: Certified, sworn or official translations are offered, and an official use or recipient is named.
+          silent:   Not stated; "certified" without naming an official use is not a statement.
+        retrieval_hints: ["certified translation", "sworn", "official documents", "embassy", "court"]
+        evidence_min: 1
+        conditions:
+          - The provider offers certified, sworn or official translations.
+          - An official use or recipient is named, such as an authority, a court, an embassy or a university.
+      - id: named_languages
+        question: Does the provider name the languages it translates from or into?
+        applies_to: [agency, freelancer_network]
+        statuses:
+          standard: At least two languages that it translates from or into are named.
+          silent:   Not stated; a number of languages without names is not a statement.
+        retrieval_hints: ["languages", "language pairs", "translate from", "translate into"]
+        evidence_min: 1
+        conditions:
+          - At least two languages that the provider translates from or into are named.

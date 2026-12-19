@@ -15,8 +15,9 @@ from typer.testing import CliRunner
 
 from app import cli
 from core.brief_store import RELATIONS
+from tests._small_example import small_example
 
-EXAMPLE_SCOPE = Path(__file__).resolve().parent.parent / "scopes" / "_example"
+EXAMPLE_SCOPE = small_example()
 HOSTILE = "<script>alert('x')</script>"
 CT = "certified_translation"
 AG, FN = "agency", "freelancer_network"

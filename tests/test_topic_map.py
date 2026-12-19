@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from dataclasses import FrozenInstanceError
-from pathlib import Path
 
 import pytest
 
@@ -20,8 +19,9 @@ from core.topic_map import (
     rubric_topics_from_pack,
 )
 from core.unit_rows import PARTLY_GROUP_EVIDENCE
+from tests._small_example import small_example
 
-EXAMPLE_PACK = Path(__file__).resolve().parents[1] / "scopes" / "_example"
+EXAMPLE_PACK = small_example()
 
 
 def _sample_topics() -> list[TopicSpec]:
