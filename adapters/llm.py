@@ -133,7 +133,7 @@ class LlmTruncated(LlmError):
 
 
 class LlmNoText(LlmError):
-    """The endpoint answered and billed the call, but the reply holds no text (JUDGERETRY-783)."""
+    """A call with a schema was answered, billed and not cut, but holds no text (JUDGERETRY-783)."""
 
 
 class LlmBudgetExceeded(LlmError):
@@ -614,7 +614,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
                     f"structured answer truncated (finish_reason length; max_tokens "
                     f"{self._max_tokens})"
                 )
-            text = self._text(payload)
+            text = self._text(payload, structured=json_schema is not None)
             if json_schema is not None:
                 text = _unfenced(text)
             parsed = (
@@ -638,7 +638,7 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         return None
 
     @staticmethod
-    def _text(payload: Mapping[str, Any]) -> str:
+    def _text(payload: Mapping[str, Any], *, structured: bool = False) -> str:
         choices = payload.get("choices")
         if not isinstance(choices, list) or not choices:
             raise LlmError("response has no choices")
@@ -652,7 +652,8 @@ class OpenAICompatibleLLM(_BaseHttpLLM):
         if content is None and first.get("finish_reason") == "length":
             raise LlmTruncated("response cut before any text (finish_reason length)")
         if not isinstance(content, str):
-            raise LlmNoText("response has no text content")
+            error = LlmNoText if structured else LlmError
+            raise error("response has no text content")
         return content
 
 

@@ -15410,7 +15410,7 @@ def run_support_check(
                         max_tokens=judge_max_tokens, reasoning=REPEAT_REASONING,
                     )  # fmt: skip
                     repeat = support_check_mod.Repeat(
-                        again, open_repeat_run, (LlmSchemaError, LlmTruncated, LlmNoText)
+                        again, open_repeat_run, (LlmSchemaError, LlmNoText)
                     )
             elif cloud:
                 llm = _make_support_check_cloud_llm(
