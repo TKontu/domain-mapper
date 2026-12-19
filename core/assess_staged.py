@@ -48,6 +48,7 @@ from core.assess import (
     format_evidence,
     grounded_count,
     pack_chunks,
+    section_places,
 )
 from core.assessment_store import AssessmentRetrievalRow, AssessmentRow
 from core.brief_store import CurrentBrief, CurrentOffering
@@ -942,7 +943,7 @@ def assess_presence(
         outcome = _not_stated(extraction, why, extraction.rationale)
     elif extraction.status != PRESENCE_STATED:
         outcome = _not_stated(extraction, NOT_ADDRESSED, extraction.rationale)
-    elif grounded_count(grounded) < max(1, criterion.evidence_min):
+    elif grounded_count(grounded, section_places(headings)) < max(1, criterion.evidence_min):
         note = "; ".join(extraction.failures) or "no grounded quote"
         outcome = _not_stated(extraction, NOT_GROUNDED, f"Not stated: {note}.")
     else:

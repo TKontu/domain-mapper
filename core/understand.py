@@ -7,7 +7,9 @@ quote each, customers, site kind) and zero or more inventory items (pack offerin
 ``unmapped``, own label, relation, quotes with delivery markers). Code then decides:
 
 - Grounding: the existing assess rule (``core.grounding`` tiers 1-2, ``exact``/``normalised``)
-  against the cited chunk's stored text; a cited chunk must be one of the digest's chunks. An
+  against the cited chunk's stored text; a cited chunk must be one of the digest's chunks. A quote
+  that is not there but in another section of the same page is kept with the section it stands in
+  (QUOTEPAGE-784, :mod:`core.quote_section`): source, page kind and date are that section's. An
   ungrounded quote is dropped; an item (or role) with no grounded quote left is dropped.
 - Confidence (§3.3), per item, from its grounded quotes, with tier/page kind from
   :func:`core.source_tier.chunk_sources`. A quote *carries a marker* when it has a §5.2 marker
@@ -53,13 +55,9 @@ from core.brief_store import RELATIONS, BriefInput, OfferingInput, record_entity
 from core.chunk_store import ChunkRow
 from core.digest import SiteDigest
 from core.gold_pick import worst_case_cost
-from core.grounding import (
-    VERBATIM_TIER_METHODS,
-    ContentMaps,
-    ground_and_locate_precomputed,
-    precompute_content_maps,
-)
+from core.grounding import ContentMaps
 from core.inventory_verify import QuoteVerdict
+from core.quote_section import find_quote
 from core.scope_pack import Offering
 from core.snapshot_store import SnapshotRow, latest_snapshot_ids
 from core.source_tier import chunk_pages, chunk_sources, tier_ceiling
@@ -147,6 +145,9 @@ class GroundedQuote:
     formal_notice: bool = False
     """SO-09: a dated ``third_party`` quote within its criterion's age limit
     (:func:`formal_notice_eligible`); counts with ``formal_track_record`` (ceiling ``medium``)."""
+    cited_chunk_id: int | None = None
+    """The id the model gave, when the quote stands in another section of that page (QUOTEPAGE-784);
+    ``chunk_id`` is then the section it stands in. Counted in the output, not stored."""
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,12 @@ class Understanding:
     dropped_quotes: int
     dropped_items: int
     coverage: Mapping[str, object] = field(default_factory=dict)
+
+    @property
+    def moved_quotes(self) -> int:
+        """Kept role and item quotes with another section than the one the model cited."""
+        kept = [q for _, q in self.role_quotes] + [q for i in self.items for q in i.quotes]
+        return sum(q.cited_chunk_id is not None for q in kept)
 
 
 def offering_hash(offerings: Sequence[Offering]) -> str:
@@ -327,11 +334,11 @@ def _checklist_step(offerings: Sequence[Offering]) -> str:
     )
 
 
-def _digest_chunks(engine: Engine, digest: SiteDigest) -> dict[int, tuple[int, str]]:
-    """``chunk id -> (snapshot id, text)`` for chunks of the entity that the digest includes."""
+def _digest_chunks(engine: Engine, digest: SiteDigest) -> dict[int, tuple[tuple[int, int], str]]:
+    """``chunk id -> ((snapshot id, seq), text)`` for the entity's chunks that the digest has."""
     with Session(engine) as session:
         rows = session.execute(
-            sa.select(ChunkRow.id, ChunkRow.snapshot_id, ChunkRow.text).where(
+            sa.select(ChunkRow.id, ChunkRow.snapshot_id, ChunkRow.seq, ChunkRow.text).where(
                 ChunkRow.snapshot_id.in_(
                     sa.select(SnapshotRow.id).where(
                         SnapshotRow.id.in_(latest_snapshot_ids(digest.entity_id).scalar_subquery())
@@ -339,10 +346,10 @@ def _digest_chunks(engine: Engine, digest: SiteDigest) -> dict[int, tuple[int, s
                 )
             )
         ).all()
-    out: dict[int, tuple[int, str]] = {}
-    for cid, sid, text in rows:
+    out: dict[int, tuple[tuple[int, int], str]] = {}
+    for cid, sid, seq, text in rows:
         if f"[chunk {cid}]" in digest.text and text in digest.text:
-            out[cid] = (sid, text)
+            out[cid] = ((sid, seq), text)
     return out
 
 
@@ -436,6 +443,8 @@ def understand_entity(
     notice_ages = dict(formal_notices or {})
     pages = chunk_pages(engine, chunks) if notice_ages else {}
     day = today or datetime.now(UTC).date()
+    texts = {cid: text for cid, (_, text) in chunks.items()}
+    places = {cid: place for cid, (place, _) in chunks.items()}
     maps: dict[int, ContentMaps] = {}
     dropped_quotes = 0
 
@@ -448,17 +457,17 @@ def understand_entity(
         if not isinstance(cid, int) or cid not in chunks or not isinstance(text, str) or not text:
             dropped_quotes += 1
             return None
-        sid, content = chunks[cid]
-        if cid not in maps:
-            maps[cid] = precompute_content_maps(content)
-        g = ground_and_locate_precomputed(text, content, maps[cid])
-        method = VERBATIM_TIER_METHODS.get(g.match_tier)
-        if method is None:
+        found = find_quote(text, cid, texts, places, maps)
+        if found is None:
             dropped_quotes += 1
             return None
-        tier, kind = sources.get(cid, (None, None))
+        tier, kind = sources.get(found.chunk_id, (None, None))
         marks = tuple(m for m in (markers if isinstance(markers, list) else []) if m in MARKERS)
-        return GroundedQuote(cid, text, method, tuple(dict.fromkeys(marks)), sid, tier, kind)
+        return GroundedQuote(
+            found.chunk_id, text, found.method, tuple(dict.fromkeys(marks)),
+            places[found.chunk_id][0], tier, kind,
+            cited_chunk_id=None if found.chunk_id == cid else cid,
+        )  # fmt: skip
 
     role_quotes: list[tuple[str, GroundedQuote]] = []
     raw_roles = parsed.get("roles")

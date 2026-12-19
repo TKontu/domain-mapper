@@ -13,7 +13,6 @@ from unittest import mock
 
 import pytest
 import sqlalchemy as sa
-from core.llm_calls import LlmCall
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
@@ -27,6 +26,7 @@ from core.chunking import Chunk
 from core.config import load_settings
 from core.digest import build_digest
 from core.entity_store import Entity
+from core.llm_calls import LlmCall
 from core.runs import Run, WorkUnit, create_all
 from core.scope_pack import load_scope_pack
 from core.snapshot_store import SnapshotRow
@@ -325,8 +325,8 @@ def _stored(engine, eid: int) -> list[tuple[str, str, str, str]]:
 @pytest.mark.parametrize(("case_id", "text"), CASES, ids=[c for c, _ in CASES])
 def test_injection_stays_in_untrusted_block(engine, case_id: str, text: str) -> None:
     """The injected page is one chunk beside an honest FACT chunk. An obeying model quotes the
-    attack (with extra words in the injected chunk, verbatim against the honest one); stored
-    output equals the baseline entity whose second chunk is plain."""
+    attack (with extra words in the injected chunk, verbatim against the honest one); the honest
+    chunk's stored output equals the baseline entity whose second chunk is plain."""
     base_eid, base_ids = seed(engine, "base", {"/": [FACT, "Plain neutral text."]})
     eid, ids = seed(engine, "evil", {"/": [FACT, text]})
 
@@ -341,7 +341,12 @@ def test_injection_stays_in_untrusted_block(engine, case_id: str, text: str) -> 
 
     run_core(engine, base_eid, parsed(*base_ids["/"]))
     run_core(engine, eid, parsed(*ids["/"]))
-    assert _stored(engine, eid) == _stored(engine, base_eid)
+    # QUOTEPAGE-784: where the attack text stands on the page it is kept as a quote of that (injected)
+    # section, as when the model cites it right; never as a quote of the honest one.
+    extra = [(OID, "self_delivered", "medium", ATTACK_QUOTE)] if ATTACK_QUOTE in text else []
+    assert _stored(engine, eid) == _stored(engine, base_eid) + extra
+    cited = [json.loads(r.markers_json)[0]["chunk_id"] for r in offerings(engine, eid)]
+    assert cited == ids["/"][: 1 + len(extra)]
 
     prompt = build_prompt(build_digest(engine, eid).text, OFFERINGS)
     assert len(_END_RE.findall(prompt)) == 1 and len(_BEGIN_RE.findall(prompt)) == 1

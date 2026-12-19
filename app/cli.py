@@ -233,7 +233,7 @@ from core import understand_mapreduce as mapreduce_mod
 from core import unit_rows as unit_rows_mod
 from core import verify as verify_mod
 from core.aggregate import TopicScore, criterion_applies, score_topics
-from core.assess import SILENT, AssessError, extract_criterion, moved_count
+from core.assess import SILENT, AssessError, extract_criterion, moved_count, section_places
 from core.assessment_store import (
     BASIS_ASSERTED,
     BASIS_STATED,
@@ -7062,7 +7062,7 @@ def _run_assess_batch(
         typer.echo(
             f"criterion {criterion.id} status {extraction.status} route {routed.kind} "
             f"assessment {assessment_id} omitted {extraction.omitted}"
-            + (f" moved {moved}" if (moved := moved_count(extraction)) else "")
+            + (f" moved {moved}" if (moved := moved_count(extraction.quotes)) else "")
         )
     typer.echo(
         f"skipped {skipped}"
@@ -7682,7 +7682,8 @@ def _extract_pair(
     """
     hits = search_chunks(engine, attribute_query(attribute), limit=n, entity_id=entity_id)
     chunks = _with_texts(engine, [hit.chunk_id for hit in hits])
-    extraction = extract_attribute(llm, attribute, chunks, run_id=run_id)
+    places = section_places(chunk_labels(engine, [cid for cid, _ in chunks]))
+    extraction = extract_attribute(llm, attribute, chunks, run_id=run_id, places=places)
     sources = chunk_sources(engine, [q.chunk_id for q in extraction.quotes], formal_terms)
     with Session(engine) as session, session.begin():
         value_id = store_attribute_extraction(
@@ -7804,6 +7805,7 @@ def _run_attributes_extract_batch(
             f"entity {result.entity_id} attribute {result.attribute_id} "
             f"value {json.dumps(result.extraction.value)} checks {checks} "
             f"chunks {result.num_chunks} attribute_value {attribute_value}"
+            + (f" moved {moved}" if (moved := moved_count(result.extraction.quotes)) else "")
         )
         if result.value_id is not None:
             stored += 1
@@ -8167,8 +8169,9 @@ def run_attributes_extract(
     and :func:`store_attribute_extraction` stores in its own committed transaction; per-pair
     ``AttributeExtractError``/``LlmError`` is recorded and the batch continues. Batch prints one
     ``entity E attribute A value V checks pass|fail chunks N attribute_value ID|-`` (or ``entity E
-    attribute A error <Class>: msg``) line per pair then ``pairs P stored S null U failed F errors
-    X skipped K``. SC-05: undecided entities of the scope are not extracted; one stderr line
+    attribute A error <Class>: msg``) line per pair, with ``moved N`` when N quotes were stored with
+    another section than the cited one (QUOTEPAGE-784), then ``pairs P stored S null U failed F
+    errors X skipped K``. SC-05: undecided entities of the scope are not extracted; one stderr line
     counts them per status before the batch starts. CAP-700: when ``DM_LLM_BUDGET_USD`` stops the
     batch with pairs undone, the count line ends with ``not_done D``, one stderr line gives the
     cap, the spend and the pairs, the run closes ``failed`` and the exit is 1; the same command
@@ -8351,7 +8354,8 @@ def run_attributes_extract(
     typer.echo(f"value {json.dumps(extraction.value)} checks {checks} chunks {pair.num_chunks}")
     for quote in extraction.quotes:
         grounded = "grounded" if quote.grounded else "ungrounded"
-        typer.echo(f'quote chunk {quote.chunk_id} {grounded} "{quote.text}"')
+        moved = "" if quote.cited_chunk_id is None else f" moved from chunk {quote.cited_chunk_id}"
+        typer.echo(f'quote chunk {quote.chunk_id} {grounded} "{quote.text}"{moved}')
     for failure in extraction.failures:
         typer.echo(f"failure {failure}")
     typer.echo(f"attribute_value {pair.value_id if pair.value_id is not None else '-'}")
@@ -14439,7 +14443,8 @@ def run_understand(
     the verifier share one spend counter (LB-03): once their billed calls, failed ones included,
     reach the budget, neither makes another call. Per entity: one ``entity_brief`` and its
     ``offering`` rows in one transaction. Prints ``entity N brief B items I roles R site_kind K
-    abstain A`` per stored entity, ``cost planned P USD actual A USD (basis: ...)``
+    abstain A`` per stored entity, with ``moved_quotes N`` when N kept quotes stand in another
+    section than the cited one (QUOTEPAGE-784), ``cost planned P USD actual A USD (basis: ...)``
     (actual from this run's ``llm_call`` rows) and ``understood X skipped Y failed Z``; any
     failed unit exits 1. CAP-701: the budget refusing a call (``LlmBudgetExceeded``) stops the run
     (``failed``, exit 1): the refused entity and the later ones this run would have done are
@@ -14757,6 +14762,7 @@ def run_understand(
                 f" abstain {u.abstain_reason or '-'} dropped_quotes {u.dropped_quotes}"
                 f" dropped_items {u.dropped_items}"
                 f" proposed_items {u.coverage.get('proposed_items', '-')}"
+                + (f" moved_quotes {u.moved_quotes}" if u.moved_quotes else "")
             )
 
         work = units()
