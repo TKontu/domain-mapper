@@ -79,7 +79,23 @@ Required: `status_scale` (at least one `Status`) and `topics` (at least one `Top
 - Status: `id`, `label`, `value` (number or `null`), `color`.
 - Topic: `id`, `label`, `criteria` (at least one); optional `segments` (empty means all).
 - Criterion: `id`, `question`, `applies_to` (at least one segment id), `statuses` (status id →
-  description); optional `retrieval_hints`, `verify_with`, `evidence_min` (default 1), `core`.
+  description); optional `label`, `retrieval_hints`, `verify_with`, `evidence_min` (default 1), `core`.
+- `label` (a non-blank single line): the column heading of the criterion in `landscape topic-map`;
+  without it the heading is the id with spaces. It is display only: adding or changing one makes no
+  stored answer stale. The map also shows the criterion's rule with each value: the question and the
+  text of each status, under the status labels of `status_scale`.
+- `applies_to`: the segments that the criterion is for. The scores and the mosaic leave the criterion
+  out for an entity in none of them (a topic's `segments` narrows it in the same way).
+  `landscape assess` still asks every criterion of every entity by default; with `--applicable-only` it
+  leaves out those that do not apply to the segments of the entity's latest screening and prints how
+  many (`not_applicable N`). An entity without a segment that the pack knows is asked everything, a
+  `--criterion` named on the command line that does not apply is refused, and stored answers are never
+  deleted. Add `--dry-run` with `--all` or `--entity` to see the counts first, without a model call.
+- **Write a rule that a quote can meet.** Each status text and each condition asks only for what a
+  quote can show in its own words, never that something is missing: no quote shows that a document is
+  "incomplete", "undated" or "without a reference", so such a cell cannot be confirmed. Ask for what
+  is stated ("terms are published and give a date") and leave the rest to the status for not stated.
+  The reason, with the cells where this went wrong: [runs/GP-782.md](runs/GP-782.md).
 - Optional `accepts_formal_notices` (boolean, default `false`) and `formal_notice_max_age_years`
   (integer ≥ 1, default 5; read only with the flag) (SO-09): for the offerings the criterion
   `requires`, a `third_party` quote whose source date is at most that many years old may establish
@@ -133,6 +149,12 @@ With these two files the pack validates. Add optional files as you need them.
 - `views.yaml` — `views`: each `id`, `label`, `kind`; optional `options`.
 
 Copy the shape from the matching file in `scopes/_example/`, then replace its content with yours.
+
+### Names on the topic map
+
+The rows of `landscape export` carry only entity ids. `landscape topic-map --scope <dir> --rows-json
+<rows> --names-from-store --out <dir>` takes the providers' names and domains from the store
+(`DM_DATABASE_URL`, read-only). A name in the rows stays, and an entry of `--providers-json` wins.
 
 ### Verification source
 

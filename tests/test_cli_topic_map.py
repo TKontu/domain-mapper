@@ -8,12 +8,17 @@ import time
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
+from app import cli
 from app.cli import _relink_entity_page, app
 from app.mosaic import render_entity_page
 from core import capability_map as cm
 from core import review_site as rs
+from core.entity_store import Entity
+from core.runs import create_all
 from core.scope_pack import load_scope_pack
 from tests._small_example import small_example
 
@@ -323,6 +328,133 @@ def test_topic_map_rows_json_array_and_providers_json_and_custom_banner(tmp_path
     assert (out_dir / "five.html").is_file()
     method_html = (out_dir / "method.html").read_text(encoding="utf-8")
     assert "Custom review notice." in method_html
+
+
+@pytest.fixture
+def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> sa.Engine:
+    """A store with three entities of the example scope and one of another scope."""
+    url = f"sqlite:///{tmp_path}/dm.sqlite"
+    monkeypatch.setenv("DM_DATABASE_URL", url)
+    db = sa.create_engine(url)
+    create_all(db)
+    with Session(db) as session, session.begin():
+        for eid, name, scope_id in (
+            (1, "Alpha <b>Ltd</b>", "example"),
+            (2, "Beta Ltd", "example"),
+            (3, "Gamma Ltd", "example"),
+            (4, "Foreign Ltd", "other"),
+        ):
+            session.add(
+                Entity(
+                    id=eid, scope_id=scope_id, name=name,
+                    primary_domain=f"{eid}.example", status="in_scope",
+                )
+            )  # fmt: skip
+    return db
+
+
+def _names_args(tmp_path: Path, rows: list[dict[str, object]], *extra: str) -> list[str]:
+    rows_path = tmp_path / "rows.jsonl"
+    _write_jsonl(rows_path, [{"criterion_id": "iso17100", "status": "strong", **r} for r in rows])
+    out = ["--out", str(tmp_path / "out")]
+    return ["topic-map", "--scope", str(EXAMPLE_PACK), "--rows-json", str(rows_path), *out, *extra]
+
+
+def _page_names(tmp_path: Path) -> dict[str, str]:
+    return dict(json.loads((tmp_path / "out" / "pages.json").read_text(encoding="utf-8")))
+
+
+def test_topic_map_names_from_store(tmp_path: Path, store: sa.Engine) -> None:
+    rows: list[dict[str, object]] = [
+        {
+            "entity_id": 1,
+            "quotes": [{"quote": "Certified.", "url": "https://1.example/iso"}],
+        },
+        {"entity_id": 2, "name": "Own name"},
+        {"entity_id": 3},
+        {"entity_id": 4},
+        {"entity_id": 99},
+    ]
+    providers_path = tmp_path / "providers.json"
+    providers_path.write_text(json.dumps([{"entity_id": 3, "name": "From file"}]), encoding="utf-8")
+    plain = runner.invoke(app, _names_args(tmp_path, rows))
+    assert plain.exit_code == 0, plain.output
+    assert _page_names(tmp_path)["entity-1"] == "Entity 1"  # off unless asked for
+
+    before = (tmp_path / "dm.sqlite").read_bytes()
+    args = _names_args(
+        tmp_path, rows, "--names-from-store", "--providers-json", str(providers_path)
+    )
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    names = _page_names(tmp_path)
+    assert names["entity-1"] == "Alpha <b>Ltd</b>"
+    assert names["entity-2"] == "Own name"  # a name in the rows stays
+    assert names["entity-3"] == "From file"  # --providers-json wins
+    assert names["entity-4"] == "Entity 4"  # an entity of another scope is not named
+    assert names["entity-99"] == "Entity 99"
+    assert "names-from-store: 2 of 4 entities not in the store" in result.stderr
+    assert json.loads(result.stdout)["providers"] == 5
+    assert (tmp_path / "dm.sqlite").read_bytes() == before  # read only
+    cards = (tmp_path / "out" / "capability-map.html").read_text(encoding="utf-8")
+    assert "<b>Ltd</b>" not in cards and "Alpha" in cards
+
+
+def test_topic_map_names_from_store_gives_the_domain(
+    tmp_path: Path, store: sa.Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[cm.Provider] = []
+    real = cli._assign_provider_slugs
+    monkeypatch.setattr(cli, "_assign_provider_slugs", lambda ps: (seen.extend(ps), real(ps))[1])
+    result = runner.invoke(
+        app, _names_args(tmp_path, [{"entity_id": 1}, {"entity_id": 2}], "--names-from-store")
+    )
+    assert result.exit_code == 0, result.output
+    assert {p.entity_id: p.domain for p in seen} == {1: "1.example", 2: "2.example"}
+
+
+def test_topic_map_names_are_read_in_bounded_queries(
+    tmp_path: Path, store: sa.Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "STORE_NAMES_BATCH", 2)
+    sizes: list[int] = []
+
+    def count(_c: object, _cur: object, sql: str, params: tuple[object, ...], *_: object) -> None:
+        if "FROM entity" in sql:
+            assert " IN (" in sql
+            sizes.append(len(params))
+
+    sa.event.listen(sa.engine.Engine, "before_cursor_execute", count)
+    try:
+        rows: list[dict[str, object]] = [{"entity_id": i} for i in (1, 2, 3)]
+        result = runner.invoke(app, _names_args(tmp_path, rows, "--names-from-store"))
+    finally:
+        sa.event.remove(sa.engine.Engine, "before_cursor_execute", count)
+    assert result.exit_code == 0, result.output
+    assert sizes == [3, 2]  # the ids of a batch and the scope id
+    assert _page_names(tmp_path)["entity-3"] == "Gamma Ltd"
+
+
+def test_topic_map_names_from_store_bad_use_exits_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    topics_path = _sample_topics_json(tmp_path / "topics.json")
+    fill_path = tmp_path / "fill.jsonl"
+    _write_jsonl(fill_path, [{"entity_id": 1, "topic": "iso_cert", "state": "known"}])
+    out = ["--out", str(tmp_path / "out"), "--names-from-store"]
+    topics = ["topic-map", "--topics-json", str(topics_path)]
+    no_scope = runner.invoke(app, [*topics, "--rows-json", str(fill_path), *out])
+    fill = ["--scope", str(EXAMPLE_PACK), "--fill-jsonl", str(fill_path)]
+    with_fill = runner.invoke(app, [*topics, *fill, *out])
+    for res in (no_scope, with_fill):
+        assert res.exit_code == 2, res.output
+        assert "--names-from-store needs --rows-json and --scope" in res.output
+    url = f"sqlite:///{tmp_path}/missing/secret.sqlite"
+    monkeypatch.setenv("DM_DATABASE_URL", url)
+    res = runner.invoke(app, _names_args(tmp_path, [{"entity_id": 1}], "--names-from-store"))
+    assert res.exit_code == 2, res.output
+    assert "database unavailable" in res.output and "secret" not in res.output
+    assert not (tmp_path / "out").exists()
 
 
 def test_topic_map_cli_error_cases(tmp_path: Path) -> None:
