@@ -9,7 +9,7 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
 var WORDS=__KIND_WORDS__;
 /*op[*/(function(w){for(var k in w)WORDS[k]=w[k];})(__OPERATOR_KINDS__);/*]op*/
 /*cp[*/(function(w){for(var k in w)WORDS[k]=w[k];})(__CONDITION_KINDS__);
-// the conditions of the rule that a quote proves, each with the words that prove it
+// the conditions of the rule for which a quote has words, each with these words
 function proof(q){var p=q.proof;if(!p)return '';
   return '<div class="cond"><b>'+esc(p.head)+'</b>'+(p.met||[]).map(function(m){
     return '<div>'+esc(m.n)+'. '+esc(m.text)+' <q>'+esc(m.words)+'</q></div>';}).join('')+'</div>';}/*]cp*/

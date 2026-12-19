@@ -843,6 +843,8 @@ def fill_note(
     """GRID-708: the fill of the map as three counts, in words; ``brief`` about the operator."""
     n = fill_counts(columns, providers)
     named = not_disclosed_count(columns, providers)
+    held = some_proven_count(columns, providers)
+    blank = n["blank"] - held  # as in the legend, which counts them apart
     said, refused = n.get("operator_statement", 0), n.get("not_offered", 0)
     operator = ""
     if has_operator(columns):
@@ -852,17 +854,18 @@ def fill_note(
         operator = (
             f" Apart from these, {said} rest{'s' if said == 1 else ''} only on an operator"
             f" statement and {refused} say{'s' if refused == 1 else ''} 'not offered' on the"
-            f" operator's word; without the operator's statements {n['blank'] + said + refused}"
+            f" operator's word; without the operator's statements {blank + said + refused}"
             f" cells are blank. Cells with evidence that also have an operator statement: {noted}."
         )
     return (
         f"Of {sum(n.values())} cells, {n['value_or_listed']} show a value or a register listing,"
-        f" {n['checked_not_listed']} say 'checked, not listed' and {n['blank']} are blank"
+        f" {n['checked_not_listed']} say 'checked, not listed' and {blank} are blank"
         + (f", {named} of them marked 'not disclosed'." if named else ".")
         + (
-            f" {held} of the blank cells {'is' if held == 1 else 'are'} held back and"
-            f" {'shows' if held == 1 else 'show'} which conditions of the rule are proven."
-            if (held := some_proven_count(columns, providers))
+            f" {held} more {'is' if held == 1 else 'are'} held back and"
+            f" {'shows' if held == 1 else 'show'} for which conditions of the rule a quote has"
+            " words."
+            if held
             else ""
         )
         + operator
@@ -891,8 +894,10 @@ OPERATOR_NOTE: Final = (
 # PARTLY-781: shown only when a cell shows proven conditions.
 CONDITIONS_NOTE: Final = (
     "Where the rule of a topic is split into conditions, a judge model copied from each quote the"
-    " words that meet each condition; a condition counts as proven only if these words stand in the"
-    " quote. 'All conditions proven' means that one quote has such words for every condition. The"
+    " words that meet each condition; they count only if they stand in the quote. 'Words for every"
+    " condition' under a quote says no more than that. The judge also answers whether each quote is"
+    " about this provider: at least one quote of a published cell passed both, and these pages do"
+    " not show which. 'All conditions proven' is therefore said of a cell, never of a quote. The"
     " conditions and the answers are LLM-built; no expert has checked them. A cell that names no"
     " conditions was not checked condition by condition."
 )
@@ -955,8 +960,8 @@ _KIND_MEANING: Final[Mapping[str, str]] = {
     "blank": "no accepted source states it, or the column does not apply",
     OPERATOR: "only the operator of this map states it",
     NOT_OFFERED: "the operator of this map says that the provider does not offer it",
-    SOME_PROVEN: "not published, and counted as blank: a quote proves at least one condition of the"
-    " rule, but the cell did not pass the check",
+    SOME_PROVEN: "not published and not counted as filled: a quote has words for at least one"
+    " condition of the rule, but the cell did not pass the check",
 }
 _GROUP_SOURCE: Final[Mapping[str, str]] = {
     "services": "dossier items accepted by a judge model and grounded verbatim in a quote,"
@@ -974,7 +979,7 @@ _GROUP_SOURCE: Final[Mapping[str, str]] = {
 
 
 def _proof_block(quote: Mapping[str, object]) -> str:
-    """PARTLY-781: the conditions that a quote proves, each with the words that prove it."""
+    """PARTLY-781: the conditions for which a quote has words, each with these words."""
     proof = quote.get("proof")
     if not isinstance(proof, Mapping):
         return ""

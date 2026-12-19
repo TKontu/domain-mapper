@@ -26,6 +26,9 @@ TOPICS = [
 TEXTS = ("The standard is named.", "The provider is certified to it.")
 ALL = "all conditions proven"
 SOME = "some conditions proven"
+WHOLE = "words for every condition"
+PART = "words for 1 of 2 conditions"
+ABOUT = "The judge also answers whether each quote is about this provider"
 
 
 def _quote(text: str, *words: str | None, texts: tuple[str, ...] = TEXTS) -> dict[str, object]:
@@ -108,13 +111,37 @@ def test_a_published_cell_lists_its_conditions_under_the_quote(tmp_path: Path) -
         pages[name] = _opened(tmp_path, site[name])["drawer"]
     for name, shown in pages.items():
         first, second = shown.index("We like Q9."), shown.index("Certified to Q9.")
-        assert first < shown.index("1 of 2 conditions proven") < second, name
-        assert second < shown.index(ALL), name
-        assert shown.count(ALL) == 1, name
+        assert first < shown.index(PART) < second < shown.index(WHOLE), name
+        assert shown.count(f"{ALL[1:]}. {ABOUT}") == 1, name
         for n, (text, words) in enumerate(zip(TEXTS, ("to Q9", "Certified"), strict=True), 1):
             assert f"{n}. {text} <q>{words}</q>" in shown[second:], name
         assert SOME not in shown.lower(), name
     assert "no expert" in site["method.html"]
+
+
+def test_no_quote_of_a_published_cell_is_called_proof_about_the_provider(tmp_path: Path) -> None:
+    """The judge refused the second quote as one about another organisation; the export does not say
+    so, hence the page says what it does not know."""
+    own, other = "We are certified to Q9.", "Beta Ltd is certified to Q9."
+    site = _site(tmp_path, [_row(*(_quote(q, "Q9", "certified") for q in (own, other)))])
+    for shown in (
+        _visible(site["entity-1.html"]),
+        _opened(tmp_path, site["capability-map.html"])["drawer"],
+    ):
+        assert re.findall(r'<div class="cond"><b>(.*?)</b>', shown) == [WHOLE, WHOLE]
+        assert shown.lower().count(ALL) == 1
+        assert (
+            f"All conditions proven. {ABOUT}: at least one quote of this cell passed both, and this"
+            " page does not show which."
+        ) in shown
+    assert "at least one quote of a published cell passed both" in site["method.html"]
+
+
+def test_an_unclear_answer_is_not_called_proven(tmp_path: Path) -> None:
+    site = _site(tmp_path, [_row(_quote("Certified Q9.", "Q9", "Certified"), status="unclear")])
+    shown = _visible(site["entity-1.html"])
+    assert WHOLE in shown and ALL not in shown.lower()
+    assert "Every condition has words in one quote, but the answer is unclear." in shown
 
 
 @pytest.mark.parametrize(
@@ -125,8 +152,9 @@ def test_a_published_cell_lists_its_conditions_under_the_quote(tmp_path: Path) -
         {**_quote("Certified."), "conditions": "yes"},
         {**_quote("Certified."), "conditions": [{"condition": 2, "answer": "yes", "words": "C"}]},
         {**_quote("Certified."), "conditions": [{"condition": 1, "answer": "yes", "words": ""}]},
+        {**_quote("Certified."), "conditions": [{"condition": 1, "answer": "yes", "words": ["C"]}]},
     ],
-    ids=["no answers", "none met", "not a list", "a number missing", "no words"],
+    ids=["no answers", "none met", "not a list", "a number missing", "no words", "words no text"],
 )
 def test_a_cell_without_proven_conditions_says_nothing_about_them(
     tmp_path: Path, entry: dict[str, object]
@@ -164,7 +192,8 @@ def test_on_request_a_withheld_cell_shows_what_is_proven_and_what_is_open(tmp_pa
 
     drawer = _opened(tmp_path, on["capability-map.html"])
     for shown in (_visible(on["entity-1.html"]), drawer["drawer"]):
-        assert SOME in shown and ALL not in shown
+        assert SOME in shown and ALL not in shown.lower()
+        assert f"{ABOUT}; this page does not show that answer." in shown
         assert "Held back (refuted), not counted as filled." in shown
         assert f"Open: 2. {TEXTS[1]}" in shown
         assert f"1. {TEXTS[0]} <q>Q9</q>" in shown
@@ -184,7 +213,9 @@ def test_on_request_a_withheld_cell_shows_what_is_proven_and_what_is_open(tmp_pa
     assert re.search(
         r'data-val="some_proven".*?<span class="n">1</span>', on["capability-map.html"]
     )
-    assert "1 of the blank cells is held back" in on["capability-map.html"]
+    blank = re.search(r'data-val="blank".*?<span class="n">(\d+)</span>', on["capability-map.html"])
+    assert blank
+    assert f"{blank[1]} are blank. 1 more is held back" in on["capability-map.html"]
 
 
 @pytest.mark.parametrize("held", [None, "refuted"])
@@ -202,16 +233,32 @@ def test_conditions_met_by_different_quotes_do_not_prove_the_rule(
         first, second = shown.index("We like Q9."), shown.index("Certified.")
         assert first < shown.index(f"1. {TEXTS[0]} <q>Q9</q>") < second
         assert second < shown.index(f"2. {TEXTS[1]} <q>Certified</q>")
-        assert shown.count("1 of 2 conditions proven") == 2
-        assert "No single quote meets every condition." in shown
-        assert ALL not in shown
+        assert shown.count(PART) == 2
+        assert "No single quote has words for every condition." in shown
+        assert ALL not in shown.lower()
+
+
+NOT_CONFIRMED = (
+    "Every condition has words in one quote, but the judge did not confirm the cell, for example"
+    " because the quote speaks of another organisation."
+)
+ONLY_HELD = (
+    "Every condition has words in one quote and the judge confirmed the cell; it is held back only"
+    " for the reason given."
+)
 
 
 @pytest.mark.parametrize(
-    "row", [{"held": "same_family_judge"}, {"support": "refuted", "publish": None}]
+    ("row", "why"),
+    [
+        ({"held": "refuted"}, NOT_CONFIRMED),
+        ({"support": "refuted", "publish": None}, NOT_CONFIRMED),
+        ({"held": "same_family_judge", "support": "confirmed"}, ONLY_HELD),
+    ],
+    ids=["refuted", "not gated", "held for another reason"],
 )
 def test_one_quote_with_every_condition_does_not_settle_an_unpublished_cell(
-    tmp_path: Path, row: dict[str, Any]
+    tmp_path: Path, row: dict[str, Any], why: str
 ) -> None:
     site = _site(
         tmp_path, [_row(_quote("Certified Q9.", "Q9", "Certified"), **row)], "--show-some-proven"
@@ -220,9 +267,8 @@ def test_one_quote_with_every_condition_does_not_settle_an_unpublished_cell(
         _visible(site["entity-1.html"]),
         _opened(tmp_path, site["capability-map.html"])["drawer"],
     ):
-        assert "2 of 2 conditions proven" in shown
-        assert "One quote meets every condition" in shown
-        assert ALL not in shown
+        assert WHOLE in shown and why in shown
+        assert ALL not in shown.lower()
 
 
 def test_the_proving_quote_is_shown_when_a_cell_has_too_many() -> None:
@@ -232,7 +278,7 @@ def test_the_proving_quote_is_shown_when_a_cell_has_too_many() -> None:
     shown = cols[0].cells[1].detail["quotes"]
     assert isinstance(shown, list)
     assert [q["quote"] for q in shown] == [*(f"Quote {n}." for n in range(4)), "Certified Q9."]
-    assert shown[-1]["proof"]["head"] == ALL
+    assert shown[-1]["proof"]["head"] == WHOLE
 
 
 @pytest.mark.parametrize("order", [1, -1])

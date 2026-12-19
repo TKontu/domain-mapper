@@ -32,7 +32,7 @@ _BLANK_STATUSES: Final = frozenset({"", "silent", "not_stated", "na", "nothing f
 _WITHHELD_PUBLISH_VALUES: Final = frozenset({"unverified", "withheld"})
 _FILL_STATES: Final = frozenset({"known", "unclear", "operator", "nothing found"})
 _UNVERIFIED_LLM_NOTE: Final = "Read by an LLM; not through the answer check"
-_ALL_PROVEN: Final = "all conditions proven"
+_ABOUT_PROVIDER: Final = "The judge also answers whether each quote is about this provider"
 _SOME_PROVEN_TEXT: Final = "some conditions proven"
 
 
@@ -227,8 +227,9 @@ def _condition_words(item: Mapping[str, object]) -> dict[int, tuple[str, str]]:
         if number != len(out) + 1:
             return {}
         yes = str(entry.get("answer") or "").strip().casefold() == "yes"
-        words = str(entry.get("words") or "").strip() if yes else ""
-        out[len(out) + 1] = (str(entry.get("text") or "").strip(), words)
+        words = entry.get("words")
+        found = words.strip() if yes and isinstance(words, str) else ""
+        out[len(out) + 1] = (str(entry.get("text") or "").strip(), found)
     return out
 
 
@@ -238,10 +239,12 @@ def _proven_conditions(
     """PARTLY-781: the quotes to show, the proof beside each and what they show of the cell's rule.
 
     At most ``MAX_QUOTES`` quotes; those that prove the most conditions stay, in the order of the
-    row, and a withheld cell shows only quotes that prove one. "All conditions proven" needs one
-    quote that meets every condition, a cell that is not withheld and the verdict ``confirmed``:
-    conditions met by different quotes do not prove the rule. Without a proven condition the quotes
-    are the first ones and the last two parts are empty.
+    row, and a withheld cell shows only quotes that prove one. "All conditions proven" is said of
+    the cell only: it needs one quote that meets every condition, a cell that is neither withheld
+    nor unclear and the verdict ``confirmed``; conditions met by different quotes do not prove the
+    rule. A quote is never called proof: the rows do not tell whether the judge found it to be about
+    this provider. Without a proven condition the quotes are the first ones and the last two parts
+    are empty.
     """
     answers = [_condition_words(item) for item in evidence]
     texts = {n: text for a in reversed(answers) for n, (text, _words) in a.items()}
@@ -251,30 +254,50 @@ def _proven_conditions(
     if not most:
         return list(evidence[:MAX_QUOTES]), [], {}
     confirmed = str(row.get("support") or "").strip().casefold() == "confirmed"
-    proven = most == len(numbers) and confirmed and not withheld
+    unclear = str(row.get("status") or "").strip().casefold() == "unclear"
+    whole = most == len(numbers)
 
     chosen = [i for i in range(len(met)) if met[i] or not withheld]
     chosen = sorted(sorted(chosen, key=lambda i: -len(met[i]))[:MAX_QUOTES])
     proofs: list[dict[str, object]] = []
     for i in chosen:
-        whole = proven and len(met[i]) == len(numbers)
-        head = _ALL_PROVEN if whole else f"{len(met[i])} of {len(numbers)} conditions proven"
+        every = len(met[i]) == len(numbers)
+        which = "every condition" if every else f"{len(met[i])} of {len(numbers)} conditions"
         listed = [{"n": n, "text": texts[n], "words": answers[i][n][1]} for n in met[i]]
-        proofs.append({"proof": {"head": head, "met": listed}} if listed else {})
+        proofs.append({"proof": {"head": f"words for {which}", "met": listed}} if listed else {})
 
-    if proven:
-        return [evidence[i] for i in chosen], proofs, {"state": "all"}
-    parts = ["Some conditions proven."]
+    shown = [evidence[i] for i in chosen]
+    if whole and confirmed and not withheld and not unclear:
+        note = (
+            f"All conditions proven. {_ABOUT_PROVIDER}: at least one quote of this cell passed"
+            " both, and this page does not show which."
+        )
+        return shown, proofs, {"state": "all", "note": note}
+    parts = []
     if withheld:
         reason = str(row.get("withheld_reason") or "").strip().replace("_", " ") or "not published"
-        parts.insert(0, f"Held back ({reason}), not counted as filled.")
-    if still := [n for n in numbers if not any(n in m for m in met)]:
-        parts.append("Open: " + "; ".join(f"{n}. {texts[n]}" for n in still))
-    elif most < len(numbers):
-        parts.append("No single quote meets every condition.")
+        parts.append(f"Held back ({reason}), not counted as filled.")
+    still = [n for n in numbers if not any(n in m for m in met)]
+    if not whole:
+        parts.append("Some conditions proven.")
+        if not still:
+            parts.append("No single quote has words for every condition.")
+    elif not confirmed:
+        parts.append(
+            "Every condition has words in one quote, but the judge did not confirm the cell, for"
+            " example because the quote speaks of another organisation."
+        )
+    elif withheld:
+        parts.append(
+            "Every condition has words in one quote and the judge confirmed the cell; it is held"
+            " back only for the reason given."
+        )
     else:
-        parts.append("One quote meets every condition, but the cell did not pass the whole check.")
-    return [evidence[i] for i in chosen], proofs, {"state": "some", "note": " ".join(parts)}
+        parts.append("Every condition has words in one quote, but the answer is unclear.")
+    parts.append(f"{_ABOUT_PROVIDER}; this page does not show that answer.")
+    if still:
+        parts.append("Open: " + "; ".join(f"{n}. {texts[n]}" for n in still))
+    return shown, proofs, {"state": "some", "note": " ".join(parts)}
 
 
 def _normalize_quotes(evidence: Sequence[Mapping[str, object]]) -> list[dict[str, str]]:
