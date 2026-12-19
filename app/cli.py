@@ -5697,7 +5697,7 @@ def run_export(
     sections = {c.id: c.section for t in rubric.topics for c in t.criteria}
     sectioned = any(v is not None for v in sections.values())
     criterion_hashes = {c.id: c.canonical_sha256() for t in rubric.topics for c in t.criteria}
-    defined = support_check_mod.defined_criteria(rubric)  # ASSESS-725: which verdicts count
+    versions = support_check_mod.judge_versions(rubric)  # ASSESS-725: which verdicts count
     units: set[int] = set()
     unit_reasons: dict[int, str | None] = {}
     if unit_rows is not None:
@@ -5751,7 +5751,9 @@ def run_export(
                     receipts: dict[int, Receipt] = {}
                     if silent:
                         receipts = search_receipts(conn, silent, hints)
-                    supports = support_check_mod.cell_supports(conn, [r.id for r in batch], defined)
+                    supports = support_check_mod.cell_supports(
+                        conn, [r.id for r in batch], versions
+                    )
                     checks = latest_checks(conn, [r.id for r in batch])
                     facts: dict[int, dict[str, Any]] = {}
                     with Session(bind=conn) as track_session:  # TENDER-MATCH (r581)
@@ -14947,10 +14949,11 @@ def run_support_check(
     and judged (e.g. a second judge on cells withheld ``needs_second_judge``/``unchecked``); an id
     that is not a current cell with a grounded quote refuses (exit 2) before any call or run row.
     One run row of stage ``support_check``; answers go to ``support_check`` (append-only); a
-    quote already answered by this judge and prompt version is skipped. Prints the answer counts,
-    the cell verdict counts and one ``refuted assessment A criterion C`` line per refuted cell for
-    review; no assessment changes. With ``out`` writes the counts and the refuted list as JSON
-    atomically after the run closes.
+    quote already answered by this judge and prompt version is skipped. A criterion with
+    ``conditions`` has each condition answered separately; code combines them. Prints the answer
+    counts, the cell verdict counts and one ``refuted assessment A criterion C`` line per refuted
+    cell for review; no assessment changes. With ``out`` writes the counts and the refuted
+    list as JSON atomically after the run closes.
     CAP-700: when the spend cap stops the run with quotes undone, the answers so far are kept and
     everything is printed and written as usual (the count line ends with ``not_done D``, the record
     has ``cap_stop``), the run closes ``failed``, one stderr line gives the cap, the spend and the
@@ -15143,7 +15146,7 @@ def run_support_check(
         spent = _run_spend(llm, engine, run_id) if counts.not_done else 0.0
         summary = support_check_mod.summarise(
             engine, llm.model, rubric_version=rubric_version,
-            defined=support_check_mod.defined_criteria(pack.rubric),
+            versions=support_check_mod.judge_versions(pack.rubric),
         )  # fmt: skip
         prompt_versions = support_check_mod.run_prompt_versions(engine, run_id)
         if cloud or named is not None:
@@ -15283,7 +15286,7 @@ def run_support_review(
     whose support verdict is ``verdict`` (:func:`core.support_check.iter_review`) with an
     independence header (judge vs extractor family). Opens no write transaction; runs no model."""
     settings = _load(scope)
-    defined = support_check_mod.defined_criteria(_load_pack_or_exit(scope).rubric)
+    versions = support_check_mod.judge_versions(_load_pack_or_exit(scope).rubric)
     allowed = (support_check_mod.REFUTED, support_check_mod.UNSURE, support_check_mod.CONFIRMED)
     if verdict not in allowed:
         typer.echo("error: --verdict must be one of " + ", ".join(allowed), err=True)
@@ -15292,7 +15295,7 @@ def run_support_review(
     try:
         cells = list(
             support_check_mod.iter_review(
-                engine, verdict, rubric_version=rubric_version, defined=defined
+                engine, verdict, rubric_version=rubric_version, versions=versions
             )
         )
     except SQLAlchemyError as exc:

@@ -464,7 +464,7 @@ DEFINED = next(c for t in RUBRIC.topics for c in t.criteria if c.requires)
 OFFERING = next(o for o in RUBRIC.offerings if o.id == DEFINED.requires[0])
 NO = {sc.SUPPORTS: "no", sc.ABOUT: "yes"}
 UNSURE = {sc.SUPPORTS: "unsure", sc.ABOUT: "yes"}
-KNOWN = sc.defined_criteria(RUBRIC)
+KNOWN = sc.judge_versions(RUBRIC)
 
 
 def _defined(engine, *aids: int) -> None:  # noqa: F811
@@ -490,16 +490,16 @@ def _old(engine, aid: int, answers: dict[str, str], version: str, model: str = "
             )  # fmt: skip
 
 
-def _supports(engine, aid: int, defined=KNOWN):  # noqa: F811
+def _supports(engine, aid: int, versions=KNOWN):  # noqa: F811
     with engine.connect() as conn:
-        return sc.cell_supports(conn, [aid], defined)
+        return sc.cell_supports(conn, [aid], versions)
 
 
 def _item(**kw: Any) -> sc.Item:
     return sc.Item(1, 1, "c", "strong", 1, 7, "QUOTE", "CHUNK", **kw)
 
 
-def test_defined_criteria_are_those_with_requires() -> None:
+def test_criteria_with_requires_have_their_own_versions() -> None:
     assert DEFINED.id in KNOWN and CRIT.id not in KNOWN
 
 
@@ -547,7 +547,7 @@ def test_new_versions_for_defined_cells_only(engine) -> None:  # noqa: F811
         (new_cap, sc.PRECAP_DEFINED_PROMPT_VERSION),
     }
     assert [OFFERING.definition in p for p in llm.prompts] == [False, False, True, True]
-    assert sc.summarise(engine, "judge-model", defined=KNOWN).verdicts[sc.CONFIRMED] == 4
+    assert sc.summarise(engine, "judge-model", versions=KNOWN).verdicts[sc.CONFIRMED] == 4
     assert sc.check(engine, SeqLLM([]), RUBRIC, run_id=_run(engine, sc.STAGE)).skipped == 4
 
 
@@ -563,9 +563,9 @@ def test_old_verdicts_of_a_defined_cell_count_as_unchecked(engine, capped) -> No
     _old(engine, plain, YES, sc.PROMPT_VERSION)
     assert _supports(engine, old_id) == {}
     assert _supports(engine, plain)[plain][0] == sc.CONFIRMED
-    summary = sc.summarise(engine, "judge-model", defined=KNOWN)
+    summary = sc.summarise(engine, "judge-model", versions=KNOWN)
     assert (summary.verdicts[sc.CONFIRMED], summary.verdicts[sc.UNCHECKED]) == (1, 1)
-    review = sc.iter_review(engine, sc.CONFIRMED, defined=KNOWN)
+    review = sc.iter_review(engine, sc.CONFIRMED, versions=KNOWN)
     assert [c.assessment_id for c in review] == [plain]
     # asked again, and then only the new answers are read
     counts = sc.check(engine, SeqLLM([UNSURE]), RUBRIC, run_id=_run(engine, sc.STAGE))
@@ -583,12 +583,12 @@ def test_old_and_new_verdicts_of_one_cell_are_never_mixed(engine) -> None:  # no
     _old(engine, aid, YES, sc.PROMPT_VERSION)
     _old(engine, aid, NO, sc.PROMPT_VERSION, model="other-judge")
     sc.check(engine, SeqLLM([UNSURE]), RUBRIC, run_id=_run(engine, sc.STAGE), limit=1)
-    for defined in (KNOWN, None):  # None: a reader without the pack (entity-merge)
-        verdict, judge, confirming = _supports(engine, aid, defined)[aid]
+    for versions in (KNOWN, None):  # None: a reader without the pack (entity-merge)
+        verdict, judge, confirming = _supports(engine, aid, versions)[aid]
         assert (verdict, judge, confirming) == (sc.UNSURE, "judge-model", ())
-        assert not list(sc.iter_review(engine, sc.CONFIRMED, defined=defined))
-        assert sc.summarise(engine, "judge-model", defined=defined).verdicts[sc.UNSURE] == 1
-        assert sc.summarise(engine, "other-judge", defined=defined).verdicts[sc.UNCHECKED] == 1
+        assert not list(sc.iter_review(engine, sc.CONFIRMED, versions=versions))
+        assert sc.summarise(engine, "judge-model", versions=versions).verdicts[sc.UNSURE] == 1
+        assert sc.summarise(engine, "other-judge", versions=versions).verdicts[sc.UNCHECKED] == 1
 
 
 def test_cli_summary_counts_old_verdicts_as_unchecked(monkeypatch, tmp_path, engine) -> None:  # noqa: F811
@@ -890,14 +890,14 @@ def test_run_prompt_versions_validates_upfront(bad_run_id: Any) -> None:
         ({"batch_size": -1}, "batch_size"),
         ({"batch_size": True}, "batch_size"),
         ({"batch_size": False}, "batch_size"),
-        ({"defined": "crit"}, "defined"),
-        ({"defined": b"crit"}, "defined"),
-        ({"defined": bytearray(b"crit")}, "defined"),
-        ({"defined": {"crit": True}}, "defined"),
-        ({"defined": 123}, "defined"),
-        ({"defined": [1]}, "defined"),
-        ({"defined": [None]}, "defined"),
-        ({"defined": (x for x in ["a"])}, "defined"),
+        ({"versions": "crit"}, "versions"),
+        ({"versions": b"crit"}, "versions"),
+        ({"versions": bytearray(b"crit")}, "versions"),
+        ({"versions": {"crit": True}}, "versions"),
+        ({"versions": 123}, "versions"),
+        ({"versions": [1]}, "versions"),
+        ({"versions": [None]}, "versions"),
+        ({"versions": (x for x in ["a"])}, "versions"),
     ],
 )
 def test_summarise_validates_upfront(kwargs: dict[str, Any], match: str) -> None:
@@ -909,7 +909,7 @@ def test_summarise_validates_upfront(kwargs: dict[str, Any], match: str) -> None
 
 
 @pytest.mark.parametrize(
-    ("ids", "defined", "match"),
+    ("ids", "versions", "match"),
     [
         ("123", None, "ids"),
         (b"\x01", None, "ids"),
@@ -923,22 +923,22 @@ def test_summarise_validates_upfront(kwargs: dict[str, Any], match: str) -> None
         ([False], None, "ids"),
         (["1"], None, "ids"),
         ((x for x in [1]), None, "ids"),
-        ([1], "crit", "defined"),
-        ([1], b"crit", "defined"),
-        ([1], {"crit": 1}, "defined"),
-        ([1], [1], "defined"),
-        ([], "crit", "defined"),
-        ([], [123], "defined"),
+        ([1], "crit", "versions"),
+        ([1], b"crit", "versions"),
+        ([1], {"crit": ("v", 1)}, "versions"),
+        ([1], [1], "versions"),
+        ([], "crit", "versions"),
+        ([], [123], "versions"),
     ],
 )
-def test_cell_supports_validates_upfront(ids: Any, defined: Any, match: str) -> None:
+def test_cell_supports_validates_upfront(ids: Any, versions: Any, match: str) -> None:
     with pytest.raises(ValueError, match=match):
-        sc.cell_supports(_BrokenConn(), ids, defined=defined)  # type: ignore[arg-type]
+        sc.cell_supports(_BrokenConn(), ids, versions=versions)  # type: ignore[arg-type]
 
 
 def test_cell_supports_empty_valid_ids_returns_empty_without_query() -> None:
     assert sc.cell_supports(_BrokenConn(), []) == {}  # type: ignore[arg-type]
-    assert sc.cell_supports(_BrokenConn(), [], defined=["c1"]) == {}  # type: ignore[arg-type]
+    assert sc.cell_supports(_BrokenConn(), [], versions={"c1": ("v", "w")}) == {}  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -954,10 +954,10 @@ def test_cell_supports_empty_valid_ids_returns_empty_without_query() -> None:
         ({"rubric_version": "v\n"}, "rubric_version"),
         ({"batch_size": 0}, "batch_size"),
         ({"batch_size": True}, "batch_size"),
-        ({"defined": "crit"}, "defined"),
-        ({"defined": b"crit"}, "defined"),
-        ({"defined": {"crit": 1}}, "defined"),
-        ({"defined": [1]}, "defined"),
+        ({"versions": "crit"}, "versions"),
+        ({"versions": b"crit"}, "versions"),
+        ({"versions": {"crit": ("v",)}}, "versions"),
+        ({"versions": [1]}, "versions"),
     ],
 )
 def test_iter_review_validates_eagerly(kwargs: dict[str, Any], match: str) -> None:
@@ -969,28 +969,29 @@ def test_iter_review_validates_eagerly(kwargs: dict[str, Any], match: str) -> No
 
 
 @pytest.mark.parametrize(
-    ("precap_status", "defined", "match"),
+    ("precap_status", "versions", "match"),
     [
-        (123, False, "precap_status"),
-        (True, False, "precap_status"),
-        (["strong"], False, "precap_status"),
-        (None, 1, "defined"),
-        (None, 0, "defined"),
-        (None, "yes", "defined"),
-        (None, None, "defined"),
+        (123, sc.DEFAULT_VERSIONS, "precap_status"),
+        (True, sc.DEFAULT_VERSIONS, "precap_status"),
+        (["strong"], sc.DEFAULT_VERSIONS, "precap_status"),
+        (None, 1, "versions"),
+        (None, "ab", "versions"),
+        (None, ("v",), "versions"),
+        (None, ("v", ""), "versions"),
+        (None, None, "versions"),
     ],
 )
-def test_prompt_version_for_validates_inputs(precap_status: Any, defined: Any, match: str) -> None:
+def test_prompt_version_for_validates_inputs(precap_status: Any, versions: Any, match: str) -> None:
     with pytest.raises(ValueError, match=match):
-        sc.prompt_version_for(precap_status, defined=defined)
+        sc.prompt_version_for(precap_status, versions)
 
 
 def test_prompt_version_for_valid_inputs() -> None:
-    assert sc.prompt_version_for(None, False) == sc.PROMPT_VERSION
-    assert sc.prompt_version_for("", False) == sc.PROMPT_VERSION
-    assert sc.prompt_version_for("strong", False) == sc.PRECAP_PROMPT_VERSION
-    assert sc.prompt_version_for(None, True) == sc.DEFINED_PROMPT_VERSION
-    assert sc.prompt_version_for("strong", True) == sc.PRECAP_DEFINED_PROMPT_VERSION
+    assert sc.prompt_version_for(None) == sc.PROMPT_VERSION
+    assert sc.prompt_version_for("") == sc.PROMPT_VERSION
+    assert sc.prompt_version_for("strong") == sc.PRECAP_PROMPT_VERSION
+    assert sc.prompt_version_for(None, sc.DEFINED_VERSIONS) == sc.DEFINED_PROMPT_VERSION
+    assert sc.prompt_version_for("strong", sc.DEFINED_VERSIONS) == sc.PRECAP_DEFINED_PROMPT_VERSION
 
 
 @pytest.mark.parametrize("bad_model", [None, 123, b"gpt-4", ["gpt-4"]])

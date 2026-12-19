@@ -291,6 +291,20 @@ class Criterion(_Model):
     # CE-02 (LM r530 ruling (4)): named section grouping this criterion within its topic in
     # mosaic pages and the export. Unset leaves the canonical JSON and every output unchanged.
     section: str | None = Field(default=None, min_length=1)
+    # TOPICQ-779: the conditions of this criterion's rule, each a non-blank single line. Read only
+    # by the judge of ``landscape support-check`` (:mod:`core.support_check`), which answers each
+    # one for every quote; not by the extractor. So they are never part of the canonical JSON:
+    # adding or rewording one means judging the stored answers again, not extracting them again,
+    # and does not make them stale. The judge's prompt version identifies the text instead.
+    conditions: list[str] = Field(default_factory=list)
+
+    @field_validator("conditions")
+    @classmethod
+    def _valid_conditions(cls, conditions: list[str]) -> list[str]:
+        for text in conditions:
+            if not text.strip() or text.splitlines() != [text]:
+                raise ValueError(f"a condition must be a non-blank single line: {text!r}")
+        return conditions
 
     def canonical_sha256(self) -> str:
         """SA-08: hex sha256 of :meth:`canonical_json` (``assessment.criterion_sha256``)."""
@@ -298,8 +312,9 @@ class Criterion(_Model):
 
     def canonical_json(self) -> str:
         """Canonical JSON for unit hashes; ``requires``/``delivery`` are left out at defaults so
-        a criterion without them hashes as it did before CV-03."""
-        data = self.model_dump(mode="json")
+        a criterion without them hashes as it did before CV-03. ``conditions`` are always left
+        out (read by the support judge only)."""
+        data = self.model_dump(mode="json", exclude={"conditions"})
         if not self.requires:
             data.pop("requires")
         if self.delivery == _DEFAULT_DELIVERY:

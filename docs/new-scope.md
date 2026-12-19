@@ -85,6 +85,11 @@ Required: `status_scale` (at least one `Status`) and `topics` (at least one `Top
   `requires`, a `third_party` quote whose source date is at most that many years old may establish
   confidence `medium`, never `high`; an undated or older one stays `low`. Wrong types fail
   validation.
+- Optional `conditions` (list of non-blank single-line strings): the conditions of the criterion's
+  rule. `landscape support-check` then has the judge answer each condition separately for every
+  quote, and a quote supports the cell only when all are met by that quote in its chunk; the stored
+  value does not change this. The extractor does not read them: after adding or rewording one, run
+  `support-check` again; nothing has to be assessed again.
 
 Segment and status references must name ids declared in `scope.yaml` and `status_scale`.
 
