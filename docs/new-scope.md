@@ -119,7 +119,9 @@ Required: `status_scale` (at least one `Status`) and `topics` (at least one `Top
   number and `text` of the condition, the `answer` that counts, the `words`), for the current
   wording and the judge named in `support_judge`. A quote has no `conditions` when no
   such answers are stored for it, or when only another judge than that one answered for it. Only
-  the words of a "yes" are sure to stand in the quote.
+  the words of a "yes" are sure to stand in the quote. `support-check --proof passage` is a trial: it
+  also accepts whole words of the chunk and of the context before the quote. It asks only about
+  criteria with `conditions`, and its answers count only in that command, not in the export.
 
 Segment and status references must name ids declared in `scope.yaml` and `status_scale`.
 

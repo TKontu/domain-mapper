@@ -17,6 +17,7 @@ Offsets always refer to the original content.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -388,6 +389,36 @@ def ground_and_locate(quote: str, content: str) -> GroundingResult:
         return GroundingResult(0.0, None, None, None, 0)
     norm_content, norm_map = _normalize_with_map(content)
     return _locate(quote, content, norm_content, norm_map)
+
+
+def _inside_word(left: str, right: str) -> bool:
+    """Whether a cut between these two neighbouring characters splits a word. Letters without case
+    (Unicode ``Lo``) never count: many of their scripts put no spaces between words."""
+    return all(c.isalnum() and unicodedata.category(c) != "Lo" for c in (left, right))
+
+
+def stands_as_words(quote: str, content: str) -> bool:
+    """Whether ``quote`` stands in ``content`` by tier 1 or 2 without beginning or ending inside a
+    longer word there; every place is tried, not only the first.
+
+    Caller: :mod:`core.support_check`, for words copied from the text around a quote."""
+    stripped = _POS_STRIP_PUNCT_RE.sub("", _pos_normalize(_preprocess_quote(quote)))
+    stripped = _POS_WS_RE.sub(" ", stripped).strip()
+    if not stripped:
+        return False
+    norm_content, norm_map = _normalize_with_map(content)
+    text, punct_map = _punct_strip_with_map(norm_content)
+    pos = text.find(stripped)
+    while pos >= 0:
+        start = norm_map[punct_map[pos]]
+        last = norm_map[punct_map[pos + len(stripped) - 1]]
+        if not (
+            (start > 0 and _inside_word(content[start - 1], content[start]))
+            or (last + 1 < len(content) and _inside_word(content[last], content[last + 1]))
+        ):
+            return True
+        pos = text.find(stripped, pos + 1)
+    return False
 
 
 def precompute_content_maps(content: str) -> ContentMaps:
