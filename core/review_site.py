@@ -271,7 +271,7 @@ def topic_groups(columns: Sequence[Column]) -> list[tuple[str, str, list[int]]]:
 
 def _json_script(obj: object) -> str:
     raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
-    raw = raw.replace("</", "<\\/").replace("<!--", "<\\!--")
+    raw = raw.replace("</", "<\\/").replace("<!--", "\\u003c!--")
     return f'<script type="application/json" id="cap-data">{raw}</script>'
 
 
