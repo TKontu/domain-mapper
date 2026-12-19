@@ -1914,6 +1914,18 @@ def _make_screen_llm(settings: Settings, db: DbTarget) -> LLM:
     )
 
 
+SCREEN_PAID_MIN_MAX_TOKENS: Final = 4_096
+
+
+def _screen_paid_max_tokens(settings: Settings) -> int:
+    """Output limit of ``screen --cloud`` and ``screen --extractor-model`` (SCREENCUT-783).
+
+    ``DM_CLOUD_MAX_TOKENS``, but at least ``SCREEN_PAID_MIN_MAX_TOKENS``: the default of 1024 cut
+    off the longest replies. It is no part of the unit digest, so no stored verdict is owed again.
+    """
+    return max(settings.cloud_max_tokens, SCREEN_PAID_MIN_MAX_TOKENS)
+
+
 def _make_screen_cloud_llm(settings: Settings, db: DbTarget) -> LLM:
     """Cloud model (``DM_CLOUD_LLM_MODEL``) for ``screen --cloud`` (SC-06); test seam.
 
@@ -1927,6 +1939,7 @@ def _make_screen_cloud_llm(settings: Settings, db: DbTarget) -> LLM:
         db=db,
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
+        max_tokens=_screen_paid_max_tokens(settings),
     )
 
 
@@ -1949,6 +1962,7 @@ def _make_screen_named_llm(
         db=db,
         budget_usd=settings.llm_budget_usd,
         timeout=settings.llm_timeout_s,
+        max_tokens=_screen_paid_max_tokens(settings),
         spend=spend,
     )
 
@@ -2114,6 +2128,8 @@ def run_screen(
     settings = _load(scope)
     if dry_run:
         _print_plan("screen", scope, layer, limit, settings)
+        if cloud or extractor_model:
+            typer.echo(f"output limit per call: {_screen_paid_max_tokens(settings)} tokens")
         return
     try:
         pack = load_scope_pack(scope)
