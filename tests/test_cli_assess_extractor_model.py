@@ -450,3 +450,154 @@ def test_named_extractor_reruns_after_default_and_skips_when_unchanged(
     assert third.exit_code == 0, third.output
     assert "skipped 1 unchanged" in third.output
     assert calls == 3  # preflight + extract on second run, preflight only on third run
+
+
+# --- ASSESS-778: output limit of the named extractor ----------------------------------------
+
+FLAT = ("--no-staged", "--criterion", CRIT)
+STAGED = ("--criterion", "iso17100", *BARE_STAGED)
+BATCH = (*BARE_STAGED, "--batch")
+
+
+def _record_bodies(monkeypatch: pytest.MonkeyPatch, reply: object) -> list[dict[str, Any]]:
+    """Fake transport: every request body, the preflight answered first, then ``reply``."""
+    bodies: list[dict[str, Any]] = []
+
+    def transport(url, *, headers, body, timeout) -> HttpResponse:
+        bodies.append(json.loads(body))
+        preflight = bodies[-1]["max_tokens"] == cli.PREFLIGHT_MAX_TOKENS
+        return _ok_response({"ok": True} if preflight else reply)
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    return bodies
+
+
+def _run_named(engine, monkeypatch, mode: tuple[str, ...]) -> list[int]:  # noqa: F811
+    """Output limits of the extractor requests one ``--extractor-model`` run sends."""
+    eid, ids = seed(engine, "acme", [ISO_TEXT, TERMS_TEXT])
+    store_brief(engine, eid, [offering(ids[0], relation="self_delivered")])
+    iso = answer("iso17100", "standard", ids[0], "certified translation under ISO 17100")
+    terms = answer("public_terms", "standard", ids[1], "general terms and conditions")
+    reply: object = {"answers": [iso, terms]}
+    if mode == STAGED:
+        reply = {key: value for key, value in iso.items() if key != "criterion_id"}
+    elif mode == FLAT:
+        reply = _grounded(ids[1:])
+    bodies = _record_bodies(monkeypatch, reply)
+    target = ("--all",) if "--all" in mode else ("--entity", str(eid))
+    args = [arg for arg in mode if arg != "--all"]
+    verifier = FakeLLM(AGREE if mode == FLAT else VERDICT)
+    with mock.patch.object(cli, "_make_verify_llm", return_value=verifier):
+        result = _assess_cli(*target, *args, "--extractor-model")
+    assert result.exit_code == 0, result.output
+    assert bodies[0]["max_tokens"] == cli.PREFLIGHT_MAX_TOKENS
+    assert len(bodies) > 1
+    return [body["max_tokens"] for body in bodies[1:]]
+
+
+@pytest.mark.parametrize(
+    "mode", [FLAT, STAGED, BATCH, (*BATCH, "--all")], ids=["flat", "staged", "batch", "all"]
+)
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [(None, 4096), ("512", 4096), ("9000", 9000)],
+    ids=["default", "smaller", "larger"],
+)
+def test_named_extractor_request_has_the_output_floor(
+    engine,  # noqa: F811
+    monkeypatch,
+    mode: tuple[str, ...],
+    setting: str | None,
+    expected: int,
+) -> None:
+    _named_env(monkeypatch, **({} if setting is None else {"DM_CLOUD_MAX_TOKENS": setting}))
+    assert set(_run_named(engine, monkeypatch, mode)) == {expected}
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ({}, 4096),
+        ({"DM_CLOUD_MAX_TOKENS": "9000"}, 9000),
+        ({"DM_LOCAL_MAX_TOKENS": "777", "DM_CLOUD_MAX_TOKENS": "9000"}, 777),
+    ],
+    ids=["unset", "unset-larger-cloud", "set"],
+)
+def test_named_extractor_on_the_gateway_keeps_an_explicit_local_limit(
+    engine,  # noqa: F811
+    monkeypatch,
+    extra: dict[str, str],
+    expected: int,
+) -> None:
+    _named_env(monkeypatch, DM_EXTRACTOR_MODEL=f"gateway/{NAMED_MODEL}", **extra)
+    assert set(_run_named(engine, monkeypatch, FLAT)) == {expected}
+
+
+@pytest.mark.parametrize("limit", [None, "777"], ids=["unset", "set"])
+def test_local_assess_request_limit_unchanged(engine, monkeypatch, limit) -> None:  # noqa: F811
+    eid, ids = seed(engine, "acme", [TERMS_TEXT])
+    if limit is not None:
+        monkeypatch.setenv("DM_LOCAL_MAX_TOKENS", limit)
+    bodies: list[dict[str, Any]] = []
+
+    def transport(url, *, headers, body, timeout) -> HttpResponse:
+        bodies.append(json.loads(body))
+        return _ok_response(_grounded(ids))
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    with mock.patch.object(cli, "_make_verify_llm", return_value=FakeLLM(AGREE)):
+        result = _assess_cli("--entity", str(eid), *FLAT)
+    assert result.exit_code == 0, result.output
+    assert [body.get("max_tokens") for body in bodies] == [None if limit is None else int(limit)]
+
+
+@pytest.mark.parametrize(("limit", "expected"), [(None, 1024), ("512", 512)])
+def test_cloud_assess_request_limit_unchanged(
+    engine,  # noqa: F811
+    monkeypatch,
+    limit: str | None,
+    expected: int,
+) -> None:
+    eid, ids = seed(engine, "acme", [TERMS_TEXT])
+    _named_env(monkeypatch, DM_CLOUD_LLM_API_KEY="k-cloud")
+    if limit is not None:
+        monkeypatch.setenv("DM_CLOUD_MAX_TOKENS", limit)
+    bodies: list[dict[str, Any]] = []
+
+    def transport(url, *, headers, body, timeout) -> HttpResponse:
+        bodies.append(json.loads(body))
+        block = {
+            "type": "tool_use",
+            "id": "t1",
+            "name": llm_module.RESULT_TOOL_NAME,
+            "input": _grounded(ids),
+        }
+        reply = {
+            "content": [block],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 50, "output_tokens": 20},
+        }
+        return HttpResponse(status=200, body=json.dumps(reply).encode())
+
+    monkeypatch.setattr(llm_module, "urllib_transport", transport)
+    with mock.patch.object(cli, "_make_verify_llm", return_value=FakeLLM(AGREE)):
+        result = _assess_cli("--entity", str(eid), *FLAT, "--cloud")
+    assert result.exit_code == 0, result.output
+    assert [body["max_tokens"] for body in bodies] == [expected]
+
+
+def test_pair_answered_under_the_old_limit_is_skipped(engine, monkeypatch) -> None:  # noqa: F811
+    eid, ids = seed(engine, "acme", [TERMS_TEXT])
+    _named_env(monkeypatch)
+    bodies = _record_bodies(monkeypatch, _grounded(ids))
+    with mock.patch.object(cli, "_make_verify_llm", return_value=FakeLLM(AGREE)):
+        # Without the floor the run sends the old limit, DM_CLOUD_MAX_TOKENS.
+        with mock.patch.object(cli, "SUPPORT_CHECK_DEFAULT_MAX_TOKENS", 1):
+            before = _assess_cli("--entity", str(eid), *FLAT, "--extractor-model")
+        after = _assess_cli("--entity", str(eid), *FLAT, "--extractor-model")
+    assert before.exit_code == 0, before.output
+    assert "skipped" not in before.output
+    assert after.exit_code == 0, after.output
+    assert "skipped 1 unchanged" in after.output
+    # preflight and answer at the old limit, then only the preflight
+    assert [body["max_tokens"] for body in bodies] == [256, 1024, 256]
